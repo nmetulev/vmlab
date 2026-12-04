@@ -90,5 +90,8 @@ vmlab doesn't include Windows. Every VM runs a Windows installation that needs t
 ## Build
 
 ```powershell
-.\build.ps1    # creates dist\vmlab-x64.exe and dist\vmlab-arm64.exe (needs the .NET 10 SDK)
+.\build.ps1    # creates dist\vmlab-x64.exe and dist\vmlab-arm64.exe
+```
+Release builds use Native AOT, so besides the .NET 10 SDK they need Visual Studio's "Desktop development with C++" with
+the x64 and ARM64 build tools. `dotnet build` alone doesn't need them.
 ```

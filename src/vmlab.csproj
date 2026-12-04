@@ -8,6 +8,7 @@
     <RootNamespace>Vmlab</RootNamespace>
     <Version>0.2.0</Version>
     <InvariantGlobalization>true</InvariantGlobalization>
+    <PublishAot>true</PublishAot>
     <ApplicationManifest>app.manifest</ApplicationManifest>
   </PropertyGroup>
   <ItemGroup>

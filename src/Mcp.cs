@@ -18,8 +18,7 @@ static class Mcp
     static JsonObject S(string d) => new() { ["type"] = "string", ["description"] = d };
     static JsonObject N(string d) => new() { ["type"] = "number", ["description"] = d };
 
-    static JsonArray Tools() =>
-    [
+    static JsonArray Tools() => new(
         Tool("vm_new", "Create a fresh throwaway Windows VM (signed in, unlocked desktop, internet only). Takes about a minute and uses 4 cores and 4 GB; delete it with vm_rm when done. Returns its name.", new() { ["name"] = S("optional name") }),
         Tool("vm_exec", "Run a PowerShell script in the VM's signed-in desktop session (not elevated; UI automation and screen recording work). Returns the exit code (the script's 'exit N', else the last program's), stdout and stderr.", new() { ["vm"] = S("VM name"), ["script"] = S("PowerShell script"), ["timeout_sec"] = N("default 600") }, "vm", "script"),
         Tool("vm_exec_admin", "Run a PowerShell script as Administrator inside the VM (no desktop/UI). Use for installs, certificates, MSIX. Returns the same as vm_exec.", new() { ["vm"] = S("VM name"), ["script"] = S("PowerShell script"), ["timeout_sec"] = N("default 600") }, "vm", "script"),
@@ -28,8 +27,8 @@ static class Mcp
         Tool("vm_screenshot", "Save a 1920x1080 PNG of the VM's screen to this PC.", new() { ["vm"] = S("VM name"), ["host_path"] = S("full path of the .png on this PC") }, "vm", "host_path"),
         Tool("vm_rm", "Delete the VM and everything in it.", new() { ["vm"] = S("VM name") }, "vm"),
         Tool("vm_list", "List your VMs with their state and uptime.", new()),
-        Tool("vm_wait", "Keep waiting for a call that returned a job id (up to ~45 s per call), then return its result.", new() { ["job"] = S("job id") }, "job"),
-    ];
+        Tool("vm_wait", "Keep waiting for a call that returned a job id (up to ~45 s per call), then return its result.", new() { ["job"] = S("job id") }, "job")
+    );
 
     static Task<JsonObject> Start(string tool, JsonObject a)
     {
