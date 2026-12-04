@@ -82,6 +82,7 @@ remove the old one first (`Get-AppxPackage <Name> | Remove-AppxPackage`) or star
 - **VMs use your PC's resources.** Each VM takes 4 cores and 4 GB of memory.
 - **New Windows image:** run `vmlab setup --image <file>` again. This deletes your existing VMs.
 - **Uninstall:** `vmlab uninstall`. Add `--purge` to also delete the base image.
+- **How it works:** see [docs/architecture.md](docs/architecture.md).
 
 ## Licensing
 
