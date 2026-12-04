@@ -29,7 +29,7 @@ static class ServiceHost
 
 sealed partial class PipeServer : BackgroundService
 {
-    static readonly HashSet<string> Verbs = ["new", "exec", "exec-admin", "cp-in", "cp-out", "shot", "rm", "list", "ping"];
+    static readonly HashSet<string> Verbs = ["new", "exec", "exec-admin", "cp-in", "cp-out", "screenshot", "rm", "list", "ping"];
     readonly ConcurrentDictionary<string, SemaphoreSlim> _vmLocks = new(StringComparer.OrdinalIgnoreCase);
     readonly string _tmp = Path.Combine(Paths.Data, "tmp");
 
@@ -62,20 +62,30 @@ sealed partial class PipeServer : BackgroundService
     async Task HandleAsync(NamedPipeServerStream pipe, CancellationToken stop)
     {
         string caller = "?"; var sw = Stopwatch.StartNew(); JsonObject res;
+        var write = new SemaphoreSlim(1, 1);
+        async Task Send(JsonObject m)
+        {
+            await write.WaitAsync(stop);
+            try { await pipe.WriteAsync(Encoding.UTF8.GetBytes(m.ToJsonString() + "\n"), stop); await pipe.FlushAsync(stop); }
+            finally { write.Release(); }
+        }
+        // The client sends nothing after its request, so a read that ends means it went away (Ctrl+C, closed terminal).
+        using var gone = CancellationTokenSource.CreateLinkedTokenSource(stop);
         try
         {
             try { caller = pipe.GetImpersonationUserName(); } catch { }
             var line = await ReadLineAsync(pipe, stop);
             var req = JsonNode.Parse(line)!.AsObject();
-            res = await ProcessAsync(pipe, req, stop);
-            Log($"{caller} {req["verb"]} {req["name"]} ok={res["ok"]} {sw.Elapsed.TotalSeconds:F1}s");
+            _ = Task.Run(async () => { try { var b = new byte[1]; while (await pipe.ReadAsync(b, stop) > 0) { } } catch { } try { gone.Cancel(); } catch { } }, stop);
+            res = await ProcessAsync(pipe, req, async m => { try { await Send(new JsonObject { ["progress"] = m }); } catch { } }, gone.Token, stop);
+            Log($"{caller} {req["verb"]} {req["name"]} ok={res["ok"]} {sw.Elapsed.TotalSeconds:F1}s{(gone.IsCancellationRequested ? " (caller left)" : "")}");
         }
         catch (Exception e)
         {
             res = new JsonObject { ["ok"] = false, ["error"] = e.Message };
             Log($"{caller} error: {e.Message}");
         }
-        try { await pipe.WriteAsync(Encoding.UTF8.GetBytes(res.ToJsonString() + "\n"), stop); await pipe.FlushAsync(stop); pipe.WaitForPipeDrain(); }
+        try { await Send(res); pipe.WaitForPipeDrain(); }
         catch { }
         finally { pipe.Dispose(); }
     }
@@ -95,7 +105,7 @@ sealed partial class PipeServer : BackgroundService
         return Encoding.UTF8.GetString(buf.ToArray());
     }
 
-    async Task<JsonObject> ProcessAsync(NamedPipeServerStream pipe, JsonObject req, CancellationToken stop)
+    async Task<JsonObject> ProcessAsync(NamedPipeServerStream pipe, JsonObject req, Func<string, Task> progress, CancellationToken gone, CancellationToken stop)
     {
         var verb = req["verb"]?.GetValue<string>() ?? throw new ArgumentException("missing verb");
         if (!Verbs.Contains(verb)) throw new ArgumentException($"not allowed: {verb}");
@@ -125,23 +135,33 @@ sealed partial class PipeServer : BackgroundService
                     args.AddRange(["-Script", script, "-Timeout", timeout.ToString()]);
                     break;
                 case "cp-in":
-                    args.AddRange(["-Src", UserFiles.Import(pipe, Req(req, "src"), stage), "-Dst", VmPath(Req(req, "dst"))]);
+                    args.AddRange(["-Src", UserFiles.Import(pipe, Req(req, "src"), stage), "-Dst", VmPath(name!, Req(req, "dst"))]);
                     break;
                 case "cp-out":
-                    var vmSrc = VmPath(Req(req, "src"));
+                    var vmSrc = VmPath(name!, Req(req, "src"));
                     exportFrom = Path.Combine(stage, "out", Path.GetFileName(vmSrc.TrimEnd('\\', '/')));
                     exportTo = Req(req, "dst");
                     args.AddRange(["-Src", vmSrc, "-Dst", exportFrom]);
                     break;
-                case "shot":
-                    exportFrom = Path.Combine(stage, "shot.png"); exportTo = Req(req, "dst");
+                case "screenshot":
+                    exportFrom = Path.Combine(stage, "screenshot.png"); exportTo = Req(req, "dst");
                     args.AddRange(["-Dst", exportFrom]);
                     break;
             }
             var lk = name is null ? null : _vmLocks.GetOrAdd(name, _ => new SemaphoreSlim(1, 1));
-            if (lk is not null) await lk.WaitAsync(stop);
+            if (lk is not null && !lk.Wait(0))
+            {
+                await progress($"{name} is busy with another command; waiting for it to finish");
+                await lk.WaitAsync(gone);
+            }
             JsonObject r;
-            try { r = await RunCoreAsync(args, timeout + 300, stop); }
+            try
+            {
+                r = await RunCoreAsync(args, timeout + 300, progress, gone);
+                // The caller left before the command finished: stop its job in the VM too, so the next command can run.
+                if (gone.IsCancellationRequested && !stop.IsCancellationRequested && verb is "exec" or "exec-admin")
+                    await RunCoreAsync(["-Verb", "cancel", "-Name", name!], 120, null, stop);
+            }
             finally { lk?.Release(); }
             if (r["ok"]?.GetValue<bool>() == true && exportFrom is not null) UserFiles.Export(pipe, exportFrom, exportTo!);
             return r;
@@ -151,10 +171,15 @@ sealed partial class PipeServer : BackgroundService
 
     static string Req(JsonObject r, string k) => r[k]?.GetValue<string>() is { Length: > 0 } v ? v : throw new ArgumentException($"missing {k}");
 
-    static string VmPath(string p) =>
-        p.Length > 400 || p.IndexOfAny(['\n', '\r', '\0', '"']) >= 0 ? throw new ArgumentException("bad VM path") : p;
+    static string VmPath(string vm, string p) =>
+        p.Length > 400 || p.IndexOfAny(['\n', '\r', '\0', '"']) >= 0 ? throw new ArgumentException("bad VM path")
+        : !AbsPathRx().IsMatch(p) ? throw new ArgumentException($"VM paths must be absolute, e.g. {vm}:C:\\{p.TrimStart('.', '\\', '/')}")
+        : p;
 
-    async Task<JsonObject> RunCoreAsync(List<string> args, int timeoutSec, CancellationToken stop)
+    [GeneratedRegex(@"^[A-Za-z]:[\\/]")] private static partial Regex AbsPathRx();
+
+    // Runs vmlab-core.ps1 and passes its '@progress ' lines to the caller. Ends early if the caller leaves or the time is up.
+    async Task<JsonObject> RunCoreAsync(List<string> args, int timeoutSec, Func<string, Task>? progress, CancellationToken cancel)
     {
         var result = Path.Combine(_tmp, $"result-{Guid.NewGuid():N}.json");
         var psi = new ProcessStartInfo("powershell.exe") { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true };
@@ -162,10 +187,19 @@ sealed partial class PipeServer : BackgroundService
         foreach (var x in args) psi.ArgumentList.Add(x);
         psi.ArgumentList.Add("-Result"); psi.ArgumentList.Add(result);
         using var p = Process.Start(psi)!;
-        var err = p.StandardError.ReadToEndAsync(stop); _ = p.StandardOutput.ReadToEndAsync(stop);
-        using var cts = CancellationTokenSource.CreateLinkedTokenSource(stop); cts.CancelAfter(TimeSpan.FromSeconds(timeoutSec));
-        try { await p.WaitForExitAsync(cts.Token); }
-        catch (OperationCanceledException) { try { p.Kill(true); } catch { } return new JsonObject { ["ok"] = false, ["error"] = $"timed out after {timeoutSec}s" }; }
+        var err = p.StandardError.ReadToEndAsync(CancellationToken.None);
+        var output = Task.Run(async () =>
+        {
+            while (await p.StandardOutput.ReadLineAsync() is { } l)
+                if (progress is not null && l.StartsWith("@progress ")) await progress(l["@progress ".Length..]);
+        });
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancel); cts.CancelAfter(TimeSpan.FromSeconds(timeoutSec));
+        try { await p.WaitForExitAsync(cts.Token); await output; }
+        catch (OperationCanceledException)
+        {
+            try { p.Kill(true); } catch { }
+            return new JsonObject { ["ok"] = false, ["error"] = cancel.IsCancellationRequested ? "cancelled" : $"timed out after {timeoutSec}s" };
+        }
         try
         {
             if (File.Exists(result)) return JsonNode.Parse(File.ReadAllText(result).TrimStart('\uFEFF'))!.AsObject();
@@ -208,6 +242,7 @@ static class UserFiles
         if (!Directory.Exists(from)) throw new FileNotFoundException("nothing was copied out of the VM");
         var opts = new EnumerationOptions { RecurseSubdirectories = true, AttributesToSkip = FileAttributes.ReparsePoint };
         pipe.RunAsClient(() => Directory.CreateDirectory(dst));
+        foreach (var d in Directory.EnumerateDirectories(from, "*", opts)) { var t = Path.Combine(dst, Path.GetRelativePath(from, d)); pipe.RunAsClient(() => Directory.CreateDirectory(t)); }
         foreach (var f in Directory.EnumerateFiles(from, "*", opts)) CopyTo(pipe, f, Path.Combine(dst, Path.GetRelativePath(from, f)));
     }
 

@@ -11,6 +11,15 @@ $cred   = New-Object PSCredential('vmlab', (ConvertTo-SecureString $cfg.password
 $sw = [Diagnostics.Stopwatch]::StartNew()
 function Done($obj) { $obj.ok = $true; $obj.sec = [math]::Round($sw.Elapsed.TotalSeconds, 1); $obj | ConvertTo-Json -Depth 4 | Set-Content $Result -Encoding UTF8; exit 0 }
 function Session { New-PSSession -VMName $Name -Credential $cred }
+# Lines starting with '@progress ' are passed on to the caller while the request runs.
+function Progress($m) { Write-Output "@progress $m" }
+
+# Every job runs through this wrapper so output is UTF-8 and the exit code is the script's own 'exit N' or, failing
+# that, the exit code of the last program it ran (like cmd and bash). A script that throws exits with 1.
+# '| Out-Default' flushes formatted output (tables) before 'exit'; without it PowerShell 5.1 drops that output.
+function Wrapper($scriptPath) {
+  "[Console]::OutputEncoding = New-Object Text.UTF8Encoding `$false`r`n& '$scriptPath' | Out-Default`r`nexit `$LASTEXITCODE"
+}
 
 # Internet only: block the VM from private/LAN/corp address ranges (enforced by Hyper-V on the host, so code in the VM
 # can't undo it). Only DNS and DHCP to the Default Switch gateway stay allowed. Also isolates VMs from each other.
@@ -30,12 +39,16 @@ try {
   # Only VMs that vmlab created (Notes = 'vmlab') can be touched; other VMs on this PC are off limits.
   if ($Verb -notin 'new', 'list') {
     $vm = Get-VM -Name $Name -ErrorAction SilentlyContinue
-    if (-not $vm -or $vm.Notes -ne 'vmlab') { throw "no vmlab VM named '$Name'" }
+    if (-not $vm -or $vm.Notes -ne 'vmlab') {
+      $mine = @(Get-VM | Where-Object Notes -eq 'vmlab' | ForEach-Object Name)
+      throw $(if ($mine) { "no VM named '$Name'. Your VMs: $($mine -join ', ')" } else { "no VM named '$Name'. You have no VMs yet." })
+    }
   }
   switch ($Verb) {
     'new' {
       if (-not $Name) { $Name = 'vm-' + [guid]::NewGuid().ToString('N').Substring(0, 6) }
       if (Get-VM -Name $Name -ErrorAction SilentlyContinue) { throw "a VM named '$Name' already exists" }
+      Progress "Creating $Name ($Cpu cores, $MemGB GB)"
       New-Item -ItemType Directory -Force $clones | Out-Null
       $vhd = Join-Path $clones "$Name.vhdx"
       New-VHD -Path $vhd -ParentPath $master -Differencing | Out-Null
@@ -45,23 +58,35 @@ try {
       try { Set-VMVideo -VMName $Name -HorizontalResolution 1920 -VerticalResolution 1080 -ResolutionType Single } catch { }
       Set-InternetOnly $Name
       Start-VM -Name $Name
-      $ready = $false
+      Progress 'Starting Windows'
+      $ready = $false; $up = $false
       while (-not $ready -and $sw.Elapsed.TotalSeconds -lt 300) {
         Start-Sleep 3
-        try { $ready = Invoke-Command -VMName $Name -Credential $cred -ErrorAction Stop -ScriptBlock { (Test-Path C:\vmlab\outbox\alive.txt) -and (((Get-Date) - (Get-Item C:\vmlab\outbox\alive.txt).LastWriteTime).TotalSeconds -lt 10) } } catch { }
+        try {
+          $ready = Invoke-Command -VMName $Name -Credential $cred -ErrorAction Stop -ScriptBlock { (Test-Path C:\vmlab\outbox\alive.txt) -and (((Get-Date) - (Get-Item C:\vmlab\outbox\alive.txt).LastWriteTime).TotalSeconds -lt 10) }
+          if (-not $up) { $up = $true; Progress 'Signing in' }
+        } catch { }
       }
       if (-not $ready) { Stop-VM $Name -TurnOff -Force; Remove-VM $Name -Force; Remove-Item $vhd -Force; throw "VM '$Name' did not reach its desktop within 5 minutes" }
       Done @{ name = $Name }
     }
     'exec' {
       $id = 'job-' + [guid]::NewGuid().ToString('N').Substring(0, 8)
-      $body = "# timeout=$Timeout`r`n" + (Get-Content $Script -Raw)
       $s = Session
-      Invoke-Command -Session $s -ArgumentList $id, $body -ScriptBlock { param($id, $b) Set-Content "C:\vmlab\inbox\$id.tmp" $b -Encoding UTF8; Move-Item "C:\vmlab\inbox\$id.tmp" "C:\vmlab\inbox\$id.ps1" }
+      if (-not (Invoke-Command -Session $s -ScriptBlock { @(Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" | Where-Object CommandLine -match 'guest-helper').Count })) {
+        Remove-PSSession $s
+        throw "$Name's desktop helper isn't running, so nothing can run on its desktop. Recreate the VM: vmlab rm $Name; vmlab new $Name"
+      }
+      $wrap = "# timeout=$Timeout`r`n" + (Wrapper "C:\vmlab\outbox\$id.script.ps1")
+      Invoke-Command -Session $s -ArgumentList $id, (Get-Content $Script -Raw), $wrap -ScriptBlock {
+        param($id, $b, $w)
+        Set-Content "C:\vmlab\outbox\$id.script.ps1" $b -Encoding UTF8
+        Set-Content "C:\vmlab\inbox\$id.tmp" $w -Encoding UTF8; Move-Item "C:\vmlab\inbox\$id.tmp" "C:\vmlab\inbox\$id.ps1"
+      }
       $r = Invoke-Command -Session $s -ArgumentList $id, ($Timeout + 30) -ScriptBlock {
         param($id, $limit) $t0 = Get-Date
         while (-not (Test-Path "C:\vmlab\outbox\$id.exit") -and ((Get-Date) - $t0).TotalSeconds -lt $limit) { Start-Sleep -Milliseconds 300 }
-        $read = { param($f) if (Test-Path $f) { "$(Get-Content $f -Raw)" } else { '' } }
+        $read = { param($f) if (Test-Path $f) { "$(Get-Content $f -Raw -Encoding UTF8)" } else { '' } }
         @{ stdout = & $read "C:\vmlab\outbox\$id.out"; stderr = & $read "C:\vmlab\outbox\$id.err"; exit = (& $read "C:\vmlab\outbox\$id.exit").Trim() }
       }
       Remove-PSSession $s
@@ -69,13 +94,40 @@ try {
       Done @{ exit = $(if ($r.exit) { $r.exit } else { 'no result (VM busy?)' }); stdout = $out; stderr = "$($r.stderr)" }
     }
     'exec-admin' {
-      $o = Invoke-Command -VMName $Name -Credential $cred -FilePath $Script 2>&1 | Out-String
-      Done @{ exit = '0'; stdout = $o; stderr = '' }
+      # Same wrapper as 'exec', run elevated in a PowerShell Direct session (no desktop), with the same time limit.
+      $id = 'job-' + [guid]::NewGuid().ToString('N').Substring(0, 8)
+      $r = Invoke-Command -VMName $Name -Credential $cred -ArgumentList $id, (Get-Content $Script -Raw), (Wrapper "C:\vmlab\admin\$id.script.ps1"), $Timeout -ScriptBlock {
+        param($id, $b, $w, $timeout)
+        $dir = 'C:\vmlab\admin'; New-Item -ItemType Directory -Force $dir | Out-Null
+        Set-Content "$dir\$id.script.ps1" $b -Encoding UTF8; Set-Content "$dir\$id.ps1" $w -Encoding UTF8
+        $p = Start-Process powershell.exe -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "$dir\$id.ps1") -WindowStyle Hidden -PassThru `
+          -RedirectStandardOutput "$dir\$id.out" -RedirectStandardError "$dir\$id.err"
+        $null = $p.Handle
+        if (-not $p.WaitForExit($timeout * 1000)) { & taskkill /PID $p.Id /T /F | Out-Null; $exit = 'timeout' } else { $p.WaitForExit(); $exit = "$($p.ExitCode)" }
+        $read = { param($f) if (Test-Path $f) { "$(Get-Content $f -Raw -Encoding UTF8)" } else { '' } }
+        @{ stdout = & $read "$dir\$id.out"; stderr = & $read "$dir\$id.err"; exit = $exit }
+      }
+      $out = "$($r.stdout)"; if ($out.Length -gt 200000) { $out = '...(truncated)...' + $out.Substring($out.Length - 200000) }
+      Done @{ exit = $r.exit; stdout = $out; stderr = "$($r.stderr)" }
+    }
+    'cancel' {
+      # The caller went away (Ctrl+C): stop its job in the VM so the next command doesn't wait for it.
+      Invoke-Command -VMName $Name -Credential $cred -ScriptBlock {
+        Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" | Where-Object CommandLine -match 'C:\\vmlab\\(outbox|admin)\\job-' |
+          ForEach-Object { & taskkill /PID $_.ProcessId /T /F | Out-Null }
+      }
+      Done @{}
     }
     'cp-in' {
       $s = Session
-      Invoke-Command -Session $s -ArgumentList $Dst -ScriptBlock { param($d) $p = Split-Path $d; if ($p -and -not (Test-Path $p)) { New-Item -ItemType Directory -Force $p | Out-Null } }
-      Copy-Item -ToSession $s -Path $Src -Destination $Dst -Recurse -Force
+      if (Test-Path $Src -PathType Container) {
+        # A folder's contents go into $Dst, so copying the same folder again updates it instead of nesting a copy.
+        Invoke-Command -Session $s -ArgumentList $Dst -ScriptBlock { param($d) New-Item -ItemType Directory -Force $d | Out-Null }
+        Copy-Item -ToSession $s -Path (Join-Path $Src '*') -Destination $Dst -Recurse -Force
+      } else {
+        Invoke-Command -Session $s -ArgumentList $Dst -ScriptBlock { param($d) $p = Split-Path $d; if ($p -and -not (Test-Path $p)) { New-Item -ItemType Directory -Force $p | Out-Null } }
+        Copy-Item -ToSession $s -Path $Src -Destination $Dst -Force
+      }
       Remove-PSSession $s; Done @{}
     }
     'cp-out' {
@@ -84,7 +136,7 @@ try {
       Copy-Item -FromSession $s -Path $Src -Destination $Dst -Recurse -Force
       Remove-PSSession $s; Done @{}
     }
-    'shot' {
+    'screenshot' {
       Add-Type -AssemblyName System.Drawing
       $svc  = Get-CimInstance -Namespace root\virtualization\v2 -ClassName Msvm_VirtualSystemManagementService
       $sys  = Get-CimInstance -Namespace root\virtualization\v2 -ClassName Msvm_ComputerSystem -Filter "ElementName='$Name'"
@@ -103,7 +155,7 @@ try {
       Remove-Item (Join-Path $clones "$Name.vhdx") -Force -ErrorAction SilentlyContinue
       Done @{}
     }
-    'list' { Done @{ vms = @(Get-VM | Where-Object Notes -eq 'vmlab' | ForEach-Object { @{ name = $_.Name; state = "$($_.State)"; uptime = [int]$_.Uptime.TotalMinutes } }) } }
+    'list' { Done @{ vms = @(Get-VM | Where-Object Notes -eq 'vmlab' | ForEach-Object { @{ name = $_.Name; state = "$($_.State)"; uptime = [int]$_.Uptime.TotalMinutes; cpu = $_.ProcessorCount; memGB = [int]($_.MemoryStartup / 1GB) } }) } }
     default { throw "unknown verb $Verb" }
   }
 } catch {

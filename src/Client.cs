@@ -11,7 +11,8 @@ static class Client
 {
     public const string PipeName = "vmlab";
 
-    public static async Task<JsonObject> Call(JsonObject req, int timeoutSec = 900)
+    // Lines with a "progress" field arrive while the request runs; the last line is the result.
+    public static async Task<JsonObject> Call(JsonObject req, int timeoutSec = 900, Action<string>? progress = null)
     {
         using var pipe = new NamedPipeClientStream(".", PipeName, PipeDirection.InOut, PipeOptions.Asynchronous, TokenImpersonationLevel.Impersonation);
         try { await pipe.ConnectAsync(3000); }
@@ -22,8 +23,13 @@ static class Client
         await pipe.FlushAsync();
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(timeoutSec));
         using var reader = new StreamReader(pipe, Encoding.UTF8);
-        var line = await reader.ReadLineAsync(cts.Token) ?? throw new InvalidOperationException("the vmlab service closed the connection");
-        return JsonNode.Parse(line)!.AsObject();
+        while (true)
+        {
+            var line = await reader.ReadLineAsync(cts.Token) ?? throw new InvalidOperationException("the vmlab service closed the connection");
+            var msg = JsonNode.Parse(line)!.AsObject();
+            if (msg["progress"]?.GetValue<string>() is { } p) { progress?.Invoke(p); continue; }
+            return msg;
+        }
     }
 
     public static JsonObject Check(JsonObject r)
