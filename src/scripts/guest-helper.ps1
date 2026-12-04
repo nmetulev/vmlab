@@ -1,4 +1,4 @@
-# vmlab guest helper. Baked into the image; starts at sign-in (HKLM Run) inside the signed-in desktop session, so
+# vmlab guest helper. Baked into the image; starts at sign-in (logon task) inside the signed-in desktop session, so
 # commands it runs can use the UI (automation, screen recording). Runs each C:\vmlab\inbox\<id>.ps1 one at a time and
 # writes <id>.out, <id>.err and <id>.exit to C:\vmlab\outbox. A first line "# timeout=<sec>" sets the time limit.
 $in = 'C:\vmlab\inbox'; $out = 'C:\vmlab\outbox'
