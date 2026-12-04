@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Text.Json.Nodes;
 
 namespace Vmlab;
@@ -5,7 +6,8 @@ namespace Vmlab;
 // vmlab mcp: a stdio MCP server so agents can create, use and delete VMs. Code runs only inside VMs.
 static class Mcp
 {
-    static readonly Dictionary<string, Task<JsonObject>> Jobs = [];
+    // Every tool call returns within ~45 s so MCP clients don't time out; longer work keeps running as a job for vm_wait.
+    static readonly ConcurrentDictionary<string, (string Tool, JsonObject Args, Task<JsonObject> Task)> Jobs = new();
     static int _jobSeq;
 
     static JsonObject Tool(string name, string desc, JsonObject props, params string[] required) => new()
@@ -18,50 +20,74 @@ static class Mcp
 
     static JsonArray Tools() =>
     [
-        Tool("vm_new", "Create a fresh throwaway Windows VM (signed in, unlocked desktop, internet only). Takes about a minute. Returns its name.", new() { ["name"] = S("optional name") }),
-        Tool("vm_exec", "Run a PowerShell script in the VM's signed-in desktop session (UI automation and screen recording work). Returns stdout, stderr and exit code. If it returns running:true, poll vm_exec_status with the job id.", new() { ["vm"] = S("VM name"), ["script"] = S("PowerShell script"), ["timeout_sec"] = N("default 600") }, "vm", "script"),
-        Tool("vm_exec_status", "Wait for a vm_exec job that was still running (up to ~45 s per call).", new() { ["job"] = S("job id from vm_exec") }, "job"),
-        Tool("vm_exec_admin", "Run a PowerShell script as Administrator inside the VM (no desktop/UI). Use for installs, certificates, MSIX.", new() { ["vm"] = S("VM name"), ["script"] = S("PowerShell script") }, "vm", "script"),
-        Tool("vm_copy_in", "Copy a file or folder from this PC into the VM.", new() { ["vm"] = S("VM name"), ["host_path"] = S("full path on this PC"), ["vm_path"] = S("path in the VM, e.g. C:\\app") }, "vm", "host_path", "vm_path"),
-        Tool("vm_copy_out", "Copy a file or folder from the VM to this PC.", new() { ["vm"] = S("VM name"), ["vm_path"] = S("path in the VM"), ["host_path"] = S("full path on this PC") }, "vm", "vm_path", "host_path"),
-        Tool("vm_screenshot", "Save a PNG of the VM's screen to this PC.", new() { ["vm"] = S("VM name"), ["host_path"] = S("full path of the .png on this PC") }, "vm", "host_path"),
+        Tool("vm_new", "Create a fresh throwaway Windows VM (signed in, unlocked desktop, internet only). Takes about a minute and uses 4 cores and 4 GB; delete it with vm_rm when done. Returns its name.", new() { ["name"] = S("optional name") }),
+        Tool("vm_exec", "Run a PowerShell script in the VM's signed-in desktop session (not elevated; UI automation and screen recording work). Returns the exit code (the script's 'exit N', else the last program's), stdout and stderr.", new() { ["vm"] = S("VM name"), ["script"] = S("PowerShell script"), ["timeout_sec"] = N("default 600") }, "vm", "script"),
+        Tool("vm_exec_admin", "Run a PowerShell script as Administrator inside the VM (no desktop/UI). Use for installs, certificates, MSIX. Returns the same as vm_exec.", new() { ["vm"] = S("VM name"), ["script"] = S("PowerShell script"), ["timeout_sec"] = N("default 600") }, "vm", "script"),
+        Tool("vm_copy_in", "Copy a file or folder from this PC into the VM. A folder's contents go into vm_path (created if needed), replacing files with the same name.", new() { ["vm"] = S("VM name"), ["host_path"] = S("full path on this PC"), ["vm_path"] = S("full path in the VM, e.g. C:\\app") }, "vm", "host_path", "vm_path"),
+        Tool("vm_copy_out", "Copy a file or folder from the VM to this PC. A folder's contents go into host_path.", new() { ["vm"] = S("VM name"), ["vm_path"] = S("full path in the VM"), ["host_path"] = S("full path on this PC") }, "vm", "vm_path", "host_path"),
+        Tool("vm_screenshot", "Save a 1920x1080 PNG of the VM's screen to this PC.", new() { ["vm"] = S("VM name"), ["host_path"] = S("full path of the .png on this PC") }, "vm", "host_path"),
         Tool("vm_rm", "Delete the VM and everything in it.", new() { ["vm"] = S("VM name") }, "vm"),
-        Tool("vm_list", "List VMs.", new()),
+        Tool("vm_list", "List your VMs with their state and uptime.", new()),
+        Tool("vm_wait", "Keep waiting for a call that returned a job id (up to ~45 s per call), then return its result.", new() { ["job"] = S("job id") }, "job"),
     ];
 
-    static async Task<JsonObject> Call(string tool, JsonObject a)
+    static Task<JsonObject> Start(string tool, JsonObject a)
     {
         string Arg(string k) => a[k]?.GetValue<string>() ?? throw new ArgumentException($"missing {k}");
+        int timeout = (int)(a["timeout_sec"]?.GetValue<double>() ?? 600);
+        return tool switch
+        {
+            "vm_new" => Client.Call(new() { ["verb"] = "new", ["name"] = a["name"]?.GetValue<string>() }),
+            "vm_exec" => Client.Call(new() { ["verb"] = "exec", ["name"] = Arg("vm"), ["script"] = Arg("script"), ["timeout"] = timeout }, timeout + 180),
+            "vm_exec_admin" => Client.Call(new() { ["verb"] = "exec-admin", ["name"] = Arg("vm"), ["script"] = Arg("script"), ["timeout"] = timeout }, timeout + 180),
+            "vm_copy_in" => Client.Call(new() { ["verb"] = "cp-in", ["name"] = Arg("vm"), ["src"] = Path.GetFullPath(Arg("host_path")), ["dst"] = Arg("vm_path") }),
+            "vm_copy_out" => Client.Call(new() { ["verb"] = "cp-out", ["name"] = Arg("vm"), ["src"] = Arg("vm_path"), ["dst"] = Path.GetFullPath(Arg("host_path")) }),
+            "vm_screenshot" => Client.Call(new() { ["verb"] = "screenshot", ["name"] = Arg("vm"), ["dst"] = Path.GetFullPath(Arg("host_path")) }),
+            "vm_rm" => Client.Call(new() { ["verb"] = "rm", ["name"] = Arg("vm") }),
+            "vm_list" => Client.Call(new() { ["verb"] = "list" }),
+            _ => throw new ArgumentException($"unknown tool {tool}"),
+        };
+    }
+
+    static async Task<(string Text, bool IsError)> Call(string tool, JsonObject a)
+    {
+        string id;
+        if (tool == "vm_wait")
+        {
+            id = a["job"]?.GetValue<string>() ?? throw new ArgumentException("missing job");
+            if (!Jobs.ContainsKey(id)) return ($"Error: unknown job {id}", true);
+        }
+        else { id = $"job{Interlocked.Increment(ref _jobSeq)}"; Jobs[id] = (tool, a, Start(tool, a)); }
+        var job = Jobs[id];
+        if (await Task.WhenAny(job.Task, Task.Delay(45_000)) != job.Task) return ($"Still running. Call vm_wait with job \"{id}\" to keep waiting.", false);
+        Jobs.TryRemove(id, out _);
+        try { return Format(job.Tool, job.Args, await job.Task); }
+        catch (Exception e) { return ($"Error: {e.Message}", true); }
+    }
+
+    // Plain text for the model to read; isError carries the machine-readable outcome.
+    static (string, bool) Format(string tool, JsonObject a, JsonObject r)
+    {
+        if (r["ok"]?.GetValue<bool>() != true) return ($"Error: {r["error"]?.GetValue<string>() ?? "request failed"}", true);
+        string A(string k) => a[k]?.GetValue<string>() ?? "";
         switch (tool)
         {
-            case "vm_new": return await Client.Call(new() { ["verb"] = "new", ["name"] = a["name"]?.GetValue<string>() });
-            case "vm_exec":
-                {
-                    var timeout = (int)(a["timeout_sec"]?.GetValue<double>() ?? 600);
-                    var id = $"job{++_jobSeq}";
-                    Jobs[id] = Client.Call(new() { ["verb"] = "exec", ["name"] = Arg("vm"), ["script"] = Arg("script"), ["timeout"] = timeout }, timeout + 180);
-                    return await Wait(id);
-                }
-            case "vm_exec_status": return await Wait(Arg("job"));
-            case "vm_exec_admin": return await Client.Call(new() { ["verb"] = "exec-admin", ["name"] = Arg("vm"), ["script"] = Arg("script") });
-            case "vm_copy_in": return await Client.Call(new() { ["verb"] = "cp-in", ["name"] = Arg("vm"), ["src"] = Path.GetFullPath(Arg("host_path")), ["dst"] = Arg("vm_path") });
-            case "vm_copy_out": return await Client.Call(new() { ["verb"] = "cp-out", ["name"] = Arg("vm"), ["src"] = Arg("vm_path"), ["dst"] = Path.GetFullPath(Arg("host_path")) });
-            case "vm_screenshot": return await Client.Call(new() { ["verb"] = "shot", ["name"] = Arg("vm"), ["dst"] = Path.GetFullPath(Arg("host_path")) });
-            case "vm_rm": return await Client.Call(new() { ["verb"] = "rm", ["name"] = Arg("vm") });
-            case "vm_list": return await Client.Call(new() { ["verb"] = "list" });
-            default: throw new ArgumentException($"unknown tool {tool}");
+            case "vm_exec" or "vm_exec_admin":
+                var exit = r["exit"]?.GetValue<string>();
+                var text = (exit == "timeout" ? $"timed out after {(int)(a["timeout_sec"]?.GetValue<double>() ?? 600)} s" : $"exit {exit}") + $" ({r["sec"]} s)";
+                if (r["stdout"]?.GetValue<string>() is { Length: > 0 } o) text += "\n" + o.TrimEnd();
+                if (r["stderr"]?.GetValue<string>() is { Length: > 0 } e) text += "\n--- stderr ---\n" + e.TrimEnd();
+                return (text, exit != "0");
+            case "vm_new": return ($"Created VM {r["name"]} in {r["sec"]} s.", false);
+            case "vm_copy_in": return ($"Copied {Path.GetFullPath(A("host_path"))} to {A("vm")}:{A("vm_path")}.", false);
+            case "vm_copy_out": return ($"Copied {A("vm")}:{A("vm_path")} to {Path.GetFullPath(A("host_path"))}.", false);
+            case "vm_screenshot": return ($"Saved {Path.GetFullPath(A("host_path"))}.", false);
+            case "vm_rm": return ($"Deleted VM {A("vm")}.", false);
+            default:
+                var vms = r["vms"]!.AsArray();
+                return (vms.Count == 0 ? "No VMs." : string.Join("\n", vms.Select(v => $"{v!["name"]}: {v["state"]}, up {v["uptime"]} min")), false);
         }
     }
-
-    // Long VM jobs keep running in the background; each tool call returns within ~45 s so MCP clients don't time out.
-    static async Task<JsonObject> Wait(string id)
-    {
-        if (!Jobs.TryGetValue(id, out var t)) return new() { ["ok"] = false, ["error"] = $"unknown job {id}" };
-        if (await Task.WhenAny(t, Task.Delay(45_000)) != t) return new() { ["ok"] = true, ["running"] = true, ["job"] = id };
-        Jobs.Remove(id);
-        try { return await t; } catch (Exception e) { return new() { ["ok"] = false, ["error"] = e.Message }; }
-    }
-
     public static async Task<int> Run()
     {
         var stdout = Console.OpenStandardOutput();
@@ -92,7 +118,7 @@ static class Mcp
                                 ["protocolVersion"] = msg["params"]?["protocolVersion"]?.GetValue<string>() ?? "2025-06-18",
                                 ["capabilities"] = new JsonObject { ["tools"] = new JsonObject() },
                                 ["serverInfo"] = new JsonObject { ["name"] = "vmlab", ["version"] = Program.Version },
-                                ["instructions"] = "vmlab gives you throwaway Windows VMs. Create one with vm_new, run commands in its desktop with vm_exec, copy results out with vm_copy_out, and delete it with vm_rm when done. Run untrusted code only inside a VM.",
+                                ["instructions"] = "vmlab gives you throwaway Windows VMs. Create one with vm_new, run commands in its desktop with vm_exec, copy results out with vm_copy_out, and delete it with vm_rm when done. If a call says it is still running, call vm_wait with its job id. Run untrusted code only inside a VM.",
                             };
                             break;
                         case "ping": reply["result"] = new JsonObject(); break;
@@ -100,11 +126,10 @@ static class Mcp
                         case "tools/call":
                             {
                                 var p = msg["params"]!;
-                                JsonObject r;
+                                (string Text, bool IsError) r;
                                 try { r = await Call(p["name"]!.GetValue<string>(), p["arguments"]?.AsObject() ?? new()); }
-                                catch (Exception e) { r = new() { ["ok"] = false, ["error"] = e.Message }; }
-                                bool isError = r["ok"]?.GetValue<bool>() != true || (r["exit"]?.GetValue<string>() is { } x && x != "0");
-                                reply["result"] = new JsonObject { ["content"] = new JsonArray(new JsonObject { ["type"] = "text", ["text"] = r.ToJsonString(new() { WriteIndented = true }) }), ["isError"] = isError };
+                                catch (Exception e) { r = ($"Error: {e.Message}", true); }
+                                reply["result"] = new JsonObject { ["content"] = new JsonArray(new JsonObject { ["type"] = "text", ["text"] = r.Text }), ["isError"] = r.IsError };
                                 break;
                             }
                         default: reply["error"] = new JsonObject { ["code"] = -32601, ["message"] = $"method not found: {method}" }; break;
