@@ -11,7 +11,9 @@ static class Cli
         {
             case "new":
                 {
-                    var r = Client.Check(await Client.Call(new JsonObject { ["verb"] = "new", ["name"] = a.Length > 1 ? a[1] : null }));
+                    // Progress goes to stderr so scripts can keep using the name printed on stdout.
+                    var r = Client.Check(await Client.Call(new JsonObject { ["verb"] = "new", ["name"] = a.Length > 1 ? a[1] : null }, progress: m => Console.Error.WriteLine(m + "...")));
+                    Console.Error.WriteLine($"{r["name"]} is ready ({r["sec"]} s)");
                     Console.WriteLine(r["name"]);
                     return 0;
                 }
@@ -28,11 +30,14 @@ static class Cli
                         else { script = string.Join(" ", a[i..]); break; }
                     }
                     if (string.IsNullOrWhiteSpace(script)) throw new ArgumentException("nothing to run");
-                    var r = await Client.Call(new JsonObject { ["verb"] = admin ? "exec-admin" : "exec", ["name"] = a[1], ["script"] = script, ["timeout"] = timeout }, timeout + 180);
+                    var r = await Client.Call(new JsonObject { ["verb"] = admin ? "exec-admin" : "exec", ["name"] = a[1], ["script"] = script, ["timeout"] = timeout }, timeout + 180, Console.Error.WriteLine);
                     Client.Check(r);
                     Console.Write(r["stdout"]?.GetValue<string>());
                     Console.Error.Write(r["stderr"]?.GetValue<string>());
-                    return int.TryParse(r["exit"]?.GetValue<string>(), out var code) ? code : 1;
+                    var exit = r["exit"]?.GetValue<string>();
+                    if (int.TryParse(exit, out var code)) return code;
+                    Console.Error.WriteLine(exit == "timeout" ? $"vmlab: timed out after {timeout} s (use --timeout <sec> to allow longer)" : $"vmlab: {exit}");
+                    return 1;
                 }
             case "cp":
                 {
@@ -45,14 +50,26 @@ static class Cli
                     Client.Check(await Client.Call(req));
                     return 0;
                 }
-            case "shot":
-                if (a.Length != 3) throw new ArgumentException("usage: vmlab shot <vm> <file.png>");
-                Client.Check(await Client.Call(new JsonObject { ["verb"] = "shot", ["name"] = a[1], ["dst"] = Path.GetFullPath(a[2]) }));
+            case "screenshot":
+                if (a.Length != 3) throw new ArgumentException("usage: vmlab screenshot <vm> <file.png>");
+                Client.Check(await Client.Call(new JsonObject { ["verb"] = "screenshot", ["name"] = a[1], ["dst"] = Path.GetFullPath(a[2]) }));
                 return 0;
             case "rm":
-                if (a.Length < 2) throw new ArgumentException("usage: vmlab rm <vm> [<vm>...]");
-                foreach (var vm in a[1..]) Client.Check(await Client.Call(new JsonObject { ["verb"] = "rm", ["name"] = vm }));
-                return 0;
+                {
+                    if (a.Length < 2) throw new ArgumentException("usage: vmlab rm <vm> [<vm>...]   or   vmlab rm --all");
+                    var names = a[1] == "--all"
+                        ? Client.Check(await Client.Call(new JsonObject { ["verb"] = "list" }))["vms"]!.AsArray().Select(v => v!["name"]!.GetValue<string>()).ToArray()
+                        : a[1..];
+                    if (names.Length == 0) Console.WriteLine("no VMs");
+                    int failed = 0;
+                    foreach (var vm in names)
+                    {
+                        var r = await Client.Call(new JsonObject { ["verb"] = "rm", ["name"] = vm });
+                        if (r["ok"]?.GetValue<bool>() == true) Console.WriteLine($"removed {vm}");
+                        else { Console.Error.WriteLine($"vmlab: {r["error"]}"); failed++; }
+                    }
+                    return failed == 0 ? 0 : 1;
+                }
             case "list":
                 {
                     var r = Client.Check(await Client.Call(new JsonObject { ["verb"] = "list" }));
@@ -64,7 +81,9 @@ static class Cli
             case "status":
                 {
                     var r = Client.Check(await Client.Call(new JsonObject { ["verb"] = "ping" }, 10));
-                    Console.WriteLine($"vmlab service {r["version"]} is running. Base image: {r["image"]}");
+                    var vms = Client.Check(await Client.Call(new JsonObject { ["verb"] = "list" }))["vms"]!.AsArray().Where(v => v!["state"]?.GetValue<string>() == "Running").ToList();
+                    var load = vms.Count == 0 ? "No VMs running." : $"{vms.Count} VM{(vms.Count == 1 ? "" : "s")} running ({vms.Sum(v => v!["cpu"]?.GetValue<int>() ?? 0)} cores, {vms.Sum(v => v!["memGB"]?.GetValue<int>() ?? 0)} GB).";
+                    Console.WriteLine($"vmlab service {r["version"]} is running. {load} Base image: {r["image"]}");
                     return 0;
                 }
             default:

@@ -11,11 +11,11 @@ static class Setup
     public static int Install(string[] a)
     {
         string? image = Opt(a, "--image"), user = Opt(a, "--user"), userSid = Opt(a, "--user-sid");
+        if (image is not null && !File.Exists(image)) throw new FileNotFoundException($"not found: {image}");
         if (!IsAdmin()) return Elevate(["setup", .. a, "--user-sid", WindowsIdentity.GetCurrent().User!.Value]);
 
         var sid = userSid ?? (user is not null ? new NTAccount(user).Translate(typeof(SecurityIdentifier)).Value : WindowsIdentity.GetCurrent().User!.Value);
         if (image is null && !File.Exists(Paths.Image)) throw new ArgumentException("first setup needs a Windows image: vmlab setup --image <windows.vhdx | windows.iso>");
-        if (image is not null && !File.Exists(image)) throw new FileNotFoundException($"not found: {image}");
 
         if (!ServiceExists("vmms"))
         {
