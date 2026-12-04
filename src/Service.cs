@@ -1,0 +1,227 @@
+using System.Collections.Concurrent;
+using System.Diagnostics;
+using System.IO.Pipes;
+using System.Security.AccessControl;
+using System.Security.Principal;
+using System.Text;
+using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
+
+namespace Vmlab;
+
+// The vmlab Windows service (LocalSystem). Listens on \\.\pipe\vmlab, which only SYSTEM, Administrators and the users
+// added by setup can open. It accepts a fixed set of VM verbs and only runs its own scripts from Program Files.
+// Code sent by callers runs inside VMs only. Host files are read and written *as the caller* (impersonation),
+// so callers can never reach files they couldn't already open themselves.
+static class ServiceHost
+{
+    public static int Run(string[] args)
+    {
+        var b = Host.CreateApplicationBuilder(args);
+        b.Services.AddWindowsService(o => o.ServiceName = "vmlab");
+        b.Services.AddHostedService<PipeServer>();
+        b.Build().Run();
+        return 0;
+    }
+}
+
+sealed partial class PipeServer : BackgroundService
+{
+    static readonly HashSet<string> Verbs = ["new", "exec", "exec-admin", "cp-in", "cp-out", "shot", "rm", "list", "ping"];
+    readonly ConcurrentDictionary<string, SemaphoreSlim> _vmLocks = new(StringComparer.OrdinalIgnoreCase);
+    readonly string _tmp = Path.Combine(Paths.Data, "tmp");
+
+    [GeneratedRegex(@"^[A-Za-z0-9][A-Za-z0-9_.-]{1,39}$")] private static partial Regex NameRx();
+
+    protected override async Task ExecuteAsync(CancellationToken stop)
+    {
+        Directory.CreateDirectory(_tmp);
+        Log($"vmlab {Program.Version} started");
+        while (!stop.IsCancellationRequested)
+        {
+            var pipe = NamedPipeServerStreamAcl.Create(Client.PipeName, PipeDirection.InOut, NamedPipeServerStream.MaxAllowedServerInstances,
+                PipeTransmissionMode.Byte, PipeOptions.Asynchronous, 0, 0, Security());
+            try { await pipe.WaitForConnectionAsync(stop); }
+            catch (OperationCanceledException) { pipe.Dispose(); break; }
+            _ = Task.Run(() => HandleAsync(pipe, stop), stop);
+        }
+    }
+
+    static PipeSecurity Security()
+    {
+        var ps = new PipeSecurity();
+        ps.AddAccessRule(new PipeAccessRule(new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null), PipeAccessRights.FullControl, AccessControlType.Allow));
+        ps.AddAccessRule(new PipeAccessRule(new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null), PipeAccessRights.FullControl, AccessControlType.Allow));
+        foreach (var sid in Config.Load().AllowedSids)
+            ps.AddAccessRule(new PipeAccessRule(new SecurityIdentifier(sid), PipeAccessRights.ReadWrite, AccessControlType.Allow));
+        return ps;
+    }
+
+    async Task HandleAsync(NamedPipeServerStream pipe, CancellationToken stop)
+    {
+        string caller = "?"; var sw = Stopwatch.StartNew(); JsonObject res;
+        try
+        {
+            try { caller = pipe.GetImpersonationUserName(); } catch { }
+            var line = await ReadLineAsync(pipe, stop);
+            var req = JsonNode.Parse(line)!.AsObject();
+            res = await ProcessAsync(pipe, req, stop);
+            Log($"{caller} {req["verb"]} {req["name"]} ok={res["ok"]} {sw.Elapsed.TotalSeconds:F1}s");
+        }
+        catch (Exception e)
+        {
+            res = new JsonObject { ["ok"] = false, ["error"] = e.Message };
+            Log($"{caller} error: {e.Message}");
+        }
+        try { await pipe.WriteAsync(Encoding.UTF8.GetBytes(res.ToJsonString() + "\n"), stop); await pipe.FlushAsync(stop); pipe.WaitForPipeDrain(); }
+        catch { }
+        finally { pipe.Dispose(); }
+    }
+
+    static async Task<string> ReadLineAsync(Stream s, CancellationToken stop)
+    {
+        var buf = new MemoryStream(); var chunk = new byte[8192];
+        while (true)
+        {
+            int n = await s.ReadAsync(chunk, stop);
+            if (n == 0) break;
+            int nl = Array.IndexOf(chunk, (byte)'\n', 0, n);
+            buf.Write(chunk, 0, nl >= 0 ? nl : n);
+            if (nl >= 0) break;
+            if (buf.Length > 4 * 1024 * 1024) throw new InvalidOperationException("request too large");
+        }
+        return Encoding.UTF8.GetString(buf.ToArray());
+    }
+
+    async Task<JsonObject> ProcessAsync(NamedPipeServerStream pipe, JsonObject req, CancellationToken stop)
+    {
+        var verb = req["verb"]?.GetValue<string>() ?? throw new ArgumentException("missing verb");
+        if (!Verbs.Contains(verb)) throw new ArgumentException($"not allowed: {verb}");
+        if (verb == "ping")
+            return new JsonObject { ["ok"] = true, ["version"] = Program.Version, ["image"] = File.Exists(Paths.Image) ? Paths.Image : "missing" };
+
+        var name = req["name"]?.GetValue<string>();
+        if (name is not null && !NameRx().IsMatch(name)) throw new ArgumentException("VM names are 2-40 letters, digits, '.', '_' or '-'");
+        if (name is null && verb is not ("new" or "list")) throw new ArgumentException("missing VM name");
+
+        var args = new List<string> { "-Verb", verb };
+        if (name is not null) args.AddRange(["-Name", name]);
+        int timeout = Math.Clamp(req["timeout"]?.GetValue<int>() ?? 600, 10, 3600);
+        var stage = Path.Combine(_tmp, Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(stage);
+        string? exportFrom = null, exportTo = null;
+        try
+        {
+            switch (verb)
+            {
+                case "new":
+                    args.AddRange(["-Cpu", Math.Clamp(req["cpu"]?.GetValue<int>() ?? 4, 1, 16).ToString(), "-MemGB", Math.Clamp(req["memGB"]?.GetValue<int>() ?? 4, 2, 32).ToString()]);
+                    break;
+                case "exec" or "exec-admin":
+                    var script = Path.Combine(stage, "script.ps1");
+                    File.WriteAllText(script, req["script"]?.GetValue<string>() ?? throw new ArgumentException("missing script"), new UTF8Encoding(true));
+                    args.AddRange(["-Script", script, "-Timeout", timeout.ToString()]);
+                    break;
+                case "cp-in":
+                    args.AddRange(["-Src", UserFiles.Import(pipe, Req(req, "src"), stage), "-Dst", VmPath(Req(req, "dst"))]);
+                    break;
+                case "cp-out":
+                    var vmSrc = VmPath(Req(req, "src"));
+                    exportFrom = Path.Combine(stage, "out", Path.GetFileName(vmSrc.TrimEnd('\\', '/')));
+                    exportTo = Req(req, "dst");
+                    args.AddRange(["-Src", vmSrc, "-Dst", exportFrom]);
+                    break;
+                case "shot":
+                    exportFrom = Path.Combine(stage, "shot.png"); exportTo = Req(req, "dst");
+                    args.AddRange(["-Dst", exportFrom]);
+                    break;
+            }
+            var lk = name is null ? null : _vmLocks.GetOrAdd(name, _ => new SemaphoreSlim(1, 1));
+            if (lk is not null) await lk.WaitAsync(stop);
+            JsonObject r;
+            try { r = await RunCoreAsync(args, timeout + 300, stop); }
+            finally { lk?.Release(); }
+            if (r["ok"]?.GetValue<bool>() == true && exportFrom is not null) UserFiles.Export(pipe, exportFrom, exportTo!);
+            return r;
+        }
+        finally { try { Directory.Delete(stage, true); } catch { } }
+    }
+
+    static string Req(JsonObject r, string k) => r[k]?.GetValue<string>() is { Length: > 0 } v ? v : throw new ArgumentException($"missing {k}");
+
+    static string VmPath(string p) =>
+        p.Length > 400 || p.IndexOfAny(['\n', '\r', '\0', '"']) >= 0 ? throw new ArgumentException("bad VM path") : p;
+
+    async Task<JsonObject> RunCoreAsync(List<string> args, int timeoutSec, CancellationToken stop)
+    {
+        var result = Path.Combine(_tmp, $"result-{Guid.NewGuid():N}.json");
+        var psi = new ProcessStartInfo("powershell.exe") { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true };
+        foreach (var x in new[] { "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", Path.Combine(Paths.Scripts, "vmlab-core.ps1") }) psi.ArgumentList.Add(x);
+        foreach (var x in args) psi.ArgumentList.Add(x);
+        psi.ArgumentList.Add("-Result"); psi.ArgumentList.Add(result);
+        using var p = Process.Start(psi)!;
+        var err = p.StandardError.ReadToEndAsync(stop); _ = p.StandardOutput.ReadToEndAsync(stop);
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(stop); cts.CancelAfter(TimeSpan.FromSeconds(timeoutSec));
+        try { await p.WaitForExitAsync(cts.Token); }
+        catch (OperationCanceledException) { try { p.Kill(true); } catch { } return new JsonObject { ["ok"] = false, ["error"] = $"timed out after {timeoutSec}s" }; }
+        try
+        {
+            if (File.Exists(result)) return JsonNode.Parse(File.ReadAllText(result).TrimStart('\uFEFF'))!.AsObject();
+            var e = await err; return new JsonObject { ["ok"] = false, ["error"] = "vmlab-core failed: " + (e.Length > 2000 ? e[^2000..] : e) };
+        }
+        finally { try { File.Delete(result); } catch { } }
+    }
+
+    static void Log(string m)
+    {
+        try { File.AppendAllText(Path.Combine(Paths.Data, "logs", "service.log"), $"{DateTime.Now:O} {m}\r\n"); } catch { }
+    }
+}
+
+// Host file access on behalf of the caller. Files are opened while impersonating the caller (so only files they can
+// open themselves), and the bytes are copied to/from a staging folder only SYSTEM and Administrators can write to.
+static class UserFiles
+{
+    public static string Import(NamedPipeServerStream pipe, string src, string stage)
+    {
+        bool isDir = false, isFile = false; List<string> dirs = [], files = [];
+        var opts = new EnumerationOptions { RecurseSubdirectories = true, AttributesToSkip = FileAttributes.ReparsePoint, IgnoreInaccessible = false };
+        pipe.RunAsClient(() =>
+        {
+            isDir = Directory.Exists(src); isFile = File.Exists(src);
+            if (isDir) { dirs = Directory.EnumerateDirectories(src, "*", opts).ToList(); files = Directory.EnumerateFiles(src, "*", opts).ToList(); }
+        });
+        if (!isDir && !isFile) throw new FileNotFoundException($"not found: {src}");
+        var target = Path.Combine(stage, "in", Path.GetFileName(src.TrimEnd('\\')));
+        if (isFile) { Directory.CreateDirectory(Path.GetDirectoryName(target)!); CopyFrom(pipe, src, target); return target; }
+        Directory.CreateDirectory(target);
+        foreach (var d in dirs) Directory.CreateDirectory(Path.Combine(target, Path.GetRelativePath(src, d)));
+        foreach (var f in files) CopyFrom(pipe, f, Path.Combine(target, Path.GetRelativePath(src, f)));
+        return target;
+    }
+
+    public static void Export(NamedPipeServerStream pipe, string from, string dst)
+    {
+        if (File.Exists(from)) { CopyTo(pipe, from, dst); return; }
+        if (!Directory.Exists(from)) throw new FileNotFoundException("nothing was copied out of the VM");
+        var opts = new EnumerationOptions { RecurseSubdirectories = true, AttributesToSkip = FileAttributes.ReparsePoint };
+        pipe.RunAsClient(() => Directory.CreateDirectory(dst));
+        foreach (var f in Directory.EnumerateFiles(from, "*", opts)) CopyTo(pipe, f, Path.Combine(dst, Path.GetRelativePath(from, f)));
+    }
+
+    static void CopyFrom(NamedPipeServerStream pipe, string userFile, string systemFile)
+    {
+        FileStream? src = null;
+        pipe.RunAsClient(() => src = new FileStream(userFile, FileMode.Open, FileAccess.Read, FileShare.Read));
+        using (src) using (var dst = File.Create(systemFile)) src!.CopyTo(dst);
+    }
+
+    static void CopyTo(NamedPipeServerStream pipe, string systemFile, string userFile)
+    {
+        FileStream? dst = null;
+        pipe.RunAsClient(() => { Directory.CreateDirectory(Path.GetDirectoryName(userFile)!); dst = new FileStream(userFile, FileMode.Create, FileAccess.Write, FileShare.None); });
+        using (dst) using (var src = File.OpenRead(systemFile)) src.CopyTo(dst!);
+    }
+}

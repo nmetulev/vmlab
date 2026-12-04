@@ -1,0 +1,98 @@
+# Builds the vmlab base image (master.vhdx) from a Windows VHDX or ISO. Run as admin (vmlab setup does this).
+#   1. Get a disk: copy the VHDX, or apply the ISO's install.wim/esd to a new VHDX.
+#   2. Check the Windows architecture matches this PC (an x64 image can't boot on an Arm64 PC, and vice versa).
+#   3. Add the answer file (local account, auto sign-in, never locks), the guest helper, and Developer Mode.
+#   4. Boot once until the desktop is ready, shut down, and mark the disk read-only.
+param([Parameter(Mandatory)][string]$Image, [Parameter(Mandatory)][string]$Out, [Parameter(Mandatory)][string]$Password)
+$ErrorActionPreference = 'Stop'
+$here = $PSScriptRoot
+$hostArch = if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { 'arm64' } else { 'amd64' }
+function Say($m) { Write-Output ("{0:HH:mm:ss} {1}" -f (Get-Date), $m) }
+function Get-WinPartition($disk) {
+  $p = Get-Partition -DiskNumber $disk.Number | Where-Object Type -eq 'Basic' | Sort-Object Size -Descending | Select-Object -First 1
+  if (-not $p.DriveLetter) { $p | Add-PartitionAccessPath -AssignDriveLetter; $p = Get-Partition -DiskNumber $disk.Number -PartitionNumber $p.PartitionNumber }
+  $p
+}
+function Get-PeArch($file) {
+  $b = [IO.File]::ReadAllBytes($file); $pe = [BitConverter]::ToInt32($b, 0x3C)
+  switch ([BitConverter]::ToUInt16($b, $pe + 4)) { 0xAA64 { 'arm64' } 0x8664 { 'amd64' } default { 'other' } }
+}
+
+$Image = (Resolve-Path $Image).Path
+if (Test-Path $Out) { Set-ItemProperty $Out IsReadOnly $false; Remove-Item $Out -Force }
+New-Item -ItemType Directory -Force (Split-Path $Out) | Out-Null
+
+if ($Image -match '\.iso$') {
+  Say "Reading $Image"
+  $iso = Mount-DiskImage -ImagePath $Image -PassThru
+  try {
+    $dl = ($iso | Get-Volume).DriveLetter
+    $wim = "${dl}:\sources\install.wim"; if (-not (Test-Path $wim)) { $wim = "${dl}:\sources\install.esd" }
+    $all = Get-WindowsImage -ImagePath $wim
+    $pick = ($all | Where-Object ImageName -match 'Enterprise(?! N)' | Select-Object -First 1), ($all | Where-Object ImageName -match 'Pro(?! N)' | Select-Object -First 1), $all[0] | Where-Object { $_ } | Select-Object -First 1
+    $info = Get-WindowsImage -ImagePath $wim -Index $pick.ImageIndex
+    $arch = switch ($info.Architecture) { 12 { 'arm64' } 9 { 'amd64' } default { "type $($info.Architecture)" } }
+    if ($arch -ne $hostArch) { throw "This ISO is $arch Windows, but this PC is $hostArch. Use an ISO or VHDX made for $hostArch." }
+    Say "Applying '$($pick.ImageName)' to a new disk (a few minutes)"
+    New-VHD -Path $Out -SizeBytes 80GB -Dynamic | Out-Null
+    $disk = Mount-VHD -Path $Out -Passthru | Get-Disk
+    Initialize-Disk -Number $disk.Number -PartitionStyle GPT
+    $efi = New-Partition -DiskNumber $disk.Number -Size 260MB -GptType '{c12a7328-f81f-11d2-ba4b-00a0c93ec93b}'
+    Format-Volume -Partition $efi -FileSystem FAT32 -NewFileSystemLabel System -Force | Out-Null
+    $efi | Add-PartitionAccessPath -AssignDriveLetter
+    New-Partition -DiskNumber $disk.Number -Size 16MB -GptType '{e3c9e316-0b5c-4db8-817d-f92df00215ae}' | Out-Null
+    $winP = New-Partition -DiskNumber $disk.Number -UseMaximumSize -AssignDriveLetter
+    Format-Volume -Partition $winP -FileSystem NTFS -NewFileSystemLabel Windows -Force | Out-Null
+    $s = (Get-Partition -DiskNumber $disk.Number -PartitionNumber $efi.PartitionNumber).DriveLetter
+    $w = (Get-Partition -DiskNumber $disk.Number -PartitionNumber $winP.PartitionNumber).DriveLetter
+    Expand-WindowsImage -ImagePath $wim -Index $pick.ImageIndex -ApplyPath "${w}:\" | Out-Null
+    & bcdboot "${w}:\Windows" /s "${s}:" /f UEFI | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "bcdboot failed ($LASTEXITCODE)" }
+    Dismount-VHD -Path $Out
+  } finally { Dismount-DiskImage -ImagePath $Image -ErrorAction SilentlyContinue | Out-Null }
+} elseif ($Image -match '\.vhdx?$') {
+  Say "Copying $Image"
+  Copy-Item $Image $Out
+} else { throw "Use a .vhdx or .iso file." }
+
+Say 'Preparing the image'
+$disk = Mount-VHD -Path $Out -Passthru | Get-Disk
+try {
+  $w = (Get-WinPartition $disk).DriveLetter
+  if (-not (Test-Path "${w}:\Windows\System32\ntoskrnl.exe")) { throw 'No Windows installation found on this disk.' }
+  $arch = Get-PeArch "${w}:\Windows\System32\ntoskrnl.exe"
+  if ($arch -ne $hostArch) { throw "This image is $arch Windows, but this PC is $hostArch. Use an image made for $hostArch." }
+  $state = "$(Get-Content "${w}:\Windows\Setup\State\State.ini" -ErrorAction SilentlyContinue)"
+  if ($state -notmatch 'IMAGE_STATE_GENERALIZE_RESEAL_TO_OOBE|IMAGE_STATE_UNDEPLOYABLE' -and $state) { throw "This VHDX is an already set-up Windows (not generalized). Use a sysprepped VHDX or an ISO." }
+  New-Item -ItemType Directory -Force "${w}:\Windows\Panther", "${w}:\vmlab\inbox", "${w}:\vmlab\outbox" | Out-Null
+  (Get-Content (Join-Path $here 'unattend.xml') -Raw).Replace('__PASSWORD__', [Security.SecurityElement]::Escape($Password)).Replace('__ARCH__', $hostArch) |
+    Set-Content "${w}:\Windows\Panther\unattend.xml" -Encoding UTF8
+  Copy-Item (Join-Path $here 'guest-helper.ps1') "${w}:\vmlab\guest-helper.ps1" -Force
+  & reg load HKLM\VMLAB_IMG "${w}:\Windows\System32\config\SOFTWARE" | Out-Null
+  try {
+    & reg add 'HKLM\VMLAB_IMG\Microsoft\Windows\CurrentVersion\Run' /v vmlab-guest /t REG_SZ /d 'powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File C:\vmlab\guest-helper.ps1' /f | Out-Null
+    & reg add 'HKLM\VMLAB_IMG\Microsoft\Windows\CurrentVersion\AppModelUnlock' /v AllowDevelopmentWithoutDevLicense /t REG_DWORD /d 1 /f | Out-Null
+  } finally { [gc]::Collect(); Start-Sleep 1; & reg unload HKLM\VMLAB_IMG | Out-Null }
+} finally { Dismount-VHD -Path $Out }
+
+Say 'First boot: Windows setup and first sign-in (about 5-10 minutes)'
+$vm = 'vmlab-image-build'
+Get-VM $vm -ErrorAction SilentlyContinue | ForEach-Object { Stop-VM $_ -TurnOff -Force -ErrorAction SilentlyContinue; Remove-VM $_ -Force }
+New-VM -Name $vm -Generation 2 -MemoryStartupBytes 4GB -VHDPath $Out -SwitchName 'Default Switch' | Out-Null
+Set-VM -Name $vm -ProcessorCount 4 -StaticMemory -AutomaticCheckpointsEnabled $false
+try { Set-VMKeyProtector -VMName $vm -NewLocalKeyProtector; Enable-VMTPM -VMName $vm } catch { }
+Start-VM $vm
+$cred = New-Object PSCredential('vmlab', (ConvertTo-SecureString $Password -AsPlainText -Force))
+$sw = [Diagnostics.Stopwatch]::StartNew(); $ok = $false
+while (-not $ok -and $sw.Elapsed.TotalMinutes -lt 40) {
+  Start-Sleep 15
+  try { $ok = Invoke-Command -VMName $vm -Credential $cred -ErrorAction Stop -ScriptBlock { (Test-Path C:\vmlab\outbox\alive.txt) -and (((Get-Date) - (Get-Item C:\vmlab\outbox\alive.txt).LastWriteTime).TotalSeconds -lt 10) } } catch { }
+}
+if (-not $ok) { Stop-VM $vm -TurnOff -Force; Remove-VM $vm -Force; throw 'The image did not reach a signed-in desktop within 40 minutes.' }
+Say ("Desktop ready after {0:N0} s; letting first sign-in finish" -f $sw.Elapsed.TotalSeconds)
+Start-Sleep 60
+Invoke-Command -VMName $vm -Credential $cred -ScriptBlock { Remove-Item C:\vmlab\outbox\* -Force -ErrorAction SilentlyContinue }
+Stop-VM $vm -Force
+Remove-VM $vm -Force
+Set-ItemProperty $Out IsReadOnly $true
+Say "Image ready: $Out"
