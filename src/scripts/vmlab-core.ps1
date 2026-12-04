@@ -53,7 +53,8 @@ try {
       $vhd = Join-Path $clones "$Name.vhdx"
       New-VHD -Path $vhd -ParentPath $master -Differencing | Out-Null
       New-VM -Name $Name -Generation 2 -MemoryStartupBytes ([int64]$MemGB * 1GB) -VHDPath $vhd -SwitchName 'Default Switch' | Out-Null
-      Set-VM -Name $Name -ProcessorCount $Cpu -StaticMemory -AutomaticCheckpointsEnabled $false -Notes 'vmlab'
+      # Throwaway: turned off (not saved) when the PC shuts down, and not started again afterwards.
+      Set-VM -Name $Name -ProcessorCount $Cpu -StaticMemory -AutomaticCheckpointsEnabled $false -AutomaticStopAction TurnOff -AutomaticStartAction Nothing -Notes 'vmlab'
       try { Set-VMKeyProtector -VMName $Name -NewLocalKeyProtector; Enable-VMTPM -VMName $Name } catch { }
       try { Set-VMVideo -VMName $Name -HorizontalResolution 1920 -VerticalResolution 1080 -ResolutionType Single } catch { }
       Set-InternetOnly $Name
