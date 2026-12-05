@@ -19,7 +19,7 @@ static class Program
                 "service" => ServiceHost.Run([]),
                 "setup" => Setup.Install(args[1..]),
                 "uninstall" => Setup.Uninstall(args[1..]),
-                "mcp" => await Mcp.Run(),
+                "mcp" => await Mcp.Run(args[1..]),
                 "help" or "-h" or "--help" or "/?" => Usage(),
                 "--version" or "version" => Print($"vmlab {Version}"),
                 _ => await Cli.Run(args),
@@ -47,7 +47,8 @@ static class Program
           vmlab rm <vm>... | --all            delete VMs
           vmlab list                          list VMs
           vmlab status                        check the service
-          vmlab mcp                           run as an MCP server (for agents)
+          vmlab mcp [--root <folder>]         run as an MCP server (for agents); files on this PC can only be
+                                              copied from or to <folder> (default: the current folder)
 
         Setup (once, as admin):  vmlab setup --image <windows.vhdx | windows.iso>
         Remove:                  vmlab uninstall
