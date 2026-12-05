@@ -11,30 +11,34 @@ flowchart TD
     A["You run<br/>vmlab-x64.exe setup --image win.iso"] --> B{"Image file<br/>exists?"}
     B -- no --> X["Error, nothing changed"]
     B -- yes --> C["One UAC prompt:<br/>setup re-runs as admin"]
-    C --> D{"Hyper-V on?"}
-    D -- no --> E["Turn Hyper-V on;<br/>restart and run setup again"]
-    D -- yes --> F["Build the base disk<br/>from the ISO or VHDX"]
-    F --> G["Add answer file:<br/>vmlab account, auto sign-in,<br/>this PC's time zone"]
-    G --> H["First boot in a build VM:<br/>Windows setup + sign-in"]
-    H --> I["Start the guest helper<br/>from a logon task;<br/>shut down; disk read-only"]
-    I --> J["Copy itself to<br/>Program Files\vmlab\vmlab.exe"]
+    C --> D{"Hyper-V on?<br/>VMs to delete<br/>without --force?"}
+    D -- "Hyper-V off" --> E["Turn Hyper-V on;<br/>restart and run setup again"]
+    D -- "VMs, no --force" --> X
+    D -- ok --> F["Build the base disk<br/>from the ISO or VHDX"]
+    F --> G["Add answer file:<br/>vmlab account, auto sign-in,<br/>image's language, this PC's time zone"]
+    G --> H["First boot in a build VM<br/>(internet-only rules):<br/>Windows setup + sign-in"]
+    H --> I["Start the guest helper<br/>from a logon task; delete the<br/>answer file; disk read-only"]
+    I --> J["Copy itself to<br/>Program Files\vmlab\vmlab.exe;<br/>swap in the new image"]
     J --> K["Start the 'vmlab' service;<br/>add vmlab to PATH"]
     K --> L["Open a new terminal:<br/>vmlab new"]
 ```
 
 You download `vmlab-x64.exe` (or `vmlab-arm64.exe`) and run it with `setup`. It checks the image file first, then asks
-for admin rights once. If Hyper-V is off, it turns it on and asks you to restart.
+for admin rights once; the elevated copy sends its output back over a pipe. If Hyper-V is off, it turns it on and asks
+you to restart. A new image means deleting every vmlab VM, so if there are any, setup stops unless you add `--force`.
 
 Then it builds the **base disk** (`C:\ProgramData\vmlab\images\master.vhdx`). An ISO's Windows image is applied to a
 new virtual disk; a sysprepped VHDX is copied. Setup adds an answer file so Windows signs in automatically as a
-local `vmlab` account, never locks, and uses this PC's time zone (Hyper-V gives VMs a clock in that zone). It also adds a
-small **guest helper** script.
+local `vmlab` account, never locks, uses the image's own language, and uses this PC's time zone (Hyper-V gives VMs a
+clock in that zone). It also adds a small **guest helper** script.
 
-Windows then boots once in a temporary VM to finish its own setup. Setup switches the guest helper to a logon task,
-shuts the VM down, and makes the disk read-only. Finally setup copies itself to `C:\Program Files\vmlab\vmlab.exe`,
-saves who may use vmlab plus a random VM password in `C:\ProgramData\vmlab\config.json` (only SYSTEM and admins can
-read it), starts the `vmlab` service, and adds vmlab to your PATH. Running setup again without `--image` just updates
-vmlab and keeps the base disk.
+Windows then boots once in a temporary VM with a name of its own and the same internet-only rules as every VM. Setup
+switches the guest helper to a logon task, deletes the answer file (it holds the VM password), shuts the VM down, and
+makes the disk read-only. Finally setup copies itself to `C:\Program Files\vmlab\vmlab.exe` and swaps the new disk
+in, saving it together with its random VM password in `C:\ProgramData\vmlab\config.json` (only SYSTEM and admins can
+read it; setup refuses that folder if another user created it). The old disk is kept until then. Setup starts the
+`vmlab` service and adds vmlab to your PATH. Running setup again without `--image` just updates vmlab and keeps the
+base disk; if nothing changed, it doesn't even restart the service.
 
 ## 2. The pieces at runtime
 
@@ -42,11 +46,11 @@ vmlab and keeps the base disk.
 flowchart LR
     You["You:<br/>vmlab CLI"] --> Pipe
     Agent["AI agent:<br/>vmlab mcp"] --> Pipe
-    Pipe["Named pipe \\.\pipe\vmlab<br/>(allowed users only)"] --> Svc["vmlab service<br/>(SYSTEM)"]
-    Svc -- "reads/writes as you" --> Files["Your files"]
-    Svc --> Core["vmlab-core.ps1<br/>(warm workers)"]
+    Pipe["Named pipe \\.\pipe\vmlab<br/>(allowed users only;<br/>client checks it's the service)"] --> Svc["vmlab service<br/>(SYSTEM)"]
+    Svc -- "reads/writes as you;<br/>checks names from VMs" --> Files["Your files"]
+    Svc --> Core["vmlab-core.ps1<br/>(warm workers;<br/>only your VMs)"]
     Core --> Disk["VM disk: copy-on-write<br/>on read-only master.vhdx"]
-    Core --> Net["Default Switch +<br/>internet-only rules"]
+    Core --> Net["Default Switch +<br/>internet-only rules<br/>(or no network: --offline)"]
     Core -- "PowerShell Direct<br/>(no network)" --> VM
     subgraph VM["Windows VM"]
         Inbox["C:\vmlab\inbox"] --> Helper["Guest helper<br/>(signed-in desktop)"]
@@ -56,20 +60,29 @@ flowchart LR
 ```
 
 Both the CLI and the MCP server are thin clients. They send one JSON request over a **named pipe** that only
-SYSTEM, admins, and the users added by setup can open. The **vmlab service** runs as SYSTEM and accepts only a fixed
-list of commands. When it reads or writes files on your PC (for `cp` and `screenshot`), it does so **as you**
-(impersonation), so you can never reach a file you couldn't already open.
+SYSTEM, admins, and the users added by setup can open. Before sending anything, the client checks that the process at
+the other end is the `vmlab` service, so another program can't pose as it while it's stopped. The **vmlab service**
+runs as SYSTEM and accepts only a fixed list of commands. When it reads or writes files on your PC (for `cp` and
+`screenshot`), it does so **as you** (impersonation), so you can never reach a file you couldn't already open. The MCP
+server also limits agents to one folder (`--root`, default: where it started).
 
 The service hands each request to **vmlab-core.ps1**, which does the Hyper-V work. A few of these stay running as warm
 workers, with the Hyper-V module loaded and a PowerShell Direct session open per VM, so most commands take well under a
 second:
 
+- Each VM records who created it, and only that user (or an elevated admin) can use it.
 - A new VM gets a **copy-on-write disk** on top of the read-only base disk. It starts in seconds, uses little space,
-  and deleting it throws away every change. VMs are turned off, not saved, when your PC shuts down, and don't come back.
-- The VM is on Hyper-V's Default Switch with **internet-only rules** enforced by Hyper-V, so it can't reach your
-  network, your PC, or other VMs. Code inside the VM can't undo them.
+  and deleting it throws away every change. VMs are turned off, not saved, when your PC shuts down, and don't come back
+  until `vmlab start`.
+- The VM is on Hyper-V's Default Switch with **internet-only rules** enforced by Hyper-V in both directions: private
+  IPv4 ranges (so your PC and other VMs too), multicast, broadcast and all IPv6 are blocked; only DNS and DHCP with the
+  switch's gateway are allowed. Code inside the VM can't undo them. Public addresses your PC routes over a VPN are not
+  blocked. `--offline` VMs have no network adapter at all.
 - vmlab-core talks to the VM over **PowerShell Direct**, which goes through Hyper-V itself rather than the network.
   Copies into the VM use Hyper-V's `Copy-VMFile`, which is also host-to-VM only, so the VM can't use it to reach your PC.
+  Copies out of the VM come back as plain bytes (a folder as one zip) into a staging file the service names. The
+  service then unpacks them as you, after checking that every file name stays inside the folder you copy to. So a
+  VM never decides which file on your PC gets written.
 
 Inside the VM, the **guest helper** starts when the `vmlab` account signs in, so it runs on the real desktop where
 UI apps and UI automation work. It watches `C:\vmlab\inbox` for jobs and writes their output and exit code to
@@ -88,7 +101,8 @@ sequenceDiagram
     opt another command is running on vm1
         Svc-->>CLI: progress: "vm1 is busy, waiting"
     end
-    Svc->>Core: run exec (script saved to a staging folder)
+    Svc->>Core: run exec as you (script saved to a staging folder)
+    Core->>Core: is vm1 yours? (else: "no VM named vm1")
     Core->>Helper: is the helper running? (else: error right away)
     Core->>Helper: write job.script.ps1 + wrapper job.ps1 to the inbox
     Helper->>Helper: run the job (UTF-8 output, exit code, time limit)
@@ -104,6 +118,7 @@ time limit. It then drops two files into the VM: your script, and a small wrappe
 code that of your script's `exit N` (or else the last program it ran).
 
 The helper runs the job on the desktop, kills it if it runs past the time limit (default 10 minutes, `--timeout`),
-and writes the output and exit code to the outbox. vmlab-core reads them back, and the CLI prints them and exits with
+and writes the output and exit code to the outbox. vmlab-core reads them back (at most the last 256 KB of each) and
+deletes the job's files, and the CLI prints them and exits with
 the same code, so a failing test fails your script too. If you press Ctrl+C, the pipe closes. The service notices,
 stops vmlab-core, and kills the job inside the VM, so the next command doesn't have to wait for it.
