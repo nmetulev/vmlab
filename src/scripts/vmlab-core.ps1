@@ -15,7 +15,21 @@ function Session {
   $s = $sessions[$Name]
   if ($s -and $s.State -eq 'Opened') { try { Invoke-Command -Session $s { } -ErrorAction Stop; return $s } catch { } }
   if ($s) { Remove-PSSession $s -ErrorAction SilentlyContinue }
+  if ((Get-VM -Name $Name).State -ne 'Running') { throw "$Name is off (VMs don't start again after this PC restarts). Start it: vmlab start $Name" }
   $s = New-PSSession -VMName $Name -Credential $cred; $sessions[$Name] = $s; $s
+}
+# Waits until the VM's desktop is signed in and its guest helper is running.
+function Wait-Desktop {
+  Progress 'Starting Windows'
+  $ready = $false; $up = $false
+  while (-not $ready -and $sw.Elapsed.TotalSeconds -lt 300) {
+    Start-Sleep 1
+    try {
+      $ready = Invoke-Command -VMName $Name -Credential $cred -ErrorAction Stop -ScriptBlock { (Test-Path C:\vmlab\outbox\alive.txt) -and (((Get-Date) - (Get-Item C:\vmlab\outbox\alive.txt).LastWriteTime).TotalSeconds -lt 10) }
+      if (-not $up) { $up = $true; Progress 'Signing in' }
+    } catch { }
+  }
+  if (-not $ready) { throw "VM '$Name' did not reach its desktop within 5 minutes" }
 }
 # Lines starting with '@progress ' are passed on to the caller while the request runs.
 function Progress($m) { Write-Output "@progress $m" }
@@ -89,16 +103,7 @@ try {
       # Lets the host copy files into the VM with Copy-VMFile (host to guest only; the VM can't use it to reach the host).
       Enable-VMIntegrationService -VMName $Name -Name 'Guest Service Interface'
       Start-VM -Name $Name
-      Progress 'Starting Windows'
-      $ready = $false; $up = $false
-      while (-not $ready -and $sw.Elapsed.TotalSeconds -lt 300) {
-        Start-Sleep 1
-        try {
-          $ready = Invoke-Command -VMName $Name -Credential $cred -ErrorAction Stop -ScriptBlock { (Test-Path C:\vmlab\outbox\alive.txt) -and (((Get-Date) - (Get-Item C:\vmlab\outbox\alive.txt).LastWriteTime).TotalSeconds -lt 10) }
-          if (-not $up) { $up = $true; Progress 'Signing in' }
-        } catch { }
-      }
-      if (-not $ready) { throw "VM '$Name' did not reach its desktop within 5 minutes" }
+      Wait-Desktop
       } catch {
         # Leave nothing behind: this VM and disk were made by this request (the name was free).
         Get-VM -Name $Name -ErrorAction SilentlyContinue | ForEach-Object { Stop-VM -VM $_ -TurnOff -Force -ErrorAction SilentlyContinue; Remove-VM -VM $_ -Force }
@@ -146,6 +151,12 @@ try {
         $r
       }
       Done @{ exit = $r.exit; stdout = "$($r.stdout)"; stderr = "$($r.stderr)" }
+    }
+    'start' {
+      # VMs are turned off when this PC shuts down; this brings one back to its signed-in desktop.
+      if ($vm.State -ne 'Running') { Start-VM -Name $Name }
+      Wait-Desktop
+      Done @{}
     }
     'cancel' {
       # The caller went away (Ctrl+C): stop its job in the VM so the next command doesn't wait for it.

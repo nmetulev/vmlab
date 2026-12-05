@@ -31,7 +31,7 @@ static class ServiceHost
 
 sealed partial class PipeServer : BackgroundService
 {
-    static readonly HashSet<string> Verbs = ["new", "exec", "exec-admin", "cp-in", "cp-out", "screenshot", "rm", "list", "ping"];
+    static readonly HashSet<string> Verbs = ["new", "start", "exec", "exec-admin", "cp-in", "cp-out", "screenshot", "rm", "list", "ping"];
     readonly ConcurrentDictionary<string, SemaphoreSlim> _vmLocks = new(StringComparer.OrdinalIgnoreCase);
     readonly string _tmp = Path.Combine(Paths.Data, "tmp");
     // Warm vmlab-core.ps1 workers. Requests for different VMs run in parallel, each on its own worker.

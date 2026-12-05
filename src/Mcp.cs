@@ -30,11 +30,12 @@ static class Mcp
 
     static JsonArray Tools() => new(
         Tool("vm_new", "Create a fresh throwaway Windows VM (signed in, unlocked desktop, internet only). Takes about a minute and uses 4 cores and 4 GB; delete it with vm_rm when done. Returns its name.", new() { ["name"] = S("optional name"), ["offline"] = new JsonObject { ["type"] = "boolean", ["description"] = "no network at all (default false: internet only)" } }),
-        Tool("vm_exec", "Run a PowerShell script in the VM's signed-in desktop session (not elevated; UI automation and screen recording work). Returns the exit code (the script's 'exit N', else the last program's), stdout and stderr.", new() { ["vm"] = S("VM name"), ["script"] = S("PowerShell script"), ["timeout_sec"] = N("default 600") }, "vm", "script"),
-        Tool("vm_exec_admin", "Run a PowerShell script as Administrator inside the VM (no desktop/UI). Use for installs, certificates, MSIX. Returns the same as vm_exec.", new() { ["vm"] = S("VM name"), ["script"] = S("PowerShell script"), ["timeout_sec"] = N("default 600") }, "vm", "script"),
+        Tool("vm_exec", "Run a PowerShell script in the VM's signed-in desktop session (not elevated; UI automation and screen recording work). Returns the exit code (the script's 'exit N', else the last program's), stdout and stderr.", new() { ["vm"] = S("VM name"), ["script"] = S("PowerShell script"), ["timeout_sec"] = N("10-3600, default 600") }, "vm", "script"),
+        Tool("vm_exec_admin", "Run a PowerShell script as Administrator inside the VM (no desktop/UI). Use for installs, certificates, MSIX. Returns the same as vm_exec.", new() { ["vm"] = S("VM name"), ["script"] = S("PowerShell script"), ["timeout_sec"] = N("10-3600, default 600") }, "vm", "script"),
         Tool("vm_copy_in", "Copy a file or folder from this PC into the VM. A folder's contents go into vm_path (created if needed), replacing files with the same name.", new() { ["vm"] = S("VM name"), ["host_path"] = S("path on this PC, inside the folder vmlab mcp was started in"), ["vm_path"] = S("full path in the VM, e.g. C:\\app") }, "vm", "host_path", "vm_path"),
         Tool("vm_copy_out", "Copy a file or folder from the VM to this PC. A folder's contents go into host_path; a file copied onto a folder goes inside it. Existing files are overwritten.", new() { ["vm"] = S("VM name"), ["vm_path"] = S("full path in the VM"), ["host_path"] = S("path on this PC, inside the folder vmlab mcp was started in") }, "vm", "vm_path", "host_path"),
         Tool("vm_screenshot", "Save a 1920x1080 PNG of the VM's screen to this PC.", new() { ["vm"] = S("VM name"), ["host_path"] = S("path of the .png on this PC, inside the folder vmlab mcp was started in") }, "vm", "host_path"),
+        Tool("vm_start", "Start a VM that is off (VMs turn off when this PC restarts) and wait for its desktop.", new() { ["vm"] = S("VM name") }, "vm"),
         Tool("vm_rm", "Delete the VM and everything in it.", new() { ["vm"] = S("VM name") }, "vm"),
         Tool("vm_list", "List your VMs with their state and uptime.", new()),
         Tool("vm_wait", "Keep waiting for a call that returned a job id (up to ~45 s per call), then return its result.", new() { ["job"] = S("job id") }, "job")
@@ -43,12 +44,13 @@ static class Mcp
     static Task<JsonObject> Start(string tool, JsonObject a)
     {
         string Arg(string k) => a[k]?.GetValue<string>() ?? throw new ArgumentException($"missing {k}");
-        int timeout = (int)(a["timeout_sec"]?.GetValue<double>() ?? 600);
+        int Timeout() => (int)(a["timeout_sec"]?.GetValue<double>() ?? 600) is >= 10 and <= 3600 and var t ? t : throw new ArgumentException("timeout_sec must be 10 to 3600");
         return tool switch
         {
             "vm_new" => Client.Call(new() { ["verb"] = "new", ["name"] = a["name"]?.GetValue<string>(), ["offline"] = a["offline"]?.GetValue<bool>() == true }),
-            "vm_exec" => Client.Call(new() { ["verb"] = "exec", ["name"] = Arg("vm"), ["script"] = Arg("script"), ["timeout"] = timeout }, timeout + 180),
-            "vm_exec_admin" => Client.Call(new() { ["verb"] = "exec-admin", ["name"] = Arg("vm"), ["script"] = Arg("script"), ["timeout"] = timeout }, timeout + 180),
+            "vm_exec" => Client.Call(new() { ["verb"] = "exec", ["name"] = Arg("vm"), ["script"] = Arg("script"), ["timeout"] = Timeout() }, Timeout() + 180),
+            "vm_exec_admin" => Client.Call(new() { ["verb"] = "exec-admin", ["name"] = Arg("vm"), ["script"] = Arg("script"), ["timeout"] = Timeout() }, Timeout() + 180),
+            "vm_start" => Client.Call(new() { ["verb"] = "start", ["name"] = Arg("vm") }),
             "vm_copy_in" => Client.Call(new() { ["verb"] = "cp-in", ["name"] = Arg("vm"), ["src"] = HostPath(_root, Arg("host_path")), ["dst"] = Arg("vm_path") }),
             "vm_copy_out" => Client.Call(new() { ["verb"] = "cp-out", ["name"] = Arg("vm"), ["src"] = Arg("vm_path"), ["dst"] = HostPath(_root, Arg("host_path")) }),
             "vm_screenshot" => Client.Call(new() { ["verb"] = "screenshot", ["name"] = Arg("vm"), ["dst"] = HostPath(_root, Arg("host_path")) }),
@@ -126,6 +128,7 @@ static class Mcp
             case "vm_copy_out": return ($"Copied {A("vm")}:{A("vm_path")} to {HostPath(_root, A("host_path"))}.", false);
             case "vm_screenshot": return ($"Saved {HostPath(_root, A("host_path"))}.", false);
             case "vm_rm": return ($"Deleted VM {A("vm")}.", false);
+            case "vm_start": return ($"{A("vm")} is running and signed in ({r["sec"]} s).", false);
             default:
                 var vms = r["vms"]!.AsArray();
                 return (vms.Count == 0 ? "No VMs." : string.Join("\n", vms.Select(v => $"{v!["name"]}: {v["state"]}, up {v["uptime"]} min")), false);

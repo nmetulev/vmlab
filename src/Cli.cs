@@ -24,11 +24,21 @@ static class Cli
                 {
                     if (a.Length < 3) throw new ArgumentException("usage: vmlab exec <vm> [--admin] [--timeout <sec>] -- <command>   or   --file <script.ps1>");
                     bool admin = false; int timeout = 600; string? script = null;
+                    // vmlab's own options come first; the command starts at '--' or at the first other word.
                     for (int i = 2; i < a.Length; i++)
                     {
+                        if (a[i] is "-h" or "--help" or "/?") return Program.Usage();
                         if (a[i] == "--admin") admin = true;
-                        else if (a[i] == "--timeout" && i + 1 < a.Length) timeout = int.Parse(a[++i]);
-                        else if (a[i] == "--file" && i + 1 < a.Length) script = File.ReadAllText(a[++i]);
+                        else if (a[i] == "--timeout")
+                        {
+                            if (i + 1 >= a.Length || !int.TryParse(a[++i], out timeout) || timeout is < 10 or > 3600) throw new ArgumentException("--timeout needs a number of seconds from 10 to 3600");
+                        }
+                        else if (a[i] == "--file")
+                        {
+                            if (i + 1 >= a.Length) throw new ArgumentException("--file needs the path of a .ps1 script");
+                            script = File.ReadAllText(a[++i]);
+                        }
+                        else if (script is not null) throw new ArgumentException($"unexpected '{a[i]}' after --file <script>");
                         else if (a[i] == "--") { script = string.Join(" ", a[(i + 1)..]); break; }
                         else { script = string.Join(" ", a[i..]); break; }
                     }
@@ -53,6 +63,11 @@ static class Cli
                     Client.Check(await Client.Call(req));
                     return 0;
                 }
+            case "start":
+                if (a.Length != 2) throw new ArgumentException("usage: vmlab start <vm>");
+                Client.Check(await Client.Call(new JsonObject { ["verb"] = "start", ["name"] = a[1] }, progress: m => Console.Error.WriteLine(m + "...")));
+                Console.Error.WriteLine($"{a[1]} is ready");
+                return 0;
             case "screenshot":
                 if (a.Length != 3) throw new ArgumentException("usage: vmlab screenshot <vm> <file.png>");
                 Client.Check(await Client.Call(new JsonObject { ["verb"] = "screenshot", ["name"] = a[1], ["dst"] = Path.GetFullPath(a[2]) }));
@@ -75,6 +90,7 @@ static class Cli
                 }
             case "list":
                 {
+                    if (a.Length != 1) throw new ArgumentException("usage: vmlab list");
                     var r = Client.Check(await Client.Call(new JsonObject { ["verb"] = "list" }));
                     var vms = r["vms"]!.AsArray();
                     if (vms.Count == 0) { Console.WriteLine("no VMs"); return 0; }
@@ -83,10 +99,13 @@ static class Cli
                 }
             case "status":
                 {
+                    if (a.Length != 1) throw new ArgumentException("usage: vmlab status");
                     var r = Client.Check(await Client.Call(new JsonObject { ["verb"] = "ping" }, 10));
                     var vms = Client.Check(await Client.Call(new JsonObject { ["verb"] = "list" }))["vms"]!.AsArray().Where(v => v!["state"]?.GetValue<string>() == "Running").ToList();
                     var load = vms.Count == 0 ? "No VMs running." : $"{vms.Count} VM{(vms.Count == 1 ? "" : "s")} running ({vms.Sum(v => v!["cpu"]?.GetValue<int>() ?? 0)} cores, {vms.Sum(v => v!["memGB"]?.GetValue<int>() ?? 0)} GB).";
                     Console.WriteLine($"vmlab service {r["version"]} is running. {load} Base image: {r["image"]}");
+                    if (r["version"]?.GetValue<string>() != Program.Version)
+                        Console.WriteLine($"Note: this vmlab.exe is {Program.Version} but the service is {r["version"]}. To use {Program.Version} everywhere: vmlab setup");
                     return 0;
                 }
             default:

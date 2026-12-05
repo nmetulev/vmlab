@@ -10,7 +10,8 @@ static class Program
     {
         var cmd = args.Length > 0 ? args[0].ToLowerInvariant() : "help";
         // '--help' anywhere before '--' shows help and runs nothing (after '--' it belongs to the command run in the VM).
-        if (args.TakeWhile(x => x != "--").Any(x => x is "-h" or "--help" or "/?")) cmd = "help";
+        // For exec, the command can start without '--', so exec looks for '--help' among its own options itself.
+        if ((cmd == "exec" ? args.Take(2) : args.TakeWhile(x => x != "--")).Any(x => x is "-h" or "--help" or "/?")) cmd = "help";
         if (cmd is "setup" or "uninstall") Setup.RedirectIfLogging(args);
         try
         {
@@ -34,23 +35,25 @@ static class Program
 
     static int Print(string s) { Console.WriteLine(s); return 0; }
 
-    static int Usage() => Print($"""
+    public static int Usage() => Print($"""
         vmlab {Version} - throwaway Windows VMs
 
           vmlab new [name] [--offline]        create a fresh VM (signed in, desktop ready); prints its name
                                               --offline: no network at all (default: internet only)
           vmlab exec <vm> [--admin] -- 'cmd'  run PowerShell in the VM's desktop session; quote the command
-                                              --admin: as administrator, no UI   --timeout <sec>: default 600
+                                              --admin: as administrator, no UI   --timeout <sec>: 10-3600, default 600
           vmlab exec <vm> --file <script.ps1> run a script file
           vmlab cp <src> <dst>                copy files or folders; prefix the VM side with <vm>:   vmlab cp .\app vm1:C:\app
           vmlab screenshot <vm> <file.png>    screenshot of the VM's screen
           vmlab rm <vm>... | --all            delete VMs
-          vmlab list                          list VMs
+          vmlab list                          list your VMs
+          vmlab start <vm>                    start a VM that is off (VMs turn off when this PC restarts)
           vmlab status                        check the service
           vmlab mcp [--root <folder>]         run as an MCP server (for agents); files on this PC can only be
                                               copied from or to <folder> (default: the current folder)
 
-        Setup (once, as admin):  vmlab setup --image <windows.vhdx | windows.iso>
-        Remove:                  vmlab uninstall
+        Setup (once, as admin):  vmlab setup --image <windows.vhdx | windows.iso>   (a new image deletes all VMs: add --force)
+        Let another user in:     vmlab setup --user <DOMAIN\name>
+        Remove:                  vmlab uninstall [--purge] [--force]
         """);
 }
