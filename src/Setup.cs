@@ -63,6 +63,12 @@ static partial class Setup
                 "-Image", Path.GetFullPath(image), "-Out", newImage, "-PasswordFile", pwFile }.Select(Quote)), check: false, echo: true);
             try { Directory.Delete(work, true); } catch { }
             if (code != 0) { TryDelete(newImage); throw new InvalidOperationException("building the base image failed (see above). Nothing was changed."); }
+            // Someone may have created VMs during the build.
+            if (!force && VmlabVms() is { Length: > 0 } made)
+            {
+                TryDelete(newImage);
+                throw new InvalidOperationException($"VMs were created while the image was being built ({string.Join(", ", made)}). Nothing was changed; delete them or use --force.");
+            }
         }
 
         // The service only stops when its exe or the image changes (setup --user, for example, doesn't interrupt anyone).
