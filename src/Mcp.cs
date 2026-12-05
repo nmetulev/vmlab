@@ -68,7 +68,7 @@ static class Mcp
         var full = Path.GetFullPath(p, root + "\\");
         if (!full.StartsWith(root + "\\", StringComparison.OrdinalIgnoreCase) && !full.Equals(root, StringComparison.OrdinalIgnoreCase))
             throw new ArgumentException($"host_path must be inside {root}\\ (start 'vmlab mcp --root <folder>' to allow another folder)");
-        for (var d = full; d.Length > root.Length; d = Path.GetDirectoryName(d)!)
+        for (var d = full; d is not null && d.TrimEnd('\\').Length > root.Length; d = Path.GetDirectoryName(d))
         {
             FileSystemInfo fi = Directory.Exists(d) ? new DirectoryInfo(d) : new FileInfo(d);
             if (fi.Exists && fi.LinkTarget is not null) throw new ArgumentException($"host_path goes through a link ({d}), which could lead outside {root}\\");

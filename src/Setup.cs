@@ -44,7 +44,8 @@ static partial class Setup
 
         SecureData(sid);
         var cfg = Config.Load();
-        if (!cfg.AllowedSids.Contains(sid)) cfg.AllowedSids.Add(sid);
+        bool newUser = !cfg.AllowedSids.Contains(sid);
+        if (newUser) cfg.AllowedSids.Add(sid);
 
         // Build the new image first, so a bad image leaves the current install working.
         string? newImage = null, password = null;
@@ -101,6 +102,9 @@ static partial class Setup
             if (ServiceExists("vmlab") && !RunOut("sc.exe", "query vmlab").Contains("RUNNING")) { Say("Starting the vmlab service"); Run("sc.exe", "start vmlab", check: false); }
         }
         if (!WaitFor("RUNNING")) throw new InvalidOperationException("the vmlab service didn't start. See C:\\ProgramData\\vmlab\\logs\\service.log");
+        // The service builds each pipe instance's access list when it creates it; one request makes it create a new one
+        // that lets the new user in, without a restart.
+        if (newUser) try { Client.Call(new System.Text.Json.Nodes.JsonObject { ["verb"] = "ping" }, 10).Wait(); } catch { }
         AddToPath();
         Say("Done. Open a new terminal and try:  vmlab new");
         return 0;
@@ -156,13 +160,18 @@ static partial class Setup
         if (Directory.Exists(Paths.Data))
         {
             var owner = new DirectoryInfo(Paths.Data).GetAccessControl(AccessControlSections.Owner).GetOwner(typeof(SecurityIdentifier))?.Value;
-            if (owner is not ("S-1-5-18" or "S-1-5-32-544" or "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464") && owner != WindowsIdentity.GetCurrent().User!.Value)
-                throw new InvalidOperationException($"{Paths.Data} was created by another user ({owner}), so vmlab can't trust it. Delete it, then run setup again.");
+            if (owner is not ("S-1-5-18" or "S-1-5-32-544" or "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464"))
+                throw new InvalidOperationException($"{Paths.Data} wasn't created by an administrator (its owner is {owner}), so vmlab can't trust it. Delete it, then run setup again.");
             if (FindLink(Paths.Data) is { } link) throw new InvalidOperationException($"{link} is a link (junction or symlink), which vmlab never makes. Delete it, then run setup again.");
         }
         Directory.CreateDirectory(Paths.Data);
-        Run("icacls.exe", $"\"{Paths.Data}\" /setowner *S-1-5-32-544");
-        Run("icacls.exe", $"\"{Paths.Data}\" /inheritance:r /grant:r *S-1-5-18:(OI)(CI)F *S-1-5-32-544:(OI)(CI)F");
+        // A new access list replaces whatever was there: SYSTEM and Administrators only, inherited by everything inside.
+        var acl = new DirectorySecurity();
+        acl.SetOwner(new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null));
+        acl.SetAccessRuleProtection(true, false);
+        foreach (var who in new[] { WellKnownSidType.LocalSystemSid, WellKnownSidType.BuiltinAdministratorsSid })
+            acl.AddAccessRule(new FileSystemAccessRule(new SecurityIdentifier(who, null), FileSystemRights.FullControl, InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit, PropagationFlags.None, AccessControlType.Allow));
+        new DirectoryInfo(Paths.Data).SetAccessControl(acl);
         foreach (var d in new[] { "tmp", "clones", "images", "logs" }) Directory.CreateDirectory(Path.Combine(Paths.Data, d));
         Run("icacls.exe", $"\"{Path.Combine(Paths.Data, "logs")}\" /grant *{sid}:(OI)(CI)RX");
     }

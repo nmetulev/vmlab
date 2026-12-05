@@ -45,6 +45,9 @@ public class McpHostPaths : IDisposable
     public void PathsOutsideTheRootAreRefused(string p) => Assert.Throws<ArgumentException>(() => Mcp.HostPath(_root, p));
 
     [Fact]
+    public void ADriveCanBeTheRoot() => Assert.Equal(@"C:\x.png", Mcp.HostPath(@"C:\", "x.png"));
+
+    [Fact]
     public void ASiblingFolderWithTheSamePrefixIsOutside() =>
         Assert.Throws<ArgumentException>(() => Mcp.HostPath(_root, _root + "-evil\\x"));
 

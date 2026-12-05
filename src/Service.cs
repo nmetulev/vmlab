@@ -318,6 +318,8 @@ static partial class UserFiles
         using var a = ZipFile.OpenRead(zip);
         var root = Path.GetFullPath(dst);
         pipe.RunAsClient(() => Directory.CreateDirectory(root));
+        // The VM made the zip, so it may unpack to far more than was sent: stop before the disk gets full.
+        long budget = Budget(root);
         foreach (var e in a.Entries)
         {
             cancel.ThrowIfCancellationRequested();
@@ -327,9 +329,20 @@ static partial class UserFiles
             if (e.FullName.EndsWith('/') || e.FullName.EndsWith('\\')) { pipe.RunAsClient(() => Directory.CreateDirectory(t)); continue; }
             FileStream? f = null;
             pipe.RunAsClient(() => { Directory.CreateDirectory(Path.GetDirectoryName(t)!); f = new FileStream(t, FileMode.Create, FileAccess.Write, FileShare.None); });
-            using (f) using (var s = e.Open()) s.CopyTo(f!);
+            using (f) using (var s = e.Open())
+            {
+                var buf = new byte[1 << 20]; int n;
+                while ((n = s.Read(buf)) > 0)
+                {
+                    if ((budget -= n) < 0) throw new IOException("not enough free disk space on this PC for what the VM sent");
+                    f!.Write(buf, 0, n);
+                }
+            }
         }
     }
+
+    // Bytes that may still be written to the drive of path, keeping 5 GB free.
+    static long Budget(string path) => new DriveInfo(Path.GetPathRoot(path)!).AvailableFreeSpace - (5L << 30);
 
     // A zip entry name as a relative path ("a\b.txt"), or null if it is empty, rooted, has a drive, '..', '.',
     // characters Windows doesn't allow, a trailing dot or space (Windows drops those), or a device name like NUL.
@@ -354,6 +367,7 @@ static partial class UserFiles
     static void CopyTo(NamedPipeServerStream pipe, string systemFile, string userFile)
     {
         FileStream? dst = null;
+        if (new FileInfo(systemFile).Length > Budget(Path.GetFullPath(userFile))) throw new IOException("not enough free disk space on this PC");
         pipe.RunAsClient(() => { Directory.CreateDirectory(Path.GetDirectoryName(userFile)!); dst = new FileStream(userFile, FileMode.Create, FileAccess.Write, FileShare.None); });
         using (dst) using (var src = File.OpenRead(systemFile)) src.CopyTo(dst!);
     }
