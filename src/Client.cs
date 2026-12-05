@@ -1,13 +1,15 @@
 using System.IO.Pipes;
+using System.Runtime.InteropServices;
 using System.Security.Principal;
+using Microsoft.Win32.SafeHandles;
 using System.Text;
 using System.Text.Json.Nodes;
 
 namespace Vmlab;
 
 // Talks to the vmlab service over the local named pipe. The service runs file copies as the calling user (impersonation),
-// so the client asks for impersonation-level access.
-static class Client
+// so the client asks for impersonation-level access, and first checks that the pipe really belongs to the service.
+static partial class Client
 {
     public const string PipeName = "vmlab";
 
@@ -18,6 +20,7 @@ static class Client
         try { await pipe.ConnectAsync(3000); }
         catch (TimeoutException) { throw new InvalidOperationException("the vmlab service isn't running. Run 'vmlab setup --image <file>' as admin first."); }
         catch (UnauthorizedAccessException) { throw new InvalidOperationException("you aren't allowed to use vmlab on this PC. An admin can run 'vmlab setup --user <you>'."); }
+        CheckServer(pipe, "vmlab");
 
         await pipe.WriteAsync(Encoding.UTF8.GetBytes(req.ToJsonString() + "\n"));
         await pipe.FlushAsync();
@@ -31,6 +34,38 @@ static class Client
             return msg;
         }
     }
+
+    // While the service is stopped, another program could create a pipe with the same name to read requests or act as
+    // the caller. So nothing is sent unless the process on the other end is the one Windows runs as the service.
+    internal static void CheckServer(PipeStream pipe, string service)
+    {
+        if (!GetNamedPipeServerProcessId(pipe.SafePipeHandle, out var pid)) throw new InvalidOperationException("can't tell who is answering on the vmlab pipe");
+        if (pid != ServicePid(service))
+            throw new InvalidOperationException($"something other than the vmlab service (process {pid}) is answering on \\\\.\\pipe\\{PipeName}, so vmlab won't send it anything. Restart the service: sc start vmlab");
+    }
+
+    static uint ServicePid(string name)
+    {
+        var scm = OpenSCManagerW(null, null, 1 /* SC_MANAGER_CONNECT */);
+        if (scm == 0) return 0;
+        try
+        {
+            var svc = OpenServiceW(scm, name, 4 /* SERVICE_QUERY_STATUS */);
+            if (svc == 0) return 0;
+            try { return QueryServiceStatusEx(svc, 0, out var s, (uint)Marshal.SizeOf<ServiceStatusProcess>(), out _) && s.CurrentState == 4 /* running */ ? s.ProcessId : 0; }
+            finally { CloseServiceHandle(svc); }
+        }
+        finally { CloseServiceHandle(scm); }
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct ServiceStatusProcess { public uint ServiceType, CurrentState, ControlsAccepted, Win32ExitCode, ServiceSpecificExitCode, CheckPoint, WaitHint, ProcessId, ServiceFlags; }
+
+    [LibraryImport("kernel32.dll")] [return: MarshalAs(UnmanagedType.Bool)] private static partial bool GetNamedPipeServerProcessId(SafePipeHandle pipe, out uint pid);
+    [LibraryImport("advapi32.dll", StringMarshalling = StringMarshalling.Utf16)] private static partial nint OpenSCManagerW(string? machine, string? db, uint access);
+    [LibraryImport("advapi32.dll", StringMarshalling = StringMarshalling.Utf16)] private static partial nint OpenServiceW(nint scm, string name, uint access);
+    [LibraryImport("advapi32.dll")] [return: MarshalAs(UnmanagedType.Bool)] private static partial bool QueryServiceStatusEx(nint svc, int level, out ServiceStatusProcess status, uint size, out uint needed);
+    [LibraryImport("advapi32.dll")] [return: MarshalAs(UnmanagedType.Bool)] private static partial bool CloseServiceHandle(nint h);
 
     public static JsonObject Check(JsonObject r)
     {

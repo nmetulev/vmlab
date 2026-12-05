@@ -44,10 +44,13 @@ sealed partial class PipeServer : BackgroundService
         Directory.CreateDirectory(_tmp);
         Log($"vmlab {Program.Version} started");
         _idle.Add(Worker.Start());
+        // The first instance fails if another program already holds the pipe name, instead of sharing it.
+        var first = PipeOptions.FirstPipeInstance;
         while (!stop.IsCancellationRequested)
         {
             var pipe = NamedPipeServerStreamAcl.Create(Client.PipeName, PipeDirection.InOut, NamedPipeServerStream.MaxAllowedServerInstances,
-                PipeTransmissionMode.Byte, PipeOptions.Asynchronous, 0, 0, Security());
+                PipeTransmissionMode.Byte, PipeOptions.Asynchronous | first, 0, 0, Security());
+            first = 0;
             try { await pipe.WaitForConnectionAsync(stop); }
             catch (OperationCanceledException) { pipe.Dispose(); break; }
             _ = Task.Run(() => HandleAsync(pipe, stop), stop);
