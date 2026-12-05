@@ -69,6 +69,7 @@ second:
 - The VM is on Hyper-V's Default Switch with **internet-only rules** enforced by Hyper-V, so it can't reach your
   network, your PC, or other VMs. Code inside the VM can't undo them.
 - vmlab-core talks to the VM over **PowerShell Direct**, which goes through Hyper-V itself rather than the network.
+  Copies into the VM use Hyper-V's `Copy-VMFile`, which is also host-to-VM only, so the VM can't use it to reach your PC.
 
 Inside the VM, the **guest helper** starts when the `vmlab` account signs in, so it runs on the real desktop where
 UI apps and UI automation work. It watches `C:\vmlab\inbox` for jobs and writes their output and exit code to
