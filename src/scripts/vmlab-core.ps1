@@ -17,8 +17,12 @@ function Progress($m) { Write-Output "@progress $m" }
 # Every job runs through this wrapper so output is UTF-8 and the exit code is the script's own 'exit N' or, failing
 # that, the exit code of the last program it ran (like cmd and bash). A script that throws exits with 1.
 # '| Out-Default' flushes formatted output (tables) before 'exit'; without it PowerShell 5.1 drops that output.
-function Wrapper($scriptPath) {
-  "[Console]::OutputEncoding = New-Object Text.UTF8Encoding `$false`r`n& '$scriptPath' | Out-Default`r`nexit `$LASTEXITCODE"
+# -Desktop: jobs run from a hidden background process, so once any window has been in front, Windows keeps the windows
+# a job opens behind it, and UI automation refuses to act on them. An Alt key press lifts that lock; Alt+F15 does it
+# without opening menus or showing focus rectangles in the app that has focus.
+function Wrapper($scriptPath, [switch]$Desktop) {
+  $unlock = if ($Desktop) { "try { (New-Object -ComObject WScript.Shell).SendKeys('%{F15}') } catch { }`r`n" } else { '' }
+  "[Console]::OutputEncoding = New-Object Text.UTF8Encoding `$false`r`n$unlock& '$scriptPath' | Out-Default`r`nexit `$LASTEXITCODE"
 }
 
 # Internet only: block the VM from private/LAN/corp address ranges (enforced by Hyper-V on the host, so code in the VM
@@ -78,7 +82,7 @@ try {
         Remove-PSSession $s
         throw "$Name's desktop helper isn't running, so nothing can run on its desktop. Recreate the VM: vmlab rm $Name; vmlab new $Name"
       }
-      $wrap = "# timeout=$Timeout`r`n" + (Wrapper "C:\vmlab\outbox\$id.script.ps1")
+      $wrap = "# timeout=$Timeout`r`n" + (Wrapper "C:\vmlab\outbox\$id.script.ps1" -Desktop)
       Invoke-Command -Session $s -ArgumentList $id, (Get-Content $Script -Raw), $wrap -ScriptBlock {
         param($id, $b, $w)
         Set-Content "C:\vmlab\outbox\$id.script.ps1" $b -Encoding UTF8
