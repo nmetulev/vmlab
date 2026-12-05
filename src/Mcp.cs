@@ -78,7 +78,7 @@ static class Mcp
         }
         var job = Jobs[id!];
         if (await Task.WhenAny(job.Task, Task.Delay(45_000)) != job.Task) return ($"Still running. Call vm_wait with job \"{id}\" to keep waiting.", false);
-        Jobs.TryRemove(id, out _);
+        Jobs.TryRemove(id!, out _);
         try { return Format(job.Tool, job.Args, await job.Task); }
         catch (Exception e) { return ($"Error: {e.Message}", true); }
     }

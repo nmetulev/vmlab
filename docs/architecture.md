@@ -44,7 +44,7 @@ flowchart LR
     Agent["AI agent:<br/>vmlab mcp"] --> Pipe
     Pipe["Named pipe \\.\pipe\vmlab<br/>(allowed users only)"] --> Svc["vmlab service<br/>(SYSTEM)"]
     Svc -- "reads/writes as you" --> Files["Your files"]
-    Svc --> Core["vmlab-core.ps1<br/>(one per request)"]
+    Svc --> Core["vmlab-core.ps1<br/>(warm workers)"]
     Core --> Disk["VM disk: copy-on-write<br/>on read-only master.vhdx"]
     Core --> Net["Default Switch +<br/>internet-only rules"]
     Core -- "PowerShell Direct<br/>(no network)" --> VM
@@ -60,7 +60,9 @@ SYSTEM, admins, and the users added by setup can open. The **vmlab service** run
 list of commands. When it reads or writes files on your PC (for `cp` and `screenshot`), it does so **as you**
 (impersonation), so you can never reach a file you couldn't already open.
 
-For each request the service runs **vmlab-core.ps1**, which does the Hyper-V work:
+The service hands each request to **vmlab-core.ps1**, which does the Hyper-V work. A few of these stay running as warm
+workers, with the Hyper-V module loaded and a PowerShell Direct session open per VM, so most commands take well under a
+second:
 
 - A new VM gets a **copy-on-write disk** on top of the read-only base disk. It starts in seconds, uses little space,
   and deleting it throws away every change. VMs are turned off, not saved, when your PC shuts down, and don't come back.

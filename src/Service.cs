@@ -32,6 +32,8 @@ sealed partial class PipeServer : BackgroundService
     static readonly HashSet<string> Verbs = ["new", "exec", "exec-admin", "cp-in", "cp-out", "screenshot", "rm", "list", "ping"];
     readonly ConcurrentDictionary<string, SemaphoreSlim> _vmLocks = new(StringComparer.OrdinalIgnoreCase);
     readonly string _tmp = Path.Combine(Paths.Data, "tmp");
+    // Warm vmlab-core.ps1 workers. Requests for different VMs run in parallel, each on its own worker.
+    readonly ConcurrentBag<Worker> _idle = new();
 
     [GeneratedRegex(@"^[A-Za-z0-9][A-Za-z0-9_.-]{1,39}$")] private static partial Regex NameRx();
 
@@ -39,6 +41,7 @@ sealed partial class PipeServer : BackgroundService
     {
         Directory.CreateDirectory(_tmp);
         Log($"vmlab {Program.Version} started");
+        _idle.Add(Worker.Start());
         while (!stop.IsCancellationRequested)
         {
             var pipe = NamedPipeServerStreamAcl.Create(Client.PipeName, PipeDirection.InOut, NamedPipeServerStream.MaxAllowedServerInstances,
@@ -178,34 +181,58 @@ sealed partial class PipeServer : BackgroundService
 
     [GeneratedRegex(@"^[A-Za-z]:[\\/]")] private static partial Regex AbsPathRx();
 
-    // Runs vmlab-core.ps1 and passes its '@progress ' lines to the caller. Ends early if the caller leaves or the time is up.
+    // Runs one request on a warm vmlab-core.ps1 worker and passes its '@progress ' lines to the caller. Ends early if the
+    // caller leaves or the time is up; that worker is then stopped, since it may still be busy.
     async Task<JsonObject> RunCoreAsync(List<string> args, int timeoutSec, Func<string, Task>? progress, CancellationToken cancel)
     {
         var result = Path.Combine(_tmp, $"result-{Guid.NewGuid():N}.json");
-        var psi = new ProcessStartInfo("powershell.exe") { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true };
-        foreach (var x in new[] { "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", Path.Combine(Paths.Scripts, "vmlab-core.ps1") }) psi.ArgumentList.Add(x);
-        foreach (var x in args) psi.ArgumentList.Add(x);
-        psi.ArgumentList.Add("-Result"); psi.ArgumentList.Add(result);
-        using var p = Process.Start(psi)!;
-        var err = p.StandardError.ReadToEndAsync(CancellationToken.None);
-        var output = Task.Run(async () =>
-        {
-            while (await p.StandardOutput.ReadLineAsync() is { } l)
-                if (progress is not null && l.StartsWith("@progress ")) await progress(l["@progress ".Length..]);
-        });
+        var req = new JsonObject { ["Result"] = result };
+        for (int i = 0; i + 1 < args.Count; i += 2) req[args[i].TrimStart('-')] = args[i + 1];
+        Worker? w = null;
+        while (_idle.TryTake(out var idle)) { if (!idle.P.HasExited) { w = idle; break; } idle.Stop(); }
+        w ??= Worker.Start();
         using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancel); cts.CancelAfter(TimeSpan.FromSeconds(timeoutSec));
-        try { await p.WaitForExitAsync(cts.Token); await output; }
+        bool done = false;
+        try
+        {
+            await w.P.StandardInput.WriteLineAsync(req.ToJsonString()); await w.P.StandardInput.FlushAsync();
+            while (await w.P.StandardOutput.ReadLineAsync(cts.Token) is { } l)
+            {
+                if (l == "@done") { done = true; break; }
+                if (progress is not null && l.StartsWith("@progress ")) await progress(l["@progress ".Length..]);
+            }
+        }
         catch (OperationCanceledException)
         {
-            try { p.Kill(true); } catch { }
+            w.Stop();
             return new JsonObject { ["ok"] = false, ["error"] = cancel.IsCancellationRequested ? "cancelled" : $"timed out after {timeoutSec}s" };
         }
+        if (done && _idle.Count < 4) _idle.Add(w); else w.Stop();
         try
         {
             if (File.Exists(result)) return JsonNode.Parse(File.ReadAllText(result).TrimStart('\uFEFF'))!.AsObject();
-            var e = await err; return new JsonObject { ["ok"] = false, ["error"] = "vmlab-core failed: " + (e.Length > 2000 ? e[^2000..] : e) };
+            return new JsonObject { ["ok"] = false, ["error"] = "vmlab-core failed: " + w.Errors() };
         }
         finally { try { File.Delete(result); } catch { } }
+    }
+
+    sealed class Worker
+    {
+        public required Process P;
+        readonly System.Collections.Concurrent.ConcurrentQueue<string> _err = new();
+
+        public static Worker Start()
+        {
+            var psi = new ProcessStartInfo("powershell.exe") { UseShellExecute = false, CreateNoWindow = true, RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true };
+            foreach (var x in new[] { "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", Path.Combine(Paths.Scripts, "vmlab-core.ps1") }) psi.ArgumentList.Add(x);
+            var w = new Worker { P = Process.Start(psi)! };
+            w.P.ErrorDataReceived += (s, e) => { if (e.Data is { } d) { w._err.Enqueue(d); while (w._err.Count > 50) w._err.TryDequeue(out _); } };
+            w.P.BeginErrorReadLine();
+            return w;
+        }
+
+        public string Errors() => string.Join("\n", _err);
+        public void Stop() { try { P.Kill(true); } catch { } P.Dispose(); }
     }
 
     static void Log(string m)

@@ -1,16 +1,22 @@
-# vmlab VM operations. Run by the vmlab service (as SYSTEM) once per request; writes a JSON result file.
+# vmlab VM operations, run by the vmlab service (as SYSTEM). It stays running as a worker: each line on stdin is one
+# request (JSON); the result goes to the request's JSON result file, then '@done' on stdout. Staying warm saves loading
+# PowerShell and the Hyper-V module (~1.2 s) and opening a PowerShell Direct session (~0.3 s) on every command.
 # Host files are never touched here except vmlab's own folder: the service stages copies under C:\ProgramData\vmlab\tmp.
-param([Parameter(Mandatory)][string]$Verb, [string]$Name, [string]$Script, [string]$Src, [string]$Dst,
-      [int]$Timeout = 600, [int]$Cpu = 4, [int]$MemGB = 4, [Parameter(Mandatory)][string]$Result)
 $ErrorActionPreference = 'Stop'
 $data   = Join-Path $env:ProgramData 'vmlab'
 $cfg    = Get-Content (Join-Path $data 'config.json') -Raw | ConvertFrom-Json
 $master = Join-Path $data 'images\master.vhdx'
 $clones = Join-Path $data 'clones'
 $cred   = New-Object PSCredential('vmlab', (ConvertTo-SecureString $cfg.password -AsPlainText -Force))
-$sw = [Diagnostics.Stopwatch]::StartNew()
-function Done($obj) { $obj.ok = $true; $obj.sec = [math]::Round($sw.Elapsed.TotalSeconds, 1); $obj | ConvertTo-Json -Depth 4 | Set-Content $Result -Encoding UTF8; exit 0 }
-function Session { New-PSSession -VMName $Name -Credential $cred }
+$sessions = @{}
+function Done($obj) { $obj.ok = $true; $obj.sec = [math]::Round($sw.Elapsed.TotalSeconds, 1); $obj | ConvertTo-Json -Depth 4 | Set-Content $Result -Encoding UTF8 }
+# One PowerShell Direct session per VM, reused while it still answers (a restarted or recreated VM gets a new one).
+function Session {
+  $s = $sessions[$Name]
+  if ($s -and $s.State -eq 'Opened') { try { Invoke-Command -Session $s { } -ErrorAction Stop; return $s } catch { } }
+  if ($s) { Remove-PSSession $s -ErrorAction SilentlyContinue }
+  $s = New-PSSession -VMName $Name -Credential $cred; $sessions[$Name] = $s; $s
+}
 # Lines starting with '@progress ' are passed on to the caller while the request runs.
 function Progress($m) { Write-Output "@progress $m" }
 
@@ -39,6 +45,9 @@ function Set-InternetOnly($vmName) {
   }
 }
 
+function Invoke-Request([string]$Verb, [string]$Name, [string]$Script, [string]$Src, [string]$Dst,
+                        [int]$Timeout = 600, [int]$Cpu = 4, [int]$MemGB = 4, [string]$Result) {
+$sw = [Diagnostics.Stopwatch]::StartNew()
 try {
   # Only VMs that vmlab created (Notes = 'vmlab') can be touched; other VMs on this PC are off limits.
   if ($Verb -notin 'new', 'list') {
@@ -66,7 +75,7 @@ try {
       Progress 'Starting Windows'
       $ready = $false; $up = $false
       while (-not $ready -and $sw.Elapsed.TotalSeconds -lt 300) {
-        Start-Sleep 3
+        Start-Sleep 1
         try {
           $ready = Invoke-Command -VMName $Name -Credential $cred -ErrorAction Stop -ScriptBlock { (Test-Path C:\vmlab\outbox\alive.txt) -and (((Get-Date) - (Get-Item C:\vmlab\outbox\alive.txt).LastWriteTime).TotalSeconds -lt 10) }
           if (-not $up) { $up = $true; Progress 'Signing in' }
@@ -79,7 +88,6 @@ try {
       $id = 'job-' + [guid]::NewGuid().ToString('N').Substring(0, 8)
       $s = Session
       if (-not (Invoke-Command -Session $s -ScriptBlock { @(Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" | Where-Object CommandLine -match 'guest-helper').Count })) {
-        Remove-PSSession $s
         throw "$Name's desktop helper isn't running, so nothing can run on its desktop. Recreate the VM: vmlab rm $Name; vmlab new $Name"
       }
       $wrap = "# timeout=$Timeout`r`n" + (Wrapper "C:\vmlab\outbox\$id.script.ps1" -Desktop)
@@ -90,18 +98,17 @@ try {
       }
       $r = Invoke-Command -Session $s -ArgumentList $id, ($Timeout + 30) -ScriptBlock {
         param($id, $limit) $t0 = Get-Date
-        while (-not (Test-Path "C:\vmlab\outbox\$id.exit") -and ((Get-Date) - $t0).TotalSeconds -lt $limit) { Start-Sleep -Milliseconds 300 }
+        while (-not (Test-Path "C:\vmlab\outbox\$id.exit") -and ((Get-Date) - $t0).TotalSeconds -lt $limit) { Start-Sleep -Milliseconds 50 }
         $read = { param($f) if (Test-Path $f) { "$(Get-Content $f -Raw -Encoding UTF8)" } else { '' } }
         @{ stdout = & $read "C:\vmlab\outbox\$id.out"; stderr = & $read "C:\vmlab\outbox\$id.err"; exit = (& $read "C:\vmlab\outbox\$id.exit").Trim() }
       }
-      Remove-PSSession $s
       $out = "$($r.stdout)"; if ($out.Length -gt 200000) { $out = '...(truncated)...' + $out.Substring($out.Length - 200000) }
       Done @{ exit = $(if ($r.exit) { $r.exit } else { 'no result (VM busy?)' }); stdout = $out; stderr = "$($r.stderr)" }
     }
     'exec-admin' {
       # Same wrapper as 'exec', run elevated in a PowerShell Direct session (no desktop), with the same time limit.
       $id = 'job-' + [guid]::NewGuid().ToString('N').Substring(0, 8)
-      $r = Invoke-Command -VMName $Name -Credential $cred -ArgumentList $id, (Get-Content $Script -Raw), (Wrapper "C:\vmlab\admin\$id.script.ps1"), $Timeout -ScriptBlock {
+      $r = Invoke-Command -Session (Session) -ArgumentList $id, (Get-Content $Script -Raw), (Wrapper "C:\vmlab\admin\$id.script.ps1"), $Timeout -ScriptBlock {
         param($id, $b, $w, $timeout)
         $dir = 'C:\vmlab\admin'; New-Item -ItemType Directory -Force $dir | Out-Null
         Set-Content "$dir\$id.script.ps1" $b -Encoding UTF8; Set-Content "$dir\$id.ps1" $w -Encoding UTF8
@@ -133,13 +140,13 @@ try {
         Invoke-Command -Session $s -ArgumentList $Dst -ScriptBlock { param($d) $p = Split-Path $d; if ($p -and -not (Test-Path $p)) { New-Item -ItemType Directory -Force $p | Out-Null } }
         Copy-Item -ToSession $s -Path $Src -Destination $Dst -Force
       }
-      Remove-PSSession $s; Done @{}
+      Done @{}
     }
     'cp-out' {
       $s = Session
       New-Item -ItemType Directory -Force (Split-Path $Dst) | Out-Null
       Copy-Item -FromSession $s -Path $Src -Destination $Dst -Recurse -Force
-      Remove-PSSession $s; Done @{}
+      Done @{}
     }
     'screenshot' {
       Add-Type -AssemblyName System.Drawing
@@ -155,6 +162,7 @@ try {
       Done @{}
     }
     'rm' {
+      if ($sessions[$Name]) { Remove-PSSession $sessions[$Name] -ErrorAction SilentlyContinue; $sessions.Remove($Name) }
       Stop-VM -Name $Name -TurnOff -Force -ErrorAction SilentlyContinue
       Remove-VM -Name $Name -Force
       Remove-Item (Join-Path $clones "$Name.vhdx") -Force -ErrorAction SilentlyContinue
@@ -165,5 +173,15 @@ try {
   }
 } catch {
   @{ ok = $false; error = $_.Exception.Message } | ConvertTo-Json | Set-Content $Result -Encoding UTF8
-  exit 1
+}
+}
+
+# Load the Hyper-V module and System.Drawing now, so the first request is fast too.
+$null = Get-VM -Name 'vmlab-warmup' -ErrorAction SilentlyContinue
+Add-Type -AssemblyName System.Drawing
+while ($null -ne ($line = [Console]::In.ReadLine())) {
+  $r = $line | ConvertFrom-Json
+  $p = @{}; foreach ($k in $r.PSObject.Properties) { $p[$k.Name] = $k.Value }
+  Invoke-Request @p
+  [Console]::Out.WriteLine('@done')
 }
