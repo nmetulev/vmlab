@@ -20,6 +20,19 @@ function Session {
 # Lines starting with '@progress ' are passed on to the caller while the request runs.
 function Progress($m) { Write-Output "@progress $m" }
 
+# Reads a job's output file in the VM, at most its last 256 KB, so a job that prints gigabytes can't flood this PC.
+$Tail = @'
+param($f)
+if (-not (Test-Path -LiteralPath $f)) { return '' }
+$s = [IO.File]::Open($f, 'Open', 'Read', 'ReadWrite')
+try {
+  $n = [int][Math]::Min($s.Length, 256KB); $s.Position = $s.Length - $n
+  $b = New-Object byte[] $n; $null = $s.Read($b, 0, $n)
+  $t = [Text.Encoding]::UTF8.GetString($b).TrimStart([char]0xFEFF)
+  if ($s.Length -gt $n) { "...(only the last 256 KB of output is shown)...`n" + $t } else { $t }
+} finally { $s.Dispose() }
+'@
+
 # Every job runs through this wrapper so output is UTF-8 and the exit code is the script's own 'exit N' or, failing
 # that, the exit code of the last program it ran (like cmd and bash). A script that throws exits with 1.
 # '| Out-Default' flushes formatted output (tables) before 'exit'; without it PowerShell 5.1 drops that output.
@@ -56,9 +69,15 @@ try {
       if (-not $Owner) { throw 'missing owner' }
       if (-not $Name) { $Name = 'vm-' + [guid]::NewGuid().ToString('N').Substring(0, 6) }
       if (Get-VM -Name $Name -ErrorAction SilentlyContinue) { throw "a VM named '$Name' already exists" }
-      Progress "Creating $Name ($Cpu cores, $MemGB GB)"
+      # VM memory is reserved up front, and its disk grows as Windows runs: keep room for this PC.
+      $freeGB = (Get-CimInstance Win32_OperatingSystem).FreePhysicalMemory / 1MB
+      if ($freeGB -lt $MemGB + 2) { throw ('not enough free memory for a {0} GB VM ({1:N1} GB free). Delete VMs you no longer need: vmlab list' -f $MemGB, $freeGB) }
       New-Item -ItemType Directory -Force $clones | Out-Null
+      $diskGB = (New-Object IO.DriveInfo ([IO.Path]::GetPathRoot($clones))).AvailableFreeSpace / 1GB
+      if ($diskGB -lt 20) { throw ('not enough free disk space for a VM ({0:N0} GB free, 20 GB needed)' -f $diskGB) }
+      Progress "Creating $Name ($Cpu cores, $MemGB GB)"
       $vhd = Join-Path $clones "$Name.vhdx"
+      try {
       New-VHD -Path $vhd -ParentPath $master -Differencing | Out-Null
       New-VM -Name $Name -Generation 2 -MemoryStartupBytes ([int64]$MemGB * 1GB) -VHDPath $vhd -SwitchName 'Default Switch' | Out-Null
       # Throwaway: turned off (not saved) when the PC shuts down, and not started again afterwards.
@@ -79,7 +98,13 @@ try {
           if (-not $up) { $up = $true; Progress 'Signing in' }
         } catch { }
       }
-      if (-not $ready) { Stop-VM $Name -TurnOff -Force; Remove-VM $Name -Force; Remove-Item $vhd -Force; throw "VM '$Name' did not reach its desktop within 5 minutes" }
+      if (-not $ready) { throw "VM '$Name' did not reach its desktop within 5 minutes" }
+      } catch {
+        # Leave nothing behind: this VM and disk were made by this request (the name was free).
+        Get-VM -Name $Name -ErrorAction SilentlyContinue | ForEach-Object { Stop-VM -VM $_ -TurnOff -Force -ErrorAction SilentlyContinue; Remove-VM -VM $_ -Force }
+        Remove-Item -LiteralPath $vhd -Force -ErrorAction SilentlyContinue
+        throw
+      }
       Done @{ name = $Name }
     }
     'exec' {
@@ -94,31 +119,33 @@ try {
         Set-Content "C:\vmlab\outbox\$id.script.ps1" $b -Encoding UTF8
         Set-Content "C:\vmlab\inbox\$id.tmp" $w -Encoding UTF8; Move-Item "C:\vmlab\inbox\$id.tmp" "C:\vmlab\inbox\$id.ps1"
       }
-      $r = Invoke-Command -Session $s -ArgumentList $id, ($Timeout + 30) -ScriptBlock {
-        param($id, $limit) $t0 = Get-Date
+      $r = Invoke-Command -Session $s -ArgumentList $id, ($Timeout + 30), $Tail -ScriptBlock {
+        param($id, $limit, $tail) $t0 = Get-Date
         while (-not (Test-Path "C:\vmlab\outbox\$id.exit") -and ((Get-Date) - $t0).TotalSeconds -lt $limit) { Start-Sleep -Milliseconds 50 }
-        $read = { param($f) if (Test-Path $f) { "$(Get-Content $f -Raw -Encoding UTF8)" } else { '' } }
-        @{ stdout = & $read "C:\vmlab\outbox\$id.out"; stderr = & $read "C:\vmlab\outbox\$id.err"; exit = (& $read "C:\vmlab\outbox\$id.exit").Trim() }
+        $read = [scriptblock]::Create($tail)
+        $r = @{ stdout = & $read "C:\vmlab\outbox\$id.out"; stderr = & $read "C:\vmlab\outbox\$id.err"; exit = (& $read "C:\vmlab\outbox\$id.exit").Trim() }
+        if ($r.exit) { Remove-Item "C:\vmlab\outbox\$id.*" -Force -ErrorAction SilentlyContinue }
+        $r
       }
-      $out = "$($r.stdout)"; if ($out.Length -gt 200000) { $out = '...(truncated)...' + $out.Substring($out.Length - 200000) }
-      Done @{ exit = $(if ($r.exit) { $r.exit } else { 'no result (VM busy?)' }); stdout = $out; stderr = "$($r.stderr)" }
+      Done @{ exit = $(if ($r.exit) { $r.exit } else { 'no result (VM busy?)' }); stdout = "$($r.stdout)"; stderr = "$($r.stderr)" }
     }
     'exec-admin' {
       # Same wrapper as 'exec', run elevated in a PowerShell Direct session (no desktop), with the same time limit.
       $id = 'job-' + [guid]::NewGuid().ToString('N').Substring(0, 8)
-      $r = Invoke-Command -Session (Session) -ArgumentList $id, (Get-Content $Script -Raw), (Wrapper "C:\vmlab\admin\$id.script.ps1"), $Timeout -ScriptBlock {
-        param($id, $b, $w, $timeout)
+      $r = Invoke-Command -Session (Session) -ArgumentList $id, (Get-Content $Script -Raw), (Wrapper "C:\vmlab\admin\$id.script.ps1"), $Timeout, $Tail -ScriptBlock {
+        param($id, $b, $w, $timeout, $tail)
         $dir = 'C:\vmlab\admin'; New-Item -ItemType Directory -Force $dir | Out-Null
         Set-Content "$dir\$id.script.ps1" $b -Encoding UTF8; Set-Content "$dir\$id.ps1" $w -Encoding UTF8
         $p = Start-Process powershell.exe -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "$dir\$id.ps1") -WindowStyle Hidden -PassThru `
           -RedirectStandardOutput "$dir\$id.out" -RedirectStandardError "$dir\$id.err"
         $null = $p.Handle
         if (-not $p.WaitForExit($timeout * 1000)) { & taskkill /PID $p.Id /T /F | Out-Null; $exit = 'timeout' } else { $p.WaitForExit(); $exit = "$($p.ExitCode)" }
-        $read = { param($f) if (Test-Path $f) { "$(Get-Content $f -Raw -Encoding UTF8)" } else { '' } }
-        @{ stdout = & $read "$dir\$id.out"; stderr = & $read "$dir\$id.err"; exit = $exit }
+        $read = [scriptblock]::Create($tail)
+        $r = @{ stdout = & $read "$dir\$id.out"; stderr = & $read "$dir\$id.err"; exit = $exit }
+        Remove-Item "$dir\$id.*" -Force -ErrorAction SilentlyContinue
+        $r
       }
-      $out = "$($r.stdout)"; if ($out.Length -gt 200000) { $out = '...(truncated)...' + $out.Substring($out.Length - 200000) }
-      Done @{ exit = $r.exit; stdout = $out; stderr = "$($r.stderr)" }
+      Done @{ exit = $r.exit; stdout = "$($r.stdout)"; stderr = "$($r.stderr)" }
     }
     'cancel' {
       # The caller went away (Ctrl+C): stop its job in the VM so the next command doesn't wait for it.

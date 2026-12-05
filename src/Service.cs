@@ -42,6 +42,9 @@ sealed partial class PipeServer : BackgroundService
     protected override async Task ExecuteAsync(CancellationToken stop)
     {
         Directory.CreateDirectory(_tmp);
+        // Staging left over from a crash (setup's own folders belong to a setup that may be running).
+        foreach (var d in Directory.GetDirectories(_tmp).Where(d => !Path.GetFileName(d).StartsWith("setup-"))) try { Directory.Delete(d, true); } catch { }
+        foreach (var f in Directory.GetFiles(_tmp)) try { File.Delete(f); } catch { }
         Log($"vmlab {Program.Version} started");
         _idle.Add(Worker.Start());
         // The first instance fails if another program already holds the pipe name, instead of sharing it.
@@ -81,12 +84,13 @@ sealed partial class PipeServer : BackgroundService
         using var gone = CancellationTokenSource.CreateLinkedTokenSource(stop);
         try
         {
-            try { caller = pipe.GetImpersonationUserName(); } catch { }
             var line = await ReadLineAsync(pipe, stop);
+            // Windows only says who the caller is once it has sent something.
+            try { caller = pipe.GetImpersonationUserName(); } catch { }
             var req = JsonNode.Parse(line)!.AsObject();
             _ = Task.Run(async () => { try { var b = new byte[1]; while (await pipe.ReadAsync(b, stop) > 0) { } } catch { } try { gone.Cancel(); } catch { } }, stop);
             res = await ProcessAsync(pipe, req, async m => { try { await Send(new JsonObject { ["progress"] = m }); } catch { } }, gone.Token, stop);
-            Log($"{caller} {req["verb"]} {req["name"]} ok={res["ok"]} {sw.Elapsed.TotalSeconds:F1}s{(gone.IsCancellationRequested ? " (caller left)" : "")}");
+            Log($"{caller} {req["verb"]} {req["name"]} ok={res["ok"]} {sw.Elapsed.TotalSeconds:F1}s{(gone.IsCancellationRequested ? " (caller left)" : "")}{(res["error"] is { } err ? $" error: {err}" : "")}");
         }
         catch (Exception e)
         {
@@ -163,7 +167,8 @@ sealed partial class PipeServer : BackgroundService
                     args.AddRange(["-Dst", exportFrom]);
                     break;
             }
-            var lk = name is null ? null : _vmLocks.GetOrAdd(name, _ => new SemaphoreSlim(1, 1));
+            // Commands for one VM run one at a time, except rm: deleting a VM stuck in a long command shouldn't wait.
+            var lk = name is null || verb == "rm" ? null : _vmLocks.GetOrAdd(name, _ => new SemaphoreSlim(1, 1));
             if (lk is not null && !lk.Wait(0))
             {
                 await progress($"{name} is busy with another command; waiting for it to finish");
@@ -251,9 +256,20 @@ sealed partial class PipeServer : BackgroundService
         public void Stop() { try { P.Kill(true); } catch { } P.Dispose(); }
     }
 
+    static readonly Lock LogLock = new();
+    // logs\service.log, with the previous 10 MB kept as service.log.1.
     static void Log(string m)
     {
-        try { File.AppendAllText(Path.Combine(Paths.Data, "logs", "service.log"), $"{DateTime.Now:O} {m}\r\n"); } catch { }
+        var log = Path.Combine(Paths.Data, "logs", "service.log");
+        lock (LogLock)
+        {
+            try
+            {
+                if (File.Exists(log) && new FileInfo(log).Length > 10 << 20) File.Move(log, log + ".1", true);
+                File.AppendAllText(log, $"{DateTime.Now:O} {m}\r\n");
+            }
+            catch { }
+        }
     }
 }
 
