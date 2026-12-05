@@ -9,6 +9,9 @@ static class Mcp
     // Every tool call returns within ~45 s so MCP clients don't time out; longer work keeps running as a job for vm_wait.
     static readonly ConcurrentDictionary<string, (string Tool, JsonObject Args, Task<JsonObject> Task)> Jobs = new();
     static int _jobSeq;
+    // Agents often send several calls at once (say vm_exec, then vm_screenshot). Calls for the same VM run one after
+    // another in the order they were sent, so a screenshot never captures the screen from before an earlier exec.
+    static readonly Dictionary<string, Task> LastOnVm = new(StringComparer.OrdinalIgnoreCase);
 
     static JsonObject Tool(string name, string desc, JsonObject props, params string[] required) => new()
     {
@@ -48,16 +51,32 @@ static class Mcp
         };
     }
 
-    static async Task<(string Text, bool IsError)> Call(string tool, JsonObject a)
+    // Called from the stdin loop, in the order calls arrive.
+    static string Begin(string tool, JsonObject a)
     {
-        string id;
+        var id = $"job{++_jobSeq}";
+        var vm = a["vm"] is JsonValue v && v.TryGetValue<string>(out var s) ? s : null;
+        var before = vm is not null && LastOnVm.TryGetValue(vm, out var t) ? t : Task.CompletedTask;
+        var task = AfterAsync(before, () => Start(tool, a));
+        if (vm is not null) LastOnVm[vm] = task;
+        Jobs[id] = (tool, a, task);
+        return id;
+    }
+
+    static async Task<JsonObject> AfterAsync(Task before, Func<Task<JsonObject>> start)
+    {
+        try { await before; } catch { }
+        return await start();
+    }
+
+    static async Task<(string Text, bool IsError)> Call(string tool, JsonObject a, string? id)
+    {
         if (tool == "vm_wait")
         {
             id = a["job"]?.GetValue<string>() ?? throw new ArgumentException("missing job");
             if (!Jobs.ContainsKey(id)) return ($"Error: unknown job {id}", true);
         }
-        else { id = $"job{Interlocked.Increment(ref _jobSeq)}"; Jobs[id] = (tool, a, Start(tool, a)); }
-        var job = Jobs[id];
+        var job = Jobs[id!];
         if (await Task.WhenAny(job.Task, Task.Delay(45_000)) != job.Task) return ($"Still running. Call vm_wait with job \"{id}\" to keep waiting.", false);
         Jobs.TryRemove(id, out _);
         try { return Format(job.Tool, job.Args, await job.Task); }
@@ -104,6 +123,16 @@ static class Mcp
             JsonObject msg; try { msg = JsonNode.Parse(line)!.AsObject(); } catch { continue; }
             var id = msg["id"]?.DeepClone(); var method = msg["method"]?.GetValue<string>();
             if (id is null) continue;
+            string? job = null, tool = null; JsonObject? args = null;
+            if (method == "tools/call")
+            {
+                try
+                {
+                    tool = msg["params"]!["name"]!.GetValue<string>(); args = msg["params"]!["arguments"]?.AsObject() ?? new();
+                    if (tool != "vm_wait") job = Begin(tool, args);
+                }
+                catch { }
+            }
             pending.Add(Task.Run(async () =>
             {
                 JsonObject reply = new() { ["jsonrpc"] = "2.0", ["id"] = id };
@@ -117,16 +146,15 @@ static class Mcp
                                 ["protocolVersion"] = msg["params"]?["protocolVersion"]?.GetValue<string>() ?? "2025-06-18",
                                 ["capabilities"] = new JsonObject { ["tools"] = new JsonObject() },
                                 ["serverInfo"] = new JsonObject { ["name"] = "vmlab", ["version"] = Program.Version },
-                                ["instructions"] = "vmlab gives you throwaway Windows VMs. Create one with vm_new, run commands in its desktop with vm_exec, copy results out with vm_copy_out, and delete it with vm_rm when done. If a call says it is still running, call vm_wait with its job id. Run untrusted code only inside a VM.",
+                                ["instructions"] = "vmlab gives you throwaway Windows VMs. Create one with vm_new, run commands in its desktop with vm_exec, copy results out with vm_copy_out, and delete it with vm_rm when done. Calls for the same VM run in the order you send them. If a call says it is still running, call vm_wait with its job id. Run untrusted code only inside a VM.",
                             };
                             break;
                         case "ping": reply["result"] = new JsonObject(); break;
                         case "tools/list": reply["result"] = new JsonObject { ["tools"] = Tools() }; break;
                         case "tools/call":
                             {
-                                var p = msg["params"]!;
                                 (string Text, bool IsError) r;
-                                try { r = await Call(p["name"]!.GetValue<string>(), p["arguments"]?.AsObject() ?? new()); }
+                                try { r = await Call(tool ?? throw new ArgumentException("missing tool name"), args!, job); }
                                 catch (Exception e) { r = ($"Error: {e.Message}", true); }
                                 reply["result"] = new JsonObject { ["content"] = new JsonArray(new JsonObject { ["type"] = "text", ["text"] = r.Text }), ["isError"] = r.IsError };
                                 break;
