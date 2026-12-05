@@ -120,6 +120,6 @@ Invoke-Command -VMName $vm -Credential $cred -ScriptBlock {
   Remove-Item C:\Windows\Panther\unattend.xml -Force -ErrorAction SilentlyContinue
 }
 Stop-VM $vm -Force
-} finally { Get-VM -Id $vmId -ErrorAction SilentlyContinue | ForEach-Object { Stop-VM -VM $_ -TurnOff -Force -ErrorAction SilentlyContinue; Remove-VM -VM $_ -Force } }
+} finally { Get-VM -Id $vmId -ErrorAction SilentlyContinue | ForEach-Object { if ($_.State -ne 'Off') { Stop-VM -VM $_ -TurnOff -Force -ErrorAction SilentlyContinue }; Remove-VM -VM $_ -Force } }
 Set-ItemProperty $Out IsReadOnly $true
 Say "Image ready: $Out"
