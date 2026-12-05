@@ -123,6 +123,10 @@ sealed partial class PipeServer : BackgroundService
 
         var args = new List<string> { "-Verb", verb };
         if (name is not null) args.AddRange(["-Name", name]);
+        // Who is asking: VMs belong to the user who created them (elevated administrators can use any).
+        string owner = ""; bool admin = false;
+        pipe.RunAsClient(() => { using var id = WindowsIdentity.GetCurrent(); owner = id.User!.Value; admin = new WindowsPrincipal(id).IsInRole(WindowsBuiltInRole.Administrator); });
+        args.AddRange(["-Owner", owner, "-Admin", admin ? "true" : "false"]);
         int timeout = Math.Clamp(req["timeout"]?.GetValue<int>() ?? 600, 10, 3600);
         var stage = Path.Combine(_tmp, Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(stage);
@@ -168,7 +172,7 @@ sealed partial class PipeServer : BackgroundService
                 r = await RunCoreAsync(args, timeout + 300, progress, gone);
                 // The caller left before the command finished: stop its job in the VM too, so the next command can run.
                 if (gone.IsCancellationRequested && !stop.IsCancellationRequested && verb is "exec" or "exec-admin")
-                    await RunCoreAsync(["-Verb", "cancel", "-Name", name!], 120, null, stop);
+                    await RunCoreAsync(["-Verb", "cancel", "-Name", name!, "-Owner", owner, "-Admin", admin ? "true" : "false"], 120, null, stop);
             }
             finally { lk?.Release(); }
             if (r["ok"]?.GetValue<bool>() == true && exportFrom is not null)

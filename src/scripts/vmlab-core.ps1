@@ -33,20 +33,27 @@ function Wrapper($scriptPath, [switch]$Desktop) {
 
 . (Join-Path $PSScriptRoot 'network.ps1')
 
+# A VM's Notes say 'vmlab;<SID of the user who created it>'. Only that user can use it, or with -AllowAdmin also an
+# elevated administrator. VMs made by vmlab 0.2 and earlier say just 'vmlab' and are shared by all vmlab users.
+function Test-Owner([string]$notes, [string]$owner, [string]$admin, [switch]$AllowAdmin) {
+  $notes -eq 'vmlab' -or ($owner -and $notes -eq "vmlab;$owner") -or ($AllowAdmin -and $admin -eq 'true' -and $notes -like 'vmlab;*')
+}
+
 function Invoke-Request([string]$Verb, [string]$Name, [string]$Script, [string]$Src, [string]$Dst,
-                        [int]$Timeout = 600, [int]$Cpu = 4, [int]$MemGB = 4, [string]$Offline, [string]$Result) {
+                        [int]$Timeout = 600, [int]$Cpu = 4, [int]$MemGB = 4, [string]$Offline, [string]$Owner, [string]$Admin, [string]$Result) {
 $sw = [Diagnostics.Stopwatch]::StartNew()
 try {
-  # Only VMs that vmlab created (Notes = 'vmlab') can be touched; other VMs on this PC are off limits.
+  # Only the caller's own vmlab VMs can be touched; other VMs on this PC are off limits.
   if ($Verb -notin 'new', 'list') {
     $vm = Get-VM -Name $Name -ErrorAction SilentlyContinue
-    if (-not $vm -or $vm.Notes -ne 'vmlab') {
-      $mine = @(Get-VM | Where-Object Notes -eq 'vmlab' | ForEach-Object Name)
+    if (-not $vm -or -not (Test-Owner $vm.Notes $Owner $Admin -AllowAdmin)) {
+      $mine = @(Get-VM | Where-Object { Test-Owner $_.Notes $Owner $Admin } | ForEach-Object Name)
       throw $(if ($mine) { "no VM named '$Name'. Your VMs: $($mine -join ', ')" } else { "no VM named '$Name'. You have no VMs yet." })
     }
   }
   switch ($Verb) {
     'new' {
+      if (-not $Owner) { throw 'missing owner' }
       if (-not $Name) { $Name = 'vm-' + [guid]::NewGuid().ToString('N').Substring(0, 6) }
       if (Get-VM -Name $Name -ErrorAction SilentlyContinue) { throw "a VM named '$Name' already exists" }
       Progress "Creating $Name ($Cpu cores, $MemGB GB)"
@@ -55,7 +62,7 @@ try {
       New-VHD -Path $vhd -ParentPath $master -Differencing | Out-Null
       New-VM -Name $Name -Generation 2 -MemoryStartupBytes ([int64]$MemGB * 1GB) -VHDPath $vhd -SwitchName 'Default Switch' | Out-Null
       # Throwaway: turned off (not saved) when the PC shuts down, and not started again afterwards.
-      Set-VM -Name $Name -ProcessorCount $Cpu -StaticMemory -AutomaticCheckpointsEnabled $false -AutomaticStopAction TurnOff -AutomaticStartAction Nothing -Notes 'vmlab'
+      Set-VM -Name $Name -ProcessorCount $Cpu -StaticMemory -AutomaticCheckpointsEnabled $false -AutomaticStopAction TurnOff -AutomaticStartAction Nothing -Notes "vmlab;$Owner"
       try { Set-VMKeyProtector -VMName $Name -NewLocalKeyProtector; Enable-VMTPM -VMName $Name } catch { }
       try { Set-VMVideo -VMName $Name -HorizontalResolution 1920 -VerticalResolution 1080 -ResolutionType Single } catch { }
       # Offline: no network adapter at all. Otherwise internet only.
@@ -212,7 +219,7 @@ try {
       Remove-Item (Join-Path $clones "$Name.vhdx") -Force -ErrorAction SilentlyContinue
       Done @{}
     }
-    'list' { Done @{ vms = @(Get-VM | Where-Object Notes -eq 'vmlab' | ForEach-Object { @{ name = $_.Name; state = "$($_.State)"; uptime = [int]$_.Uptime.TotalMinutes; cpu = $_.ProcessorCount; memGB = [int]($_.MemoryStartup / 1GB) } }) } }
+    'list' { Done @{ vms = @(Get-VM | Where-Object { Test-Owner $_.Notes $Owner $Admin } | ForEach-Object { @{ name = $_.Name; state = "$($_.State)"; uptime = [int]$_.Uptime.TotalMinutes; cpu = $_.ProcessorCount; memGB = [int]($_.MemoryStartup / 1GB) } }) } }
     default { throw "unknown verb $Verb" }
   }
 } catch {

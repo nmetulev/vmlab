@@ -71,7 +71,7 @@ static class Setup
         }
         if (newImage is not null)
         {
-            foreach (var vm in RunOut("powershell.exe", "-NoProfile -Command \"Get-VM | ? Notes -eq 'vmlab' | % Name\"").Split('\n', StringSplitOptions.RemoveEmptyEntries))
+            foreach (var vm in RunOut("powershell.exe", "-NoProfile -Command \"Get-VM | ? Notes -match '^vmlab(;|$)' | % Name\"").Split('\n', StringSplitOptions.RemoveEmptyEntries))
                 Run("powershell.exe", $"-NoProfile -Command \"Stop-VM '{vm.Trim()}' -TurnOff -Force; Remove-VM '{vm.Trim()}' -Force\"", check: false);
             foreach (var f in Directory.GetFiles(Path.Combine(Paths.Data, "clones"))) TryDelete(f);
             if (File.Exists(Paths.Image)) { File.SetAttributes(Paths.Image, FileAttributes.Normal); File.Delete(Paths.Image); }
@@ -94,7 +94,7 @@ static class Setup
     public static int Uninstall(string[] a)
     {
         if (!IsAdmin()) return Elevate(["uninstall", .. a]);
-        Run("powershell.exe", "-NoProfile -Command \"Get-VM | ? Notes -eq 'vmlab' | % { Stop-VM $_ -TurnOff -Force; Remove-VM $_ -Force }\"", check: false);
+        Run("powershell.exe", "-NoProfile -Command \"Get-VM | ? Notes -match '^vmlab(;|$)' | % { Stop-VM $_ -TurnOff -Force; Remove-VM $_ -Force }\"", check: false);
         if (ServiceExists("vmlab")) { Run("sc.exe", "stop vmlab", check: false); WaitStopped(); Run("sc.exe", "delete vmlab", check: false); }
         RemoveFromPath();
         foreach (var f in Directory.Exists(Paths.Data) ? Directory.GetFiles(Path.Combine(Paths.Data, "clones")) : []) TryDelete(f);
