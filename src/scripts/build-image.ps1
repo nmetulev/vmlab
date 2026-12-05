@@ -1,10 +1,14 @@
 # Builds the vmlab base image (master.vhdx) from a Windows VHDX or ISO. Run as admin (vmlab setup does this).
 #   1. Get a disk: copy the VHDX, or apply the ISO's install.wim/esd to a new VHDX.
 #   2. Check the Windows architecture matches this PC (an x64 image can't boot on an Arm64 PC, and vice versa).
-#   3. Add the answer file (local account, auto sign-in, never locks, this PC's time zone), the guest helper, and Developer Mode.
-#   4. Boot once until the desktop is ready, switch the guest helper to a logon task, shut down, and mark the disk read-only.
-param([Parameter(Mandatory)][string]$Image, [Parameter(Mandatory)][string]$Out, [Parameter(Mandatory)][string]$Password)
+#   3. Add the answer file (local account, auto sign-in, never locks, the image's language, this PC's time zone), the guest
+#      helper, and Developer Mode.
+#   4. Boot once (internet only) until the desktop is ready, switch the guest helper to a logon task, remove the answer
+#      file, shut down, and mark the disk read-only.
+# The VM password comes in a file only administrators can read (not on the command line); it is deleted once read.
+param([Parameter(Mandatory)][string]$Image, [Parameter(Mandatory)][string]$Out, [Parameter(Mandatory)][string]$PasswordFile)
 $ErrorActionPreference = 'Stop'
+$Password = (Get-Content -LiteralPath $PasswordFile -Raw).Trim(); Remove-Item -LiteralPath $PasswordFile -Force
 $here = $PSScriptRoot
 $hostArch = if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { 'arm64' } else { 'amd64' }
 function Say($m) { Write-Output ("{0:HH:mm:ss} {1}" -f (Get-Date), $m) }
@@ -36,6 +40,7 @@ if ($Image -match '\.iso$') {
     Say "Applying '$($pick.ImageName)' to a new disk (a few minutes)"
     New-VHD -Path $Out -SizeBytes 80GB -Dynamic | Out-Null
     $disk = Mount-VHD -Path $Out -Passthru | Get-Disk
+    try {
     Initialize-Disk -Number $disk.Number -PartitionStyle GPT
     $efi = New-Partition -DiskNumber $disk.Number -Size 260MB -GptType '{c12a7328-f81f-11d2-ba4b-00a0c93ec93b}'
     Format-Volume -Partition $efi -FileSystem FAT32 -NewFileSystemLabel System -Force | Out-Null
@@ -48,7 +53,7 @@ if ($Image -match '\.iso$') {
     Expand-WindowsImage -ImagePath $wim -Index $pick.ImageIndex -ApplyPath "${w}:\" | Out-Null
     & bcdboot "${w}:\Windows" /s "${s}:" /f UEFI | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "bcdboot failed ($LASTEXITCODE)" }
-    Dismount-VHD -Path $Out
+    } finally { Dismount-VHD -Path $Out }
   } finally { Dismount-DiskImage -ImagePath $Image -ErrorAction SilentlyContinue | Out-Null }
 } elseif ($Image -match '\.vhdx?$') {
   Say "Copying $Image"
@@ -68,20 +73,25 @@ try {
   # Hyper-V gives VMs a clock in this PC's *system* time zone (on Cloud PCs often UTC, even when the user's session
   # shows local time), so the guest must use the same zone or its clock is off by hours.
   $tz = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\TimeZoneInformation').TimeZoneKeyName
-  (Get-Content (Join-Path $here 'unattend.xml') -Raw).Replace('__PASSWORD__', [Security.SecurityElement]::Escape($Password)).Replace('__ARCH__', $hostArch).Replace('__TIMEZONE__', $tz) |
+  # Windows setup stops and waits for someone to pick a language if the answer file names one the image doesn't have.
+  $lang = if ("$(& dism.exe /English "/Image:${w}:\" /Get-Intl)" -match 'Default system UI language : ([A-Za-z]{2,3}-[A-Za-z0-9-]+)') { $Matches[1] } else { 'en-US' }
+  Say "Windows language: $lang"
+  $x = { param($s) [Security.SecurityElement]::Escape($s) }
+  (Get-Content (Join-Path $here 'unattend.xml') -Raw).Replace('__PASSWORD__', (& $x $Password)).Replace('__ARCH__', $hostArch).Replace('__TIMEZONE__', (& $x $tz)).Replace('__LANG__', (& $x $lang)) |
     Set-Content "${w}:\Windows\Panther\unattend.xml" -Encoding UTF8
   Copy-Item (Join-Path $here 'guest-helper.ps1') "${w}:\vmlab\guest-helper.ps1" -Force
   & reg load HKLM\VMLAB_IMG "${w}:\Windows\System32\config\SOFTWARE" | Out-Null
   try {
     & reg add 'HKLM\VMLAB_IMG\Microsoft\Windows\CurrentVersion\Run' /v vmlab-guest /t REG_SZ /d 'powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File C:\vmlab\guest-helper.ps1' /f | Out-Null
     & reg add 'HKLM\VMLAB_IMG\Microsoft\Windows\CurrentVersion\AppModelUnlock' /v AllowDevelopmentWithoutDevLicense /t REG_DWORD /d 1 /f | Out-Null
-  } finally { [gc]::Collect(); Start-Sleep 1; & reg unload HKLM\VMLAB_IMG | Out-Null }
+  } finally { for ($i = 0; $i -lt 10; $i++) { [gc]::Collect(); Start-Sleep 1; & reg unload HKLM\VMLAB_IMG 2>$null | Out-Null; if (-not $LASTEXITCODE) { break } } }
 } finally { Dismount-VHD -Path $Out }
 
 Say 'First boot: Windows setup and first sign-in (about 5-10 minutes)'
-$vm = 'vmlab-image-build'
-Get-VM $vm -ErrorAction SilentlyContinue | ForEach-Object { Stop-VM $_ -TurnOff -Force -ErrorAction SilentlyContinue; Remove-VM $_ -Force }
-New-VM -Name $vm -Generation 2 -MemoryStartupBytes 4GB -VHDPath $Out -SwitchName 'Default Switch' | Out-Null
+# A name of its own, and only this VM (by its ID) is removed again, so no one else's VM is touched.
+$vm = 'vmlab-image-build-' + [guid]::NewGuid().ToString('N').Substring(0, 6)
+$vmId = (New-VM -Name $vm -Generation 2 -MemoryStartupBytes 4GB -VHDPath $Out -SwitchName 'Default Switch').Id
+try {
 Set-VM -Name $vm -ProcessorCount 4 -StaticMemory -AutomaticCheckpointsEnabled $false
 . (Join-Path $here 'network.ps1'); Set-InternetOnly $vm
 try { Set-VMKeyProtector -VMName $vm -NewLocalKeyProtector; Enable-VMTPM -VMName $vm } catch { }
@@ -93,7 +103,7 @@ while (-not $ok -and $sw.Elapsed.TotalMinutes -lt 40) {
   if ($sw.Elapsed.TotalSeconds -ge $next) { Say ("Still setting up Windows ({0:N0} min)" -f $sw.Elapsed.TotalMinutes); $next += 60 }
   try { $ok = Invoke-Command -VMName $vm -Credential $cred -ErrorAction Stop -ScriptBlock { (Test-Path C:\vmlab\outbox\alive.txt) -and (((Get-Date) - (Get-Item C:\vmlab\outbox\alive.txt).LastWriteTime).TotalSeconds -lt 10) } } catch { }
 }
-if (-not $ok) { Stop-VM $vm -TurnOff -Force; Remove-VM $vm -Force; throw 'The image did not reach a signed-in desktop within 40 minutes.' }
+if (-not $ok) { throw 'The image did not reach a signed-in desktop within 40 minutes.' }
 Say ("Desktop ready after {0:N0} s; letting first sign-in finish" -f $sw.Elapsed.TotalSeconds)
 Start-Sleep 60
 # From now on start the guest helper with a logon task: Windows holds back Run-key programs for about a minute on a
@@ -106,8 +116,10 @@ Invoke-Command -VMName $vm -Credential $cred -ScriptBlock {
   Register-ScheduledTask vmlab-guest -Action $a -Trigger $t -Principal $p -Settings $s -Force | Out-Null
   Remove-ItemProperty HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run -Name vmlab-guest
   Remove-Item C:\vmlab\outbox\* -Force -ErrorAction SilentlyContinue
+  # The answer file holds the VM password in plain text; it is no longer needed.
+  Remove-Item C:\Windows\Panther\unattend.xml -Force -ErrorAction SilentlyContinue
 }
 Stop-VM $vm -Force
-Remove-VM $vm -Force
+} finally { Get-VM -Id $vmId -ErrorAction SilentlyContinue | ForEach-Object { Stop-VM -VM $_ -TurnOff -Force -ErrorAction SilentlyContinue; Remove-VM -VM $_ -Force } }
 Set-ItemProperty $Out IsReadOnly $true
 Say "Image ready: $Out"

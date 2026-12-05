@@ -39,10 +39,12 @@ static partial class Client
     // the caller. So nothing is sent unless the process on the other end is the one Windows runs as the service.
     internal static void CheckServer(PipeStream pipe, string service)
     {
-        if (!GetNamedPipeServerProcessId(pipe.SafePipeHandle, out var pid)) throw new InvalidOperationException("can't tell who is answering on the vmlab pipe");
-        if (pid != ServicePid(service))
+        var pid = ServerPid(pipe);
+        if (pid == 0 || pid != ServicePid(service))
             throw new InvalidOperationException($"something other than the vmlab service (process {pid}) is answering on \\\\.\\pipe\\{PipeName}, so vmlab won't send it anything. Restart the service: sc start vmlab");
     }
+
+    internal static uint ServerPid(PipeStream pipe) => GetNamedPipeServerProcessId(pipe.SafePipeHandle, out var pid) ? pid : 0;
 
     static uint ServicePid(string name)
     {

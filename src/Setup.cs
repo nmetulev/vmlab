@@ -1,21 +1,30 @@
 using System.Diagnostics;
+using System.IO.Pipes;
+using System.Runtime.InteropServices;
+using System.Security.AccessControl;
 using System.Security.Cryptography;
 using System.Security.Principal;
+using System.Text;
+using Microsoft.Win32;
 
 namespace Vmlab;
 
-// vmlab setup --image <vhdx|iso> [--user DOMAIN\name]   (as admin; asks for elevation if needed)
-// vmlab uninstall [--purge]
-static class Setup
+// vmlab setup [--image <vhdx|iso>] [--user DOMAIN\name] [--force]   (as admin; asks for elevation if needed)
+// vmlab uninstall [--purge] [--force]
+static partial class Setup
 {
     public static int Install(string[] a)
     {
         string? image = Opt(a, "--image"), user = Opt(a, "--user"), userSid = Opt(a, "--user-sid");
+        bool force = a.Contains("--force");
         if (image is not null && !File.Exists(image)) throw new FileNotFoundException($"not found: {image}");
         if (!IsAdmin()) return Elevate(["setup", .. a, "--user-sid", WindowsIdentity.GetCurrent().User!.Value]);
+        using var one = OneAtATime();
 
         var sid = userSid ?? (user is not null ? new NTAccount(user).Translate(typeof(SecurityIdentifier)).Value : WindowsIdentity.GetCurrent().User!.Value);
         if (image is null && !File.Exists(Paths.Image)) throw new ArgumentException("first setup needs a Windows image: vmlab setup --image <windows.vhdx | windows.iso>");
+        if (((string?)Registry.GetValue(@"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion", "EditionID", null) ?? "").StartsWith("Core", StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException("Windows Home doesn't include Hyper-V. vmlab needs Windows 10 or 11 Pro, Enterprise or Education.");
 
         if (!ServiceExists("vmms"))
         {
@@ -24,37 +33,52 @@ static class Setup
             Say("Restart your PC, then run this setup again.");
             return 0;
         }
+        var host = RunOut("powershell.exe", "-NoProfile -Command \"'{0} {1}' -f (Get-CimInstance Win32_ComputerSystem).HypervisorPresent, [bool](Get-VMSwitch -Name 'Default Switch' -ErrorAction SilentlyContinue)\"").Trim();
+        if (host.StartsWith("False")) throw new InvalidOperationException("Hyper-V is installed but not running. Restart the PC; if that doesn't help, turn on virtualization in the PC's BIOS/UEFI settings.");
+        if (host.EndsWith("False")) throw new InvalidOperationException("Hyper-V's 'Default Switch' is missing. vmlab needs it for the VMs' internet; Windows 10/11 creates it (Windows Server doesn't).");
 
-        Directory.CreateDirectory(Paths.Data);
-        Run("icacls.exe", $"\"{Paths.Data}\" /inheritance:r /grant:r *S-1-5-18:(OI)(CI)F *S-1-5-32-544:(OI)(CI)F");
-        foreach (var d in new[] { "tmp", "clones", "images", "logs" }) Directory.CreateDirectory(Path.Combine(Paths.Data, d));
-        Run("icacls.exe", $"\"{Path.Combine(Paths.Data, "logs")}\" /grant *{sid}:(OI)(CI)RX");
+        // Rebuilding the image deletes every vmlab VM, which may be someone's running work: only when asked to.
+        var vms = VmlabVms();
+        if (image is not null && vms.Length > 0 && !force)
+            throw new InvalidOperationException($"a new image means deleting all {vms.Length} vmlab VMs on this PC ({string.Join(", ", vms)}). Delete them first (vmlab rm), or run setup again with --force.");
+
+        SecureData(sid);
         var cfg = Config.Load();
         if (!cfg.AllowedSids.Contains(sid)) cfg.AllowedSids.Add(sid);
 
         // Build the new image first, so a bad image leaves the current install working.
-        string? newImage = null;
+        string? newImage = null, password = null;
         if (image is not null)
         {
             Say("Building the base image from " + image);
             var work = Path.Combine(Paths.Data, "tmp", "setup-" + Guid.NewGuid().ToString("N"));
             ExtractScripts(work);
             newImage = Path.Combine(Paths.Data, "images", "master-new.vhdx");
-            var password = "Vm!" + Convert.ToHexString(RandomNumberGenerator.GetBytes(12));
-            var code = Run("powershell.exe", $"-NoProfile -ExecutionPolicy Bypass -File \"{Path.Combine(work, "build-image.ps1")}\" -Image \"{Path.GetFullPath(image)}\" -Out \"{newImage}\" -Password \"{password}\"", check: false, echo: true);
+            password = "Vm!" + Convert.ToHexString(RandomNumberGenerator.GetBytes(12));
+            // The password goes in a file only SYSTEM and Administrators can read, not on a command line.
+            var pwFile = Path.Combine(work, "password.txt");
+            File.WriteAllText(pwFile, password);
+            var code = Run("powershell.exe", string.Join(" ", new[] { "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", Path.Combine(work, "build-image.ps1"),
+                "-Image", Path.GetFullPath(image), "-Out", newImage, "-PasswordFile", pwFile }.Select(Quote)), check: false, echo: true);
             try { Directory.Delete(work, true); } catch { }
             if (code != 0) { TryDelete(newImage); throw new InvalidOperationException("building the base image failed (see above). Nothing was changed."); }
-            cfg.Password = password;
         }
 
-        if (ServiceExists("vmlab")) { Say("Stopping the vmlab service"); Run("sc.exe", "stop vmlab", check: false); WaitStopped(); }
-        Say($"Installing to {Paths.Program}");
+        // The service only stops when its exe or the image changes (setup --user, for example, doesn't interrupt anyone).
         var self = Environment.ProcessPath!;
-        Directory.CreateDirectory(Paths.Program);
+        bool newExe = !SameFile(self, Paths.Exe);
+        if (ServiceExists("vmlab") && (newExe || newImage is not null))
+        {
+            Say("Stopping the vmlab service");
+            Run("sc.exe", "stop vmlab", check: false);
+            if (!WaitFor("STOPPED")) throw new InvalidOperationException("the vmlab service didn't stop, so nothing was changed. Try again in a minute.");
+        }
         try
         {
-            if (!string.Equals(Path.GetFullPath(self), Paths.Exe, StringComparison.OrdinalIgnoreCase))
+            Directory.CreateDirectory(Paths.Program);
+            if (newExe)
             {
+                Say($"Installing to {Paths.Program}");
                 // vmlab.exe may still be running (an agent's 'vmlab mcp', for example). A running exe can't be
                 // overwritten but can be renamed, so move it aside and clean up old copies when they're free.
                 foreach (var old in Directory.GetFiles(Paths.Program, "vmlab.exe.*.old")) TryDelete(old);
@@ -62,40 +86,55 @@ static class Setup
                 File.Copy(self, Paths.Exe, true);
             }
             ExtractScripts(Paths.Scripts);
+            if (newImage is not null) SwapImage(newImage, cfg, password!);
+            cfg.Save();
         }
-        catch
+        finally
         {
-            // Don't leave vmlab stopped: start the version that's there again.
-            if (ServiceExists("vmlab") && File.Exists(Paths.Exe)) Run("sc.exe", "start vmlab", check: false);
-            throw;
+            // Whatever happened, leave the service running (the old version, if the update failed).
+            if (!ServiceExists("vmlab") && File.Exists(Paths.Exe))
+            {
+                Run("sc.exe", $"create vmlab binPath= \"\\\"{Paths.Exe}\\\" service\" start= auto DisplayName= \"vmlab\"");
+                Run("sc.exe", "description vmlab \"Creates and runs throwaway Windows VMs for allowed users.\"");
+                Run("sc.exe", "failure vmlab reset= 86400 actions= restart/5000/restart/5000/restart/30000");
+            }
+            if (ServiceExists("vmlab") && !RunOut("sc.exe", "query vmlab").Contains("RUNNING")) { Say("Starting the vmlab service"); Run("sc.exe", "start vmlab", check: false); }
         }
-        if (newImage is not null)
-        {
-            foreach (var vm in RunOut("powershell.exe", "-NoProfile -Command \"Get-VM | ? Notes -match '^vmlab(;|$)' | % Name\"").Split('\n', StringSplitOptions.RemoveEmptyEntries))
-                Run("powershell.exe", $"-NoProfile -Command \"Stop-VM '{vm.Trim()}' -TurnOff -Force; Remove-VM '{vm.Trim()}' -Force\"", check: false);
-            foreach (var f in Directory.GetFiles(Path.Combine(Paths.Data, "clones"))) TryDelete(f);
-            if (File.Exists(Paths.Image)) { File.SetAttributes(Paths.Image, FileAttributes.Normal); File.Delete(Paths.Image); }
-            File.Move(newImage, Paths.Image);
-        }
-        cfg.Save();
-        Say("Starting the vmlab service");
-        if (!ServiceExists("vmlab"))
-        {
-            Run("sc.exe", $"create vmlab binPath= \"\\\"{Paths.Exe}\\\" service\" start= auto DisplayName= \"vmlab\"");
-            Run("sc.exe", "description vmlab \"Creates and runs throwaway Windows VMs for allowed users.\"");
-            Run("sc.exe", "failure vmlab reset= 86400 actions= restart/5000/restart/5000/restart/30000");
-        }
-        Run("sc.exe", "start vmlab");
+        if (!WaitFor("RUNNING")) throw new InvalidOperationException("the vmlab service didn't start. See C:\\ProgramData\\vmlab\\logs\\service.log");
         AddToPath();
         Say("Done. Open a new terminal and try:  vmlab new");
         return 0;
     }
 
+    // Deletes the vmlab VMs and their disks, then puts the new image in place. The old image is kept until the new one
+    // and its password are both saved, and put back if anything fails.
+    static void SwapImage(string newImage, Config cfg, string password)
+    {
+        foreach (var vm in VmlabVms()) Run("powershell.exe", $"-NoProfile -Command \"Stop-VM '{vm}' -TurnOff -Force; Remove-VM '{vm}' -Force\"", check: false);
+        if (VmlabVms() is { Length: > 0 } left) throw new InvalidOperationException($"couldn't delete {string.Join(", ", left)}; the old image is still in place.");
+        foreach (var f in Directory.GetFiles(Path.Combine(Paths.Data, "clones"))) TryDelete(f);
+        var old = Path.Combine(Paths.Data, "images", "master-old.vhdx"); var oldPassword = cfg.Password;
+        TryDelete(old);
+        if (File.Exists(Paths.Image)) { File.SetAttributes(Paths.Image, FileAttributes.Normal); File.Move(Paths.Image, old); }
+        try { File.Move(newImage, Paths.Image); cfg.Password = password; cfg.Save(); }
+        catch
+        {
+            if (File.Exists(old)) { TryDelete(Paths.Image); File.Move(old, Paths.Image); }
+            cfg.Password = oldPassword; cfg.Save();
+            throw;
+        }
+        TryDelete(old);
+    }
+
     public static int Uninstall(string[] a)
     {
         if (!IsAdmin()) return Elevate(["uninstall", .. a]);
-        Run("powershell.exe", "-NoProfile -Command \"Get-VM | ? Notes -match '^vmlab(;|$)' | % { Stop-VM $_ -TurnOff -Force; Remove-VM $_ -Force }\"", check: false);
-        if (ServiceExists("vmlab")) { Run("sc.exe", "stop vmlab", check: false); WaitStopped(); Run("sc.exe", "delete vmlab", check: false); }
+        using var one = OneAtATime();
+        var vms = VmlabVms();
+        if (vms.Length > 0 && !a.Contains("--force"))
+            throw new InvalidOperationException($"uninstalling deletes all {vms.Length} vmlab VMs on this PC ({string.Join(", ", vms)}). Delete them first (vmlab rm), or run again with --force.");
+        if (ServiceExists("vmlab")) { Run("sc.exe", "stop vmlab", check: false); WaitFor("STOPPED"); Run("sc.exe", "delete vmlab", check: false); }
+        foreach (var vm in vms) Run("powershell.exe", $"-NoProfile -Command \"Stop-VM '{vm}' -TurnOff -Force; Remove-VM '{vm}' -Force\"", check: false);
         RemoveFromPath();
         foreach (var f in Directory.Exists(Paths.Data) ? Directory.GetFiles(Path.Combine(Paths.Data, "clones")) : []) TryDelete(f);
         if (a.Contains("--purge") && Directory.Exists(Paths.Data))
@@ -107,6 +146,52 @@ static class Setup
         Process.Start(new ProcessStartInfo("cmd.exe", $"/c timeout /t 2 >nul & rmdir /s /q \"{Paths.Program}\"") { CreateNoWindow = true, UseShellExecute = false });
         Say(a.Contains("--purge") ? "vmlab removed (including the base image)." : $"vmlab removed. The base image is kept in {Paths.Data} (use --purge to delete it).");
         return 0;
+    }
+
+    // C:\ProgramData\vmlab holds the config (allowed users, VM password) and the scripts' inputs, so only SYSTEM and
+    // Administrators may change it. Any user can create folders in ProgramData, so a folder someone else made first, or
+    // one with links in it, is refused rather than adopted.
+    static void SecureData(string sid)
+    {
+        if (Directory.Exists(Paths.Data))
+        {
+            var owner = new DirectoryInfo(Paths.Data).GetAccessControl(AccessControlSections.Owner).GetOwner(typeof(SecurityIdentifier))?.Value;
+            if (owner is not ("S-1-5-18" or "S-1-5-32-544" or "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464") && owner != WindowsIdentity.GetCurrent().User!.Value)
+                throw new InvalidOperationException($"{Paths.Data} was created by another user ({owner}), so vmlab can't trust it. Delete it, then run setup again.");
+            if (FindLink(Paths.Data) is { } link) throw new InvalidOperationException($"{link} is a link (junction or symlink), which vmlab never makes. Delete it, then run setup again.");
+        }
+        Directory.CreateDirectory(Paths.Data);
+        Run("icacls.exe", $"\"{Paths.Data}\" /setowner *S-1-5-32-544");
+        Run("icacls.exe", $"\"{Paths.Data}\" /inheritance:r /grant:r *S-1-5-18:(OI)(CI)F *S-1-5-32-544:(OI)(CI)F");
+        foreach (var d in new[] { "tmp", "clones", "images", "logs" }) Directory.CreateDirectory(Path.Combine(Paths.Data, d));
+        Run("icacls.exe", $"\"{Path.Combine(Paths.Data, "logs")}\" /grant *{sid}:(OI)(CI)RX");
+    }
+
+    static string? FindLink(string dir)
+    {
+        foreach (var e in new DirectoryInfo(dir).EnumerateFileSystemInfos())
+        {
+            if (e.Attributes.HasFlag(FileAttributes.ReparsePoint)) return e.FullName;
+            if (e is DirectoryInfo && FindLink(e.FullName) is { } l) return l;
+        }
+        return null;
+    }
+
+    static string[] VmlabVms() =>
+        RunOut("powershell.exe", "-NoProfile -Command \"Get-VM | ? Notes -match '^vmlab(;|$)' | % Name\"").Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+
+    static Mutex OneAtATime()
+    {
+        var m = new Mutex(false, @"Global\vmlab-setup");
+        try { if (m.WaitOne(0)) return m; } catch (AbandonedMutexException) { return m; }
+        throw new InvalidOperationException("another vmlab setup or uninstall is running");
+    }
+
+    static bool SameFile(string a, string b)
+    {
+        if (!File.Exists(b) || new FileInfo(a).Length != new FileInfo(b).Length) return false;
+        using var fa = File.OpenRead(a); using var fb = File.OpenRead(b);
+        return SHA256.HashData(fa).AsSpan().SequenceEqual(SHA256.HashData(fb));
     }
 
     static void ExtractScripts(string dir)
@@ -125,40 +210,57 @@ static class Setup
     static void TryDelete(string f) { try { File.SetAttributes(f, FileAttributes.Normal); File.Delete(f); } catch { } }
     static bool ServiceExists(string n) => RunOut("sc.exe", $"query {n}").Contains("SERVICE_NAME", StringComparison.OrdinalIgnoreCase);
 
-    static void WaitStopped()
+    static bool WaitFor(string state)
     {
-        for (int i = 0; i < 30 && !RunOut("sc.exe", "query vmlab").Contains("STOPPED"); i++) Thread.Sleep(500);
+        for (int i = 0; i < 60; i++) { if (RunOut("sc.exe", "query vmlab").Contains(state)) return true; Thread.Sleep(500); }
+        return false;
     }
 
-    // Re-run elevated (one UAC prompt) and stream its output here.
+    // One command-line argument, quoted so Windows programs read it back exactly (a path ending in '\' included).
+    internal static string Quote(string s)
+    {
+        if (s.Length > 0 && s.IndexOfAny([' ', '\t', '"']) < 0) return s;
+        var sb = new StringBuilder("\""); int slashes = 0;
+        foreach (var ch in s)
+        {
+            if (ch == '\\') { slashes++; continue; }
+            sb.Append('\\', ch == '"' ? slashes * 2 + 1 : slashes).Append(ch); slashes = 0;
+        }
+        return sb.Append('\\', slashes * 2).Append('"').ToString();
+    }
+
+    // Re-run elevated (one UAC prompt) and show its output here. The output comes back over a pipe this process
+    // creates (not a file in the user's TEMP folder, which other programs of this user could swap for a link).
     static int Elevate(string[] args)
     {
-        var log = Path.Combine(Path.GetTempPath(), $"vmlab-setup-{Guid.NewGuid():N}.log");
-        var argLine = string.Join(" ", args.Select(x => $"\"{x}\"")) + $" --log \"{log}\"";
+        var name = $"vmlab-setup-{Guid.NewGuid():N}";
+        using var pipe = new NamedPipeServerStream(name, PipeDirection.In, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous | PipeOptions.FirstPipeInstance);
+        var argLine = string.Join(" ", args.Select(Quote)) + $" --log-pipe {name} --log-pid {Environment.ProcessId}";
         Console.WriteLine("Asking for administrator permission...");
         Process p;
         try { p = Process.Start(new ProcessStartInfo(Environment.ProcessPath!, argLine) { UseShellExecute = true, Verb = "runas", WindowStyle = ProcessWindowStyle.Hidden })!; }
         catch (System.ComponentModel.Win32Exception) { throw new InvalidOperationException("administrator permission is needed for setup"); }
-        long pos = 0;
-        while (true)
+        var connected = pipe.WaitForConnectionAsync();
+        while (!connected.IsCompleted && !p.WaitForExit(200)) { }
+        if (connected.IsCompletedSuccessfully)
         {
-            bool done = p.WaitForExit(500);
-            if (File.Exists(log))
-            {
-                using var fs = new FileStream(log, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
-                fs.Seek(pos, SeekOrigin.Begin); using var sr = new StreamReader(fs); var text = sr.ReadToEnd(); pos = fs.Position; Console.Write(text);
-            }
-            if (done) break;
+            using var r = new StreamReader(pipe, Encoding.UTF8); var buf = new char[4096]; int n;
+            while ((n = r.Read(buf)) > 0) Console.Write(buf, 0, n);
         }
-        TryDelete(log);
+        p.WaitForExit();
         return p.ExitCode;
     }
 
+    // In the elevated copy: send all output back to the process that asked for elevation.
     public static void RedirectIfLogging(string[] args)
     {
-        var log = Opt(args, "--log");
-        if (log is null) return;
-        var w = new StreamWriter(new FileStream(log, FileMode.Create, FileAccess.Write, FileShare.ReadWrite)) { AutoFlush = true };
+        string? name = Opt(args, "--log-pipe"), pid = Opt(args, "--log-pid");
+        if (name is null || !uint.TryParse(pid, out var parent) || !System.Text.RegularExpressions.Regex.IsMatch(name, "^vmlab-setup-[0-9a-f]{32}$")) return;
+        // Identification only: the other end can't act as this administrator.
+        var c = new NamedPipeClientStream(".", name, PipeDirection.Out, PipeOptions.None, TokenImpersonationLevel.Identification);
+        try { c.Connect(5000); } catch { c.Dispose(); return; }
+        if (Client.ServerPid(c) != parent) { c.Dispose(); return; }
+        var w = new StreamWriter(c, new UTF8Encoding(false)) { AutoFlush = true };
         Console.SetOut(w); Console.SetError(w);
     }
 
@@ -179,17 +281,28 @@ static class Setup
         var o = p.StandardOutput.ReadToEnd(); p.WaitForExit(); return o;
     }
 
-    static void AddToPath()
+    // The system PATH is REG_EXPAND_SZ (it contains %SystemRoot% and the like). It's edited as stored, unexpanded, and
+    // written back as REG_EXPAND_SZ; vmlab 0.2 and earlier wrote REG_SZ, which this also repairs.
+    const string EnvKey = @"SYSTEM\CurrentControlSet\Control\Session Manager\Environment";
+    static void AddToPath() => EditPath(p => WithDir(p, Paths.Program));
+    static void RemoveFromPath() => EditPath(p => WithoutDir(p, Paths.Program));
+
+    static void EditPath(Func<string, string> edit)
     {
-        var path = Environment.GetEnvironmentVariable("Path", EnvironmentVariableTarget.Machine) ?? "";
-        if (!path.Split(';').Any(x => x.TrimEnd('\\').Equals(Paths.Program, StringComparison.OrdinalIgnoreCase)))
-            Environment.SetEnvironmentVariable("Path", path.TrimEnd(';') + ";" + Paths.Program, EnvironmentVariableTarget.Machine);
+        using var k = Registry.LocalMachine.OpenSubKey(EnvKey, true)!;
+        var path = (string)k.GetValue("Path", "", RegistryValueOptions.DoNotExpandEnvironmentNames)!;
+        var updated = edit(path);
+        if (updated == path && k.GetValueKind("Path") == RegistryValueKind.ExpandString) return;
+        k.SetValue("Path", updated, RegistryValueKind.ExpandString);
+        SendMessageTimeoutW(0xFFFF, 0x1A, 0, "Environment", 2, 5000, out _);  // WM_SETTINGCHANGE to all windows
     }
 
-    static void RemoveFromPath()
-    {
-        var path = Environment.GetEnvironmentVariable("Path", EnvironmentVariableTarget.Machine) ?? "";
-        var kept = path.Split(';').Where(x => x.Length > 0 && !x.TrimEnd('\\').Equals(Paths.Program, StringComparison.OrdinalIgnoreCase));
-        Environment.SetEnvironmentVariable("Path", string.Join(";", kept), EnvironmentVariableTarget.Machine);
-    }
+    internal static string WithDir(string path, string dir) =>
+        path.Split(';').Any(x => x.TrimEnd('\\').Equals(dir, StringComparison.OrdinalIgnoreCase)) ? path : path.TrimEnd(';') + ";" + dir;
+
+    internal static string WithoutDir(string path, string dir) =>
+        string.Join(";", path.Split(';').Where(x => !x.TrimEnd('\\').Equals(dir, StringComparison.OrdinalIgnoreCase)));
+
+    [LibraryImport("user32.dll", StringMarshalling = StringMarshalling.Utf16)]
+    private static partial nint SendMessageTimeoutW(nint hwnd, uint msg, nint wParam, string lParam, uint flags, uint timeout, out nint result);
 }
