@@ -71,6 +71,8 @@ try {
       try { Set-VMKeyProtector -VMName $Name -NewLocalKeyProtector; Enable-VMTPM -VMName $Name } catch { }
       try { Set-VMVideo -VMName $Name -HorizontalResolution 1920 -VerticalResolution 1080 -ResolutionType Single } catch { }
       Set-InternetOnly $Name
+      # Lets the host copy files into the VM with Copy-VMFile (host to guest only; the VM can't use it to reach the host).
+      Enable-VMIntegrationService -VMName $Name -Name 'Guest Service Interface'
       Start-VM -Name $Name
       Progress 'Starting Windows'
       $ready = $false; $up = $false
@@ -131,21 +133,56 @@ try {
       Done @{}
     }
     'cp-in' {
+      # Copy-VMFile is ~4x faster than copying over PowerShell Direct. A folder travels as one zip (many small files
+      # are slow to send one by one), and its contents go into $Dst, so copying it again updates it instead of nesting.
+      $gsi = Get-VMIntegrationService -VMName $Name -Name 'Guest Service Interface'
+      if (-not $gsi.Enabled) { Enable-VMIntegrationService -VMName $Name -Name 'Guest Service Interface' }
+      for ($i = 0; $i -lt 20 -and (Get-VMIntegrationService -VMName $Name -Name 'Guest Service Interface').PrimaryStatusDescription -ne 'OK'; $i++) { Start-Sleep -Milliseconds 500 }
       $s = Session
       if (Test-Path $Src -PathType Container) {
-        # A folder's contents go into $Dst, so copying the same folder again updates it instead of nesting a copy.
-        Invoke-Command -Session $s -ArgumentList $Dst -ScriptBlock { param($d) New-Item -ItemType Directory -Force $d | Out-Null }
-        Copy-Item -ToSession $s -Path (Join-Path $Src '*') -Destination $Dst -Recurse -Force
+        $zip = "$Src.zip"; $vmZip = "C:\vmlab\in\$([guid]::NewGuid().ToString('N')).zip"
+        [IO.Compression.ZipFile]::CreateFromDirectory($Src, $zip, [IO.Compression.CompressionLevel]::NoCompression, $false)
+        Copy-VMFile -Name $Name -SourcePath $zip -DestinationPath $vmZip -FileSource Host -CreateFullPath -Force
+        Invoke-Command -Session $s -ArgumentList $vmZip, $Dst -ScriptBlock {
+          param($z, $d)
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          New-Item -ItemType Directory -Force $d | Out-Null
+          $a = [IO.Compression.ZipFile]::OpenRead($z)
+          try {
+            foreach ($e in $a.Entries) {
+              $t = Join-Path $d $e.FullName
+              if (-not $e.Name) { New-Item -ItemType Directory -Force $t | Out-Null; continue }  # folder entry
+              New-Item -ItemType Directory -Force (Split-Path $t) | Out-Null
+              [IO.Compression.ZipFileExtensions]::ExtractToFile($e, $t, $true)
+            }
+          } finally { $a.Dispose(); Remove-Item $z -Force }
+        }
       } else {
-        Invoke-Command -Session $s -ArgumentList $Dst -ScriptBlock { param($d) $p = Split-Path $d; if ($p -and -not (Test-Path $p)) { New-Item -ItemType Directory -Force $p | Out-Null } }
-        Copy-Item -ToSession $s -Path $Src -Destination $Dst -Force
+        # Copying a file onto an existing folder puts it inside that folder.
+        $target = Invoke-Command -Session $s -ArgumentList $Dst, (Split-Path $Src -Leaf) -ScriptBlock { param($d, $leaf) if (Test-Path $d -PathType Container) { Join-Path $d $leaf } else { $d } }
+        Copy-VMFile -Name $Name -SourcePath $Src -DestinationPath $target -FileSource Host -CreateFullPath -Force
       }
       Done @{}
     }
     'cp-out' {
       $s = Session
       New-Item -ItemType Directory -Force (Split-Path $Dst) | Out-Null
-      Copy-Item -FromSession $s -Path $Src -Destination $Dst -Recurse -Force
+      # A folder travels as one zip: many small files are slow to send one by one.
+      $vmZip = Invoke-Command -Session $s -ArgumentList $Src -ScriptBlock {
+        param($p) $items = @(Get-Item $p -Force -ErrorAction SilentlyContinue)
+        if ($items.Count -eq 1 -and $items[0].PSIsContainer) {
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $z = "C:\vmlab\out-$([guid]::NewGuid().ToString('N')).zip"
+          [IO.Compression.ZipFile]::CreateFromDirectory($items[0].FullName, $z, [IO.Compression.CompressionLevel]::NoCompression, $false); $z
+        }
+      }
+      if ($vmZip) {
+        try { Copy-Item -FromSession $s -Path $vmZip -Destination "$Dst.zip" -Force }
+        finally { Invoke-Command -Session $s -ArgumentList $vmZip -ScriptBlock { param($z) Remove-Item $z -Force } }
+        [IO.Compression.ZipFile]::ExtractToDirectory("$Dst.zip", $Dst); Remove-Item "$Dst.zip"
+      } else {
+        Copy-Item -FromSession $s -Path $Src -Destination $Dst -Recurse -Force
+      }
       Done @{}
     }
     'screenshot' {
@@ -176,9 +213,9 @@ try {
 }
 }
 
-# Load the Hyper-V module and System.Drawing now, so the first request is fast too.
+# Load the Hyper-V module, System.Drawing and zip support now, so the first request is fast too.
 $null = Get-VM -Name 'vmlab-warmup' -ErrorAction SilentlyContinue
-Add-Type -AssemblyName System.Drawing
+Add-Type -AssemblyName System.Drawing, System.IO.Compression.FileSystem
 while ($null -ne ($line = [Console]::In.ReadLine())) {
   $r = $line | ConvertFrom-Json
   $p = @{}; foreach ($k in $r.PSObject.Properties) { $p[$k.Name] = $k.Value }
