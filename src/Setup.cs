@@ -51,8 +51,24 @@ static class Setup
         Say($"Installing to {Paths.Program}");
         var self = Environment.ProcessPath!;
         Directory.CreateDirectory(Paths.Program);
-        if (!string.Equals(Path.GetFullPath(self), Paths.Exe, StringComparison.OrdinalIgnoreCase)) File.Copy(self, Paths.Exe, true);
-        ExtractScripts(Paths.Scripts);
+        try
+        {
+            if (!string.Equals(Path.GetFullPath(self), Paths.Exe, StringComparison.OrdinalIgnoreCase))
+            {
+                // vmlab.exe may still be running (an agent's 'vmlab mcp', for example). A running exe can't be
+                // overwritten but can be renamed, so move it aside and clean up old copies when they're free.
+                foreach (var old in Directory.GetFiles(Paths.Program, "vmlab.exe.*.old")) TryDelete(old);
+                if (File.Exists(Paths.Exe)) File.Move(Paths.Exe, $"{Paths.Exe}.{Guid.NewGuid():N}.old");
+                File.Copy(self, Paths.Exe, true);
+            }
+            ExtractScripts(Paths.Scripts);
+        }
+        catch
+        {
+            // Don't leave vmlab stopped: start the version that's there again.
+            if (ServiceExists("vmlab") && File.Exists(Paths.Exe)) Run("sc.exe", "start vmlab", check: false);
+            throw;
+        }
         if (newImage is not null)
         {
             foreach (var vm in RunOut("powershell.exe", "-NoProfile -Command \"Get-VM | ? Notes -eq 'vmlab' | % Name\"").Split('\n', StringSplitOptions.RemoveEmptyEntries))
