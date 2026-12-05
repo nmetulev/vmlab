@@ -1,5 +1,7 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
+using System.IO.Compression;
+using System.IO.Enumeration;
 using System.IO.Pipes;
 using System.Security.AccessControl;
 using System.Security.Principal;
@@ -124,7 +126,7 @@ sealed partial class PipeServer : BackgroundService
         int timeout = Math.Clamp(req["timeout"]?.GetValue<int>() ?? 600, 10, 3600);
         var stage = Path.Combine(_tmp, Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(stage);
-        string? exportFrom = null, exportTo = null;
+        string? exportFrom = null, exportTo = null, exportLeaf = null;
         try
         {
             switch (verb)
@@ -138,11 +140,13 @@ sealed partial class PipeServer : BackgroundService
                     args.AddRange(["-Script", script, "-Timeout", timeout.ToString()]);
                     break;
                 case "cp-in":
-                    args.AddRange(["-Src", UserFiles.Import(pipe, Req(req, "src"), stage), "-Dst", VmPath(name!, Req(req, "dst"))]);
+                    args.AddRange(["-Src", UserFiles.Import(pipe, Req(req, "src"), stage, gone), "-Dst", VmPath(name!, Req(req, "dst"))]);
                     break;
                 case "cp-out":
                     var vmSrc = VmPath(name!, Req(req, "src"));
-                    exportFrom = Path.Combine(stage, "out", Path.GetFileName(vmSrc.TrimEnd('\\', '/')));
+                    exportLeaf = Path.GetFileName(vmSrc.TrimEnd('\\', '/'));
+                    if (exportLeaf.Length == 0 || exportLeaf.EndsWith(':')) throw new ArgumentException("can't copy a whole drive out of the VM; copy a folder");
+                    exportFrom = Path.Combine(stage, "out.bin");
                     exportTo = Req(req, "dst");
                     args.AddRange(["-Src", vmSrc, "-Dst", exportFrom]);
                     break;
@@ -166,7 +170,11 @@ sealed partial class PipeServer : BackgroundService
                     await RunCoreAsync(["-Verb", "cancel", "-Name", name!], 120, null, stop);
             }
             finally { lk?.Release(); }
-            if (r["ok"]?.GetValue<bool>() == true && exportFrom is not null) UserFiles.Export(pipe, exportFrom, exportTo!);
+            if (r["ok"]?.GetValue<bool>() == true && exportFrom is not null)
+            {
+                if (r["dir"]?.GetValue<bool>() == true) UserFiles.ExportZip(pipe, exportFrom, exportTo!, gone);
+                else UserFiles.Export(pipe, exportFrom, exportTo!, exportLeaf);
+            }
             return r;
         }
         finally { try { Directory.Delete(stage, true); } catch { } }
@@ -243,35 +251,74 @@ sealed partial class PipeServer : BackgroundService
 
 // Host file access on behalf of the caller. Files are opened while impersonating the caller (so only files they can
 // open themselves), and the bytes are copied to/from a staging folder only SYSTEM and Administrators can write to.
-static class UserFiles
+static partial class UserFiles
 {
-    public static string Import(NamedPipeServerStream pipe, string src, string stage)
+    public static string Import(NamedPipeServerStream pipe, string src, string stage, CancellationToken cancel)
     {
-        bool isDir = false, isFile = false; List<string> dirs = [], files = [];
-        var opts = new EnumerationOptions { RecurseSubdirectories = true, AttributesToSkip = FileAttributes.ReparsePoint, IgnoreInaccessible = false };
+        bool isDir = false, isFile = false; List<string> dirs = [], files = []; long size = 0;
         pipe.RunAsClient(() =>
         {
             isDir = Directory.Exists(src); isFile = File.Exists(src);
-            if (isDir) { dirs = Directory.EnumerateDirectories(src, "*", opts).ToList(); files = Directory.EnumerateFiles(src, "*", opts).ToList(); }
+            if (isFile) size = new FileInfo(src).Length;
+            if (!isDir) return;
+            // Hidden files and files that are links (OneDrive placeholders, for example) are copied. Linked folders
+            // (junctions, folder symlinks) are created empty: following them could leave the folder or loop forever.
+            var all = new FileSystemEnumerable<(string Path, bool Dir, long Size)>(src, (ref FileSystemEntry e) => (e.ToFullPath(), e.IsDirectory, e.Length),
+                new EnumerationOptions { RecurseSubdirectories = true, AttributesToSkip = 0, IgnoreInaccessible = false })
+            { ShouldRecursePredicate = (ref FileSystemEntry e) => (e.Attributes & FileAttributes.ReparsePoint) == 0 };
+            foreach (var (p, dir, len) in all) if (dir) dirs.Add(p); else { files.Add(p); size += len; }
         });
         if (!isDir && !isFile) throw new FileNotFoundException($"not found: {src}");
+        // A folder is staged, then zipped next to it.
+        if (size * (isDir ? 2 : 1) > new DriveInfo(stage).AvailableFreeSpace - (5L << 30))
+            throw new IOException($"not enough free disk space on this PC to copy {src} ({size >> 20} MB)");
         var target = Path.Combine(stage, "in", Path.GetFileName(src.TrimEnd('\\')));
         if (isFile) { Directory.CreateDirectory(Path.GetDirectoryName(target)!); CopyFrom(pipe, src, target); return target; }
         Directory.CreateDirectory(target);
         foreach (var d in dirs) Directory.CreateDirectory(Path.Combine(target, Path.GetRelativePath(src, d)));
-        foreach (var f in files) CopyFrom(pipe, f, Path.Combine(target, Path.GetRelativePath(src, f)));
+        foreach (var f in files) { cancel.ThrowIfCancellationRequested(); CopyFrom(pipe, f, Path.Combine(target, Path.GetRelativePath(src, f))); }
         return target;
     }
 
-    public static void Export(NamedPipeServerStream pipe, string from, string dst)
+    // A file from the VM (or a screenshot) to dst. Copying a file onto an existing folder puts it inside, as leaf.
+    public static void Export(NamedPipeServerStream pipe, string from, string dst, string? leaf)
     {
-        if (File.Exists(from)) { CopyTo(pipe, from, dst); return; }
-        if (!Directory.Exists(from)) throw new FileNotFoundException("nothing was copied out of the VM");
-        var opts = new EnumerationOptions { RecurseSubdirectories = true, AttributesToSkip = FileAttributes.ReparsePoint };
-        pipe.RunAsClient(() => Directory.CreateDirectory(dst));
-        foreach (var d in Directory.EnumerateDirectories(from, "*", opts)) { var t = Path.Combine(dst, Path.GetRelativePath(from, d)); pipe.RunAsClient(() => Directory.CreateDirectory(t)); }
-        foreach (var f in Directory.EnumerateFiles(from, "*", opts)) CopyTo(pipe, f, Path.Combine(dst, Path.GetRelativePath(from, f)));
+        if (leaf is not null) pipe.RunAsClient(() => { if (Directory.Exists(dst)) dst = Path.Combine(dst, leaf); });
+        CopyTo(pipe, from, dst);
     }
+
+    // A folder from the VM, zipped by the VM: its contents go into dst. The VM chose the names in the zip, so each one
+    // must be a plain relative path that stays inside dst.
+    public static void ExportZip(NamedPipeServerStream pipe, string zip, string dst, CancellationToken cancel)
+    {
+        using var a = ZipFile.OpenRead(zip);
+        var root = Path.GetFullPath(dst);
+        pipe.RunAsClient(() => Directory.CreateDirectory(root));
+        foreach (var e in a.Entries)
+        {
+            cancel.ThrowIfCancellationRequested();
+            var rel = SafeEntryPath(e.FullName) ?? throw new InvalidDataException($"the VM sent an unsafe file name: {e.FullName}");
+            var t = Path.GetFullPath(Path.Combine(root, rel));
+            if (!t.StartsWith(root.TrimEnd('\\') + "\\", StringComparison.OrdinalIgnoreCase)) throw new InvalidDataException($"the VM sent an unsafe file name: {e.FullName}");
+            if (e.FullName.EndsWith('/') || e.FullName.EndsWith('\\')) { pipe.RunAsClient(() => Directory.CreateDirectory(t)); continue; }
+            FileStream? f = null;
+            pipe.RunAsClient(() => { Directory.CreateDirectory(Path.GetDirectoryName(t)!); f = new FileStream(t, FileMode.Create, FileAccess.Write, FileShare.None); });
+            using (f) using (var s = e.Open()) s.CopyTo(f!);
+        }
+    }
+
+    // A zip entry name as a relative path ("a\b.txt"), or null if it is empty, rooted, has a drive, '..', '.',
+    // characters Windows doesn't allow, a trailing dot or space (Windows drops those), or a device name like NUL.
+    internal static string? SafeEntryPath(string name)
+    {
+        var parts = name.Replace('/', '\\').TrimEnd('\\').Split('\\');
+        foreach (var p in parts)
+            if (p.Length == 0 || p is "." or ".." || p.IndexOfAny(BadChars) >= 0 || p.EndsWith('.') || p.EndsWith(' ') || DeviceRx().IsMatch(p)) return null;
+        return string.Join('\\', parts);
+    }
+
+    static readonly char[] BadChars = Path.GetInvalidFileNameChars();
+    [GeneratedRegex(@"^(CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9])(\..*)?$", RegexOptions.IgnoreCase)] private static partial Regex DeviceRx();
 
     static void CopyFrom(NamedPipeServerStream pipe, string userFile, string systemFile)
     {

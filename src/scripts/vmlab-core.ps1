@@ -139,7 +139,7 @@ try {
       if (-not $gsi.Enabled) { Enable-VMIntegrationService -VMName $Name -Name 'Guest Service Interface' }
       for ($i = 0; $i -lt 20 -and (Get-VMIntegrationService -VMName $Name -Name 'Guest Service Interface').PrimaryStatusDescription -ne 'OK'; $i++) { Start-Sleep -Milliseconds 500 }
       $s = Session
-      if (Test-Path $Src -PathType Container) {
+      if (Test-Path -LiteralPath $Src -PathType Container) {
         $zip = "$Src.zip"; $vmZip = "C:\vmlab\in\$([guid]::NewGuid().ToString('N')).zip"
         [IO.Compression.ZipFile]::CreateFromDirectory($Src, $zip, [IO.Compression.CompressionLevel]::NoCompression, $false)
         Copy-VMFile -Name $Name -SourcePath $zip -DestinationPath $vmZip -FileSource Host -CreateFullPath -Force
@@ -159,31 +159,49 @@ try {
         }
       } else {
         # Copying a file onto an existing folder puts it inside that folder.
-        $target = Invoke-Command -Session $s -ArgumentList $Dst, (Split-Path $Src -Leaf) -ScriptBlock { param($d, $leaf) if (Test-Path $d -PathType Container) { Join-Path $d $leaf } else { $d } }
+        $target = Invoke-Command -Session $s -ArgumentList $Dst, (Split-Path $Src -Leaf) -ScriptBlock { param($d, $leaf) if (Test-Path -LiteralPath $d -PathType Container) { Join-Path $d $leaf } else { $d } }
         Copy-VMFile -Name $Name -SourcePath $Src -DestinationPath $target -FileSource Host -CreateFullPath -Force
       }
       Done @{}
     }
     'cp-out' {
+      # The VM only sends bytes; it never names a file on this PC. A folder comes as one zip (also faster than many
+      # small files), which the service unpacks as the caller after checking every name in it. $Dst is a staging file
+      # the service named.
       $s = Session
-      New-Item -ItemType Directory -Force (Split-Path $Dst) | Out-Null
-      # A folder travels as one zip: many small files are slow to send one by one.
-      $vmZip = Invoke-Command -Session $s -ArgumentList $Src -ScriptBlock {
-        param($p) $items = @(Get-Item $p -Force -ErrorAction SilentlyContinue)
-        if ($items.Count -eq 1 -and $items[0].PSIsContainer) {
-          Add-Type -AssemblyName System.IO.Compression.FileSystem
-          $z = "C:\vmlab\out-$([guid]::NewGuid().ToString('N')).zip"
-          [IO.Compression.ZipFile]::CreateFromDirectory($items[0].FullName, $z, [IO.Compression.CompressionLevel]::NoCompression, $false); $z
+      $item = Invoke-Command -Session $s -ArgumentList $Src -ScriptBlock {
+        param($p)
+        $i = Get-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue
+        if (-not $i) { throw "not found in the VM: $p" }
+        if (-not $i.PSIsContainer) { return @{ path = $i.FullName; dir = $false } }
+        if (-not $i.Parent) { throw "can't copy a whole drive out of the VM; copy a folder" }
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        $z = "C:\vmlab\out-$([guid]::NewGuid().ToString('N')).zip"
+        [IO.Compression.ZipFile]::CreateFromDirectory($i.FullName, $z, [IO.Compression.CompressionLevel]::NoCompression, $false)
+        @{ path = $z; dir = $true }
+      }
+      # Leave room on this PC's disk, whatever size the VM claims.
+      $budget = (New-Object IO.DriveInfo ([IO.Path]::GetPathRoot($Dst))).AvailableFreeSpace - 5GB
+      $f = [IO.File]::Create($Dst)
+      try {
+        $pos = 0L
+        while ($true) {
+          $chunk = Invoke-Command -Session $s -ArgumentList $item.path, $pos -ScriptBlock {
+            param($p, $o) $f = [IO.File]::OpenRead($p)
+            try { $b = New-Object byte[] 16MB; $f.Position = $o; $n = $f.Read($b, 0, $b.Length); if ($n -lt $b.Length) { [Array]::Resize([ref]$b, $n) }; ,$b }
+            finally { $f.Dispose() }
+          }
+          if ($chunk -isnot [byte[]] -or $chunk.Length -gt 16MB) { throw 'the VM sent something other than file data' }
+          if ($chunk.Length -eq 0) { break }
+          $pos += $chunk.Length
+          if ($pos -gt $budget) { throw ('not enough free disk space on this PC to copy {0}' -f $Src) }
+          $f.Write($chunk, 0, $chunk.Length)
         }
+      } finally {
+        $f.Dispose()
+        if ($item.dir) { Invoke-Command -Session $s -ArgumentList $item.path -ScriptBlock { param($z) Remove-Item -LiteralPath $z -Force -ErrorAction SilentlyContinue } }
       }
-      if ($vmZip) {
-        try { Copy-Item -FromSession $s -Path $vmZip -Destination "$Dst.zip" -Force }
-        finally { Invoke-Command -Session $s -ArgumentList $vmZip -ScriptBlock { param($z) Remove-Item $z -Force } }
-        [IO.Compression.ZipFile]::ExtractToDirectory("$Dst.zip", $Dst); Remove-Item "$Dst.zip"
-      } else {
-        Copy-Item -FromSession $s -Path $Src -Destination $Dst -Recurse -Force
-      }
-      Done @{}
+      Done @{ dir = [bool]$item.dir }
     }
     'screenshot' {
       Add-Type -AssemblyName System.Drawing
