@@ -8,13 +8,13 @@ After that you never need admin: the service does the privileged work, but only 
 
 ```mermaid
 flowchart TD
-    A["You run<br/>vmlab-x64.exe setup --image win.iso"] --> B{"Image file<br/>exists?"}
+    A["You run<br/>vmlab-x64.exe setup --image win.iso<br/>(or --eval)"] --> B{"Image file<br/>exists?"}
     B -- no --> X["Error, nothing changed"]
     B -- yes --> C["One UAC prompt:<br/>setup re-runs as admin"]
     C --> D{"Hyper-V on?<br/>VMs to delete<br/>without --force?"}
     D -- "Hyper-V off" --> E["Turn Hyper-V on;<br/>restart and run setup again"]
     D -- "VMs, no --force" --> X
-    D -- ok --> F["Build the base disk<br/>from the ISO or VHDX"]
+    D -- ok --> F["Build the base disk from the ISO or VHDX<br/>(--eval: download Microsoft's evaluation<br/>ISO, check its SHA-256)"]
     F --> G["Add answer file:<br/>vmlab account, auto sign-in,<br/>image's language, this PC's time zone"]
     G --> H["First boot in a build VM<br/>(internet-only rules):<br/>Windows setup + sign-in"]
     H --> I["Start the guest helper<br/>from a logon task; delete the<br/>answer file; disk read-only"]
@@ -28,7 +28,9 @@ for admin rights once; the elevated copy sends its output back over a pipe. If H
 you to restart. A new image means deleting every vmlab VM, so if there are any, setup stops unless you add `--force`.
 
 Then it builds the **base disk** (`C:\ProgramData\vmlab\images\master.vhdx`). An ISO's Windows image is applied to a
-new virtual disk; a sysprepped VHDX is copied. Setup adds an answer file so Windows signs in automatically as a
+new virtual disk; a sysprepped VHDX is copied. With `--eval`, setup first finds the Windows 11 Enterprise evaluation
+ISO on Microsoft's Evaluation Center, downloads it from Microsoft, and checks it against the SHA-256 Microsoft
+publishes; the ISO is deleted once the disk is built, and `vmlab status` counts down its 90 days. Setup adds an answer file so Windows signs in automatically as a
 local `vmlab` account, never locks, uses the image's own language, and uses this PC's time zone (Hyper-V gives VMs a
 clock in that zone). It also adds a small **guest helper** script.
 

@@ -9,20 +9,24 @@ using Microsoft.Win32;
 
 namespace Vmlab;
 
-// vmlab setup [--image <vhdx|iso>] [--user DOMAIN\name] [--force]   (as admin; asks for elevation if needed)
+// vmlab setup [--image <vhdx|iso> | --eval] [--user DOMAIN\name] [--force]   (as admin; asks for elevation if needed)
 // vmlab uninstall [--purge] [--force]
 static partial class Setup
 {
     public static int Install(string[] a)
     {
         string? image = Opt(a, "--image"), user = Opt(a, "--user"), userSid = Opt(a, "--user-sid");
-        bool force = a.Contains("--force");
+        bool force = a.Contains("--force"), eval = a.Contains("--eval");
         if (image is not null && !File.Exists(image)) throw new FileNotFoundException($"not found: {image}");
+        if (eval && image is not null) throw new ArgumentException("use either --image or --eval, not both");
+        if (eval && System.Runtime.InteropServices.RuntimeInformation.OSArchitecture != System.Runtime.InteropServices.Architecture.X64)
+            throw new ArgumentException("Microsoft's evaluation of Windows 11 Enterprise is only for x64 PCs. On an Arm PC, use an Arm64 ISO with --image; see 'Where do I get a Windows image?' in the README.");
+        bool rebuild = image is not null || eval;
         if (!IsAdmin()) return Elevate(["setup", .. a, "--user-sid", WindowsIdentity.GetCurrent().User!.Value]);
         using var one = OneAtATime();
 
         var sid = userSid ?? (user is not null ? new NTAccount(user).Translate(typeof(SecurityIdentifier)).Value : WindowsIdentity.GetCurrent().User!.Value);
-        if (image is null && !File.Exists(Paths.Image)) throw new ArgumentException("first setup needs a Windows image: vmlab setup --image <windows.vhdx | windows.iso>");
+        if (!rebuild && !File.Exists(Paths.Image)) throw new ArgumentException("first setup needs a Windows image: vmlab setup --image <windows.vhdx | windows.iso>, or vmlab setup --eval for Microsoft's free 90-day evaluation");
         if (((string?)Registry.GetValue(@"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion", "EditionID", null) ?? "").StartsWith("Core", StringComparison.OrdinalIgnoreCase))
             throw new InvalidOperationException("Windows Home doesn't include Hyper-V. vmlab needs Windows 10 or 11 Pro, Enterprise or Education.");
 
@@ -39,7 +43,7 @@ static partial class Setup
 
         // Rebuilding the image deletes every vmlab VM, which may be someone's running work: only when asked to.
         var vms = VmlabVms();
-        if (image is not null && vms.Length > 0 && !force)
+        if (rebuild && vms.Length > 0 && !force)
             throw new InvalidOperationException($"a new image means deleting all {vms.Length} vmlab VMs on this PC ({string.Join(", ", vms)}). Delete them first (vmlab rm), or run setup again with --force.");
 
         SecureData(sid);
@@ -48,7 +52,13 @@ static partial class Setup
         if (newUser) cfg.AllowedSids.Add(sid);
 
         // Build the new image first, so a bad image leaves the current install working.
-        string? newImage = null, password = null;
+        string? newImage = null, password = null, download = null;
+        if (eval)
+        {
+            download = Path.Combine(Paths.Data, "tmp", "setup-eval-" + Guid.NewGuid().ToString("N"));
+            try { image = Eval.Download(download); }
+            catch { try { Directory.Delete(download, true); } catch { } throw; }
+        }
         if (image is not null)
         {
             Say("Building the base image from " + image);
@@ -62,6 +72,7 @@ static partial class Setup
             var code = Run("powershell.exe", string.Join(" ", new[] { "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", Path.Combine(work, "build-image.ps1"),
                 "-Image", Path.GetFullPath(image), "-Out", newImage, "-PasswordFile", pwFile }.Select(Quote)), check: false, echo: true);
             try { Directory.Delete(work, true); } catch { }
+            if (download is not null) try { Directory.Delete(download, true); } catch { }
             if (code != 0) { TryDelete(newImage); throw new InvalidOperationException("building the base image failed (see above). Nothing was changed."); }
             // Someone may have created VMs during the build.
             if (!force && VmlabVms() is { Length: > 0 } made)
@@ -93,7 +104,7 @@ static partial class Setup
                 File.Copy(self, Paths.Exe, true);
             }
             ExtractScripts(Paths.Scripts);
-            if (newImage is not null) SwapImage(newImage, cfg, password!);
+            if (newImage is not null) SwapImage(newImage, cfg, password!, eval ? DateTime.Today.AddDays(Eval.Days).ToString("yyyy-MM-dd") : null);
             cfg.Save();
         }
         finally
@@ -112,25 +123,30 @@ static partial class Setup
         // that lets the new user in, without a restart.
         if (newUser) try { Client.Call(new System.Text.Json.Nodes.JsonObject { ["verb"] = "ping" }, 10).Wait(); } catch { }
         AddToPath();
+        if (eval)
+        {
+            Say($"The VMs run Microsoft's Windows 11 Enterprise evaluation, which expires on {cfg.EvalExpires} ({Eval.Days} days from now).");
+            Say("After that, Windows in the VMs shuts down every hour. To start a new 90 days: vmlab setup --eval --force  (this deletes your VMs)");
+        }
         Say("Done. Open a new terminal and try:  vmlab new");
         return 0;
     }
 
     // Deletes the vmlab VMs and their disks, then puts the new image in place. The old image is kept until the new one
     // and its password are both saved, and put back if anything fails.
-    static void SwapImage(string newImage, Config cfg, string password)
+    static void SwapImage(string newImage, Config cfg, string password, string? evalExpires)
     {
         foreach (var vm in VmlabVms()) Run("powershell.exe", $"-NoProfile -Command \"Stop-VM '{vm}' -TurnOff -Force; Remove-VM '{vm}' -Force\"", check: false);
         if (VmlabVms() is { Length: > 0 } left) throw new InvalidOperationException($"couldn't delete {string.Join(", ", left)}; the old image is still in place.");
         foreach (var f in Directory.GetFiles(Path.Combine(Paths.Data, "clones"))) TryDelete(f);
-        var old = Path.Combine(Paths.Data, "images", "master-old.vhdx"); var oldPassword = cfg.Password;
+        var old = Path.Combine(Paths.Data, "images", "master-old.vhdx"); var (oldPassword, oldExpires) = (cfg.Password, cfg.EvalExpires);
         TryDelete(old);
         if (File.Exists(Paths.Image)) { File.SetAttributes(Paths.Image, FileAttributes.Normal); File.Move(Paths.Image, old); }
-        try { File.Move(newImage, Paths.Image); cfg.Password = password; cfg.Save(); }
+        try { File.Move(newImage, Paths.Image); (cfg.Password, cfg.EvalExpires) = (password, evalExpires); cfg.Save(); }
         catch
         {
             if (File.Exists(old)) { TryDelete(Paths.Image); File.Move(old, Paths.Image); }
-            cfg.Password = oldPassword; cfg.Save();
+            (cfg.Password, cfg.EvalExpires) = (oldPassword, oldExpires); cfg.Save();
             throw;
         }
         TryDelete(old);

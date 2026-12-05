@@ -122,7 +122,7 @@ sealed partial class PipeServer : BackgroundService
         var verb = req["verb"]?.GetValue<string>() ?? throw new ArgumentException("missing verb");
         if (!Verbs.Contains(verb)) throw new ArgumentException($"not allowed: {verb}");
         if (verb == "ping")
-            return new JsonObject { ["ok"] = true, ["version"] = Program.Version, ["image"] = File.Exists(Paths.Image) ? Paths.Image : "missing" };
+            return new JsonObject { ["ok"] = true, ["version"] = Program.Version, ["image"] = File.Exists(Paths.Image) ? Paths.Image : "missing", ["evalExpires"] = Config.Load().EvalExpires };
 
         var name = req["name"]?.GetValue<string>();
         if (name is not null && !NameRx().IsMatch(name)) throw new ArgumentException("VM names are 2-40 letters, digits, '.', '_' or '-'");

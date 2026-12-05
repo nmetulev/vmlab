@@ -17,7 +17,8 @@ You need:
 - Windows 10 or 11 Pro, Enterprise or Education, with Hyper-V (Windows Home doesn't have Hyper-V, and Windows Server
   lacks the Default Switch vmlab uses). Setup turns Hyper-V on if it's off; you then restart and run setup again.
 - A Windows **.iso** or a **sysprepped .vhdx** for the same CPU type as your PC (x64 or Arm64), in any language. You
-  bring your own Windows; see [Licensing](#licensing).
+  bring your own Windows; see [Where do I get a Windows image?](#where-do-i-get-a-windows-image). On an x64 PC,
+  `setup --eval` can download Microsoft's free 90-day evaluation for you.
 
 Steps:
 1. Download `vmlab-x64.exe` (most PCs) or `vmlab-arm64.exe` (Arm PCs) from [Releases](../../releases), and
@@ -25,6 +26,10 @@ Steps:
 2. In the folder you downloaded it to, run:
    ```powershell
    .\vmlab-x64.exe setup --image C:\path\to\windows.iso
+   ```
+   Or, to try vmlab with Microsoft's free evaluation of Windows 11 Enterprise (x64 only, 90 days, about 8 GB):
+   ```powershell
+   .\vmlab-x64.exe setup --eval
    ```
    Approve the admin prompt. Setup builds the base image (5–15 min), installs itself as `vmlab`, and adds it to your PATH.
    You can delete the downloaded file afterwards.
@@ -41,6 +46,21 @@ Get-FileHash .\vmlab-x64.exe     # the Hash must match the line for vmlab-x64.ex
 ```
 The exe isn't code-signed yet, so Windows SmartScreen may say "Windows protected your PC" the first time. That's
 expected for an unsigned download that few people have run yet: if the hash matches, choose **More info → Run anyway**.
+
+### Where do I get a Windows image?
+
+vmlab doesn't include Windows or download it from anywhere but Microsoft. Pick the source that matches how you're
+licensed:
+
+| Source | Good for | How |
+|---|---|---|
+| **Windows 11 Enterprise evaluation** | Trying vmlab, short tests. Free, expires after 90 days, for evaluation only. x64 only. | `vmlab setup --eval` downloads the ISO from Microsoft's [Evaluation Center](https://www.microsoft.com/evalcenter/evaluate-windows-11-enterprise) (en-US) and checks it against the SHA-256 Microsoft publishes. `vmlab status` shows the days left; `vmlab setup --eval --force` starts a new 90 days (it deletes your VMs). After it expires, Windows in the VMs shuts down every hour. |
+| **Visual Studio subscription** | Development and testing, if you have a subscription. | Download a Windows 11 ISO (x64 or Arm64) from [my.visualstudio.com](https://my.visualstudio.com/Downloads), then `vmlab setup --image <iso>`. |
+| **Your organization's volume license** | Work use covered by your company's agreement. | Ask your IT team for the Windows 11 Enterprise media, usually from the [Microsoft 365 admin center](https://admin.microsoft.com). |
+| **Retail Windows 11** | Personal use. Each VM is a separate Windows installation and needs its own license. | [Windows 11 ISO](https://www.microsoft.com/software-download/windows11) or [Arm64 ISO](https://www.microsoft.com/software-download/windows11arm64). |
+
+Microsoft's ready-made "Windows 11 development environment" VMs aren't an option: they haven't been downloadable
+since October 2024. This is a practical guide, not legal advice; your license terms decide what you may run.
 
 ## Commands
 
@@ -105,9 +125,9 @@ remove the old one first (`Get-AppxPackage <Name> | Remove-AppxPackage`) or star
 - **Your VMs are yours.** Other users of this PC can't see or use them (administrators can, from an elevated terminal).
 - **VMs use your PC's resources.** Each VM takes 4 cores and 4 GB of memory; `new` refuses when memory or disk runs low.
 - **Screenshots** use 16-bit color (what Hyper-V's screenshot API returns), so gradients can show bands.
-- **New Windows image:** run `vmlab setup --image <file>` again. This deletes all vmlab VMs, so if there are any, setup
-  asks you to delete them first or to add `--force`. Windows Enterprise evaluation images expire after 90 days; set up
-  a fresh one before then.
+- **New Windows image:** run `vmlab setup --image <file>` (or `--eval`) again. This deletes all vmlab VMs, so if there
+  are any, setup asks you to delete them first or to add `--force`. An evaluation image expires after 90 days;
+  `vmlab status` shows how many are left.
 - **Uninstall:** `vmlab uninstall`. Add `--purge` to also delete the base image.
 - **How it works:** see [docs/architecture.md](docs/architecture.md).
 

@@ -104,6 +104,10 @@ static class Cli
                     var vms = Client.Check(await Client.Call(new JsonObject { ["verb"] = "list" }))["vms"]!.AsArray().Where(v => v!["state"]?.GetValue<string>() == "Running").ToList();
                     var load = vms.Count == 0 ? "No VMs running." : $"{vms.Count} VM{(vms.Count == 1 ? "" : "s")} running ({vms.Sum(v => v!["cpu"]?.GetValue<int>() ?? 0)} cores, {vms.Sum(v => v!["memGB"]?.GetValue<int>() ?? 0)} GB).";
                     Console.WriteLine($"vmlab service {r["version"]} is running. {load} Base image: {r["image"]}");
+                    if (DateTime.TryParse(r["evalExpires"]?.GetValue<string>(), out var expires))
+                        Console.WriteLine((expires - DateTime.Today).Days is var left and > 0
+                            ? $"The VMs run the Windows 11 Enterprise evaluation: {left} days left (until {expires:yyyy-MM-dd}). Renew: vmlab setup --eval --force"
+                            : $"The VMs' Windows 11 Enterprise evaluation expired on {expires:yyyy-MM-dd}; Windows in them shuts down every hour. Renew: vmlab setup --eval --force");
                     if (r["version"]?.GetValue<string>() != Program.Version)
                         Console.WriteLine($"Note: this vmlab.exe is {Program.Version} but the service is {r["version"]}. To use {Program.Version} everywhere: vmlab setup");
                     return 0;

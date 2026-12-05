@@ -53,6 +53,7 @@ static class Program
                                               copied from or to <folder> (default: the current folder)
 
         Setup (once, as admin):  vmlab setup --image <windows.vhdx | windows.iso>   (a new image deletes all VMs: add --force)
+                         or:     vmlab setup --eval   (downloads Microsoft's free 90-day Windows 11 Enterprise evaluation, x64)
         Let another user in:     vmlab setup --user <DOMAIN\name>
         Remove:                  vmlab uninstall [--purge] [--force]
         """);

@@ -12,11 +12,13 @@ static class Paths
     public static readonly string ConfigFile = Path.Combine(Data, "config.json");
 }
 
-// C:\ProgramData\vmlab\config.json (SYSTEM and Administrators only): who may use vmlab, and the VM account password.
+// C:\ProgramData\vmlab\config.json (SYSTEM and Administrators only): who may use vmlab, the VM account password, and
+// when the base image expires if it is Microsoft's Windows evaluation (yyyy-MM-dd).
 sealed class Config
 {
     public List<string> AllowedSids { get; set; } = [];
     public string Password { get; set; } = "";
+    public string? EvalExpires { get; set; }
 
     public static Config Load()
     {
@@ -26,6 +28,7 @@ sealed class Config
         {
             AllowedSids = j["allowedSids"]?.AsArray().Select(x => x!.GetValue<string>()).ToList() ?? [],
             Password = j["password"]?.GetValue<string>() ?? "",
+            EvalExpires = j["evalExpires"]?.GetValue<string>(),
         };
     }
 
@@ -33,5 +36,6 @@ sealed class Config
     {
         ["allowedSids"] = new JsonArray(AllowedSids.Select(s => (JsonNode)s).ToArray()),
         ["password"] = Password,
+        ["evalExpires"] = EvalExpires,
     }.ToJsonString(new() { WriteIndented = true }));
 }
