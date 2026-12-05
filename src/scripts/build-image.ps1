@@ -83,6 +83,7 @@ $vm = 'vmlab-image-build'
 Get-VM $vm -ErrorAction SilentlyContinue | ForEach-Object { Stop-VM $_ -TurnOff -Force -ErrorAction SilentlyContinue; Remove-VM $_ -Force }
 New-VM -Name $vm -Generation 2 -MemoryStartupBytes 4GB -VHDPath $Out -SwitchName 'Default Switch' | Out-Null
 Set-VM -Name $vm -ProcessorCount 4 -StaticMemory -AutomaticCheckpointsEnabled $false
+. (Join-Path $here 'network.ps1'); Set-InternetOnly $vm
 try { Set-VMKeyProtector -VMName $vm -NewLocalKeyProtector; Enable-VMTPM -VMName $vm } catch { }
 Start-VM $vm
 $cred = New-Object PSCredential('vmlab', (ConvertTo-SecureString $Password -AsPlainText -Force))

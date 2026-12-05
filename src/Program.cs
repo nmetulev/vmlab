@@ -37,7 +37,8 @@ static class Program
     static int Usage() => Print($"""
         vmlab {Version} - throwaway Windows VMs
 
-          vmlab new [name]                    create a fresh VM (signed in, desktop ready); prints its name
+          vmlab new [name] [--offline]        create a fresh VM (signed in, desktop ready); prints its name
+                                              --offline: no network at all (default: internet only)
           vmlab exec <vm> [--admin] -- 'cmd'  run PowerShell in the VM's desktop session; quote the command
                                               --admin: as administrator, no UI   --timeout <sec>: default 600
           vmlab exec <vm> --file <script.ps1> run a script file

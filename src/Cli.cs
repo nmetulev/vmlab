@@ -11,8 +11,11 @@ static class Cli
         {
             case "new":
                 {
+                    bool offline = a.Contains("--offline", StringComparer.OrdinalIgnoreCase);
+                    var rest = a[1..].Where(x => !x.Equals("--offline", StringComparison.OrdinalIgnoreCase)).ToArray();
+                    if (rest.Length > 1 || rest.Any(x => x.StartsWith('-'))) throw new ArgumentException("usage: vmlab new [name] [--offline]");
                     // Progress goes to stderr so scripts can keep using the name printed on stdout.
-                    var r = Client.Check(await Client.Call(new JsonObject { ["verb"] = "new", ["name"] = a.Length > 1 ? a[1] : null }, progress: m => Console.Error.WriteLine(m + "...")));
+                    var r = Client.Check(await Client.Call(new JsonObject { ["verb"] = "new", ["name"] = rest.FirstOrDefault(), ["offline"] = offline }, progress: m => Console.Error.WriteLine(m + "...")));
                     Console.Error.WriteLine($"{r["name"]} is ready ({r["sec"]} s)");
                     Console.WriteLine(r["name"]);
                     return 0;

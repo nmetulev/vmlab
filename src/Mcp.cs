@@ -22,7 +22,7 @@ static class Mcp
     static JsonObject N(string d) => new() { ["type"] = "number", ["description"] = d };
 
     static JsonArray Tools() => new(
-        Tool("vm_new", "Create a fresh throwaway Windows VM (signed in, unlocked desktop, internet only). Takes about a minute and uses 4 cores and 4 GB; delete it with vm_rm when done. Returns its name.", new() { ["name"] = S("optional name") }),
+        Tool("vm_new", "Create a fresh throwaway Windows VM (signed in, unlocked desktop, internet only). Takes about a minute and uses 4 cores and 4 GB; delete it with vm_rm when done. Returns its name.", new() { ["name"] = S("optional name"), ["offline"] = new JsonObject { ["type"] = "boolean", ["description"] = "no network at all (default false: internet only)" } }),
         Tool("vm_exec", "Run a PowerShell script in the VM's signed-in desktop session (not elevated; UI automation and screen recording work). Returns the exit code (the script's 'exit N', else the last program's), stdout and stderr.", new() { ["vm"] = S("VM name"), ["script"] = S("PowerShell script"), ["timeout_sec"] = N("default 600") }, "vm", "script"),
         Tool("vm_exec_admin", "Run a PowerShell script as Administrator inside the VM (no desktop/UI). Use for installs, certificates, MSIX. Returns the same as vm_exec.", new() { ["vm"] = S("VM name"), ["script"] = S("PowerShell script"), ["timeout_sec"] = N("default 600") }, "vm", "script"),
         Tool("vm_copy_in", "Copy a file or folder from this PC into the VM. A folder's contents go into vm_path (created if needed), replacing files with the same name.", new() { ["vm"] = S("VM name"), ["host_path"] = S("full path on this PC"), ["vm_path"] = S("full path in the VM, e.g. C:\\app") }, "vm", "host_path", "vm_path"),
@@ -39,7 +39,7 @@ static class Mcp
         int timeout = (int)(a["timeout_sec"]?.GetValue<double>() ?? 600);
         return tool switch
         {
-            "vm_new" => Client.Call(new() { ["verb"] = "new", ["name"] = a["name"]?.GetValue<string>() }),
+            "vm_new" => Client.Call(new() { ["verb"] = "new", ["name"] = a["name"]?.GetValue<string>(), ["offline"] = a["offline"]?.GetValue<bool>() == true }),
             "vm_exec" => Client.Call(new() { ["verb"] = "exec", ["name"] = Arg("vm"), ["script"] = Arg("script"), ["timeout"] = timeout }, timeout + 180),
             "vm_exec_admin" => Client.Call(new() { ["verb"] = "exec-admin", ["name"] = Arg("vm"), ["script"] = Arg("script"), ["timeout"] = timeout }, timeout + 180),
             "vm_copy_in" => Client.Call(new() { ["verb"] = "cp-in", ["name"] = Arg("vm"), ["src"] = Path.GetFullPath(Arg("host_path")), ["dst"] = Arg("vm_path") }),

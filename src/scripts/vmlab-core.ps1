@@ -31,22 +31,10 @@ function Wrapper($scriptPath, [switch]$Desktop) {
   "[Console]::OutputEncoding = New-Object Text.UTF8Encoding `$false`r`n$unlock& '$scriptPath' | Out-Default`r`nexit `$LASTEXITCODE"
 }
 
-# Internet only: block the VM from private/LAN/corp address ranges (enforced by Hyper-V on the host, so code in the VM
-# can't undo it). Only DNS and DHCP to the Default Switch gateway stay allowed. Also isolates VMs from each other.
-function Set-InternetOnly($vmName) {
-  $gw = (Get-NetIPAddress -InterfaceAlias 'vEthernet (Default Switch)' -AddressFamily IPv4).IPAddress
-  $w = 1
-  foreach ($r in '10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', '169.254.0.0/16', '100.64.0.0/10', 'fc00::/7', 'fe80::/10') {
-    Add-VMNetworkAdapterExtendedAcl -VMName $vmName -Action Deny -Direction Outbound -RemoteIPAddress $r -Weight ($w++)
-  }
-  $w = 100
-  foreach ($p in @(@('UDP', 53), @('TCP', 53), @('UDP', 67))) {
-    Add-VMNetworkAdapterExtendedAcl -VMName $vmName -Action Allow -Direction Outbound -RemoteIPAddress "$gw/32" -Protocol $p[0] -RemotePort $p[1] -Weight ($w++)
-  }
-}
+. (Join-Path $PSScriptRoot 'network.ps1')
 
 function Invoke-Request([string]$Verb, [string]$Name, [string]$Script, [string]$Src, [string]$Dst,
-                        [int]$Timeout = 600, [int]$Cpu = 4, [int]$MemGB = 4, [string]$Result) {
+                        [int]$Timeout = 600, [int]$Cpu = 4, [int]$MemGB = 4, [string]$Offline, [string]$Result) {
 $sw = [Diagnostics.Stopwatch]::StartNew()
 try {
   # Only VMs that vmlab created (Notes = 'vmlab') can be touched; other VMs on this PC are off limits.
@@ -70,7 +58,8 @@ try {
       Set-VM -Name $Name -ProcessorCount $Cpu -StaticMemory -AutomaticCheckpointsEnabled $false -AutomaticStopAction TurnOff -AutomaticStartAction Nothing -Notes 'vmlab'
       try { Set-VMKeyProtector -VMName $Name -NewLocalKeyProtector; Enable-VMTPM -VMName $Name } catch { }
       try { Set-VMVideo -VMName $Name -HorizontalResolution 1920 -VerticalResolution 1080 -ResolutionType Single } catch { }
-      Set-InternetOnly $Name
+      # Offline: no network adapter at all. Otherwise internet only.
+      if ($Offline -eq 'true') { Remove-VMNetworkAdapter -VMName $Name } else { Set-InternetOnly $Name }
       # Lets the host copy files into the VM with Copy-VMFile (host to guest only; the VM can't use it to reach the host).
       Enable-VMIntegrationService -VMName $Name -Name 'Guest Service Interface'
       Start-VM -Name $Name

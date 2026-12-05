@@ -133,6 +133,7 @@ sealed partial class PipeServer : BackgroundService
             {
                 case "new":
                     args.AddRange(["-Cpu", Math.Clamp(req["cpu"]?.GetValue<int>() ?? 4, 1, 16).ToString(), "-MemGB", Math.Clamp(req["memGB"]?.GetValue<int>() ?? 4, 2, 32).ToString()]);
+                    if (req["offline"]?.GetValue<bool>() == true) args.AddRange(["-Offline", "true"]);
                     break;
                 case "exec" or "exec-admin":
                     var script = Path.Combine(stage, "script.ps1");
