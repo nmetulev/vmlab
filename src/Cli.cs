@@ -63,6 +63,16 @@ static class Cli
                     Client.Check(await Client.Call(req));
                     return 0;
                 }
+            case "ui":
+                {
+                    // Everything after the VM name goes to vmlab-ui in the VM as is: 'vmlab ui vm1 invoke Save -a notepad'.
+                    if (a.Length < 3) throw new ArgumentException("usage: vmlab ui <vm> <command> ...   (vmlab ui <vm> --help lists the commands)");
+                    int timeout = UiTimeout(a[2..]);
+                    var r = Client.Check(await Client.Call(new JsonObject { ["verb"] = "ui", ["name"] = a[1], ["args"] = new JsonArray(a[2..].Select(x => (JsonNode)x).ToArray()), ["timeout"] = timeout }, timeout + 180, Console.Error.WriteLine));
+                    Console.Write(r["stdout"]?.GetValue<string>());
+                    Console.Error.Write(r["stderr"]?.GetValue<string>());
+                    return int.TryParse(r["exit"]?.GetValue<string>(), out var code) ? code : 1;
+                }
             case "start":
                 if (a.Length != 2) throw new ArgumentException("usage: vmlab start <vm>");
                 Client.Check(await Client.Call(new JsonObject { ["verb"] = "start", ["name"] = a[1] }, progress: m => Console.Error.WriteLine(m + "...")));
@@ -115,6 +125,14 @@ static class Cli
             default:
                 throw new ArgumentException($"unknown command '{a[0]}'. Run 'vmlab help'.");
         }
+    }
+
+    // Seconds a 'vmlab ui' job may take: a minute, plus any wait-for time (-t is in milliseconds, as in winapp).
+    internal static int UiTimeout(IReadOnlyList<string> args)
+    {
+        int wait = 0;
+        for (int i = 0; i + 1 < args.Count; i++) if (args[i] is "-t" or "--timeout" && int.TryParse(args[i + 1], out var ms)) wait = ms / 1000;
+        return Math.Clamp(wait + 60, 60, 3600);
     }
 
     // "vm1:C:\x" -> ("vm1", "C:\x"); "C:\x" or ".\x" -> (null, path). Single letters followed by ':' are drives.

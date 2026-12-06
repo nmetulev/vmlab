@@ -18,6 +18,26 @@ function Session {
   if ((Get-VM -Name $Name).State -ne 'Running') { throw "$Name is off (VMs don't start again after this PC restarts). Start it: vmlab start $Name" }
   $s = New-PSSession -VMName $Name -Credential $cred; $sessions[$Name] = $s; $s
 }
+# Copy-VMFile needs the VM's Guest Service Interface (on for VMs from vmlab 0.3 and later; older ones get it now).
+function Enable-Gsi {
+  $gsi = Get-VMIntegrationService -VMName $Name -Name 'Guest Service Interface'
+  if (-not $gsi.Enabled) { Enable-VMIntegrationService -VMName $Name -Name 'Guest Service Interface' }
+  for ($i = 0; $i -lt 20 -and (Get-VMIntegrationService -VMName $Name -Name 'Guest Service Interface').PrimaryStatusDescription -ne 'OK'; $i++) { Start-Sleep -Milliseconds 500 }
+}
+# 'vmlab ui': the job that runs vmlab-ui.exe in the VM with the caller's arguments. vmlab-ui is copied in the first
+# time; its folder is named after its content, so a newer vmlab brings its own copy. The arguments travel as JSON in
+# an environment variable, because PowerShell 5.1 drops double quotes from arguments it passes to a program.
+function UiJob($s) {
+  $exe = Join-Path $PSScriptRoot 'vmlab-ui.exe'
+  if (-not (Test-Path -LiteralPath $exe)) { throw 'this vmlab build has no UI tools (vmlab-ui.exe is missing). Release builds include them; see build.ps1.' }
+  if (-not $script:uiHash) { $script:uiHash = (Get-FileHash -LiteralPath $exe).Hash.Substring(0, 16) }
+  $vmExe = "C:\vmlab\ui\$($script:uiHash)\vmlab-ui.exe"
+  if (-not (Invoke-Command -Session $s -ArgumentList $vmExe -ScriptBlock { param($p) Test-Path -LiteralPath $p })) {
+    Enable-Gsi
+    Copy-VMFile -Name $Name -SourcePath $exe -DestinationPath $vmExe -FileSource Host -CreateFullPath -Force
+  }
+  "`$env:VMLAB_UI_ARGS = '$($UiArgs -replace "'", "''")'`r`n& '$vmExe'"
+}
 # Waits until the VM's desktop is signed in and its guest helper is running.
 function Wait-Desktop {
   Progress 'Starting Windows'
@@ -67,7 +87,7 @@ function Test-Owner([string]$notes, [string]$owner, [string]$admin, [switch]$All
 }
 
 function Invoke-Request([string]$Verb, [string]$Name, [string]$Script, [string]$Src, [string]$Dst,
-                        [int]$Timeout = 600, [int]$Cpu = 4, [int]$MemGB = 4, [string]$Offline, [string]$Owner, [string]$Admin, [string]$Result) {
+                        [int]$Timeout = 600, [int]$Cpu = 4, [int]$MemGB = 4, [string]$Offline, [string]$Owner, [string]$Admin, [string]$UiArgs, [string]$Result) {
 $sw = [Diagnostics.Stopwatch]::StartNew()
 try {
   # Only the caller's own vmlab VMs can be touched; other VMs on this PC are off limits.
@@ -112,14 +132,15 @@ try {
       }
       Done @{ name = $Name }
     }
-    'exec' {
+    { $_ -in 'exec', 'ui' } {
       $id = 'job-' + [guid]::NewGuid().ToString('N').Substring(0, 8)
       $s = Session
       if (-not (Invoke-Command -Session $s -ScriptBlock { @(Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" | Where-Object CommandLine -match 'guest-helper').Count })) {
         throw "$Name's desktop helper isn't running, so nothing can run on its desktop. Recreate the VM: vmlab rm $Name; vmlab new $Name"
       }
+      $code = if ($Verb -eq 'ui') { UiJob $s } else { Get-Content $Script -Raw }
       $wrap = "# timeout=$Timeout`r`n" + (Wrapper "C:\vmlab\outbox\$id.script.ps1" -Desktop)
-      Invoke-Command -Session $s -ArgumentList $id, (Get-Content $Script -Raw), $wrap -ScriptBlock {
+      Invoke-Command -Session $s -ArgumentList $id, $code, $wrap -ScriptBlock {
         param($id, $b, $w)
         Set-Content "C:\vmlab\outbox\$id.script.ps1" $b -Encoding UTF8
         Set-Content "C:\vmlab\inbox\$id.tmp" $w -Encoding UTF8; Move-Item "C:\vmlab\inbox\$id.tmp" "C:\vmlab\inbox\$id.ps1"
@@ -169,9 +190,7 @@ try {
     'cp-in' {
       # Copy-VMFile is ~4x faster than copying over PowerShell Direct. A folder travels as one zip (many small files
       # are slow to send one by one), and its contents go into $Dst, so copying it again updates it instead of nesting.
-      $gsi = Get-VMIntegrationService -VMName $Name -Name 'Guest Service Interface'
-      if (-not $gsi.Enabled) { Enable-VMIntegrationService -VMName $Name -Name 'Guest Service Interface' }
-      for ($i = 0; $i -lt 20 -and (Get-VMIntegrationService -VMName $Name -Name 'Guest Service Interface').PrimaryStatusDescription -ne 'OK'; $i++) { Start-Sleep -Milliseconds 500 }
+      Enable-Gsi
       $s = Session
       if (Test-Path -LiteralPath $Src -PathType Container) {
         $zip = "$Src.zip"; $vmZip = "C:\vmlab\in\$([guid]::NewGuid().ToString('N')).zip"

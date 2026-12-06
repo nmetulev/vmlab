@@ -16,4 +16,6 @@ jobs:
       - name: Test
         run: dotnet test tests/vmlab.Tests -c Release
       - name: Build (Native AOT, x64)
-        run: dotnet publish src/vmlab.csproj -c Release -r win-x64 -o out
+        run: |
+          dotnet publish ui/vmlab-ui.csproj -c Release -r win-x64 -o out/ui
+          dotnet publish src/vmlab.csproj -c Release -r win-x64 -p:VmlabUi=${{ github.workspace }}/out/ui/vmlab-ui.exe -o out/vmlab

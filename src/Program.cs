@@ -11,7 +11,7 @@ static class Program
         var cmd = args.Length > 0 ? args[0].ToLowerInvariant() : "help";
         // '--help' anywhere before '--' shows help and runs nothing (after '--' it belongs to the command run in the VM).
         // For exec, the command can start without '--', so exec looks for '--help' among its own options itself.
-        if ((cmd == "exec" ? args.Take(2) : args.TakeWhile(x => x != "--")).Any(x => x is "-h" or "--help" or "/?")) cmd = "help";
+        if ((cmd is "exec" or "ui" ? args.Take(2) : args.TakeWhile(x => x != "--")).Any(x => x is "-h" or "--help" or "/?")) cmd = "help";
         if (cmd is "setup" or "uninstall") Setup.RedirectIfLogging(args);
         try
         {
@@ -44,6 +44,9 @@ static class Program
                                               --admin: as administrator, no UI   --timeout <sec>: 10-3600, default 600
           vmlab exec <vm> --file <script.ps1> run a script file
           vmlab cp <src> <dst>                copy files or folders; prefix the VM side with <vm>:   vmlab cp .\app vm1:C:\app
+          vmlab ui <vm> <command> ...         drive app UI in the VM, like 'winapp ui': list-windows, inspect,
+                                              search, invoke, set-value, get-value, click, send-keys, wait-for
+                                              vmlab ui vm1 set-value Name Ada -a MyApp   (vmlab ui vm1 --help: more)
           vmlab screenshot <vm> <file.png>    screenshot of the VM's screen
           vmlab rm <vm>... | --all            delete VMs
           vmlab list                          list your VMs

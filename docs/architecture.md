@@ -56,6 +56,7 @@ flowchart LR
     Core -- "PowerShell Direct<br/>(no network)" --> VM
     subgraph VM["Windows VM"]
         Inbox["C:\vmlab\inbox"] --> Helper["Guest helper<br/>(signed-in desktop)"]
+        Helper --> UiExe["vmlab-ui.exe<br/>(vmlab ui: UI Automation)"]
         Helper --> Outbox["C:\vmlab\outbox"]
         Admin["Admin jobs<br/>(elevated, no desktop)"]
     end
@@ -90,6 +91,11 @@ Inside the VM, the **guest helper** starts when the `vmlab` account signs in, so
 UI apps and UI automation work. It watches `C:\vmlab\inbox` for jobs and writes their output and exit code to
 `C:\vmlab\outbox`. Admin jobs (`exec --admin`) don't go through the helper: vmlab-core runs them elevated over
 PowerShell Direct, without a desktop.
+
+`vmlab ui` is a desktop job too. vmlab.exe carries a small `vmlab-ui.exe` (built on the UI Automation engine behind
+`winapp ui`), which setup installs next to the scripts. The first `vmlab ui` call on a VM copies it in with
+`Copy-VMFile`, into a folder named after its content hash, so a newer vmlab brings its own copy. The job then runs it
+with your arguments, passed as JSON so no shell can change them on the way.
 
 ## 3. What happens on `vmlab exec`
 

@@ -31,7 +31,7 @@ static class ServiceHost
 
 sealed partial class PipeServer : BackgroundService
 {
-    static readonly HashSet<string> Verbs = ["new", "start", "exec", "exec-admin", "cp-in", "cp-out", "screenshot", "rm", "list", "ping"];
+    static readonly HashSet<string> Verbs = ["new", "start", "exec", "exec-admin", "ui", "cp-in", "cp-out", "screenshot", "rm", "list", "ping"];
     readonly ConcurrentDictionary<string, SemaphoreSlim> _vmLocks = new(StringComparer.OrdinalIgnoreCase);
     readonly string _tmp = Path.Combine(Paths.Data, "tmp");
     // Warm vmlab-core.ps1 workers. Requests for different VMs run in parallel, each on its own worker.
@@ -150,6 +150,13 @@ sealed partial class PipeServer : BackgroundService
                     var script = Path.Combine(stage, "script.ps1");
                     File.WriteAllText(script, req["script"]?.GetValue<string>() ?? throw new ArgumentException("missing script"), new UTF8Encoding(true));
                     args.AddRange(["-Script", script, "-Timeout", timeout.ToString()]);
+                    break;
+                case "ui":
+                    // vmlab-ui's own arguments, passed on as a JSON array of strings.
+                    var uiArgs = req["args"] as JsonArray ?? throw new ArgumentException("missing args");
+                    if (uiArgs.Count is 0 or > 64 || uiArgs.Any(x => x is not JsonValue v || !v.TryGetValue<string>(out var s) || s.Length > 8192 || s.Contains('\0')))
+                        throw new ArgumentException("args must be 1-64 strings");
+                    args.AddRange(["-UiArgs", uiArgs.ToJsonString(), "-Timeout", timeout.ToString()]);
                     break;
                 case "cp-in":
                     args.AddRange(["-Src", UserFiles.Import(pipe, Req(req, "src"), stage, gone), "-Dst", VmPath(name!, Req(req, "dst"))]);

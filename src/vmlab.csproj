@@ -16,5 +16,7 @@
     <PackageReference Include="Microsoft.Extensions.Hosting.WindowsServices" Version="10.0.0" />
     <EmbeddedResource Include="scripts\*" LogicalName="scripts.%(Filename)%(Extension)" />
     <InternalsVisibleTo Include="vmlab.Tests" />
+    <!-- vmlab-ui.exe for 'vmlab ui', built for the same CPU by build.ps1; setup installs it with the scripts. -->
+    <EmbeddedResource Include="$(VmlabUi)" LogicalName="scripts.vmlab-ui.exe" Condition="'$(VmlabUi)' != ''" />
   </ItemGroup>
 </Project>

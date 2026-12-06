@@ -12,5 +12,6 @@
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\..\src\vmlab.csproj" />
+    <ProjectReference Include="..\..\ui\vmlab-ui.csproj" />
   </ItemGroup>
 </Project>
