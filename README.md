@@ -101,7 +101,7 @@ for example to test on another Windows version:
 vmlab setup --image C:\iso\win10-ltsc-2021.iso --name win10-ltsc    # as admin; builds a second image
 vmlab new t1 --image win10-ltsc                                       # without --image: the default image
 vmlab images
-#   default        * Windows 11 Enterprise, 28000.1                    19.9 GB  2 VMs
+#   default        * Windows 11 Enterprise, 26100.1742                 19.9 GB  2 VMs
 #   win10-ltsc       Windows 10 Enterprise LTSC Evaluation, 19044.1288  8.3 GB  2 VMs
 ```
 - **Save a prepared VM as an image** (tools installed, settings made): `vmlab stop vm1`, then

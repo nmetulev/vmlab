@@ -233,7 +233,7 @@ static class Cli
         return Outcome.ExitCode(o);
     }
 
-    // "default *  Windows 11 Enterprise Evaluation, 26300.9457   18.3 GB  2 VMs  evaluation until 2027-03-05"
+    // "default *  Windows 11 Enterprise Evaluation, 26100.1742   18.3 GB  2 VMs  evaluation until 2027-03-05"
     internal static string ImageLine(JsonObject i) =>
         $"{i["name"],-20} {(i["default"]?.GetValue<bool>() == true ? "*" : " ")} {i["windows"]?.GetValue<string>() ?? "(Windows version shows after its first VM)",-48} {i["sizeGB"],5} GB  {i["vms"]} VM{(i["vms"]?.GetValue<int>() == 1 ? "" : "s")}" +
         (i["evalExpires"]?.GetValue<string>() is { } e ? $"  evaluation until {e}" : "") + (i["exists"]?.GetValue<bool>() == false ? "  (file missing)" : "");
