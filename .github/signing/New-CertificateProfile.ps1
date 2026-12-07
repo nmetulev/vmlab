@@ -1,6 +1,7 @@
 # One-time setup, after Azure has approved the identity validation for code signing:
-# creates the Public Trust certificate profile in the vmlab Artifact Signing account and turns signing on for releases
-# by setting ARTIFACT_SIGNING_PROFILE on the 'release' environment. Safe to run again.
+# creates the Public Trust certificate profile in the vmlab-signing Artifact Signing account and turns signing on for releases
+# by setting ARTIFACT_SIGNING_PROFILE on the 'release' environment. Safe to run again. The certificate names the
+# publisher (Nikola Metulev), not vmlab, so other projects can sign with the same profile.
 #   .\.github\signing\New-CertificateProfile.ps1 -IdentityValidationId <id from the portal's Identity validations page>
 # Needs the Azure CLI signed in to the subscription that owns the account (it uses its own profile folder, so your
 # usual Azure sign-in isn't touched; it asks you to sign in the first time) and the GitHub CLI signed in.
@@ -9,7 +10,7 @@ param(
   [string]$SubscriptionId = '78cd49aa-d06f-46c0-9cd3-8b82db23ab3e',
   [string]$ResourceGroup = 'vmlab-signing-rg',
   [string]$Account = 'vmlab-signing',
-  [string]$ProfileName = 'vmlab-public',
+  [string]$ProfileName = 'nmetulev-public',
   [string]$Repo = 'nmetulev/vmlab',
   [string]$AzureConfigDir = "$env:USERPROFILE\.azure-personal"
 )
