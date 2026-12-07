@@ -7,7 +7,7 @@
 # usual Azure sign-in isn't touched; it asks you to sign in the first time) and the GitHub CLI signed in.
 param(
   [Parameter(Mandatory)] [guid]$IdentityValidationId,
-  [string]$SubscriptionId = '78cd49aa-d06f-46c0-9cd3-8b82db23ab3e',
+  [string]$SubscriptionId,   # defaults to the release environment's AZURE_SUBSCRIPTION_ID
   [string]$ResourceGroup = 'nmetulev-signing-rg',
   [string]$Account = 'nmetulev-signing',
   [string]$ProfileName = 'nmetulev-public',
@@ -15,6 +15,10 @@ param(
   [string]$AzureConfigDir = "$env:USERPROFILE\.azure-personal"
 )
 $ErrorActionPreference = 'Stop'
+if (-not $SubscriptionId) {
+  $SubscriptionId = gh variable get AZURE_SUBSCRIPTION_ID --env release -R $Repo
+  if ($LASTEXITCODE -or -not $SubscriptionId) { throw "Pass -SubscriptionId, or set AZURE_SUBSCRIPTION_ID on $Repo's release environment." }
+}
 $env:AZURE_CONFIG_DIR = $AzureConfigDir
 az account show -s $SubscriptionId -o none 2>$null
 if ($LASTEXITCODE) { az login --use-device-code --allow-no-subscriptions -o none; if ($LASTEXITCODE) { throw 'Azure sign-in failed.' } }
