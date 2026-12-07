@@ -5,8 +5,10 @@
 #    creates the GitHub release with the exes and SHA256SUMS.txt.
 # Release notes come from docs/releases/<tag>.md if it exists, else the annotated tag's message, else GitHub's generated
 # notes; the hashes and how to check them are added at the end.
-# Signing uses OIDC (no secrets) and the release environment's variables. Until ARTIFACT_SIGNING_PROFILE is set it's
-# skipped and the release says the exes aren't signed. Running this workflow by hand on a branch just builds and tests.
+# Signing uses OIDC, so there are no passwords or keys. The release environment holds the Azure client, tenant and
+# subscription ids as secrets (not sensitive, but secrets are masked in the public logs) and ARTIFACT_SIGNING_ENDPOINT,
+# _ACCOUNT and _PROFILE as variables. Until ARTIFACT_SIGNING_PROFILE is set, signing is skipped and the release says the
+# exes aren't signed. Running this workflow by hand (not on a tag) just tests and builds; nothing is published.
 name: release
 on:
   push:
@@ -67,15 +69,16 @@ jobs:
         id: signing
         shell: pwsh
         env:
-          AZURE_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
-          AZURE_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
-          AZURE_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
-          ARTIFACT_SIGNING_ENDPOINT: ${{ vars.ARTIFACT_SIGNING_ENDPOINT }}
-          ARTIFACT_SIGNING_ACCOUNT: ${{ vars.ARTIFACT_SIGNING_ACCOUNT }}
-          ARTIFACT_SIGNING_PROFILE: ${{ vars.ARTIFACT_SIGNING_PROFILE }}
+          # Only whether each setting is there, never its value: the run logs of a public repo are public.
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID != '' }}
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID != '' }}
+          AZURE_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID != '' }}
+          ARTIFACT_SIGNING_ENDPOINT: ${{ vars.ARTIFACT_SIGNING_ENDPOINT != '' }}
+          ARTIFACT_SIGNING_ACCOUNT: ${{ vars.ARTIFACT_SIGNING_ACCOUNT != '' }}
+          ARTIFACT_SIGNING_PROFILE: ${{ vars.ARTIFACT_SIGNING_PROFILE != '' }}
         run: |
           $names = 'AZURE_CLIENT_ID', 'AZURE_TENANT_ID', 'AZURE_SUBSCRIPTION_ID', 'ARTIFACT_SIGNING_ENDPOINT', 'ARTIFACT_SIGNING_ACCOUNT', 'ARTIFACT_SIGNING_PROFILE'
-          $missing = $names | Where-Object { -not [Environment]::GetEnvironmentVariable($_) }
+          $missing = $names | Where-Object { [Environment]::GetEnvironmentVariable($_) -ne 'true' }
           if ($missing) {
             "::warning::Not signing: the release environment has no $($missing -join ', '). The release will be unsigned."
             'enabled=false' >> $env:GITHUB_OUTPUT
@@ -90,9 +93,9 @@ jobs:
         if: steps.signing.outputs.enabled == 'true'
         uses: azure/login@v3
         with:
-          client-id: ${{ vars.AZURE_CLIENT_ID }}
-          tenant-id: ${{ vars.AZURE_TENANT_ID }}
-          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
       - name: Sign vmlab-ui (before it's embedded in vmlab.exe)
         if: steps.signing.outputs.enabled == 'true'
         uses: azure/artifact-signing-action@v2

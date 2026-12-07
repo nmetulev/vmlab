@@ -3,11 +3,12 @@
 # by setting ARTIFACT_SIGNING_PROFILE on the 'release' environment. Safe to run again. The certificate names the
 # publisher (Nikola Metulev), not vmlab, so other projects can sign with the same profile.
 #   .\.github\signing\New-CertificateProfile.ps1 -IdentityValidationId <id from the portal's Identity validations page>
-# Needs the Azure CLI signed in to the subscription that owns the account (it uses its own profile folder, so your
-# usual Azure sign-in isn't touched; it asks you to sign in the first time) and the GitHub CLI signed in.
+# Needs the GitHub CLI signed in, and the Azure CLI signed in to the subscription that owns the account. It uses its own
+# Azure profile folder, so your usual Azure sign-in isn't touched; the first time, it asks you to sign in. The
+# subscription defaults to that profile's current one; pass -SubscriptionId to pick another.
 param(
   [Parameter(Mandatory)] [guid]$IdentityValidationId,
-  [string]$SubscriptionId,   # defaults to the release environment's AZURE_SUBSCRIPTION_ID
+  [string]$SubscriptionId,
   [string]$ResourceGroup = 'nmetulev-signing-rg',
   [string]$Account = 'nmetulev-signing',
   [string]$ProfileName = 'nmetulev-public',
@@ -15,13 +16,13 @@ param(
   [string]$AzureConfigDir = "$env:USERPROFILE\.azure-personal"
 )
 $ErrorActionPreference = 'Stop'
-if (-not $SubscriptionId) {
-  $SubscriptionId = gh variable get AZURE_SUBSCRIPTION_ID --env release -R $Repo
-  if ($LASTEXITCODE -or -not $SubscriptionId) { throw "Pass -SubscriptionId, or set AZURE_SUBSCRIPTION_ID on $Repo's release environment." }
-}
 $env:AZURE_CONFIG_DIR = $AzureConfigDir
-az account show -s $SubscriptionId -o none 2>$null
-if ($LASTEXITCODE) { az login --use-device-code --allow-no-subscriptions -o none; if ($LASTEXITCODE) { throw 'Azure sign-in failed.' } }
+az account show -o none 2>$null
+if ($LASTEXITCODE) { az login --use-device-code -o none; if ($LASTEXITCODE) { throw 'Azure sign-in failed.' } }
+if ($SubscriptionId) { az account set -s $SubscriptionId; if ($LASTEXITCODE) { throw "Not signed in to subscription $SubscriptionId." } }
+else { $SubscriptionId = az account show --query id -o tsv }
+az resource show -g $ResourceGroup -n $Account --resource-type Microsoft.CodeSigning/codeSigningAccounts -o none 2>$null
+if ($LASTEXITCODE) { throw "Artifact Signing account $Account isn't in resource group $ResourceGroup of the current subscription. Pass -SubscriptionId." }
 
 $url = "https://management.azure.com/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroup/providers/" +
   "Microsoft.CodeSigning/codeSigningAccounts/$Account/certificateProfiles/$ProfileName`?api-version=2025-10-13"
