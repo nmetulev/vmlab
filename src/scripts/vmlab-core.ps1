@@ -28,6 +28,10 @@ function Enable-Gsi {
 # time; its folder is named after its content, so a newer vmlab brings its own copy. The arguments travel as JSON in
 # an environment variable, because PowerShell 5.1 drops double quotes from arguments it passes to a program.
 function UiJob($s) {
+  "`$env:VMLAB_UI_ARGS = '$($UiArgs -replace "'", "''")'`r`n& '$(Ui-Exe $s)'"
+}
+# vmlab-ui.exe in the VM (it also records the screen), copied in on first use.
+function Ui-Exe($s) {
   $exe = Join-Path $PSScriptRoot 'vmlab-ui.exe'
   if (-not (Test-Path -LiteralPath $exe)) { throw 'this vmlab build has no UI tools (vmlab-ui.exe is missing). Release builds include them; see build.ps1.' }
   if (-not $script:uiHash) { $script:uiHash = (Get-FileHash -LiteralPath $exe).Hash.Substring(0, 16) }
@@ -36,7 +40,49 @@ function UiJob($s) {
     Enable-Gsi
     Copy-VMFile -Name $Name -SourcePath $exe -DestinationPath $vmExe -FileSource Host -CreateFullPath -Force
   }
-  "`$env:VMLAB_UI_ARGS = '$($UiArgs -replace "'", "''")'`r`n& '$vmExe'"
+  $vmExe
+}
+# 'vmlab record --start': a desktop job that starts the recorder in the background and returns once it has its first
+# frame, so commands keep running while it records. Only one recording per VM at a time.
+function RecordJob($s) {
+  $exe = Ui-Exe $s
+  $state = Invoke-Command -Session $s -ScriptBlock {
+    if (@(Get-CimInstance Win32_Process -Filter "Name='vmlab-ui.exe'" | Where-Object CommandLine -match '__record').Count) { 'running' }
+    elseif (Test-Path C:\vmlab\rec\result.json) { 'done' }
+  }
+  if ($state -eq 'running') { throw "$Name is already being recorded. Stop it first: vmlab record $Name --stop <file.mp4>" }
+  if ($state -eq 'done') { throw "a finished recording of $Name hasn't been saved yet: vmlab record $Name --stop <file.mp4>" }
+  $a = "'__record', '$Fps', '$MaxEdge', '$(if ($Cursor -eq 'true') { 1 } else { 0 })', '$Duration'"
+  @"
+`$d = 'C:\vmlab\rec'; Remove-Item `$d -Recurse -Force -ErrorAction SilentlyContinue; New-Item -ItemType Directory `$d | Out-Null
+`$p = Start-Process '$exe' -ArgumentList $a -WindowStyle Hidden -PassThru
+`$t0 = Get-Date
+while (-not (Test-Path "`$d\started") -and -not `$p.HasExited -and ((Get-Date) - `$t0).TotalSeconds -lt 20) { Start-Sleep -Milliseconds 100 }
+if (Test-Path "`$d\started") { exit 0 }
+`$e = if (Test-Path "`$d\result.json") { (Get-Content "`$d\result.json" -Raw | ConvertFrom-Json).error } else { 'the recorder did not start within 20 s' }
+Stop-Process -Id `$p.Id -Force -ErrorAction SilentlyContinue; Remove-Item `$d -Recurse -Force -ErrorAction SilentlyContinue
+[Console]::Error.WriteLine(`$e); exit 1
+"@
+}
+# Copies a file out of the VM as plain bytes into $hostFile (a staging file the service named), keeping 5 GB free.
+function Pull-File($s, $vmPath, $hostFile) {
+  $budget = (New-Object IO.DriveInfo ([IO.Path]::GetPathRoot($hostFile))).AvailableFreeSpace - 5GB
+  $f = [IO.File]::Create($hostFile)
+  try {
+    $pos = 0L
+    while ($true) {
+      $chunk = Invoke-Command -Session $s -ArgumentList $vmPath, $pos -ScriptBlock {
+        param($p, $o) $f = [IO.File]::OpenRead($p)
+        try { $b = New-Object byte[] 16MB; $f.Position = $o; $n = $f.Read($b, 0, $b.Length); if ($n -lt $b.Length) { [Array]::Resize([ref]$b, $n) }; ,$b }
+        finally { $f.Dispose() }
+      }
+      if ($chunk -isnot [byte[]] -or $chunk.Length -gt 16MB) { throw 'the VM sent something other than file data' }
+      if ($chunk.Length -eq 0) { break }
+      $pos += $chunk.Length
+      if ($pos -gt $budget) { throw "not enough free disk space on this PC to copy $vmPath" }
+      $f.Write($chunk, 0, $chunk.Length)
+    }
+  } finally { $f.Dispose() }
 }
 # Waits until the VM's desktop is signed in and its guest helper is running.
 function Wait-Desktop {
@@ -87,7 +133,7 @@ function Test-Owner([string]$notes, [string]$owner, [string]$admin, [switch]$All
 }
 
 function Invoke-Request([string]$Verb, [string]$Name, [string]$Script, [string]$Src, [string]$Dst,
-                        [int]$Timeout = 600, [int]$Cpu = 4, [int]$MemGB = 4, [string]$Offline, [string]$Owner, [string]$Admin, [string]$UiArgs, [string]$Result) {
+                        [int]$Timeout = 600, [int]$Cpu = 4, [int]$MemGB = 4, [string]$Offline, [string]$Owner, [string]$Admin, [string]$UiArgs, [int]$Fps = 15, [int]$MaxEdge, [string]$Cursor, [int]$Duration, [string]$Result) {
 $sw = [Diagnostics.Stopwatch]::StartNew()
 try {
   # Only the caller's own vmlab VMs can be touched; other VMs on this PC are off limits.
@@ -132,13 +178,13 @@ try {
       }
       Done @{ name = $Name }
     }
-    { $_ -in 'exec', 'ui' } {
+    { $_ -in 'exec', 'ui', 'record-start' } {
       $id = 'job-' + [guid]::NewGuid().ToString('N').Substring(0, 8)
       $s = Session
       if (-not (Invoke-Command -Session $s -ScriptBlock { @(Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" | Where-Object CommandLine -match 'guest-helper').Count })) {
         throw "$Name's desktop helper isn't running, so nothing can run on its desktop. Recreate the VM: vmlab rm $Name; vmlab new $Name"
       }
-      $code = if ($Verb -eq 'ui') { UiJob $s } else { Get-Content $Script -Raw }
+      $code = switch ($Verb) { 'ui' { UiJob $s } 'record-start' { RecordJob $s } default { Get-Content $Script -Raw } }
       $wrap = "# timeout=$Timeout`r`n" + (Wrapper "C:\vmlab\outbox\$id.script.ps1" -Desktop)
       Invoke-Command -Session $s -ArgumentList $id, $code, $wrap -ScriptBlock {
         param($id, $b, $w)
@@ -153,7 +199,32 @@ try {
         if ($r.exit) { Remove-Item "C:\vmlab\outbox\$id.*" -Force -ErrorAction SilentlyContinue }
         $r
       }
+      if ($Verb -eq 'record-start') {
+        if ($r.exit -ne '0') { throw $(if ("$($r.stderr)".Trim()) { "$($r.stderr)".Trim() } else { "the recording didn't start ($($r.exit))" }) }
+        Done @{}
+      }
       Done @{ exit = $(if ($r.exit) { $r.exit } else { 'no result (VM busy?)' }); stdout = "$($r.stdout)"; stderr = "$($r.stderr)" }
+    }
+    'record-stop' {
+      # Asks the recorder to stop (it finishes the MP4 first), then copies the MP4 out like 'cp' does.
+      $s = Session
+      $res = Invoke-Command -Session $s -ScriptBlock {
+        $d = 'C:\vmlab\rec'
+        $running = @(Get-CimInstance Win32_Process -Filter "Name='vmlab-ui.exe'" | Where-Object CommandLine -match '__record').Count
+        if (-not $running -and -not (Test-Path "$d\result.json")) { return 'none' }
+        if ($running) { New-Item -ItemType File "$d\stop" -Force | Out-Null }
+        $t0 = Get-Date
+        while (-not (Test-Path "$d\result.json") -and ((Get-Date) - $t0).TotalSeconds -lt 120) { Start-Sleep -Milliseconds 200 }
+        if (Test-Path "$d\result.json") { Get-Content "$d\result.json" -Raw } else { 'timeout' }
+      }
+      if ($res -eq 'none') { throw "$Name isn't being recorded. Start a recording first: vmlab record $Name --start" }
+      if ($res -eq 'timeout') { throw "the recorder in $Name didn't finish within 2 minutes" }
+      $rec = $res | ConvertFrom-Json
+      try {
+        if (-not $rec.ok) { throw "the recording failed: $($rec.error)" }
+        Pull-File $s 'C:\vmlab\rec\recording.mp4' $Dst
+      } finally { Invoke-Command -Session $s -ScriptBlock { Remove-Item C:\vmlab\rec -Recurse -Force -ErrorAction SilentlyContinue } }
+      Done @{ frames = $rec.frames; fps = $rec.fps; width = $rec.width; height = $rec.height; seconds = $rec.seconds; bytes = $rec.bytes; stopReason = $rec.stopReason }
     }
     'exec-admin' {
       # Same wrapper as 'exec', run elevated in a PowerShell Direct session (no desktop), with the same time limit.
@@ -233,25 +304,8 @@ try {
         [IO.Compression.ZipFile]::CreateFromDirectory($i.FullName, $z, [IO.Compression.CompressionLevel]::NoCompression, $false)
         @{ path = $z; dir = $true }
       }
-      # Leave room on this PC's disk, whatever size the VM claims.
-      $budget = (New-Object IO.DriveInfo ([IO.Path]::GetPathRoot($Dst))).AvailableFreeSpace - 5GB
-      $f = [IO.File]::Create($Dst)
-      try {
-        $pos = 0L
-        while ($true) {
-          $chunk = Invoke-Command -Session $s -ArgumentList $item.path, $pos -ScriptBlock {
-            param($p, $o) $f = [IO.File]::OpenRead($p)
-            try { $b = New-Object byte[] 16MB; $f.Position = $o; $n = $f.Read($b, 0, $b.Length); if ($n -lt $b.Length) { [Array]::Resize([ref]$b, $n) }; ,$b }
-            finally { $f.Dispose() }
-          }
-          if ($chunk -isnot [byte[]] -or $chunk.Length -gt 16MB) { throw 'the VM sent something other than file data' }
-          if ($chunk.Length -eq 0) { break }
-          $pos += $chunk.Length
-          if ($pos -gt $budget) { throw ('not enough free disk space on this PC to copy {0}' -f $Src) }
-          $f.Write($chunk, 0, $chunk.Length)
-        }
-      } finally {
-        $f.Dispose()
+      try { Pull-File $s $item.path $Dst }
+      finally {
         if ($item.dir) { Invoke-Command -Session $s -ArgumentList $item.path -ScriptBlock { param($z) Remove-Item -LiteralPath $z -Force -ErrorAction SilentlyContinue } }
       }
       Done @{ dir = [bool]$item.dir }

@@ -69,6 +69,8 @@ static partial class Program
     static async Task<int> Main(string[] argv)
     {
         Console.OutputEncoding = new UTF8Encoding(false);
+        // Started by 'vmlab record' itself (never through 'vmlab ui', whose arguments come from VMLAB_UI_ARGS below).
+        if (argv.Length > 0 && argv[0] == "__record") return await Recorder.RunAsync(argv[1..]);
         // vmlab passes the arguments as a JSON array in VMLAB_UI_ARGS, so no shell can change them on the way.
         if (argv.Length == 0 && Environment.GetEnvironmentVariable("VMLAB_UI_ARGS") is { Length: > 0 } json)
             argv = System.Text.Json.Nodes.JsonNode.Parse(json)!.AsArray().Select(x => x!.GetValue<string>()).ToArray();

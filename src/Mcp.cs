@@ -23,7 +23,7 @@ static class Mcp
         ["name"] = name, ["description"] = desc,
         ["inputSchema"] = new JsonObject { ["type"] = "object", ["properties"] = props, ["required"] = new JsonArray(required.Select(r => (JsonNode)r).ToArray()) },
         ["annotations"] = name is "vm_list" or "vm_wait" ? new JsonObject { ["readOnlyHint"] = true }
-            : new JsonObject { ["readOnlyHint"] = false, ["destructiveHint"] = name is "vm_rm" or "vm_copy_out" or "vm_screenshot", ["openWorldHint"] = name is "vm_new" or "vm_exec" or "vm_exec_admin" },
+            : new JsonObject { ["readOnlyHint"] = false, ["destructiveHint"] = name is "vm_rm" or "vm_copy_out" or "vm_screenshot" or "vm_record", ["openWorldHint"] = name is "vm_new" or "vm_exec" or "vm_exec_admin" },
     };
     static JsonObject S(string d) => new() { ["type"] = "string", ["description"] = d };
     static JsonObject N(string d) => new() { ["type"] = "number", ["description"] = d };
@@ -34,6 +34,10 @@ static class Mcp
         Tool("vm_exec_admin", "Run a PowerShell script as Administrator inside the VM (no desktop/UI). Use for installs, certificates, MSIX. Returns the same as vm_exec.", new() { ["vm"] = S("VM name"), ["script"] = S("PowerShell script"), ["timeout_sec"] = N("10-3600, default 600") }, "vm", "script"),
         Tool("vm_ui", "Drive app UI in the VM's desktop, with the same commands, selectors and options as 'winapp ui'. args is the command line as a list, e.g. [\"inspect\",\"-a\",\"MyApp\",\"-i\"], [\"set-value\",\"NameBox\",\"Ada\",\"-a\",\"MyApp\"], [\"invoke\",\"Greet\",\"-a\",\"MyApp\"], [\"wait-for\",\"Result\",\"--value\",\"Hello, Ada!\",\"-a\",\"MyApp\"]. Commands: list-windows, inspect [-d depth] [-i], search, invoke, set-value, get-value, click (or --at x,y), send-keys [--via send-input], wait-for [--value v] [--contains] [--gone] [-t ms]. Selectors: a visible label, an AutomationId, or a slug from inspect/search; narrow with --type, --root. Use vm_screenshot to see the screen.",
             new() { ["vm"] = S("VM name"), ["args"] = new JsonObject { ["type"] = "array", ["items"] = new JsonObject { ["type"] = "string" }, ["description"] = "the 'winapp ui' command line, without 'winapp ui'" } }, "vm", "args"),
+        Tool("vm_record", "Record the VM's whole screen to an MP4 on this PC. action 'start' returns at once and the recording keeps going while you call vm_ui, vm_exec and so on; action 'stop' finishes it and saves it to host_path. Start can stop by itself after duration_sec.",
+            new() { ["vm"] = S("VM name"), ["action"] = new JsonObject { ["type"] = "string", ["enum"] = new JsonArray("start", "stop") }, ["host_path"] = S("stop: path of the .mp4 on this PC, inside the folder vmlab mcp was started in"),
+                ["fps"] = N("start: frames per second, default 15"), ["max_edge"] = N("start: shrink so the longest side is at most this many pixels (default: full size)"),
+                ["cursor"] = new JsonObject { ["type"] = "boolean", ["description"] = "start: draw the mouse pointer and clicks" }, ["duration_sec"] = N("start: stop by itself after this many seconds (default: until stop)") }, "vm", "action"),
         Tool("vm_copy_in", "Copy a file or folder from this PC into the VM. A folder's contents go into vm_path (created if needed), replacing files with the same name.", new() { ["vm"] = S("VM name"), ["host_path"] = S("path on this PC, inside the folder vmlab mcp was started in"), ["vm_path"] = S("full path in the VM, e.g. C:\\app") }, "vm", "host_path", "vm_path"),
         Tool("vm_copy_out", "Copy a file or folder from the VM to this PC. A folder's contents go into host_path; a file copied onto a folder goes inside it. Existing files are overwritten.", new() { ["vm"] = S("VM name"), ["vm_path"] = S("full path in the VM"), ["host_path"] = S("path on this PC, inside the folder vmlab mcp was started in") }, "vm", "vm_path", "host_path"),
         Tool("vm_screenshot", "Save a 1920x1080 PNG of the VM's screen to this PC.", new() { ["vm"] = S("VM name"), ["host_path"] = S("path of the .png on this PC, inside the folder vmlab mcp was started in") }, "vm", "host_path"),
@@ -53,6 +57,12 @@ static class Mcp
             "vm_exec" => Client.Call(new() { ["verb"] = "exec", ["name"] = Arg("vm"), ["script"] = Arg("script"), ["timeout"] = Timeout() }, Timeout() + 180),
             "vm_exec_admin" => Client.Call(new() { ["verb"] = "exec-admin", ["name"] = Arg("vm"), ["script"] = Arg("script"), ["timeout"] = Timeout() }, Timeout() + 180),
             "vm_start" => Client.Call(new() { ["verb"] = "start", ["name"] = Arg("vm") }),
+            "vm_record" => Arg("action") switch
+            {
+                "start" => Client.Call(new() { ["verb"] = "record-start", ["name"] = Arg("vm"), ["fps"] = (int)(a["fps"]?.GetValue<double>() ?? 15), ["maxEdge"] = (int)(a["max_edge"]?.GetValue<double>() ?? 0), ["cursor"] = a["cursor"]?.GetValue<bool>() == true, ["durationSec"] = (int)(a["duration_sec"]?.GetValue<double>() ?? 0) }),
+                "stop" => Client.Call(new() { ["verb"] = "record-stop", ["name"] = Arg("vm"), ["dst"] = HostPath(_root, Arg("host_path")) }),
+                var x => throw new ArgumentException($"action must be start or stop, not '{x}'"),
+            },
             "vm_ui" => UiCall(Arg("vm"), a["args"] as JsonArray ?? throw new ArgumentException("args must be a list of strings")),
             "vm_copy_in" => Client.Call(new() { ["verb"] = "cp-in", ["name"] = Arg("vm"), ["src"] = HostPath(_root, Arg("host_path")), ["dst"] = Arg("vm_path") }),
             "vm_copy_out" => Client.Call(new() { ["verb"] = "cp-out", ["name"] = Arg("vm"), ["src"] = Arg("vm_path"), ["dst"] = HostPath(_root, Arg("host_path")) }),
@@ -137,6 +147,7 @@ static class Mcp
             case "vm_copy_out": return ($"Copied {A("vm")}:{A("vm_path")} to {HostPath(_root, A("host_path"))}.", false);
             case "vm_screenshot": return ($"Saved {HostPath(_root, A("host_path"))}.", false);
             case "vm_rm": return ($"Deleted VM {A("vm")}.", false);
+            case "vm_record": return (A("action") == "start" ? $"Recording {A("vm")}'s screen. Call vm_record with action 'stop' to save it." : Cli.RecordSummary(r, HostPath(_root, A("host_path"))) + ".", false);
             case "vm_start": return ($"{A("vm")} is running and signed in ({r["sec"]} s).", false);
             default:
                 var vms = r["vms"]!.AsArray();

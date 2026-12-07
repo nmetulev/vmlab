@@ -48,6 +48,9 @@ static class Program
                                               search, invoke, set-value, get-value, click, send-keys, wait-for
                                               vmlab ui vm1 set-value Name Ada -a MyApp   (vmlab ui vm1 --help: more)
           vmlab screenshot <vm> <file.png>    screenshot of the VM's screen
+          vmlab record <vm> --start           record the VM's screen to MP4 while you keep running commands
+                                              [--fps <n>] [--max-edge <px>] [--cursor] [--duration-sec <n>]
+          vmlab record <vm> --stop <file.mp4> stop and save the recording
           vmlab rm <vm>... | --all            delete VMs
           vmlab list                          list your VMs
           vmlab start <vm>                    start a VM that is off (VMs turn off when this PC restarts)

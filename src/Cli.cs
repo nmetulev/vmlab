@@ -73,6 +73,33 @@ static class Cli
                     Console.Error.Write(r["stderr"]?.GetValue<string>());
                     return int.TryParse(r["exit"]?.GetValue<string>(), out var code) ? code : 1;
                 }
+            case "record":
+                {
+                    const string usage = "usage: vmlab record <vm> --start [--fps <n>] [--max-edge <px>] [--cursor] [--duration-sec <n>]   or   vmlab record <vm> --stop <file.mp4>";
+                    if (a.Length < 3) throw new ArgumentException(usage);
+                    if (a[2] == "--stop")
+                    {
+                        if (a.Length != 4) throw new ArgumentException(usage);
+                        Console.Error.WriteLine($"Stopping the recording of {a[1]}...");
+                        var r = Client.Check(await Client.Call(new JsonObject { ["verb"] = "record-stop", ["name"] = a[1], ["dst"] = Path.GetFullPath(a[3]) }));
+                        Console.WriteLine(RecordSummary(r, Path.GetFullPath(a[3])));
+                        return 0;
+                    }
+                    if (a[2] != "--start") throw new ArgumentException(usage);
+                    var req = new JsonObject { ["verb"] = "record-start", ["name"] = a[1] };
+                    for (int i = 3; i < a.Length; i++)
+                    {
+                        if (a[i] == "--cursor") { req["cursor"] = true; continue; }
+                        var flag = a[i];
+                        var key = flag switch { "--fps" => "fps", "--max-edge" => "maxEdge", "--duration-sec" => "durationSec", _ => throw new ArgumentException($"unexpected '{flag}'. {usage}") };
+                        if (i + 1 >= a.Length || !int.TryParse(a[++i], out var n)) throw new ArgumentException($"{flag} needs a number");
+                        req[key] = n;
+                    }
+                    Client.Check(await Client.Call(req));
+                    var auto = req["durationSec"]?.GetValue<int>() is > 0 and var d ? $"; it stops by itself after {d} s" : "";
+                    Console.WriteLine($"Recording {a[1]}'s screen{auto}. Save it with: vmlab record {a[1]} --stop <file.mp4>");
+                    return 0;
+                }
             case "start":
                 if (a.Length != 2) throw new ArgumentException("usage: vmlab start <vm>");
                 Client.Check(await Client.Call(new JsonObject { ["verb"] = "start", ["name"] = a[1] }, progress: m => Console.Error.WriteLine(m + "...")));
@@ -126,6 +153,10 @@ static class Cli
                 throw new ArgumentException($"unknown command '{a[0]}'. Run 'vmlab help'.");
         }
     }
+
+    internal static string RecordSummary(JsonObject r, string file) =>
+        $"Saved {file}: {r["seconds"]} s, {r["frames"]} frames ({r["fps"]} fps), {r["width"]}x{r["height"]}, {(r["bytes"]?.GetValue<long>() ?? 0) / 1024.0 / 1024:F1} MB" +
+        (r["stopReason"]?.GetValue<string>() is { } why && why is not ("cancelled" or "duration_elapsed") ? $" (ended early: {why})" : "");
 
     // Seconds a 'vmlab ui' job may take: a minute, plus any wait-for time (-t is in milliseconds, as in winapp).
     internal static int UiTimeout(IReadOnlyList<string> args)

@@ -31,7 +31,7 @@ static class ServiceHost
 
 sealed partial class PipeServer : BackgroundService
 {
-    static readonly HashSet<string> Verbs = ["new", "start", "exec", "exec-admin", "ui", "cp-in", "cp-out", "screenshot", "rm", "list", "ping"];
+    static readonly HashSet<string> Verbs = ["new", "start", "exec", "exec-admin", "ui", "record-start", "record-stop", "cp-in", "cp-out", "screenshot", "rm", "list", "ping"];
     readonly ConcurrentDictionary<string, SemaphoreSlim> _vmLocks = new(StringComparer.OrdinalIgnoreCase);
     readonly string _tmp = Path.Combine(Paths.Data, "tmp");
     // Warm vmlab-core.ps1 workers. Requests for different VMs run in parallel, each on its own worker.
@@ -157,6 +157,20 @@ sealed partial class PipeServer : BackgroundService
                     if (uiArgs.Count is 0 or > 64 || uiArgs.Any(x => x is not JsonValue v || !v.TryGetValue<string>(out var s) || s.Length > 8192 || s.Contains('\0')))
                         throw new ArgumentException("args must be 1-64 strings");
                     args.AddRange(["-UiArgs", uiArgs.ToJsonString(), "-Timeout", timeout.ToString()]);
+                    break;
+                case "record-start":
+                    {
+                        // Starting only takes a few seconds; the recording itself runs in the VM without holding this VM's lock.
+                        int fps = req["fps"]?.GetValue<int>() ?? 15, maxEdge = req["maxEdge"]?.GetValue<int>() ?? 0, duration = req["durationSec"]?.GetValue<int>() ?? 0;
+                        if (fps is < 1 or > 60) throw new ArgumentException("--fps must be 1 to 60");
+                        if (maxEdge != 0 && maxEdge is < 64 or > 7680) throw new ArgumentException("--max-edge must be 0 (full size) or 64 to 7680");
+                        if (duration is < 0 or > 86400) throw new ArgumentException("--duration-sec must be 0 (until --stop) to 86400");
+                        args.AddRange(["-Fps", fps.ToString(), "-MaxEdge", maxEdge.ToString(), "-Cursor", req["cursor"]?.GetValue<bool>() == true ? "true" : "false", "-Duration", duration.ToString(), "-Timeout", "60"]);
+                        break;
+                    }
+                case "record-stop":
+                    exportFrom = Path.Combine(stage, "recording.mp4"); exportTo = Req(req, "dst"); exportLeaf = "recording.mp4";
+                    args.AddRange(["-Dst", exportFrom]);
                     break;
                 case "cp-in":
                     args.AddRange(["-Src", UserFiles.Import(pipe, Req(req, "src"), stage, gone), "-Dst", VmPath(name!, Req(req, "dst"))]);

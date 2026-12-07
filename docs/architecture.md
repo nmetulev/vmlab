@@ -56,7 +56,7 @@ flowchart LR
     Core -- "PowerShell Direct<br/>(no network)" --> VM
     subgraph VM["Windows VM"]
         Inbox["C:\vmlab\inbox"] --> Helper["Guest helper<br/>(signed-in desktop)"]
-        Helper --> UiExe["vmlab-ui.exe<br/>(vmlab ui: UI Automation)"]
+        Helper --> UiExe["vmlab-ui.exe<br/>(vmlab ui: UI Automation;<br/>vmlab record: MP4 in the background)"]
         Helper --> Outbox["C:\vmlab\outbox"]
         Admin["Admin jobs<br/>(elevated, no desktop)"]
     end
@@ -96,6 +96,12 @@ PowerShell Direct, without a desktop.
 `winapp ui`), which setup installs next to the scripts. The first `vmlab ui` call on a VM copies it in with
 `Copy-VMFile`, into a folder named after its content hash, so a newer vmlab brings its own copy. The job then runs it
 with your arguments, passed as JSON so no shell can change them on the way.
+
+`vmlab record --start` uses the same `vmlab-ui.exe`: a short desktop job starts it in the background as a recorder
+of the whole screen, and returns once the first frame is captured. Because the job ends right away, it doesn't hold
+the VM's lock, and `exec` and `ui` commands keep running while it records. `--stop` leaves a stop file the recorder
+watches; it finishes the MP4, and vmlab copies it out the same way as `cp` (as plain bytes, saved as you). Only one
+recording per VM runs at a time.
 
 ## 3. What happens on `vmlab exec`
 

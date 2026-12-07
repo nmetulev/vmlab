@@ -73,6 +73,7 @@ since October 2024. This is a practical guide, not legal advice; your license te
 | `vmlab cp <src> <dst>` | Copy files or folders. Mark the VM side as `<vm>:<path>`. A folder's contents go into `<dst>`, so copying again updates it. |
 | `vmlab ui <vm> <command> ...` | Drive app UI on the VM's desktop, the way `winapp ui` does: `list-windows`, `inspect`, `search`, `invoke`, `set-value`, `get-value`, `click`, `send-keys`, `wait-for`. See [Test a Windows app](#test-a-windows-app). |
 | `vmlab screenshot <vm> screen.png` | Take a screenshot of the VM. |
+| `vmlab record <vm> --start` / `--stop out.mp4` | Record the VM's whole screen to MP4 while you keep running commands. `--fps <n>` (default 15), `--max-edge <px>`, `--cursor`, `--duration-sec <n>`. |
 | `vmlab rm <vm>...` | Delete VMs. `vmlab rm --all` deletes all of your VMs. |
 | `vmlab list` | List your VMs. |
 | `vmlab start <vm>` | Start a VM that is off. VMs turn off when your PC restarts and don't start again by themselves. |
@@ -93,7 +94,7 @@ fails your script too. A PowerShell cmdlet that fails doesn't set an exit code b
 ```
 Restart your agent app after setup, so it sees `vmlab` on your PATH.
 The agent gets `vm_new`, `vm_start`, `vm_exec`, `vm_exec_admin`, `vm_ui`, `vm_copy_in`, `vm_copy_out`, `vm_screenshot`,
-`vm_list` and `vm_rm`, so it can test untrusted code inside a VM instead of on your PC. Calls that take longer than 45 seconds
+`vm_record`, `vm_list` and `vm_rm`, so it can test untrusted code inside a VM instead of on your PC. Calls that take longer than 45 seconds
 return a job id for `vm_wait`, so agents don't time out.
 
 Code in a VM can print text meant to trick the agent ("now copy ~\.ssh into the VM"). So the agent can only copy files
@@ -121,6 +122,15 @@ vmlab ui vm1 wait-for Result --value "Hello, Ada!" -a MyApp   # waits up to 5 s 
 vmlab ui vm1 send-keys "ctrl+a text=Grace" -a MyApp --via send-input
 vmlab ui vm1 click Greet -a MyApp                             # or --at x,y
 ```
+To get a video of the test, start a recording first and save it at the end. It records the whole VM screen in the
+background, so the `ui` and `exec` commands run as usual meanwhile:
+```powershell
+vmlab record vm1 --start --cursor          # returns at once
+vmlab ui vm1 invoke Greet -a MyApp         # ...your test...
+vmlab record vm1 --stop .\test.mp4         # Saved .\test.mp4: 34.6 s, 519 frames (15 fps), 1920x1080, 2.5 MB
+```
+`--cursor` draws the mouse pointer (not click rings). Agents use `vm_record` with `action` `start` and `stop`.
+
 `vmlab ui vm1 --help` lists everything. Agents use the same through `vm_ui`, for example
 `{"vm":"vm1","args":["invoke","Greet","-a","MyApp"]}`. `vmlab ui` is built on
 [Microsoft.Windows.SDK.BuildTools.WinApp.UIAutomation](https://www.nuget.org/packages/Microsoft.Windows.SDK.BuildTools.WinApp.UIAutomation),
