@@ -44,7 +44,12 @@ Each release lists the SHA-256 hash of both exes, and attaches them as `SHA256SU
 ```powershell
 Get-FileHash .\vmlab-x64.exe     # the Hash must match the line for vmlab-x64.exe in SHA256SUMS.txt
 ```
-The exe isn't code-signed yet, so Windows SmartScreen may say "Windows protected your PC" the first time. That's
+Releases are built and published by [GitHub Actions](.github/workflows/release.yml) from the tagged source, not on
+anyone's PC; each release links to the run that built it. When a release says its exes are code-signed, check the signature too:
+```powershell
+Get-AuthenticodeSignature .\vmlab-x64.exe | Format-List Status, SignerCertificate   # Status must be Valid
+```
+An unsigned exe (older releases) may make Windows SmartScreen say "Windows protected your PC" the first time. That's
 expected for an unsigned download that few people have run yet: if the hash matches, choose **More info → Run anyway**.
 
 ### Where do I get a Windows image?
@@ -233,4 +238,9 @@ dotnet test tests\vmlab.Tests
 ```
 Release builds use Native AOT, so besides the .NET 10 SDK they need Visual Studio's "Desktop development with C++" with
 the x64 and ARM64 build tools. `dotnet build` alone doesn't need them.
+
+To release, set the version in `src/Program.cs`, optionally write the notes in `docs/releases/<tag>.md`, then push a tag
+(`git tag v0.5.0; git push origin v0.5.0`; a tag with a `-`, like `v0.5.0-rc1`, is a prerelease). The
+[release workflow](.github/workflows/release.yml) tests and builds it, waits for approval on the `release` environment,
+then signs the exes with Azure Artifact Signing and publishes the release with `SHA256SUMS.txt`.
 ```

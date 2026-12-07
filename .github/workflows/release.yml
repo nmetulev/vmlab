@@ -1,0 +1,194 @@
+# Builds, signs and publishes a release when a v* tag is pushed, so releases don't depend on any one PC.
+#   git tag v0.5.0 && git push origin v0.5.0     (a tag with a '-', like v0.5.0-rc1, becomes a prerelease)
+# 1. build: tests and an unsigned build of both exes, so a broken tag fails before anyone is asked to approve.
+# 2. release: waits for approval on the 'release' environment, then rebuilds, signs with Azure Artifact Signing and
+#    creates the GitHub release with the exes and SHA256SUMS.txt.
+# Release notes come from docs/releases/<tag>.md if it exists, else the annotated tag's message, else GitHub's generated
+# notes; the hashes and how to check them are added at the end.
+# Signing uses OIDC (no secrets) and the release environment's variables. Until ARTIFACT_SIGNING_PROFILE is set it's
+# skipped and the release says the exes aren't signed. Running this workflow by hand on a branch just builds and tests.
+name: release
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: 10.0.x
+      - name: Check the tag matches the version
+        if: github.ref_type == 'tag'
+        shell: pwsh
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          $version = [regex]::Match((Get-Content src/Program.cs -Raw), 'const string Version = "([^"]+)"').Groups[1].Value
+          $tagVersion = $env:TAG -replace '^v'
+          if ($tagVersion -ne $version -and -not $tagVersion.StartsWith("$version-")) {
+            throw "Tag $env:TAG doesn't match the version in src/Program.cs ($version). Update the version, or tag v$version."
+          }
+      - name: Test
+        run: dotnet test tests/vmlab.Tests -c Release
+      - name: Build (unsigned)
+        shell: pwsh
+        run: ./build.ps1
+      - uses: actions/upload-artifact@v7
+        with:
+          name: vmlab-unsigned
+          path: dist/
+          retention-days: 7
+
+  release:
+    needs: build
+    if: github.ref_type == 'tag' && startsWith(github.ref_name, 'v')
+    runs-on: windows-latest
+    environment: release
+    permissions:
+      contents: write   # create the release
+      id-token: write   # sign in to Azure with OIDC
+    env:
+      TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: 10.0.x
+      - name: Check signing settings
+        id: signing
+        shell: pwsh
+        env:
+          AZURE_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+          AZURE_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+          AZURE_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+          ARTIFACT_SIGNING_ENDPOINT: ${{ vars.ARTIFACT_SIGNING_ENDPOINT }}
+          ARTIFACT_SIGNING_ACCOUNT: ${{ vars.ARTIFACT_SIGNING_ACCOUNT }}
+          ARTIFACT_SIGNING_PROFILE: ${{ vars.ARTIFACT_SIGNING_PROFILE }}
+        run: |
+          $names = 'AZURE_CLIENT_ID', 'AZURE_TENANT_ID', 'AZURE_SUBSCRIPTION_ID', 'ARTIFACT_SIGNING_ENDPOINT', 'ARTIFACT_SIGNING_ACCOUNT', 'ARTIFACT_SIGNING_PROFILE'
+          $missing = $names | Where-Object { -not [Environment]::GetEnvironmentVariable($_) }
+          if ($missing) {
+            "::warning::Not signing: the release environment has no $($missing -join ', '). The release will be unsigned."
+            'enabled=false' >> $env:GITHUB_OUTPUT
+          } else {
+            'enabled=true' >> $env:GITHUB_OUTPUT
+          }
+
+      - name: Build vmlab-ui
+        shell: pwsh
+        run: ./build.ps1 -Step Ui
+      - name: Sign in to Azure
+        if: steps.signing.outputs.enabled == 'true'
+        uses: azure/login@v3
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - name: Sign vmlab-ui (before it's embedded in vmlab.exe)
+        if: steps.signing.outputs.enabled == 'true'
+        uses: azure/artifact-signing-action@v2
+        with:
+          endpoint: ${{ vars.ARTIFACT_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ vars.ARTIFACT_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ vars.ARTIFACT_SIGNING_PROFILE }}
+          files: |
+            ${{ github.workspace }}\out\ui-x64\vmlab-ui.exe
+            ${{ github.workspace }}\out\ui-arm64\vmlab-ui.exe
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+          description: vmlab
+          description-url: https://github.com/${{ github.repository }}
+          exclude-environment-credential: true
+          exclude-azure-cli-credential: false
+
+      - name: Build vmlab
+        shell: pwsh
+        run: ./build.ps1 -Step App
+      - name: Sign vmlab
+        if: steps.signing.outputs.enabled == 'true'
+        uses: azure/artifact-signing-action@v2
+        with:
+          endpoint: ${{ vars.ARTIFACT_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ vars.ARTIFACT_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ vars.ARTIFACT_SIGNING_PROFILE }}
+          files: |
+            ${{ github.workspace }}\dist\vmlab-x64.exe
+            ${{ github.workspace }}\dist\vmlab-arm64.exe
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+          description: vmlab
+          description-url: https://github.com/${{ github.repository }}
+          exclude-environment-credential: true
+          exclude-azure-cli-credential: false
+      - name: Check the signatures
+        if: steps.signing.outputs.enabled == 'true'
+        shell: pwsh
+        run: |
+          $files = 'out\ui-x64\vmlab-ui.exe', 'out\ui-arm64\vmlab-ui.exe', 'dist\vmlab-x64.exe', 'dist\vmlab-arm64.exe'
+          foreach ($f in $files) {
+            $s = Get-AuthenticodeSignature $f
+            "{0}: {1}, {2}, timestamped: {3}" -f $f, $s.Status, $s.SignerCertificate.Subject, [bool]$s.TimeStamperCertificate
+            if ($s.Status -ne 'Valid' -or -not $s.TimeStamperCertificate) { throw "$f isn't validly signed and timestamped." }
+          }
+
+      - name: Hash
+        shell: pwsh
+        run: ./build.ps1 -Step Sums
+      - name: Write the release notes
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SIGNED: ${{ steps.signing.outputs.enabled }}
+        run: |
+          git fetch --force origin "refs/tags/${env:TAG}:refs/tags/${env:TAG}"
+          $file = "docs/releases/$env:TAG.md"
+          if (Test-Path $file) {
+            $notes = Get-Content $file -Raw
+          } elseif ((git cat-file -t "refs/tags/$env:TAG") -eq 'tag') {
+            $notes = (git for-each-ref "refs/tags/$env:TAG" --format='%(contents:subject)%0a%0a%(contents:body)') -join "`n"
+          } else {
+            $notes = gh api "repos/${{ github.repository }}/releases/generate-notes" -f tag_name="$env:TAG" --jq .body
+          }
+          if ($env:SIGNED -eq 'true') {
+            $subject = (Get-AuthenticodeSignature dist\vmlab-x64.exe).SignerCertificate.Subject
+            $signing = "The exes are code-signed (``$subject``). ``Get-AuthenticodeSignature .\vmlab-x64.exe`` should show **Valid**."
+          } else {
+            $signing = "The exes aren't code-signed yet, so SmartScreen may warn the first time. If the hash matches, choose **More info → Run anyway**."
+          }
+          $sums = (Get-Content dist\SHA256SUMS.txt) -join "`n"
+          $run = "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          @"
+          $($notes.TrimEnd())
+
+          ## Verify your download
+
+          ``````
+          $sums
+          ``````
+          ``````powershell
+          Get-FileHash .\vmlab-x64.exe    # must match the line above (also in SHA256SUMS.txt)
+          ``````
+          $signing
+
+          Built from ``$env:TAG`` by [GitHub Actions]($run).
+          "@ | Set-Content release-notes.md -Encoding utf8
+          Get-Content release-notes.md
+      - name: Create the release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $kind = @(if ($env:TAG.Contains('-')) { '--prerelease', '--latest=false' } else { '--latest' })
+          gh release create $env:TAG dist\vmlab-x64.exe dist\vmlab-arm64.exe dist\SHA256SUMS.txt `
+            --verify-tag --title "vmlab $($env:TAG -replace '^v')" --notes-file release-notes.md @kind
