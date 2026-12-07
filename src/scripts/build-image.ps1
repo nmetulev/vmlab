@@ -51,8 +51,10 @@ if ($Image -match '\.iso$') {
     $s = (Get-Partition -DiskNumber $disk.Number -PartitionNumber $efi.PartitionNumber).DriveLetter
     $w = (Get-Partition -DiskNumber $disk.Number -PartitionNumber $winP.PartitionNumber).DriveLetter
     Expand-WindowsImage -ImagePath $wim -Index $pick.ImageIndex -ApplyPath "${w}:\" | Out-Null
-    & bcdboot "${w}:\Windows" /s "${s}:" /f UEFI | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw "bcdboot failed ($LASTEXITCODE)" }
+    # Use the image's own bcdboot when it has one: the host's can fail on an older Windows (Windows 10 on a 26xxx host: 193).
+    $bcd = "${w}:\Windows\System32\bcdboot.exe"; if (-not (Test-Path $bcd)) { $bcd = 'bcdboot' }
+    $bcdOut = & $bcd "${w}:\Windows" /s "${s}:" /f UEFI 2>&1
+    if ($LASTEXITCODE -ne 0) { throw "bcdboot failed ($LASTEXITCODE): $bcdOut" }
     } finally { Dismount-VHD -Path $Out }
   } finally { Dismount-DiskImage -ImagePath $Image -ErrorAction SilentlyContinue | Out-Null }
 } elseif ($Image -match '\.vhdx?$') {
