@@ -1,3 +1,5 @@
+using System.Diagnostics;
+using System.Security.Principal;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 
@@ -11,24 +13,85 @@ static class Cli
         {
             case "new":
                 {
-                    bool offline = a.Contains("--offline", StringComparer.OrdinalIgnoreCase);
-                    var rest = a[1..].Where(x => !x.Equals("--offline", StringComparison.OrdinalIgnoreCase)).ToArray();
-                    if (rest.Length > 1 || rest.Any(x => x.StartsWith('-'))) throw new ArgumentException("usage: vmlab new [name] [--offline]");
+                    const string usage = "usage: vmlab new [name] [--image <image>] [--cpu <n>] [--memory <GB>] [--offline]";
+                    var req = new JsonObject { ["verb"] = "new" };
+                    for (int i = 1; i < a.Length; i++)
+                    {
+                        var flag = a[i];
+                        if (flag == "--offline") { req["offline"] = true; continue; }
+                        if (flag is "--image" or "--cpu" or "--memory")
+                        {
+                            if (i + 1 >= a.Length) throw new ArgumentException($"{flag} needs a value. {usage}");
+                            var v = a[++i];
+                            if (flag == "--image") req["image"] = v;
+                            else req[flag == "--cpu" ? "cpu" : "memGB"] = int.TryParse(v, out var n) ? n : throw new ArgumentException($"{flag} needs a number, not '{v}'");
+                            continue;
+                        }
+                        if (flag.StartsWith('-') || req["name"] is not null) throw new ArgumentException($"unexpected '{flag}'. {usage}");
+                        req["name"] = flag;
+                    }
                     // Progress goes to stderr so scripts can keep using the name printed on stdout.
-                    var r = Client.Check(await Client.Call(new JsonObject { ["verb"] = "new", ["name"] = rest.FirstOrDefault(), ["offline"] = offline }, progress: m => Console.Error.WriteLine(m + "...")));
-                    Console.Error.WriteLine($"{r["name"]} is ready ({r["sec"]} s)");
+                    var r = Client.Check(await Client.Call(req, progress: m => Console.Error.WriteLine(m + "...")));
+                    Console.Error.WriteLine($"{r["name"]} is ready ({r["sec"]} s): image '{r["image"]}' ({r["windows"]}), {Cores(r["cpu"])}, {r["memGB"]} GB");
                     Console.WriteLine(r["name"]);
+                    return 0;
+                }
+            case "stop":
+                if (a.Length != 2) throw new ArgumentException("usage: vmlab stop <vm>");
+                Client.Check(await Client.Call(new JsonObject { ["verb"] = "stop", ["name"] = a[1] }, progress: m => Console.Error.WriteLine(m + "...")));
+                Console.WriteLine($"{a[1]} is off; its disk is kept. Start it again with: vmlab start {a[1]}");
+                return 0;
+            case "images":
+                {
+                    if (a.Length != 1) throw new ArgumentException("usage: vmlab images");
+                    var images = Client.Check(await Client.Call(new JsonObject { ["verb"] = "images" }))["images"]!.AsArray();
+                    if (images.Count == 0) { Console.WriteLine("no images. Make one (as admin): vmlab setup --image <file> or vmlab setup --eval"); return 0; }
+                    foreach (var i in images) Console.WriteLine(ImageLine(i!.AsObject()));
+                    return 0;
+                }
+            case "image":
+                {
+                    const string usage = "usage: vmlab image rm <image>  |  vmlab image default <image>  |  vmlab image save <vm> --name <image>";
+                    if (a.Length >= 3 && a[1] == "rm" && a.Length == 3)
+                    {
+                        Client.Check(await Client.Call(new JsonObject { ["verb"] = "image-rm", ["image"] = a[2] }));
+                        Console.WriteLine($"removed image {a[2]}");
+                    }
+                    else if (a.Length == 3 && a[1] == "default")
+                    {
+                        Client.Check(await Client.Call(new JsonObject { ["verb"] = "image-default", ["image"] = a[2] }));
+                        Console.WriteLine($"'{a[2]}' is now the default image for vmlab new");
+                    }
+                    else if (a.Length == 5 && a[1] == "save" && a[3] == "--name")
+                    {
+                        var r = Client.Check(await Client.Call(new JsonObject { ["verb"] = "image-save", ["name"] = a[2], ["newImage"] = a[4] }, 3900, m => Console.Error.WriteLine(m + "...")));
+                        Console.WriteLine($"Saved {a[2]} as image '{a[4]}' ({r["sizeGB"]} GB, based on '{r["source"]}'). Use it with: vmlab new --image {a[4]}");
+                    }
+                    else throw new ArgumentException(usage);
+                    return 0;
+                }
+            case "open":
+                {
+                    if (a.Length != 2) throw new ArgumentException("usage: vmlab open <vm>");
+                    // vmconnect talks to Hyper-V directly, so it needs Hyper-V rights that vmlab itself doesn't.
+                    var me = new WindowsPrincipal(WindowsIdentity.GetCurrent());
+                    if (!me.IsInRole(new SecurityIdentifier("S-1-5-32-578")) && !me.IsInRole(WindowsBuiltInRole.Administrator))
+                        throw new InvalidOperationException("opening a VM's window needs Hyper-V access. An admin can add you: net localgroup \"Hyper-V Administrators\" %USERNAME% /add (then sign out and in)");
+                    Client.Check(await Client.Call(new JsonObject { ["verb"] = "console", ["name"] = a[1] }));
+                    Process.Start(new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "vmconnect.exe"), ["localhost", a[1]]) { UseShellExecute = false });
+                    Console.WriteLine($"Opened {a[1]}'s window. It is signed in as 'vmlab'; closing the window leaves the VM running.");
                     return 0;
                 }
             case "exec":
                 {
-                    if (a.Length < 3) throw new ArgumentException("usage: vmlab exec <vm> [--admin] [--timeout <sec>] -- <command>   or   --file <script.ps1>");
-                    bool admin = false; int timeout = 600; string? script = null;
+                    if (a.Length < 3) throw new ArgumentException("usage: vmlab exec <vm> [--admin] [--timeout <sec>] [--json] -- <command>   or   --file <script.ps1>");
+                    bool admin = false, json = false; int timeout = 600; string? script = null;
                     // vmlab's own options come first; the command starts at '--' or at the first other word.
                     for (int i = 2; i < a.Length; i++)
                     {
                         if (a[i] is "-h" or "--help" or "/?") return Program.Usage();
                         if (a[i] == "--admin") admin = true;
+                        else if (a[i] == "--json") json = true;
                         else if (a[i] == "--timeout")
                         {
                             if (i + 1 >= a.Length || !int.TryParse(a[++i], out timeout) || timeout is < 10 or > 3600) throw new ArgumentException("--timeout needs a number of seconds from 10 to 3600");
@@ -43,35 +106,28 @@ static class Cli
                         else { script = string.Join(" ", a[i..]); break; }
                     }
                     if (string.IsNullOrWhiteSpace(script)) throw new ArgumentException("nothing to run");
-                    var r = await Client.Call(new JsonObject { ["verb"] = admin ? "exec-admin" : "exec", ["name"] = a[1], ["script"] = script, ["timeout"] = timeout }, timeout + 180, Console.Error.WriteLine);
-                    Client.Check(r);
-                    Console.Write(r["stdout"]?.GetValue<string>());
-                    Console.Error.Write(r["stderr"]?.GetValue<string>());
-                    var exit = r["exit"]?.GetValue<string>();
-                    if (int.TryParse(exit, out var code)) return code;
-                    Console.Error.WriteLine(exit == "timeout" ? $"vmlab: timed out after {timeout} s (use --timeout <sec> to allow longer)" : $"vmlab: {exit}");
-                    return 1;
+                    return await Job(a[1], new JsonObject { ["verb"] = admin ? "exec-admin" : "exec", ["name"] = a[1], ["script"] = script, ["timeout"] = timeout }, timeout, json);
                 }
             case "cp":
                 {
-                    if (a.Length != 3) throw new ArgumentException("usage: vmlab cp <src> <dst>  (one side is <vm>:<path>)");
+                    // --json may go anywhere: neither side of a copy starts with '--'.
+                    bool json = a.Contains("--json"); a = a.Where(x => x != "--json").ToArray();
+                    if (a.Length != 3) throw new ArgumentException("usage: vmlab cp <src> <dst> [--json]  (one side is <vm>:<path>)");
                     var (srcVm, srcPath) = SplitVm(a[1]); var (dstVm, dstPath) = SplitVm(a[2]);
                     if ((srcVm is null) == (dstVm is null)) throw new ArgumentException("exactly one side must be <vm>:<path>, e.g. vm1:C:\\app");
                     var req = srcVm is null
                         ? new JsonObject { ["verb"] = "cp-in", ["name"] = dstVm, ["src"] = Path.GetFullPath(srcPath), ["dst"] = dstPath }
                         : new JsonObject { ["verb"] = "cp-out", ["name"] = srcVm, ["src"] = srcPath, ["dst"] = Path.GetFullPath(dstPath) };
-                    Client.Check(await Client.Call(req));
-                    return 0;
+                    return await Job((srcVm ?? dstVm)!, req, null, json);
                 }
             case "ui":
                 {
                     // Everything after the VM name goes to vmlab-ui in the VM as is: 'vmlab ui vm1 invoke Save -a notepad'.
-                    if (a.Length < 3) throw new ArgumentException("usage: vmlab ui <vm> <command> ...   (vmlab ui <vm> --help lists the commands)");
+                    // --json (anywhere, as with winapp ui) is vmlab's: the result as one JSON object.
+                    bool json = a.Skip(2).Contains("--json"); a = [.. a.Take(2), .. a.Skip(2).Where(x => x != "--json")];
+                    if (a.Length < 3) throw new ArgumentException("usage: vmlab ui <vm> <command> ... [--json]   (vmlab ui <vm> --help lists the commands)");
                     int timeout = UiTimeout(a[2..]);
-                    var r = Client.Check(await Client.Call(new JsonObject { ["verb"] = "ui", ["name"] = a[1], ["args"] = new JsonArray(a[2..].Select(x => (JsonNode)x).ToArray()), ["timeout"] = timeout }, timeout + 180, Console.Error.WriteLine));
-                    Console.Write(r["stdout"]?.GetValue<string>());
-                    Console.Error.Write(r["stderr"]?.GetValue<string>());
-                    return int.TryParse(r["exit"]?.GetValue<string>(), out var code) ? code : 1;
+                    return await Job(a[1], new JsonObject { ["verb"] = "ui", ["name"] = a[1], ["args"] = new JsonArray(a[2..].Select(x => (JsonNode)x).ToArray()), ["timeout"] = timeout }, timeout, json);
                 }
             case "record":
                 {
@@ -131,7 +187,7 @@ static class Cli
                     var r = Client.Check(await Client.Call(new JsonObject { ["verb"] = "list" }));
                     var vms = r["vms"]!.AsArray();
                     if (vms.Count == 0) { Console.WriteLine("no VMs"); return 0; }
-                    foreach (var v in vms) Console.WriteLine($"{v!["name"],-24} {v["state"],-10} {v["uptime"]} min");
+                    foreach (var v in vms) Console.WriteLine($"{v!["name"],-24} {v["state"],-8} {v["uptime"],4} min  {Cores(v["cpu"]),-8} {v["memGB"],2} GB  {v["image"]}{(v["windows"] is { } w ? $" ({w})" : "")}");
                     return 0;
                 }
             case "status":
@@ -140,11 +196,16 @@ static class Cli
                     var r = Client.Check(await Client.Call(new JsonObject { ["verb"] = "ping" }, 10));
                     var vms = Client.Check(await Client.Call(new JsonObject { ["verb"] = "list" }))["vms"]!.AsArray().Where(v => v!["state"]?.GetValue<string>() == "Running").ToList();
                     var load = vms.Count == 0 ? "No VMs running." : $"{vms.Count} VM{(vms.Count == 1 ? "" : "s")} running ({vms.Sum(v => v!["cpu"]?.GetValue<int>() ?? 0)} cores, {vms.Sum(v => v!["memGB"]?.GetValue<int>() ?? 0)} GB).";
-                    Console.WriteLine($"vmlab service {r["version"]} is running. {load} Base image: {r["image"]}");
-                    if (DateTime.TryParse(r["evalExpires"]?.GetValue<string>(), out var expires))
-                        Console.WriteLine((expires - DateTime.Today).Days is var left and > 0
-                            ? $"The VMs run the Windows 11 Enterprise evaluation: {left} days left (until {expires:yyyy-MM-dd}). Renew: vmlab setup --eval --force"
-                            : $"The VMs' Windows 11 Enterprise evaluation expired on {expires:yyyy-MM-dd}; Windows in them shuts down every hour. Renew: vmlab setup --eval --force");
+                    var images = r["images"]?.AsArray() ?? [];
+                    Console.WriteLine($"vmlab service {r["version"]} is running. {load} {images.Count} image{(images.Count == 1 ? "" : "s")} (default: {r["defaultImage"]}; see vmlab images).");
+                    foreach (var i in images)
+                        if (DateTime.TryParse(i!["evalExpires"]?.GetValue<string>(), out var expires))
+                        {
+                            var renew = $"vmlab setup --eval{(i["name"]!.GetValue<string>() == Config.DefaultName ? "" : $" --name {i["name"]}")} --force";
+                            Console.WriteLine((expires - DateTime.Today).Days is var left and > 0
+                                ? $"Image '{i["name"]}' is the Windows 11 Enterprise evaluation: {left} days left (until {expires:yyyy-MM-dd}). Renew: {renew}"
+                                : $"Image '{i["name"]}', the Windows 11 Enterprise evaluation, expired on {expires:yyyy-MM-dd}; Windows in its VMs shuts down every hour. Renew: {renew}");
+                        }
                     if (r["version"]?.GetValue<string>() != Program.Version)
                         Console.WriteLine($"Note: this vmlab.exe is {Program.Version} but the service is {r["version"]}. To use {Program.Version} everywhere: vmlab setup");
                     return 0;
@@ -153,6 +214,31 @@ static class Cli
                 throw new ArgumentException($"unknown command '{a[0]}'. Run 'vmlab help'.");
         }
     }
+
+    // Runs exec/ui/cp and prints the result: as usual, or with json as one Outcome object (stdout and stderr inside it).
+    static async Task<int> Job(string vm, JsonObject req, int? timeoutSec, bool json)
+    {
+        var sw = Stopwatch.StartNew();
+        if (json)
+            Console.CancelKeyPress += (_, _) => { Console.WriteLine(Outcome.From(vm, null, "cancelled", timeoutSec, sw.Elapsed.TotalSeconds).ToJsonString()); Environment.Exit(130); };
+        JsonObject? r = null; string? error = null;
+        try { r = await Client.Call(req, (timeoutSec ?? 720) + 180, json ? null : Console.Error.WriteLine); }
+        catch (Exception e) when (json) { error = e.Message; }
+        var o = Outcome.From(vm, r, error, timeoutSec, sw.Elapsed.TotalSeconds);
+        if (json) { Console.WriteLine(o.ToJsonString()); return Outcome.ExitCode(o); }
+        if (o["outcome"]!.GetValue<string>() is "vm_error" or "cancelled") throw new InvalidOperationException(o["error"]!.GetValue<string>());
+        Console.Write(o["stdout"]!.GetValue<string>());
+        Console.Error.Write(o["stderr"]!.GetValue<string>());
+        if (o["outcome"]!.GetValue<string>() == "timeout") Console.Error.WriteLine($"vmlab: {o["error"]} (use --timeout <sec> to allow longer)");
+        return Outcome.ExitCode(o);
+    }
+
+    // "default *  Windows 11 Enterprise Evaluation, 26300.9457   18.3 GB  2 VMs  evaluation until 2027-03-05"
+    internal static string ImageLine(JsonObject i) =>
+        $"{i["name"],-20} {(i["default"]?.GetValue<bool>() == true ? "*" : " ")} {i["windows"]?.GetValue<string>() ?? "(Windows version shows after its first VM)",-48} {i["sizeGB"],5} GB  {i["vms"]} VM{(i["vms"]?.GetValue<int>() == 1 ? "" : "s")}" +
+        (i["evalExpires"]?.GetValue<string>() is { } e ? $"  evaluation until {e}" : "") + (i["exists"]?.GetValue<bool>() == false ? "  (file missing)" : "");
+
+    internal static string Cores(JsonNode? n) => n?.GetValue<int>() == 1 ? "1 core" : $"{n} cores";
 
     internal static string RecordSummary(JsonObject r, string file) =>
         $"Saved {file}: {r["seconds"]} s, {r["frames"]} frames ({r["fps"]} fps), {r["width"]}x{r["height"]}, {(r["bytes"]?.GetValue<long>() ?? 0) / 1024.0 / 1024:F1} MB" +

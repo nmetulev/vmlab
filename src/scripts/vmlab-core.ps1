@@ -4,11 +4,29 @@
 # Host files are never touched here except vmlab's own folder: the service stages copies under C:\ProgramData\vmlab\tmp.
 $ErrorActionPreference = 'Stop'
 $data   = Join-Path $env:ProgramData 'vmlab'
-$cfg    = Get-Content (Join-Path $data 'config.json') -Raw | ConvertFrom-Json
-$master = Join-Path $data 'images\master.vhdx'
+$images = Join-Path $data 'images'
 $clones = Join-Path $data 'clones'
-$cred   = New-Object PSCredential('vmlab', (ConvertTo-SecureString $cfg.password -AsPlainText -Force))
 $sessions = @{}
+# The base images (config.json, read again for each request since images can be added): name -> file, password, ...
+function Read-Images {
+  $c = Get-Content (Join-Path $data 'config.json') -Raw | ConvertFrom-Json
+  $script:defaultImage = if ($c.defaultImage) { $c.defaultImage } else { 'default' }
+  $script:imageInfo = @{}
+  if ($c.images) { foreach ($p in $c.images.PSObject.Properties) { $script:imageInfo[$p.Name] = $p.Value } }
+  elseif ($c.password) { $script:imageInfo['default'] = [pscustomobject]@{ file = 'master.vhdx'; password = $c.password } }  # from vmlab 0.4
+}
+# The image a VM was made from: its disk is a copy-on-write child of that image's file.
+function Image-Of($vmName) {
+  $d = @(Get-VMHardDiskDrive -VMName $vmName)[0]
+  $parent = if ($d) { (Get-VHD -Path $d.Path -ErrorAction SilentlyContinue).ParentPath }
+  foreach ($k in $imageInfo.Keys) { if ($parent -and [IO.Path]::GetFileName($parent) -eq $imageInfo[$k].file) { return $k } }
+}
+# The 'vmlab' account's credentials in a VM (each image has its own password).
+function Cred($vmName) {
+  $i = Image-Of $vmName
+  if (-not $i) { throw "can't tell which image $vmName was made from, so vmlab can't sign in to it" }
+  New-Object PSCredential('vmlab', (ConvertTo-SecureString $imageInfo[$i].password -AsPlainText -Force))
+}
 function Done($obj) { $obj.ok = $true; $obj.sec = [math]::Round($sw.Elapsed.TotalSeconds, 1); $obj | ConvertTo-Json -Depth 4 | Set-Content $Result -Encoding UTF8 }
 # One PowerShell Direct session per VM, reused while it still answers (a restarted or recreated VM gets a new one).
 function Session {
@@ -16,7 +34,7 @@ function Session {
   if ($s -and $s.State -eq 'Opened') { try { Invoke-Command -Session $s { } -ErrorAction Stop; return $s } catch { } }
   if ($s) { Remove-PSSession $s -ErrorAction SilentlyContinue }
   if ((Get-VM -Name $Name).State -ne 'Running') { throw "$Name is off (VMs don't start again after this PC restarts). Start it: vmlab start $Name" }
-  $s = New-PSSession -VMName $Name -Credential $cred; $sessions[$Name] = $s; $s
+  $s = New-PSSession -VMName $Name -Credential (Cred $Name); $sessions[$Name] = $s; $s
 }
 # Copy-VMFile needs the VM's Guest Service Interface (on for VMs from vmlab 0.3 and later; older ones get it now).
 function Enable-Gsi {
@@ -87,7 +105,7 @@ function Pull-File($s, $vmPath, $hostFile) {
 # Waits until the VM's desktop is signed in and its guest helper is running.
 function Wait-Desktop {
   Progress 'Starting Windows'
-  $ready = $false; $up = $false
+  $ready = $false; $up = $false; $cred = Cred $Name
   while (-not $ready -and $sw.Elapsed.TotalSeconds -lt 300) {
     Start-Sleep 1
     try {
@@ -133,11 +151,12 @@ function Test-Owner([string]$notes, [string]$owner, [string]$admin, [switch]$All
 }
 
 function Invoke-Request([string]$Verb, [string]$Name, [string]$Script, [string]$Src, [string]$Dst,
-                        [int]$Timeout = 600, [int]$Cpu = 4, [int]$MemGB = 4, [string]$Offline, [string]$Owner, [string]$Admin, [string]$UiArgs, [int]$Fps = 15, [int]$MaxEdge, [string]$Cursor, [int]$Duration, [string]$Result) {
+                        [int]$Timeout = 600, [int]$Cpu = 4, [int]$MemGB = 4, [string]$Offline, [string]$Owner, [string]$Admin, [string]$UiArgs, [int]$Fps = 15, [int]$MaxEdge, [string]$Cursor, [int]$Duration, [string]$Image, [string]$NewImage, [string]$Result) {
 $sw = [Diagnostics.Stopwatch]::StartNew()
 try {
+  Read-Images
   # Only the caller's own vmlab VMs can be touched; other VMs on this PC are off limits.
-  if ($Verb -notin 'new', 'list') {
+  if ($Verb -notin 'new', 'list', 'images', 'image-rm') {
     $vm = Get-VM -Name $Name -ErrorAction SilentlyContinue
     if (-not $vm -or -not (Test-Owner $vm.Notes $Owner $Admin -AllowAdmin)) {
       $mine = @(Get-VM | Where-Object { Test-Owner $_.Notes $Owner $Admin } | ForEach-Object Name)
@@ -155,10 +174,14 @@ try {
       New-Item -ItemType Directory -Force $clones | Out-Null
       $diskGB = (New-Object IO.DriveInfo ([IO.Path]::GetPathRoot($clones))).AvailableFreeSpace / 1GB
       if ($diskGB -lt 20) { throw ('not enough free disk space for a VM ({0:N0} GB free, 20 GB needed)' -f $diskGB) }
-      Progress "Creating $Name ($Cpu cores, $MemGB GB)"
+      if (-not $Image) { $Image = $defaultImage }
+      if (-not $imageInfo[$Image]) { throw "no image named '$Image'. Images: $($imageInfo.Keys -join ', ') (see: vmlab images)" }
+      $base = Join-Path $images $imageInfo[$Image].file
+      if (-not (Test-Path -LiteralPath $base)) { throw "the file of image '$Image' is missing: $base" }
+      Progress "Creating $Name from image '$Image' ($Cpu $(if ($Cpu -eq 1) { 'core' } else { 'cores' }), $MemGB GB)"
       $vhd = Join-Path $clones "$Name.vhdx"
       try {
-      New-VHD -Path $vhd -ParentPath $master -Differencing | Out-Null
+      New-VHD -Path $vhd -ParentPath $base -Differencing | Out-Null
       New-VM -Name $Name -Generation 2 -MemoryStartupBytes ([int64]$MemGB * 1GB) -VHDPath $vhd -SwitchName 'Default Switch' | Out-Null
       # Throwaway: turned off (not saved) when the PC shuts down, and not started again afterwards.
       Set-VM -Name $Name -ProcessorCount $Cpu -StaticMemory -AutomaticCheckpointsEnabled $false -AutomaticStopAction TurnOff -AutomaticStartAction Nothing -Notes "vmlab;$Owner"
@@ -176,7 +199,45 @@ try {
         Remove-Item -LiteralPath $vhd -Force -ErrorAction SilentlyContinue
         throw
       }
-      Done @{ name = $Name }
+      # Which Windows the image is, for 'vmlab images' (the service saves it the first time).
+      $os = Invoke-Command -Session (Session) -ScriptBlock {
+        $v = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
+        "$((Get-CimInstance Win32_OperatingSystem).Caption -replace '^Microsoft ', ''), $($v.CurrentBuild).$($v.UBR)"
+      }
+      Done @{ name = $Name; image = $Image; cpu = $Cpu; memGB = $MemGB; windows = "$os" }
+    }
+    'images' {
+      $use = @{}; foreach ($v in Get-VM | Where-Object Notes -match '^vmlab(;|$)') { $i = Image-Of $v.Name; if ($i) { $use[$i]++ } }
+      Done @{ images = @($imageInfo.Keys | Sort-Object | ForEach-Object {
+        $p = Join-Path $images $imageInfo[$_].file
+        @{ name = $_; sizeGB = [math]::Round($(if (Test-Path -LiteralPath $p) { (Get-Item -LiteralPath $p).Length } else { 0 }) / 1GB, 1); vms = [int]$use[$_]; exists = (Test-Path -LiteralPath $p) }
+      }) }
+    }
+    'image-rm' {
+      # Any user's VM made from it keeps it, since the VM's disk only holds changes on top of the image.
+      if (-not $imageInfo[$Image]) { throw "no image named '$Image'" }
+      $using = @(Get-VM | Where-Object Notes -match '^vmlab(;|$)' | Where-Object { (Image-Of $_.Name) -eq $Image } | ForEach-Object Name)
+      if ($using) { throw "image '$Image' is used by $($using.Count) VM(s) ($($using -join ', ')). Delete them first: vmlab rm <vm>" }
+      $p = Join-Path $images $imageInfo[$Image].file
+      if (Test-Path -LiteralPath $p) { Set-ItemProperty -LiteralPath $p IsReadOnly $false; Remove-Item -LiteralPath $p -Force }
+      Done @{}
+    }
+    'image-save' {
+      # A VM's disk, merged with its image, becomes a new image. The VM must have been shut down cleanly ('vmlab stop',
+      # not turned off), so Windows has written everything to disk. Its 'vmlab' account and password stay as they are.
+      if (-not $NewImage) { throw 'missing image name' }
+      if ($imageInfo[$NewImage]) { throw "an image named '$NewImage' already exists" }
+      $src = Image-Of $Name
+      if (-not $src) { throw "can't tell which image $Name was made from" }
+      $dst = Join-Path $images "$NewImage.vhdx"
+      if (Test-Path -LiteralPath $dst) { throw "$dst already exists" }
+      if ($sessions[$Name]) { Remove-PSSession $sessions[$Name] -ErrorAction SilentlyContinue; $sessions.Remove($Name) }
+      if ((Get-VM -Name $Name).State -ne 'Off') { throw "$Name is running. Shut it down cleanly first, so Windows has written everything to its disk: vmlab stop $Name" }
+      Progress "Saving $Name as image '$NewImage' (a few minutes)"
+      try { Convert-VHD -Path (@(Get-VMHardDiskDrive -VMName $Name)[0].Path) -DestinationPath $dst -VHDType Dynamic }
+      catch { Remove-Item -LiteralPath $dst -Force -ErrorAction SilentlyContinue; throw }
+      Set-ItemProperty -LiteralPath $dst IsReadOnly $true
+      Done @{ source = $src; file = "$NewImage.vhdx"; sizeGB = [math]::Round((Get-Item -LiteralPath $dst).Length / 1GB, 1) }
     }
     { $_ -in 'exec', 'ui', 'record-start' } {
       $id = 'job-' + [guid]::NewGuid().ToString('N').Substring(0, 8)
@@ -244,6 +305,23 @@ try {
       }
       Done @{ exit = $r.exit; stdout = "$($r.stdout)"; stderr = "$($r.stderr)" }
     }
+    'stop' {
+      # A clean Windows shutdown. The VM and its disk stay, so 'vmlab start' brings back everything copied into it.
+      if ($sessions[$Name]) { Remove-PSSession $sessions[$Name] -ErrorAction SilentlyContinue; $sessions.Remove($Name) }
+      if ($vm.State -ne 'Off') { Progress "Shutting down $Name"; Stop-VM -Name $Name -Force }
+      Done @{}
+    }
+    'console' {
+      # For 'vmlab open': vmconnect would start an enhanced session (Remote Desktop), which asks for the password and
+      # signs in a second time. With Remote Desktop off in the VM, it shows the signed-in desktop (a basic session).
+      # vmlab itself never uses Remote Desktop (it uses PowerShell Direct).
+      Invoke-Command -Session (Session) -ScriptBlock {
+        foreach ($svc in 'TermService', 'vmicrdv') {
+          if ((Get-Service $svc -ErrorAction SilentlyContinue).StartType -ne 'Disabled') { Set-Service $svc -StartupType Disabled; Stop-Service $svc -Force -ErrorAction SilentlyContinue }
+        }
+      }
+      Done @{}
+    }
     'start' {
       # VMs are turned off when this PC shuts down; this brings one back to its signed-in desktop.
       if ($vm.State -ne 'Running') { Start-VM -Name $Name }
@@ -252,7 +330,7 @@ try {
     }
     'cancel' {
       # The caller went away (Ctrl+C): stop its job in the VM so the next command doesn't wait for it.
-      Invoke-Command -VMName $Name -Credential $cred -ScriptBlock {
+      Invoke-Command -VMName $Name -Credential (Cred $Name) -ScriptBlock {
         Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" | Where-Object CommandLine -match 'C:\\vmlab\\(outbox|admin)\\job-' |
           ForEach-Object { & taskkill /PID $_.ProcessId /T /F | Out-Null }
       }
@@ -330,7 +408,7 @@ try {
       Remove-Item (Join-Path $clones "$Name.vhdx") -Force -ErrorAction SilentlyContinue
       Done @{}
     }
-    'list' { Done @{ vms = @(Get-VM | Where-Object { Test-Owner $_.Notes $Owner $Admin } | ForEach-Object { @{ name = $_.Name; state = "$($_.State)"; uptime = [int]$_.Uptime.TotalMinutes; cpu = $_.ProcessorCount; memGB = [int]($_.MemoryStartup / 1GB) } }) } }
+    'list' { Done @{ vms = @(Get-VM | Where-Object { Test-Owner $_.Notes $Owner $Admin } | ForEach-Object { @{ name = $_.Name; state = "$($_.State)"; uptime = [int]$_.Uptime.TotalMinutes; cpu = $_.ProcessorCount; memGB = [int]($_.MemoryStartup / 1GB); image = "$(Image-Of $_.Name)" } }) } }
     default { throw "unknown verb $Verb" }
   }
 } catch {

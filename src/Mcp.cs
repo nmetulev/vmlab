@@ -22,14 +22,18 @@ static class Mcp
     {
         ["name"] = name, ["description"] = desc,
         ["inputSchema"] = new JsonObject { ["type"] = "object", ["properties"] = props, ["required"] = new JsonArray(required.Select(r => (JsonNode)r).ToArray()) },
-        ["annotations"] = name is "vm_list" or "vm_wait" ? new JsonObject { ["readOnlyHint"] = true }
+        ["annotations"] = name is "vm_list" or "vm_wait" or "vm_images" ? new JsonObject { ["readOnlyHint"] = true }
             : new JsonObject { ["readOnlyHint"] = false, ["destructiveHint"] = name is "vm_rm" or "vm_copy_out" or "vm_screenshot" or "vm_record", ["openWorldHint"] = name is "vm_new" or "vm_exec" or "vm_exec_admin" },
     };
     static JsonObject S(string d) => new() { ["type"] = "string", ["description"] = d };
     static JsonObject N(string d) => new() { ["type"] = "number", ["description"] = d };
 
     static JsonArray Tools() => new(
-        Tool("vm_new", "Create a fresh throwaway Windows VM (signed in, unlocked desktop, internet only). Takes about a minute and uses 4 cores and 4 GB; delete it with vm_rm when done. Returns its name.", new() { ["name"] = S("optional name"), ["offline"] = new JsonObject { ["type"] = "boolean", ["description"] = "no network at all (default false: internet only)" } }),
+        Tool("vm_new", "Create a fresh throwaway Windows VM (signed in, unlocked desktop, internet only) from a base image (see vm_images; default: the default image). Takes about a minute; delete it with vm_rm when done. Returns its name, image and Windows build.",
+            new() { ["name"] = S("optional name"), ["image"] = S("base image name (default: the default image)"), ["cpu"] = N("virtual processors, 1-16 (default 4)"), ["memory_gb"] = N("memory in GB, 2-32 (default 4)"),
+                ["offline"] = new JsonObject { ["type"] = "boolean", ["description"] = "no network at all (default false: internet only)" } }),
+        Tool("vm_images", "List the base images: name, Windows edition and build, size, how many VMs use each, which is the default, and when an evaluation image expires.", new()),
+        Tool("vm_stop", "Shut the VM down cleanly and keep its disk; vm_start boots it back to its signed-in desktop with everything copied into it still there.", new() { ["vm"] = S("VM name") }, "vm"),
         Tool("vm_exec", "Run a PowerShell script in the VM's signed-in desktop session (not elevated; UI automation and screen recording work). Returns the exit code (the script's 'exit N', else the last program's), stdout and stderr.", new() { ["vm"] = S("VM name"), ["script"] = S("PowerShell script"), ["timeout_sec"] = N("10-3600, default 600") }, "vm", "script"),
         Tool("vm_exec_admin", "Run a PowerShell script as Administrator inside the VM (no desktop/UI). Use for installs, certificates, MSIX. Returns the same as vm_exec.", new() { ["vm"] = S("VM name"), ["script"] = S("PowerShell script"), ["timeout_sec"] = N("10-3600, default 600") }, "vm", "script"),
         Tool("vm_ui", "Drive app UI in the VM's desktop, with the same commands, selectors and options as 'winapp ui'. args is the command line as a list, e.g. [\"inspect\",\"-a\",\"MyApp\",\"-i\"], [\"set-value\",\"NameBox\",\"Ada\",\"-a\",\"MyApp\"], [\"invoke\",\"Greet\",\"-a\",\"MyApp\"], [\"wait-for\",\"Result\",\"--value\",\"Hello, Ada!\",\"-a\",\"MyApp\"]. Commands: list-windows, inspect [-d depth] [-i], search, invoke, set-value, get-value, click (or --at x,y), send-keys [--via send-input], wait-for [--value v] [--contains] [--gone] [-t ms]. Selectors: a visible label, an AutomationId, or a slug from inspect/search; narrow with --type, --root. Use vm_screenshot to see the screen.",
@@ -43,7 +47,7 @@ static class Mcp
         Tool("vm_screenshot", "Save a 1920x1080 PNG of the VM's screen to this PC.", new() { ["vm"] = S("VM name"), ["host_path"] = S("path of the .png on this PC, inside the folder vmlab mcp was started in") }, "vm", "host_path"),
         Tool("vm_start", "Start a VM that is off (VMs turn off when this PC restarts) and wait for its desktop.", new() { ["vm"] = S("VM name") }, "vm"),
         Tool("vm_rm", "Delete the VM and everything in it.", new() { ["vm"] = S("VM name") }, "vm"),
-        Tool("vm_list", "List your VMs with their state and uptime.", new()),
+        Tool("vm_list", "List your VMs with their state, uptime, size and image (with its Windows build).", new()),
         Tool("vm_wait", "Keep waiting for a call that returned a job id (up to ~45 s per call), then return its result.", new() { ["job"] = S("job id") }, "job")
     );
 
@@ -53,7 +57,13 @@ static class Mcp
         int Timeout() => (int)(a["timeout_sec"]?.GetValue<double>() ?? 600) is >= 10 and <= 3600 and var t ? t : throw new ArgumentException("timeout_sec must be 10 to 3600");
         return tool switch
         {
-            "vm_new" => Client.Call(new() { ["verb"] = "new", ["name"] = a["name"]?.GetValue<string>(), ["offline"] = a["offline"]?.GetValue<bool>() == true }),
+            "vm_new" => Client.Call(new()
+            {
+                ["verb"] = "new", ["name"] = a["name"]?.GetValue<string>(), ["image"] = a["image"]?.GetValue<string>(), ["offline"] = a["offline"]?.GetValue<bool>() == true,
+                ["cpu"] = (int)(a["cpu"]?.GetValue<double>() ?? 4), ["memGB"] = (int)(a["memory_gb"]?.GetValue<double>() ?? 4),
+            }),
+            "vm_images" => Client.Call(new() { ["verb"] = "images" }),
+            "vm_stop" => Client.Call(new() { ["verb"] = "stop", ["name"] = Arg("vm") }),
             "vm_exec" => Client.Call(new() { ["verb"] = "exec", ["name"] = Arg("vm"), ["script"] = Arg("script"), ["timeout"] = Timeout() }, Timeout() + 180),
             "vm_exec_admin" => Client.Call(new() { ["verb"] = "exec-admin", ["name"] = Arg("vm"), ["script"] = Arg("script"), ["timeout"] = Timeout() }, Timeout() + 180),
             "vm_start" => Client.Call(new() { ["verb"] = "start", ["name"] = Arg("vm") }),
@@ -113,18 +123,31 @@ static class Mcp
         return await start();
     }
 
-    static async Task<(string Text, bool IsError)> Call(string tool, JsonObject a, string? id)
+    static async Task<(string Text, bool IsError, JsonObject? Result)> Call(string tool, JsonObject a, string? id)
     {
         if (tool == "vm_wait")
         {
             id = a["job"]?.GetValue<string>() ?? throw new ArgumentException("missing job");
-            if (!Jobs.ContainsKey(id)) return ($"Error: unknown job {id}", true);
+            if (!Jobs.ContainsKey(id)) return ($"Error: unknown job {id}", true, null);
         }
         var job = Jobs[id!];
-        if (await Task.WhenAny(job.Task, Task.Delay(45_000)) != job.Task) return ($"Still running. Call vm_wait with job \"{id}\" to keep waiting.", false);
+        if (await Task.WhenAny(job.Task, Task.Delay(45_000)) != job.Task) return ($"Still running. Call vm_wait with job \"{id}\" to keep waiting.", false, null);
         Jobs.TryRemove(id!, out _);
-        try { return Format(job.Tool, job.Args, await job.Task); }
-        catch (Exception e) { return ($"Error: {e.Message}", true); }
+        JsonObject? r = null; string? error = null;
+        try { r = await job.Task; } catch (Exception e) { error = e.Message; }
+        // exec, ui and copies also return the same result object as 'vmlab ... --json', as structuredContent.
+        var vm = job.Args["vm"]?.GetValue<string>() ?? "";
+        double sec = r?["sec"]?.GetValue<double>() ?? 0;
+        JsonObject? result = job.Tool switch
+        {
+            "vm_exec" or "vm_exec_admin" => Outcome.From(vm, r, error, (int)(job.Args["timeout_sec"]?.GetValue<double>() ?? 600), sec),
+            "vm_ui" => Outcome.From(vm, r, error, Cli.UiTimeout((job.Args["args"] as JsonArray)?.Select(x => x?.ToString() ?? "").ToList() ?? []), sec),
+            "vm_copy_in" or "vm_copy_out" => Outcome.From(vm, r, error, null, sec),
+            _ => null,
+        };
+        if (error is not null) return ($"Error: {error}", true, result);
+        try { var (text, isError) = Format(job.Tool, job.Args, r!); return (text, isError, result); }
+        catch (Exception e) { return ($"Error: {e.Message}", true, result); }
     }
 
     // Plain text for the model to read; isError carries the machine-readable outcome.
@@ -142,7 +165,11 @@ static class Mcp
                 if (r["stdout"]?.GetValue<string>() is { Length: > 0 } o) text += "\n" + o.TrimEnd();
                 if (r["stderr"]?.GetValue<string>() is { Length: > 0 } e) text += "\n--- stderr ---\n" + e.TrimEnd();
                 return (text, exit != "0");
-            case "vm_new": return ($"Created VM {r["name"]} in {r["sec"]} s.", false);
+            case "vm_new": return ($"Created VM {r["name"]} in {r["sec"]} s from image '{r["image"]}' ({r["windows"]}), {Cli.Cores(r["cpu"])}, {r["memGB"]} GB.", false);
+            case "vm_stop": return ($"{A("vm")} is off; its disk is kept. vm_start boots it again.", false);
+            case "vm_images":
+                var images = r["images"]!.AsArray();
+                return (images.Count == 0 ? "No images." : string.Join("\n", images.Select(i => Cli.ImageLine(i!.AsObject()))) + "\n(* = the default image)", false);
             case "vm_copy_in": return ($"Copied {HostPath(_root, A("host_path"))} to {A("vm")}:{A("vm_path")}.", false);
             case "vm_copy_out": return ($"Copied {A("vm")}:{A("vm_path")} to {HostPath(_root, A("host_path"))}.", false);
             case "vm_screenshot": return ($"Saved {HostPath(_root, A("host_path"))}.", false);
@@ -151,7 +178,7 @@ static class Mcp
             case "vm_start": return ($"{A("vm")} is running and signed in ({r["sec"]} s).", false);
             default:
                 var vms = r["vms"]!.AsArray();
-                return (vms.Count == 0 ? "No VMs." : string.Join("\n", vms.Select(v => $"{v!["name"]}: {v["state"]}, up {v["uptime"]} min")), false);
+                return (vms.Count == 0 ? "No VMs." : string.Join("\n", vms.Select(v => $"{v!["name"]}: {v["state"]}, up {v["uptime"]} min, {Cli.Cores(v["cpu"])}, {v["memGB"]} GB, image '{v["image"]}'{(v["windows"] is { } w ? $" ({w})" : "")}")), false);
         }
     }
     // Why a JSON-RPC message can't be handled, or null if it can. Bad messages get an error reply; the server goes on.
@@ -220,10 +247,11 @@ static class Mcp
                         case "tools/list": reply["result"] = new JsonObject { ["tools"] = Tools() }; break;
                         case "tools/call":
                             {
-                                (string Text, bool IsError) r;
+                                (string Text, bool IsError, JsonObject? Result) r;
                                 try { r = await Call(tool ?? throw new ArgumentException("missing tool name"), args!, job); }
-                                catch (Exception e) { r = ($"Error: {e.Message}", true); }
+                                catch (Exception e) { r = ($"Error: {e.Message}", true, null); }
                                 reply["result"] = new JsonObject { ["content"] = new JsonArray(new JsonObject { ["type"] = "text", ["text"] = r.Text }), ["isError"] = r.IsError };
+                                if (r.Result is not null) reply["result"]!["structuredContent"] = r.Result;
                                 break;
                             }
                         default: reply["error"] = new JsonObject { ["code"] = -32601, ["message"] = $"method not found: {method}" }; break;

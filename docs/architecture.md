@@ -27,7 +27,7 @@ You download `vmlab-x64.exe` (or `vmlab-arm64.exe`) and run it with `setup`. It 
 for admin rights once; the elevated copy sends its output back over a pipe. If Hyper-V is off, it turns it on and asks
 you to restart. A new image means deleting every vmlab VM, so if there are any, setup stops unless you add `--force`.
 
-Then it builds the **base disk** (`C:\ProgramData\vmlab\images\master.vhdx`). An ISO's Windows image is applied to a
+Then it builds the **base image**, a disk in `C:\ProgramData\vmlab\images\` named after the image (`--name`, default `default`; an install from vmlab 0.4 keeps its `master.vhdx` as `default`). An ISO's Windows image is applied to a
 new virtual disk; a sysprepped VHDX is copied. With `--eval`, setup first finds the Windows 11 Enterprise evaluation
 ISO on Microsoft's Evaluation Center, downloads it from Microsoft, and checks it against the SHA-256 Microsoft
 publishes; the ISO is deleted once the disk is built, and `vmlab status` counts down its 90 days. Setup adds an answer file so Windows signs in automatically as a
@@ -40,7 +40,9 @@ makes the disk read-only. Finally setup copies itself to `C:\Program Files\vmlab
 in, saving it together with its random VM password in `C:\ProgramData\vmlab\config.json` (only SYSTEM and admins can
 read it; setup refuses that folder if another user created it). The old disk is kept until then. Setup starts the
 `vmlab` service and adds vmlab to your PATH. Running setup again without `--image` just updates vmlab and keeps the
-base disk; if nothing changed, it doesn't even restart the service.
+base disk; if nothing changed, it doesn't even restart the service. Each image has its own password, Windows version
+and evaluation date in config.json; rebuilding one image deletes only the VMs made from it, and adding a new one
+doesn't stop the service at all.
 
 ## 2. The pieces at runtime
 
@@ -51,7 +53,7 @@ flowchart LR
     Pipe["Named pipe \\.\pipe\vmlab<br/>(allowed users only;<br/>client checks it's the service)"] --> Svc["vmlab service<br/>(SYSTEM)"]
     Svc -- "reads/writes as you;<br/>checks names from VMs" --> Files["Your files"]
     Svc --> Core["vmlab-core.ps1<br/>(warm workers;<br/>only your VMs)"]
-    Core --> Disk["VM disk: copy-on-write<br/>on read-only master.vhdx"]
+    Core --> Disk["VM disk: copy-on-write<br/>on a read-only base image"]
     Core --> Net["Default Switch +<br/>internet-only rules<br/>(or no network: --offline)"]
     Core -- "PowerShell Direct<br/>(no network)" --> VM
     subgraph VM["Windows VM"]
@@ -74,7 +76,9 @@ workers, with the Hyper-V module loaded and a PowerShell Direct session open per
 second:
 
 - Each VM records who created it, and only that user (or an elevated admin) can use it.
-- A new VM gets a **copy-on-write disk** on top of the read-only base disk. It starts in seconds, uses little space,
+- A new VM gets a **copy-on-write disk** on top of a read-only base image (its parent disk is also how vmlab knows,
+  later, which image and password a VM has). `vmlab image save` merges a stopped VM's disk with its image into a new
+  image. It starts in seconds, uses little space,
   and deleting it throws away every change. VMs are turned off, not saved, when your PC shuts down, and don't come back
   until `vmlab start`.
 - The VM is on Hyper-V's Default Switch with **internet-only rules** enforced by Hyper-V in both directions: private
@@ -103,6 +107,10 @@ the VM's lock, and `exec` and `ui` commands keep running while it records. `--st
 watches; it finishes the MP4, and vmlab copies it out the same way as `cp` (as plain bytes, saved as you). Only one
 recording per VM runs at a time.
 
+Two more ways to reach a VM: `vmlab stop` shuts Windows down cleanly and keeps the disk, so `vmlab start` brings it
+back with everything copied into it. `vmlab open` starts Hyper-V's Virtual Machine Connection on your desktop (that
+needs Hyper-V rights); vmlab first turns Remote Desktop off in the VM, so the window shows the signed-in desktop
+instead of asking for a password.
 ## 3. What happens on `vmlab exec`
 
 ```mermaid
@@ -136,3 +144,7 @@ and writes the output and exit code to the outbox. vmlab-core reads them back (a
 deletes the job's files, and the CLI prints them and exits with
 the same code, so a failing test fails your script too. If you press Ctrl+C, the pipe closes. The service notices,
 stops vmlab-core, and kills the job inside the VM, so the next command doesn't have to wait for it.
+
+`exec`, `ui` and `cp` can also return one JSON result (`--json`, and MCP's structuredContent): `outcome` says whether
+the command ran (`ok`, `script_failed` with the script's own `exit`) or vmlab couldn't run it (`timeout`, `vm_error`,
+`cancelled`), so a failing test and a broken VM never look the same.

@@ -31,7 +31,7 @@ static class ServiceHost
 
 sealed partial class PipeServer : BackgroundService
 {
-    static readonly HashSet<string> Verbs = ["new", "start", "exec", "exec-admin", "ui", "record-start", "record-stop", "cp-in", "cp-out", "screenshot", "rm", "list", "ping"];
+    static readonly HashSet<string> Verbs = ["new", "start", "exec", "exec-admin", "ui", "record-start", "record-stop", "cp-in", "cp-out", "screenshot", "rm", "list", "ping", "images", "image-rm", "image-default", "image-save", "stop", "console"];
     readonly ConcurrentDictionary<string, SemaphoreSlim> _vmLocks = new(StringComparer.OrdinalIgnoreCase);
     readonly string _tmp = Path.Combine(Paths.Data, "tmp");
     // Warm vmlab-core.ps1 workers. Requests for different VMs run in parallel, each on its own worker.
@@ -122,11 +122,20 @@ sealed partial class PipeServer : BackgroundService
         var verb = req["verb"]?.GetValue<string>() ?? throw new ArgumentException("missing verb");
         if (!Verbs.Contains(verb)) throw new ArgumentException($"not allowed: {verb}");
         if (verb == "ping")
-            return new JsonObject { ["ok"] = true, ["version"] = Program.Version, ["image"] = File.Exists(Paths.Image) ? Paths.Image : "missing", ["evalExpires"] = Config.Load().EvalExpires };
+        {
+            var cfg = Config.Load();
+            return new JsonObject
+            {
+                ["ok"] = true, ["version"] = Program.Version, ["defaultImage"] = cfg.DefaultImage,
+                ["images"] = new JsonArray(cfg.Images.Select(i => (JsonNode)new JsonObject { ["name"] = i.Key, ["evalExpires"] = i.Value.EvalExpires }).ToArray()),
+            };
+        }
 
         var name = req["name"]?.GetValue<string>();
         if (name is not null && !NameRx().IsMatch(name)) throw new ArgumentException("VM names are 2-40 letters, digits, '.', '_' or '-'");
-        if (name is null && verb is not ("new" or "list")) throw new ArgumentException("missing VM name");
+        if (name is null && verb is not ("new" or "list" or "images" or "image-rm" or "image-default")) throw new ArgumentException("missing VM name");
+        var image = req["image"]?.GetValue<string>();
+        if (image is not null && !Config.ValidName(image)) throw new ArgumentException("image names are 2-40 letters, digits, '.', '_' or '-'");
 
         var args = new List<string> { "-Verb", verb };
         if (name is not null) args.AddRange(["-Name", name]);
@@ -134,6 +143,19 @@ sealed partial class PipeServer : BackgroundService
         string owner = ""; bool admin = false;
         pipe.RunAsClient(() => { using var id = WindowsIdentity.GetCurrent(); owner = id.User!.Value; admin = new WindowsPrincipal(id).IsInRole(WindowsBuiltInRole.Administrator); });
         args.AddRange(["-Owner", owner, "-Admin", admin ? "true" : "false"]);
+        if (verb == "image-default")
+        {
+            // The image 'vmlab new' uses when none is named, for every user of this PC.
+            Config.Update(c => { c.Image(image ?? throw new ArgumentException("missing image")); c.DefaultImage = image; });
+            return new JsonObject { ["ok"] = true };
+        }
+        if (verb == "image-rm")
+        {
+            var cfg = Config.Load(); var info = cfg.Image(image ?? throw new ArgumentException("missing image"));
+            if (string.Equals(image, cfg.DefaultImage, StringComparison.OrdinalIgnoreCase)) throw new ArgumentException($"'{image}' is the default image. Make another one the default first: vmlab image default <name>");
+            if (info.Owner != owner && !admin) throw new UnauthorizedAccessException($"image '{image}' was made by another user; only they or an administrator (elevated) can delete it");
+            args.AddRange(["-Image", image]);
+        }
         int timeout = Math.Clamp(req["timeout"]?.GetValue<int>() ?? 600, 10, 3600);
         var stage = Path.Combine(_tmp, Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(stage);
@@ -143,8 +165,20 @@ sealed partial class PipeServer : BackgroundService
             switch (verb)
             {
                 case "new":
-                    args.AddRange(["-Cpu", Math.Clamp(req["cpu"]?.GetValue<int>() ?? 4, 1, 16).ToString(), "-MemGB", Math.Clamp(req["memGB"]?.GetValue<int>() ?? 4, 2, 32).ToString()]);
-                    if (req["offline"]?.GetValue<bool>() == true) args.AddRange(["-Offline", "true"]);
+                    {
+                        int cpu = req["cpu"]?.GetValue<int>() ?? 4, mem = req["memGB"]?.GetValue<int>() ?? 4;
+                        if (cpu is < 1 or > 16) throw new ArgumentException("--cpu must be 1 to 16");
+                        if (mem is < 2 or > 32) throw new ArgumentException("--memory must be 2 to 32 (GB)");
+                        args.AddRange(["-Cpu", cpu.ToString(), "-MemGB", mem.ToString()]);
+                        if (req["offline"]?.GetValue<bool>() == true) args.AddRange(["-Offline", "true"]);
+                        if (image is not null) args.AddRange(["-Image", image]);
+                        break;
+                    }
+                case "image-save":
+                    var newImage = req["newImage"]?.GetValue<string>() ?? throw new ArgumentException("missing --name");
+                    if (!Config.ValidName(newImage)) throw new ArgumentException("image names are 2-40 letters, digits, '.', '_' or '-'");
+                    args.AddRange(["-NewImage", newImage, "-Timeout", "3600"]);
+                    timeout = 3600;
                     break;
                 case "exec" or "exec-admin":
                     var script = Path.Combine(stage, "script.ps1");
@@ -204,6 +238,7 @@ sealed partial class PipeServer : BackgroundService
                     await RunCoreAsync(["-Verb", "cancel", "-Name", name!, "-Owner", owner, "-Admin", admin ? "true" : "false"], 120, null, stop);
             }
             finally { lk?.Release(); }
+            if (r["ok"]?.GetValue<bool>() == true) UpdateImages(verb, req, r, image, owner);
             if (r["ok"]?.GetValue<bool>() == true && exportFrom is not null)
             {
                 if (r["dir"]?.GetValue<bool>() == true) UserFiles.ExportZip(pipe, exportFrom, exportTo!, gone);
@@ -212,6 +247,45 @@ sealed partial class PipeServer : BackgroundService
             return r;
         }
         finally { try { Directory.Delete(stage, true); } catch { } }
+    }
+
+    // Image changes the core made are recorded in config.json (only the service writes it while it runs).
+    static void UpdateImages(string verb, JsonObject req, JsonObject r, string? image, string owner)
+    {
+        switch (verb)
+        {
+            case "new" when r["windows"]?.GetValue<string>() is { Length: > 0 } windows && r["image"]?.GetValue<string>() is { } made:
+                Config.Update(c => { if (c.Images.TryGetValue(made, out var i) && i.Windows is null) i.Windows = windows; });
+                break;
+            case "image-rm":
+                Config.Update(c => c.Images.Remove(image!));
+                break;
+            case "image-save":
+                Config.Update(c =>
+                {
+                    var src = c.Image(r["source"]!.GetValue<string>());
+                    c.Images[req["newImage"]!.GetValue<string>()] = new ImageInfo { File = r["file"]!.GetValue<string>(), Password = src.Password, EvalExpires = src.EvalExpires, Windows = src.Windows, Owner = owner };
+                });
+                break;
+            case "list":
+                {
+                    var c = Config.Load();
+                    foreach (var v in r["vms"]!.AsArray())
+                        if (v!["image"]?.GetValue<string>() is { Length: > 0 } i && c.Images.TryGetValue(i, out var info)) v["windows"] = info.Windows;
+                    break;
+                }
+            case "images":
+                {
+                    var c = Config.Load();
+                    foreach (var i in r["images"]!.AsArray())
+                    {
+                        var info = c.Image(i!["name"]!.GetValue<string>());
+                        i["default"] = string.Equals(i["name"]!.GetValue<string>(), c.DefaultImage, StringComparison.OrdinalIgnoreCase);
+                        i["windows"] = info.Windows; i["evalExpires"] = info.EvalExpires;
+                    }
+                    break;
+                }
+        }
     }
 
     static string Req(JsonObject r, string k) => r[k]?.GetValue<string>() is { Length: > 0 } v ? v : throw new ArgumentException($"missing {k}");

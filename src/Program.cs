@@ -38,10 +38,12 @@ static class Program
     public static int Usage() => Print($"""
         vmlab {Version} - throwaway Windows VMs
 
-          vmlab new [name] [--offline]        create a fresh VM (signed in, desktop ready); prints its name
-                                              --offline: no network at all (default: internet only)
-          vmlab exec <vm> [--admin] -- 'cmd'  run PowerShell in the VM's desktop session; quote the command
-                                              --admin: as administrator, no UI   --timeout <sec>: 10-3600, default 600
+          vmlab new [name] [--image <image>] [--cpu <n>] [--memory <GB>] [--offline]
+                                              create a fresh VM (signed in, desktop ready); prints its name
+                                              defaults: the default image, 4 cores, 4 GB; --offline: no network
+          vmlab exec <vm> [--admin] -- 'cmd'  run PowerShell on the VM's desktop; quote the command
+                                              --admin: elevated, no UI   --timeout <sec>: 10-3600, default 600
+                                              --json: the result as one JSON object (also for ui and cp)
           vmlab exec <vm> --file <script.ps1> run a script file
           vmlab cp <src> <dst>                copy files or folders; prefix the VM side with <vm>:   vmlab cp .\app vm1:C:\app
           vmlab ui <vm> <command> ...         drive app UI in the VM, like 'winapp ui': list-windows, inspect,
@@ -51,15 +53,20 @@ static class Program
           vmlab record <vm> --start           record the VM's screen to MP4 while you keep running commands
                                               [--fps <n>] [--max-edge <px>] [--cursor] [--duration-sec <n>]
           vmlab record <vm> --stop <file.mp4> stop and save the recording
+          vmlab open <vm>                     open the VM's window (needs Hyper-V Administrators)
+          vmlab stop <vm> / vmlab start <vm>  shut down cleanly, keeping the disk / start again
           vmlab rm <vm>... | --all            delete VMs
-          vmlab list                          list your VMs
-          vmlab start <vm>                    start a VM that is off (VMs turn off when this PC restarts)
+          vmlab list                          list your VMs, with their image and Windows build
+          vmlab images                        list base images (* = default)
+          vmlab image save <vm> --name <image>   turn a stopped VM into a new image
+          vmlab image default <image> | vmlab image rm <image>
           vmlab status                        check the service
           vmlab mcp [--root <folder>]         run as an MCP server (for agents); files on this PC can only be
                                               copied from or to <folder> (default: the current folder)
 
-        Setup (once, as admin):  vmlab setup --image <windows.vhdx | windows.iso>   (a new image deletes all VMs: add --force)
-                         or:     vmlab setup --eval   (downloads Microsoft's free 90-day Windows 11 Enterprise evaluation, x64)
+        Setup (as admin):  vmlab setup --image <windows.vhdx | windows.iso> [--name <image>]   (default name: default)
+                    or:    vmlab setup --eval [--name <image>]   (Microsoft's free 90-day Windows 11 Enterprise evaluation, x64)
+                           Rebuilding an image deletes its VMs: add --force.
         Let another user in:     vmlab setup --user <DOMAIN\name>
         Remove:                  vmlab uninstall [--purge] [--force]
         """);
