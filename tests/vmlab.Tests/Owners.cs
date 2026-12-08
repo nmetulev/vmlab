@@ -335,8 +335,9 @@ public class CoreFunctions
     public void CancelOnlyTargetsItsOwnJobAndNeverKillsRecorder()
     {
         // B8 + Scenario 14.6: vmlab-core.ps1 cancel signals guest-helper via cancel-$jid.flag (never reading a
-        // desktop-writable outbox PID file), reads only admin-only C:\vmlab\admin\pid-$jid.txt, scopes legacy WMI
-        // fallback strictly to $escapedJid, and never touches vmlab-ui.exe __record processes.
+        // desktop-writable outbox PID file), reads only admin-only C:\vmlab\admin\pid-$jid.txt, removes stale admin
+        // PID/flag/script files after taskkill, scopes legacy WMI fallback strictly to $escapedJid, and never touches
+        // vmlab-ui.exe __record processes.
         var coreText = File.ReadAllText(Path.Combine(ScriptsDir, "vmlab-core.ps1"));
         var cancelIdx = coreText.IndexOf("'cancel' {", StringComparison.Ordinal);
         Assert.True(cancelIdx > 0);
@@ -344,10 +345,135 @@ public class CoreFunctions
         var cancelCode = string.Join("\n", coreText[cancelIdx..nextVerbIdx].Split('\n').Where(l => !l.TrimStart().StartsWith('#')));
         Assert.Contains("cancel-$jid.flag", cancelCode);
         Assert.Contains(@"C:\vmlab\admin\pid-$jid.txt", cancelCode);
+        Assert.Contains(@"Remove-Item -LiteralPath $adminPidFile", cancelCode);
         Assert.DoesNotContain(@"C:\vmlab\outbox\pid-", cancelCode);
         Assert.Contains("$escapedJid", cancelCode);
         Assert.Contains("Name='powershell.exe'", cancelCode);
         Assert.DoesNotContain("vmlab-ui.exe", cancelCode);
+    }
+
+    [Fact]
+    public void CancelRemovesStaleAdminPidAndJobFilesForCancelledJobOnly()
+    {
+        // Executing the exact cancel remote scriptblock (with C:\vmlab redirected to a temp folder) must remove
+        // pid-$jid.txt, cancel-$jid.flag, and $jid.script.ps1 for the cancelled admin job while preserving other jobs.
+        var coreText = File.ReadAllText(Path.Combine(ScriptsDir, "vmlab-core.ps1"));
+        var cancelIdx = coreText.IndexOf("'cancel' {", StringComparison.Ordinal);
+        var nextVerbIdx = coreText.IndexOf("'cp-in' {", cancelIdx, StringComparison.Ordinal);
+        var cancelSection = coreText[cancelIdx..nextVerbIdx];
+        var sbMatch = System.Text.RegularExpressions.Regex.Match(cancelSection, @"-ScriptBlock\s*\{([\s\S]*?)\r?\n      \}");
+        Assert.True(sbMatch.Success);
+
+        var dir = Directory.CreateTempSubdirectory("vmlab-cancel-").FullName;
+        try
+        {
+            var adminDir = Path.Combine(dir, "admin");
+            Directory.CreateDirectory(adminDir);
+            File.WriteAllText(Path.Combine(adminDir, "pid-job-1111.txt"), "99999999");
+            File.WriteAllText(Path.Combine(adminDir, "job-1111.script.ps1"), "Start-Sleep 60");
+            File.WriteAllText(Path.Combine(adminDir, "pid-job-other.txt"), "88888888");
+
+            var body = sbMatch.Groups[1].Value.Replace(@"C:\vmlab", dir);
+            var scriptFile = Path.Combine(dir, "run-cancel.ps1");
+            File.WriteAllText(scriptFile, body);
+
+            var code = $$"""
+                $ErrorActionPreference = 'Stop'
+                $global:killed = @()
+                function taskkill { $global:killed += ($args -join ' ') }
+                function Get-CimInstance { @() }
+                & '{{scriptFile}}' 'job-1111'
+                $gonePid = -not (Test-Path '{{Path.Combine(adminDir, "pid-job-1111.txt")}}')
+                $goneFlag = -not (Test-Path '{{Path.Combine(adminDir, "cancel-job-1111.flag")}}')
+                $goneScript = -not (Test-Path '{{Path.Combine(adminDir, "job-1111.script.ps1")}}')
+                $keptOther = Test-Path '{{Path.Combine(adminDir, "pid-job-other.txt")}}'
+                "killed=$($global:killed -join '|');gonePid=$gonePid;goneFlag=$goneFlag;goneScript=$goneScript;keptOther=$keptOther"
+                """;
+            Assert.Equal("killed=/PID 99999999 /T /F;gonePid=True;goneFlag=True;goneScript=True;keptOther=True", RunPs(code));
+        }
+        finally { try { Directory.Delete(dir, true); } catch { } }
+    }
+
+    [Fact]
+    public void StandbyDiskFloorAvoidsDeadlockingNew()
+    {
+        // standby-prepare requires >= 28 GB free (so allocating a ~5.4 GB standby never drops C: below new's 20 GB floor);
+        // new allows claiming an already-allocated standby down to 14 GB free while keeping 20 GB for cold creation.
+        var corePath = Path.Combine(ScriptsDir, "vmlab-core.ps1");
+        var dir = Directory.CreateTempSubdirectory("vmlab-diskfloor-").FullName;
+        try
+        {
+            var imgDir = Path.Combine(dir, "images");
+            var cloneDir = Path.Combine(dir, "clones");
+            Directory.CreateDirectory(imgDir);
+            Directory.CreateDirectory(cloneDir);
+            File.WriteAllText(Path.Combine(imgDir, "master.vhdx"), "fake-base");
+            var rPrep = Path.Combine(dir, "prep.json");
+            var rClaim18 = Path.Combine(dir, "claim18.json");
+            var rCold18 = Path.Combine(dir, "cold18.json");
+            var rClaim12 = Path.Combine(dir, "claim12.json");
+
+            var code = $$"""
+                $ErrorActionPreference = 'Stop'
+                $ast = [Management.Automation.Language.Parser]::ParseFile('{{corePath}}', [ref]$null, [ref]$null)
+                foreach ($fn in 'Clear-VmCache','Test-Owner','Test-StandbyEnabled','Invoke-WithStandbyLock','Done','Invoke-Request') {
+                  . ([scriptblock]::Create($ast.Find({ param($a) $a -is [Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq $fn }, $true).Extent.Text))
+                }
+                $images = '{{imgDir}}'; $clones = '{{cloneDir}}'
+                $sessions = @{}; $vmSessionMeta = @{}; $vssds = @{}; $uiDeployed = @{}; $gsiEnabled = @{}; $helperReady = @{}; $noWinRe = @{}; $vmGens = @{}
+                $script:helperHash = 'h1'
+                function Read-Images {
+                  $script:cfg = [pscustomobject]@{ standby = $true; allowedSids = @('S-1-5-21-1') }
+                  $script:defaultImage = 'default'
+                  $script:imageInfo = @{ default = [pscustomobject]@{ file = 'master.vhdx'; windows = 'Windows 11' } }
+                }
+                function Progress($m) { }
+                function Get-CimInstance($ClassName) { [pscustomobject]@{ FreePhysicalMemory = 16MB } }
+                function Get-VM { param([string]$Name, $ErrorAction) @() }
+                function Get-DefaultSwitchGateway { '172.25.0.1' }
+                function Get-ExpectedStandbyNote($i, $g) { "vmlab-standby;$i;1-1;$g;h1" }
+                function Start-VM($Name) { }
+                function Wait-Desktop { }
+
+                # 1) standby-prepare at 25 GB free must skip (below 28 GB floor).
+                $script:fakeDisk = 25.0
+                function Get-FreeDiskGB($p) { $script:fakeDisk }
+                Invoke-Request -Verb 'standby-prepare' -Result '{{rPrep}}'
+
+                # 2) new at 18 GB free with ready standby must claim and succeed (>= 14 GB standby floor).
+                $script:fakeDisk = 18.0
+                $script:claimOk = $true
+                function Try-ClaimStandby($n, $e, $o) { $script:claimOk }
+                Invoke-Request -Verb 'new' -Name 'sb-ok' -Owner 'S-1-5-21-1' -Admin 'false' -Result '{{rClaim18}}'
+
+                # 3) new at 18 GB free with NO standby must fail with 20 GB cold-creation error.
+                $script:claimOk = $false
+                Invoke-Request -Verb 'new' -Name 'cold-fail' -Owner 'S-1-5-21-1' -Admin 'false' -Result '{{rCold18}}'
+
+                # 4) new at 12 GB free even with ready standby must refuse (< 14 GB floor) and fail with 20 GB error.
+                $script:fakeDisk = 12.0
+                $script:claimOk = $true
+                Invoke-Request -Verb 'new' -Name 'low-fail' -Owner 'S-1-5-21-1' -Admin 'false' -Result '{{rClaim12}}'
+                """;
+            RunPs(code);
+
+            var prep = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(rPrep))!.AsObject();
+            Assert.True(prep["ok"]!.GetValue<bool>());
+            Assert.Equal("low-resources", prep["skipped"]!.GetValue<string>());
+
+            var claim18 = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(rClaim18))!.AsObject();
+            Assert.True(claim18["ok"]!.GetValue<bool>());
+            Assert.True(claim18["standby"]!.GetValue<bool>());
+
+            var cold18 = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(rCold18))!.AsObject();
+            Assert.False(cold18["ok"]!.GetValue<bool>());
+            Assert.Contains("20 GB needed", cold18["error"]!.GetValue<string>());
+
+            var claim12 = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(rClaim12))!.AsObject();
+            Assert.False(claim12["ok"]!.GetValue<bool>());
+            Assert.Contains("20 GB needed", claim12["error"]!.GetValue<string>());
+        }
+        finally { try { Directory.Delete(dir, true); } catch { } }
     }
 
     [Fact]

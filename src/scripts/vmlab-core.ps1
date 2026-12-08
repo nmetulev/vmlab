@@ -181,6 +181,10 @@ function Cred($vmName) {
 
 function Done($obj) { $obj.ok = $true; $obj.sec = [math]::Round($sw.Elapsed.TotalSeconds, 1); $obj | ConvertTo-Json -Depth 4 | Set-Content $Result -Encoding UTF8 }
 
+function Get-FreeDiskGB([string]$path) {
+  (New-Object IO.DriveInfo ([IO.Path]::GetPathRoot($path))).AvailableFreeSpace / 1GB
+}
+
 # One PowerShell Direct session per VM, reused while it stays open.
 function Session {
   $s = $sessions[$Name]
@@ -884,17 +888,18 @@ try {
       # VM memory is reserved up front, and its disk grows as Windows runs: keep room for this PC.
       $freeGB = (Get-CimInstance Win32_OperatingSystem).FreePhysicalMemory / 1MB
       if ($freeGB -lt $MemGB + 2) { throw ('not enough free memory for a {0} GB VM ({1:N1} GB free). Delete VMs you no longer need: vmlab list' -f $MemGB, $freeGB) }
-      New-Item -ItemType Directory -Force $clones | Out-Null
-      $diskGB = (New-Object IO.DriveInfo ([IO.Path]::GetPathRoot($clones))).AvailableFreeSpace / 1GB
-      if ($diskGB -lt 20) { throw ('not enough free disk space for a VM ({0:N0} GB free, 20 GB needed)' -f $diskGB) }
       if (-not $Image) { $Image = $defaultImage }
       if (-not $imageInfo[$Image]) { throw "no image named '$Image'. Images: $($imageInfo.Keys -join ', ') (see: vmlab images)" }
       $base = Join-Path $images $imageInfo[$Image].file
       if (-not (Test-Path -LiteralPath $base)) { throw "the file of image '$Image' is missing: $base" }
+      New-Item -ItemType Directory -Force $clones | Out-Null
+      $diskGB = Get-FreeDiskGB $clones
 
       # Fast path: atomically claim a Saved-State standby VM when requesting default config for the default image.
+      # Claiming an already-allocated standby consumes no extra upfront disk (~5.4 GB is already on disk), so allow
+      # >= 14 GB free for standby claim while keeping the full 20 GB floor for cold creation.
       $claimedStandby = $false
-      if ($AllowStandby -ne 'false' -and (Test-StandbyEnabled) -and $Offline -ne 'true' -and $Cpu -eq 4 -and $MemGB -eq 4 -and $Image -eq $defaultImage) {
+      if ($diskGB -ge 14 -and $AllowStandby -ne 'false' -and (Test-StandbyEnabled) -and $Offline -ne 'true' -and $Cpu -eq 4 -and $MemGB -eq 4 -and $Image -eq $defaultImage) {
         $gw = Get-DefaultSwitchGateway
         $expectedNote = Get-ExpectedStandbyNote $Image $gw
         if ($expectedNote -and (Try-ClaimStandby $Name $expectedNote $Owner)) {
@@ -911,6 +916,7 @@ try {
       }
 
       if (-not $claimedStandby) {
+        if ($diskGB -lt 20) { throw ('not enough free disk space for a VM ({0:N0} GB free, 20 GB needed)' -f $diskGB) }
         Progress "Creating $Name from image '$Image' ($Cpu $(if ($Cpu -eq 1) { 'core' } else { 'cores' }), $MemGB GB)"
         $vhd = Join-Path $clones "$Name.vhdx"
         try {
@@ -966,8 +972,9 @@ try {
       if ($existingStandby) { Done @{ ready = $true; created = $false; name = $existingStandby }; return }
       $freeGB = (Get-CimInstance Win32_OperatingSystem).FreePhysicalMemory / 1MB
       New-Item -ItemType Directory -Force $clones | Out-Null
-      $diskGB = (New-Object IO.DriveInfo ([IO.Path]::GetPathRoot($clones))).AvailableFreeSpace / 1GB
-      if ($freeGB -lt 6 -or $diskGB -lt 24) { Done @{ ready = $false; skipped = 'low-resources' }; return }
+      $diskGB = Get-FreeDiskGB $clones
+      # Building a standby allocates ~5.4 GB (VHDX/AVHDX + saved state); require >= 28 GB so C: stays well above new's 20 GB floor.
+      if ($freeGB -lt 6 -or $diskGB -lt 28) { Done @{ ready = $false; skipped = 'low-resources' }; return }
       $Name = 'vmlab-standby-' + [guid]::NewGuid().ToString('N').Substring(0, 6)
       $vhd = Join-Path $clones "$Name.vhdx"
       try {
@@ -1320,8 +1327,9 @@ try {
           if (Test-Path -LiteralPath $adminPidFile) {
             $pidText = (Get-Content -LiteralPath $adminPidFile -Raw -ErrorAction SilentlyContinue)
             if ($pidText -and $pidText.Trim() -match '^\d+$') {
-              & taskkill /PID ([int]$pidText.Trim()) /T /F 2>$null | Out-Null
+              try { & taskkill /PID ([int]$pidText.Trim()) /T /F 2>$null | Out-Null } catch { }
             }
+            Remove-Item -LiteralPath $adminPidFile, "C:\vmlab\admin\cancel-$jid.flag", "C:\vmlab\admin\$jid.script.ps1" -Force -ErrorAction SilentlyContinue
           }
           # Legacy v1 inbox job fallback strictly scoped to this job ID (never touches vmlab-ui.exe __record).
           $escapedJid = [regex]::Escape($jid)
