@@ -1,8 +1,12 @@
 # Network rules that keep a VM on the internet only. Hyper-V enforces them on the host, so code in the VM can't undo
 # them. Used for every VM (vmlab-core.ps1) and for the VM that builds the base image (build-image.ps1).
 # Hyper-V applies the matching rule with the highest weight: the allow rules (100+) win over the deny rules (1-99).
+function Get-DefaultSwitchGateway {
+  (Get-NetIPAddress -InterfaceAlias 'vEthernet (Default Switch)' -AddressFamily IPv4).IPAddress
+}
+
 function Set-InternetOnly($vmName) {
-  $gw = (Get-NetIPAddress -InterfaceAlias 'vEthernet (Default Switch)' -AddressFamily IPv4).IPAddress
+  $gw = Get-DefaultSwitchGateway
   # The VM can't act as a DHCP server or IPv6 router for other VMs.
   Set-VMNetworkAdapter -VMName $vmName -DhcpGuard On -RouterGuard On
   # Blocked both ways: private, shared (CGNAT), link-local, loopback, 'this network', multicast, reserved and broadcast

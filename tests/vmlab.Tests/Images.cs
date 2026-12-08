@@ -30,6 +30,15 @@ public class Images
     [InlineData("..\\x", false)]
     [InlineData("has space", false)]
     public void ImageNames(string name, bool ok) => Assert.Equal(ok, Config.ValidName(name));
+
+    [Fact]
+    public void StandbyDefaultsOnForSingleUserOffForSharedHostsAndRespectsOverride()
+    {
+        Assert.True(Config.Parse("""{"allowedSids":["S-1-5-21-1"]}""").EffectiveStandby);
+        Assert.False(Config.Parse("""{"allowedSids":["S-1-5-21-1","S-1-5-21-2"]}""").EffectiveStandby);
+        Assert.False(Config.Parse("""{"allowedSids":["S-1-5-21-1"],"standby":false}""").EffectiveStandby);
+        Assert.True(Config.Parse("""{"allowedSids":["S-1-5-21-1","S-1-5-21-2"],"standby":true}""").EffectiveStandby);
+    }
 }
 
 public class Outcomes

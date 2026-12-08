@@ -93,6 +93,7 @@ try {
   (Get-Content (Join-Path $here 'unattend.xml') -Raw).Replace('__PASSWORD__', (& $x $Password)).Replace('__ARCH__', $hostArch).Replace('__TIMEZONE__', (& $x $tz)).Replace('__LANG__', (& $x $lang)) |
     Set-Content "${w}:\Windows\Panther\unattend.xml" -Encoding UTF8
   Copy-Item (Join-Path $here 'guest-helper.ps1') "${w}:\vmlab\guest-helper.ps1" -Force
+  Copy-Item (Join-Path $here 'job-worker.ps1') "${w}:\vmlab\job-worker.ps1" -Force
   & reg load HKLM\VMLAB_IMG "${w}:\Windows\System32\config\SOFTWARE" | Out-Null
   try {
     & reg add 'HKLM\VMLAB_IMG\Microsoft\Windows\CurrentVersion\Run' /v vmlab-guest /t REG_SZ /d 'powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File C:\vmlab\guest-helper.ps1' /f | Out-Null
@@ -112,8 +113,10 @@ Start-VM $vm
 $cred = New-Object PSCredential('vmlab', (ConvertTo-SecureString $Password -AsPlainText -Force))
 $sw = [Diagnostics.Stopwatch]::StartNew(); $ok = $false; $next = 60
 while (-not $ok -and $sw.Elapsed.TotalMinutes -lt 40) {
-  Start-Sleep 15
+  Start-Sleep 5
   if ($sw.Elapsed.TotalSeconds -ge $next) { Say ("Still setting up Windows ({0:N0} min)" -f $sw.Elapsed.TotalMinutes); $next += 60 }
+  $hb = Get-VMIntegrationService -VMName $vm -Name 'Heartbeat' -ErrorAction SilentlyContinue
+  if (-not $hb -or $hb.PrimaryStatusDescription -ne 'OK') { continue }
   try { $ok = Invoke-Command -VMName $vm -Credential $cred -ErrorAction Stop -ScriptBlock { (Test-Path C:\vmlab\outbox\alive.txt) -and (((Get-Date) - (Get-Item C:\vmlab\outbox\alive.txt).LastWriteTime).TotalSeconds -lt 10) } } catch { }
 }
 if (-not $ok) { throw 'The image did not reach a signed-in desktop within 40 minutes.' }
@@ -131,6 +134,10 @@ Invoke-Command -VMName $vm -Credential $cred -ScriptBlock {
   Remove-Item C:\vmlab\outbox\* -Force -ErrorAction SilentlyContinue
   # The answer file holds the VM password in plain text; it is no longer needed.
   Remove-Item C:\Windows\Panther\unattend.xml -Force -ErrorAction SilentlyContinue
+  # Prevent Windows Automatic Repair (WinRE) from trapping throwaway VMs after hard TurnOff shutdowns.
+  & bcdedit.exe /set '{default}' recoveryenabled No 2>$null | Out-Null
+  & bcdedit.exe /set '{default}' bootstatuspolicy ignoreallfailures 2>$null | Out-Null
+  Set-Content -LiteralPath 'C:\vmlab\no-winre.ok' -Value '1' -Encoding ASCII
 }
 Stop-VM $vm -Force
 } finally { Get-VM -Id $vmId -ErrorAction SilentlyContinue | ForEach-Object { if ($_.State -ne 'Off') { Stop-VM -VM $_ -TurnOff -Force -ErrorAction SilentlyContinue }; Remove-VM -VM $_ -Force } }

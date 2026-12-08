@@ -1,20 +1,328 @@
-# vmlab guest helper. Baked into the image; starts at sign-in (logon task) inside the signed-in desktop session, so
-# commands it runs can use the UI (automation, screen recording). Runs each C:\vmlab\inbox\<id>.ps1 one at a time and
-# writes <id>.out, <id>.err and <id>.exit to C:\vmlab\outbox. A first line "# timeout=<sec>" sets the time limit.
+# vmlab guest helper (v3). Baked into new images and auto-upgraded on already-built images; starts at sign-in
+# (logon task 'vmlab-guest') inside the signed-in interactive desktop session so commands, UI automation, and screen
+# recording run on the real desktop.
+# Listens on a single hardened local named pipe \\.\pipe\vmlab-desktop (FILE_FLAG_FIRST_PIPE_INSTANCE, max 1 instance,
+# user ACL ReadWrite only without CreateNewInstance, reused via Disconnect() so no squatter can claim the name):
+#   - op='exec':         runs PowerShell scripts in a pre-spawned warm spare powershell.exe child (C:\vmlab\job-worker.ps1)
+#                        giving full OS-process isolation (Add-Type, [Console]::WriteLine, [Environment]::Exit, CWD)
+#   - op='ui':           launches vmlab-ui.exe directly via Process.Start (no child powershell.exe spawn)
+#   - op='record-start': launches vmlab-ui.exe __record detached from job cancellation and waits for the first frame
+#   - op='ping':         health/version/PID check
+# Updates C:\vmlab\outbox\alive.txt for liveness detection (does not poll legacy C:\vmlab\inbox jobs).
+$ErrorActionPreference = 'Stop'
 $in = 'C:\vmlab\inbox'; $out = 'C:\vmlab\outbox'
 New-Item -ItemType Directory -Force $in, $out | Out-Null
-while ($true) {
-  Set-Content "$out\alive.txt" (Get-Date -Format o)
-  foreach ($f in Get-ChildItem $in -Filter *.ps1 | Sort-Object LastWriteTime) {
-    $id = $f.BaseName; $run = "$out\$id.ps1"
-    Move-Item $f.FullName $run -Force
-    $timeout = 600
-    if ((Get-Content $run -TotalCount 1) -match '^#\s*timeout=(\d+)') { $timeout = [int]$Matches[1] }
-    $p = Start-Process powershell.exe -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $run) -WindowStyle Hidden -PassThru `
-      -RedirectStandardOutput "$out\$id.out" -RedirectStandardError "$out\$id.err"
-    $null = $p.Handle
-    if (-not $p.WaitForExit($timeout * 1000)) { & taskkill /PID $p.Id /T /F | Out-Null; Set-Content "$out\$id.exit" 'timeout' }
-    else { $p.WaitForExit(); Set-Content "$out\$id.exit" "$($p.ExitCode)" }
+
+# Replace any older guest-helper instance (e.g. during live auto-upgrade on an already-built base image).
+try {
+  Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" -ErrorAction SilentlyContinue |
+    Where-Object { $_.ProcessId -ne $PID -and $_.CommandLine -match 'guest-helper\.ps1' } |
+    ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+} catch { }
+
+Add-Type -AssemblyName System.Web.Extensions
+Add-Type -TypeDefinition @"
+using System;
+using System.IO;
+using System.IO.Pipes;
+using System.Runtime.InteropServices;
+using System.Security.AccessControl;
+using System.Text;
+using System.Threading.Tasks;
+using Microsoft.Win32.SafeHandles;
+
+public static class VmlabGuestNet {
+    [StructLayout(LayoutKind.Sequential)]
+    struct SECURITY_ATTRIBUTES {
+        public int nLength;
+        public IntPtr lpSecurityDescriptor;
+        public int bInheritHandle;
+    }
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern SafePipeHandle CreateNamedPipeW(
+        string lpName, uint dwOpenMode, uint dwPipeMode, uint nMaxInstances,
+        uint nOutBufferSize, uint nInBufferSize, uint nDefaultTimeOut, ref SECURITY_ATTRIBUTES lpSecurityAttributes);
+
+    public static NamedPipeServerStream CreateHardenedServer(string pipeName, PipeSecurity security) {
+        byte[] sd = security.GetSecurityDescriptorBinaryForm();
+        GCHandle pin = GCHandle.Alloc(sd, GCHandleType.Pinned);
+        try {
+            var sa = new SECURITY_ATTRIBUTES {
+                nLength = Marshal.SizeOf(typeof(SECURITY_ATTRIBUTES)),
+                lpSecurityDescriptor = pin.AddrOfPinnedObject(),
+                bInheritHandle = 0
+            };
+            // PIPE_ACCESS_DUPLEX (0x3) | FILE_FLAG_OVERLAPPED (0x40000000) | FILE_FLAG_FIRST_PIPE_INSTANCE (0x00080000)
+            SafePipeHandle h = CreateNamedPipeW(@"\\.\pipe\" + pipeName, 0x40080003u, 0u, 1u, 65536u, 65536u, 0u, ref sa);
+            if (h.IsInvalid) throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+            return new NamedPipeServerStream(PipeDirection.InOut, true, false, h);
+        } finally {
+            pin.Free();
+        }
+    }
+
+    public static Task<string> ReadTailAsync(StreamReader reader, int maxChars) {
+        return Task.Run(() => {
+            var sb = new StringBuilder();
+            var buf = new char[8192];
+            bool truncated = false;
+            int n;
+            while ((n = reader.Read(buf, 0, buf.Length)) > 0) {
+                sb.Append(buf, 0, n);
+                if (sb.Length > maxChars * 2) {
+                    sb.Remove(0, sb.Length - maxChars);
+                    truncated = true;
+                }
+            }
+            if (sb.Length > maxChars) {
+                sb.Remove(0, sb.Length - maxChars);
+                truncated = true;
+            }
+            return truncated ? "...(only the last 256 KB of output is shown)...\n" + sb.ToString() : sb.ToString();
+        });
+    }
+}
+"@
+
+$script:js = New-Object System.Web.Script.Serialization.JavaScriptSerializer
+$script:js.MaxJsonLength = 16777216
+function To-Json($obj) { $script:js.Serialize($obj) }
+function From-Json([string]$s) { $script:js.DeserializeObject($s) }
+
+$script:workerPath = 'C:\vmlab\job-worker.ps1'
+$script:myHash = try { (Get-FileHash -LiteralPath $PSCommandPath -Algorithm SHA256).Hash.Substring(0, 16) } catch { 'v3' }
+Set-Content -LiteralPath "$out\helper.ver" -Value $script:myHash -Encoding ASCII
+Set-Content -LiteralPath "$out\alive.txt" -Value (Get-Date -Format o) -Encoding ASCII
+Remove-Item "$out\upgrade-helper.*" -Force -ErrorAction SilentlyContinue
+
+[Console]::OutputEncoding = New-Object Text.UTF8Encoding $false
+$script:wsh = try { New-Object -ComObject WScript.Shell } catch { $null }
+function Unlock-DesktopFocus {
+  if ($script:wsh) { try { $null = $script:wsh.SendKeys('%{F15}') } catch { } }
+}
+
+# Pool of pre-spawned warm spare powershell.exe child processes so desktop exec avoids PowerShell startup latency
+# while keeping full v0.4.0 OS-process isolation per job.
+$script:spares = New-Object System.Collections.Generic.Queue[hashtable]
+function Start-SpareWorker {
+  $psi = New-Object System.Diagnostics.ProcessStartInfo 'powershell.exe'
+  $psi.Arguments = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + $script:workerPath + '"'
+  $psi.WorkingDirectory = 'C:\Windows\System32'
+  $psi.UseShellExecute = $false
+  $psi.CreateNoWindow = $true
+  $psi.RedirectStandardInput = $true
+  $psi.RedirectStandardOutput = $true
+  $psi.RedirectStandardError = $true
+  $psi.StandardOutputEncoding = [Text.Encoding]::UTF8
+  $psi.StandardErrorEncoding = [Text.Encoding]::UTF8
+  $p = [System.Diagnostics.Process]::Start($psi)
+  @{ P = $p; ReadyTask = $p.StandardOutput.ReadLineAsync() }
+}
+function Ensure-Spares([int]$count = 2) {
+  if (-not (Test-Path -LiteralPath $script:workerPath)) { return }
+  # Drop any dead spares before topping up.
+  $alive = New-Object System.Collections.Generic.Queue[hashtable]
+  while ($script:spares.Count -gt 0) {
+    $sp = $script:spares.Dequeue()
+    if (-not $sp.P.HasExited) { $alive.Enqueue($sp) } else { try { $sp.P.Dispose() } catch { } }
   }
-  Start-Sleep -Milliseconds 300
+  $script:spares = $alive
+  while ($script:spares.Count -lt $count) {
+    try { $script:spares.Enqueue((Start-SpareWorker)) } catch { break }
+  }
+}
+function Take-SpareWorker {
+  $picked = $null
+  while ($script:spares.Count -gt 0) {
+    $sp = $script:spares.Dequeue()
+    if (-not $sp.P.HasExited) { $picked = $sp; break }
+    try { $sp.P.Dispose() } catch { }
+  }
+  if ($null -eq $picked) { $picked = Start-SpareWorker }
+  # Top up spares immediately in parallel while this job executes so back-to-back calls hit a warm spare.
+  Ensure-Spares 2
+  $picked
+}
+function Stop-AllSpares {
+  while ($script:spares.Count -gt 0) {
+    $sp = $script:spares.Dequeue()
+    try { if (-not $sp.P.HasExited) { $sp.P.Kill() } } catch { }
+    try { $sp.P.Dispose() } catch { }
+  }
+}
+
+function Invoke-FastExec([string]$JobId, [string]$Code, [int]$TimeoutSec) {
+  if (-not $JobId) { $JobId = 'job-' + [guid]::NewGuid().ToString('N').Substring(0, 8) }
+  $cancelFlag = "C:\vmlab\cancel-$JobId.flag"
+  $pidFile = "$out\pid-$JobId.txt"
+  Remove-Item -LiteralPath $cancelFlag -Force -ErrorAction SilentlyContinue
+  Unlock-DesktopFocus
+  $jobScript = "$out\$JobId.script.ps1"
+  Set-Content -LiteralPath $jobScript -Value $Code -Encoding UTF8
+  $sp = Take-SpareWorker
+  $p = $sp.P
+  try {
+    if (-not $sp.ReadyTask.Wait(15000)) {
+      try { & taskkill /PID $p.Id /T /F 2>$null | Out-Null } catch { }
+      throw 'warm PowerShell worker did not become ready'
+    }
+    Set-Content -LiteralPath $pidFile -Value "$($p.Id)" -Encoding ASCII
+    $outTask = [VmlabGuestNet]::ReadTailAsync($p.StandardOutput, 262144)
+    $errTask = [VmlabGuestNet]::ReadTailAsync($p.StandardError, 262144)
+    $p.StandardInput.WriteLine($jobScript)
+    $p.StandardInput.Close()
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    $timedOut = $false; $cancelled = $false
+    while (-not $p.WaitForExit(50)) {
+      if ($sw.Elapsed.TotalSeconds -ge $TimeoutSec) { $timedOut = $true; break }
+      if ([IO.File]::Exists($cancelFlag)) {
+        try { [IO.File]::Delete($cancelFlag) } catch { }
+        $cancelled = $true; break
+      }
+    }
+    if ($timedOut -or $cancelled) {
+      try { & taskkill /PID $p.Id /T /F 2>$null | Out-Null } catch { }
+      try { $p.Kill() } catch { }
+    } else {
+      $p.WaitForExit()
+    }
+    $stdout = if ($outTask.Wait(2000)) { $outTask.Result } else { '' }
+    $stderr = if ($errTask.Wait(2000)) { $errTask.Result } else { '' }
+    $exit = if ($timedOut) { 'timeout' } elseif ($cancelled) { 'cancelled' } else { "$($p.ExitCode)" }
+    @{ exit = $exit; stdout = $stdout; stderr = $stderr }
+  } finally {
+    try { $p.Dispose() } catch { }
+    Remove-Item -LiteralPath $jobScript, $pidFile, $cancelFlag -Force -ErrorAction SilentlyContinue
+  }
+}
+
+function Invoke-FastUi([string]$JobId, [string]$Exe, [string]$UiArgs, [int]$TimeoutSec) {
+  if (-not $JobId) { $JobId = 'job-' + [guid]::NewGuid().ToString('N').Substring(0, 8) }
+  $cancelFlag = "C:\vmlab\cancel-$JobId.flag"
+  $pidFile = "$out\pid-$JobId.txt"
+  Remove-Item -LiteralPath $cancelFlag -Force -ErrorAction SilentlyContinue
+  Unlock-DesktopFocus
+  $psi = New-Object System.Diagnostics.ProcessStartInfo
+  $psi.FileName = $Exe
+  $psi.UseShellExecute = $false
+  $psi.CreateNoWindow = $true
+  $psi.RedirectStandardOutput = $true
+  $psi.RedirectStandardError = $true
+  $psi.StandardOutputEncoding = [Text.Encoding]::UTF8
+  $psi.StandardErrorEncoding = [Text.Encoding]::UTF8
+  $psi.EnvironmentVariables['VMLAB_UI_ARGS'] = $UiArgs
+  $p = [System.Diagnostics.Process]::Start($psi)
+  try {
+    Set-Content -LiteralPath $pidFile -Value "$($p.Id)" -Encoding ASCII
+    $outTask = [VmlabGuestNet]::ReadTailAsync($p.StandardOutput, 262144)
+    $errTask = [VmlabGuestNet]::ReadTailAsync($p.StandardError, 262144)
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    $timedOut = $false; $cancelled = $false
+    while (-not $p.WaitForExit(50)) {
+      if ($sw.Elapsed.TotalSeconds -ge $TimeoutSec) { $timedOut = $true; break }
+      if ([IO.File]::Exists($cancelFlag)) {
+        try { [IO.File]::Delete($cancelFlag) } catch { }
+        $cancelled = $true; break
+      }
+    }
+    if ($timedOut -or $cancelled) {
+      try { & taskkill /PID $p.Id /T /F 2>$null | Out-Null } catch { }
+      try { $p.Kill() } catch { }
+    } else {
+      $p.WaitForExit()
+    }
+    $stdout = if ($outTask.Wait(2000)) { $outTask.Result } else { '' }
+    $stderr = if ($errTask.Wait(2000)) { $errTask.Result } else { '' }
+    $exit = if ($timedOut) { 'timeout' } elseif ($cancelled) { 'cancelled' } else { "$($p.ExitCode)" }
+    @{ exit = $exit; stdout = $stdout; stderr = $stderr }
+  } finally {
+    try { $p.Dispose() } catch { }
+    Remove-Item -LiteralPath $pidFile, $cancelFlag -Force -ErrorAction SilentlyContinue
+  }
+}
+
+function Invoke-RecordStart([string]$Exe, [int]$Fps, [int]$MaxEdge, [int]$Cursor, [int]$Duration) {
+  $d = 'C:\vmlab\rec'
+  Remove-Item -LiteralPath $d -Recurse -Force -ErrorAction SilentlyContinue
+  New-Item -ItemType Directory -Force $d | Out-Null
+  $psi = New-Object System.Diagnostics.ProcessStartInfo
+  $psi.FileName = $Exe
+  $psi.Arguments = "__record $Fps $MaxEdge $Cursor $Duration"
+  $psi.UseShellExecute = $false
+  $psi.CreateNoWindow = $true
+  $p = [System.Diagnostics.Process]::Start($psi)
+  try {
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    while (-not (Test-Path -LiteralPath "$d\started") -and -not $p.HasExited -and $sw.Elapsed.TotalSeconds -lt 20) {
+      Start-Sleep -Milliseconds 100
+    }
+    if (Test-Path -LiteralPath "$d\started") {
+      return @{ exit = '0'; stdout = ''; stderr = '' }
+    }
+    $err = if (Test-Path -LiteralPath "$d\result.json") {
+      try { (Get-Content -LiteralPath "$d\result.json" -Raw | ConvertFrom-Json).error } catch { 'the recorder failed to start' }
+    } else { 'the recorder did not start within 20 s' }
+    try { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue } catch { }
+    Remove-Item -LiteralPath $d -Recurse -Force -ErrorAction SilentlyContinue
+    return @{ exit = '1'; stdout = ''; stderr = "$err" }
+  } finally {
+    $p.Dispose()
+  }
+}
+
+# Restrict pipe access strictly: SYSTEM & Administrators FullControl; signed-in user ReadWrite ONLY (no CreateNewInstance).
+$pipeSec = New-Object System.IO.Pipes.PipeSecurity
+$pipeSec.AddAccessRule((New-Object System.IO.Pipes.PipeAccessRule((New-Object System.Security.Principal.SecurityIdentifier 'S-1-5-18'), [System.IO.Pipes.PipeAccessRights]::FullControl, [System.Security.AccessControl.AccessControlType]::Allow)))
+$pipeSec.AddAccessRule((New-Object System.IO.Pipes.PipeAccessRule((New-Object System.Security.Principal.SecurityIdentifier 'S-1-5-32-544'), [System.IO.Pipes.PipeAccessRights]::FullControl, [System.Security.AccessControl.AccessControlType]::Allow)))
+$pipeSec.AddAccessRule((New-Object System.IO.Pipes.PipeAccessRule(([Security.Principal.WindowsIdentity]::GetCurrent().User), [System.IO.Pipes.PipeAccessRights]::ReadWrite, [System.Security.AccessControl.AccessControlType]::Allow)))
+
+$pipe = $null
+for ($attempt = 0; $attempt -lt 25 -and $null -eq $pipe; $attempt++) {
+  try {
+    $pipe = [VmlabGuestNet]::CreateHardenedServer('vmlab-desktop', $pipeSec)
+  } catch {
+    Start-Sleep -Milliseconds 200
+  }
+}
+if ($null -eq $pipe) { exit 1 }
+
+Ensure-Spares 2
+try {
+  while ($true) {
+    try {
+      $ar = $pipe.BeginWaitForConnection($null, $null)
+      while (-not $ar.IsCompleted) {
+        if ($ar.AsyncWaitHandle.WaitOne(3000)) { break }
+        Set-Content -LiteralPath "$out\alive.txt" -Value (Get-Date -Format o) -Encoding ASCII
+      }
+      $pipe.EndWaitForConnection($ar)
+      $reader = New-Object System.IO.StreamReader($pipe, [Text.Encoding]::UTF8, $false, 8192, $true)
+      $writer = New-Object System.IO.StreamWriter($pipe, (New-Object Text.UTF8Encoding $false), 8192, $true)
+      $writer.AutoFlush = $true
+      $line = $reader.ReadLine()
+      if ($line) {
+        $req = From-Json $line
+        $op = $req['op']
+        $resp = switch ($op) {
+          'ping'         { @{ ok = $true; ver = $script:myHash; pid = $PID } }
+          'ui'           { Invoke-FastUi $req['jobId'] $req['exe'] $req['uiArgs'] ([int]$req['timeout']) }
+          'exec'         { Invoke-FastExec $req['jobId'] $req['code'] ([int]$req['timeout']) }
+          'record-start' { Invoke-RecordStart $req['exe'] ([int]$req['fps']) ([int]$req['maxEdge']) ([int]$req['cursor']) ([int]$req['duration']) }
+          default        { @{ exit = '1'; stdout = ''; stderr = "unknown op: $op" } }
+        }
+        $writer.WriteLine((To-Json $resp))
+        $pipe.WaitForPipeDrain()
+        Set-Content -LiteralPath "$out\alive.txt" -Value (Get-Date -Format o) -Encoding ASCII
+      }
+    } catch {
+      # Ignore broken client pipe (e.g. cancelled caller) and keep the hardened server handle alive.
+    } finally {
+      if ($pipe.IsConnected) { try { $pipe.Disconnect() } catch { } }
+    }
+    Ensure-Spares 2
+  }
+} finally {
+  Stop-AllSpares
+  if ($pipe) { $pipe.Dispose() }
 }

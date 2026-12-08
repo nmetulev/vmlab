@@ -32,6 +32,9 @@ sealed partial class Config
     public List<string> AllowedSids { get; set; } = [];
     public SortedDictionary<string, ImageInfo> Images { get; set; } = new(StringComparer.OrdinalIgnoreCase);
     public string DefaultImage { get; set; } = DefaultName;
+    // null = auto (on for single-user PCs, off by default on multi-user / shared hosts).
+    public bool? Standby { get; set; }
+    public bool EffectiveStandby => Standby ?? AllowedSids.Count <= 1;
 
     static readonly object Lock = new();
 
@@ -48,6 +51,7 @@ sealed partial class Config
         {
             AllowedSids = j["allowedSids"]?.AsArray().Select(x => x!.GetValue<string>()).ToList() ?? [],
             DefaultImage = j["defaultImage"]?.GetValue<string>() ?? DefaultName,
+            Standby = j["standby"]?.GetValue<bool>(),
         };
         foreach (var (name, v) in j["images"]?.AsObject() ?? [])
             c.Images[name] = new ImageInfo
@@ -66,12 +70,14 @@ sealed partial class Config
         var images = new JsonObject();
         foreach (var (name, i) in Images)
             images[name] = new JsonObject { ["file"] = i.File, ["password"] = i.Password, ["evalExpires"] = i.EvalExpires, ["windows"] = i.Windows, ["owner"] = i.Owner };
-        System.IO.File.WriteAllText(Paths.ConfigFile, new JsonObject
+        var root = new JsonObject
         {
             ["allowedSids"] = new JsonArray(AllowedSids.Select(s => (JsonNode)s).ToArray()),
             ["defaultImage"] = DefaultImage,
             ["images"] = images,
-        }.ToJsonString(new() { WriteIndented = true }));
+        };
+        if (Standby.HasValue) root["standby"] = Standby.Value;
+        System.IO.File.WriteAllText(Paths.ConfigFile, root.ToJsonString(new() { WriteIndented = true }));
     }
 
     // Load, change and save in one step, so changes from two requests at once don't overwrite each other.

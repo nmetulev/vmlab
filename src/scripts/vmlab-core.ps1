@@ -7,69 +7,204 @@ $data   = Join-Path $env:ProgramData 'vmlab'
 $images = Join-Path $data 'images'
 $clones = Join-Path $data 'clones'
 $sessions = @{}
-# The base images (config.json, read again for each request since images can be added): name -> file, password, ...
+$vmSessionMeta = @{}
+$vssds = @{}
+$uiDeployed = @{}
+$gsiEnabled = @{}
+$helperReady = @{}
+$noWinRe = @{}
+$vmGens = @{}
+$script:cimSvc = $null
+$script:cleanCheckpoint = 'vmlab-clean'
+
+$script:helperPath = Join-Path $PSScriptRoot 'guest-helper.ps1'
+$script:workerPath = Join-Path $PSScriptRoot 'job-worker.ps1'
+$script:helperBytes = if (Test-Path -LiteralPath $script:helperPath) { [IO.File]::ReadAllBytes($script:helperPath) } else { $null }
+$script:workerBytes = if (Test-Path -LiteralPath $script:workerPath) { [IO.File]::ReadAllBytes($script:workerPath) } else { $null }
+$script:helperHash = if ($script:helperBytes) { (Get-FileHash -LiteralPath $script:helperPath -Algorithm SHA256).Hash.Substring(0, 16) } else { '' }
+$script:workerHash = if ($script:workerBytes) { (Get-FileHash -LiteralPath $script:workerPath -Algorithm SHA256).Hash.Substring(0, 16) } else { '' }
+
+. (Join-Path $PSScriptRoot 'network.ps1')
+
+function Clear-VmCache([string]$vmName) {
+  if ($sessions[$vmName]) { Remove-PSSession $sessions[$vmName] -ErrorAction SilentlyContinue; $sessions.Remove($vmName) }
+  $vmSessionMeta.Remove($vmName)
+  $vssds.Remove($vmName)
+  $uiDeployed.Remove($vmName)
+  $gsiEnabled.Remove($vmName)
+  $helperReady.Remove($vmName)
+  $noWinRe.Remove($vmName)
+}
+
+# The base images & settings (config.json, read fresh per request since images or settings can change).
 function Read-Images {
   $c = Get-Content (Join-Path $data 'config.json') -Raw | ConvertFrom-Json
+  $script:cfg = $c
   $script:defaultImage = if ($c.defaultImage) { $c.defaultImage } else { 'default' }
   $script:imageInfo = @{}
   if ($c.images) { foreach ($p in $c.images.PSObject.Properties) { $script:imageInfo[$p.Name] = $p.Value } }
   elseif ($c.password) { $script:imageInfo['default'] = [pscustomobject]@{ file = 'master.vhdx'; password = $c.password } }  # from vmlab 0.4
 }
-# The image a VM was made from: its disk is a copy-on-write child of that image's file.
-function Image-Of($vmName) {
-  $d = @(Get-VMHardDiskDrive -VMName $vmName)[0]
-  $parent = if ($d) { (Get-VHD -Path $d.Path -ErrorAction SilentlyContinue).ParentPath }
-  foreach ($k in $imageInfo.Keys) { if ($parent -and [IO.Path]::GetFileName($parent) -eq $imageInfo[$k].file) { return $k } }
+
+function Test-StandbyEnabled {
+  if ($null -ne $script:cfg.PSObject.Properties['standby'] -and $null -ne $script:cfg.standby) {
+    return [bool]$script:cfg.standby
+  }
+  return (@($script:cfg.allowedSids).Count -le 1)
 }
+
+# The image a VM was made from: walks the differencing VHD/AVHDX chain up to $images so VMs with checkpoints resolve too.
+function Image-Of($vmName) {
+  $d = @(Get-VMHardDiskDrive -VMName $vmName -ErrorAction SilentlyContinue)[0]
+  if (-not $d -or -not $d.Path) { return $null }
+  $cur = $d.Path
+  for ($depth = 0; $depth -lt 16 -and $cur; $depth++) {
+    $parent = try { (Get-VHD -Path $cur -ErrorAction SilentlyContinue).ParentPath } catch { $null }
+    if (-not $parent) { break }
+    $leaf = [IO.Path]::GetFileName($parent)
+    foreach ($k in $imageInfo.Keys) {
+      if ($leaf -eq $imageInfo[$k].file) { return $k }
+    }
+    $cur = $parent
+  }
+  $null
+}
+
+function Get-ImageFileIdentity([string]$imageName) {
+  if (-not $imageInfo[$imageName]) { return $null }
+  $p = Join-Path $images $imageInfo[$imageName].file
+  if (-not (Test-Path -LiteralPath $p)) { return $null }
+  $fi = Get-Item -LiteralPath $p
+  "$($fi.Length)-$($fi.LastWriteTimeUtc.Ticks)"
+}
+
+# Standby VM Notes key: binds standby strictly to image name + file identity + current Default Switch gateway + helper version.
+function Get-ExpectedStandbyNote([string]$imageName, [string]$gw) {
+  $fid = Get-ImageFileIdentity $imageName
+  if (-not $fid -or -not $gw) { return $null }
+  "vmlab-standby;$imageName;$fid;$gw;$($script:helperHash)"
+}
+
+# Collects every VHDX/AVHDX/MRT/RCT file under $clones belonging to a VM (including checkpoints and renamed standby disks),
+# stopping strictly before $images so base images are never touched.
+function Get-VmCloneFiles([string]$vmName) {
+  $clonesPrefix = $clones.TrimEnd('\') + '\'
+  $paths = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+  $seeds = New-Object System.Collections.Generic.List[string]
+  try {
+    foreach ($d in @(Get-VMHardDiskDrive -VMName $vmName -ErrorAction SilentlyContinue)) { if ($d.Path) { $seeds.Add($d.Path) } }
+    foreach ($sn in @(Get-VMSnapshot -VMName $vmName -ErrorAction SilentlyContinue)) {
+      foreach ($d in @(Get-VMHardDiskDrive -VMSnapshot $sn -ErrorAction SilentlyContinue)) { if ($d.Path) { $seeds.Add($d.Path) } }
+    }
+  } catch { }
+  foreach ($seed in $seeds) {
+    $cur = $seed
+    for ($depth = 0; $depth -lt 16 -and $cur; $depth++) {
+      if (-not $cur.StartsWith($clonesPrefix, [StringComparison]::OrdinalIgnoreCase)) { break }
+      $null = $paths.Add($cur)
+      $null = $paths.Add([IO.Path]::ChangeExtension($cur, '.mrt'))
+      $null = $paths.Add([IO.Path]::ChangeExtension($cur, '.rct'))
+      $cur = try { (Get-VHD -Path $cur -ErrorAction SilentlyContinue).ParentPath } catch { $null }
+    }
+  }
+  $null = $paths.Add((Join-Path $clones "$vmName.vhdx"))
+  $null = $paths.Add((Join-Path $clones "$vmName.mrt"))
+  $null = $paths.Add((Join-Path $clones "$vmName.rct"))
+  @($paths)
+}
+
+function Remove-VmAndDisks([string]$vmName) {
+  Clear-VmCache $vmName
+  $files = Get-VmCloneFiles $vmName
+  Stop-VM -Name $vmName -TurnOff -Force -ErrorAction SilentlyContinue
+  Remove-VM -Name $vmName -Force -ErrorAction SilentlyContinue
+  foreach ($f in $files) { Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue }
+}
+
+function Remove-StandbyVms([string]$imageFilter = '') {
+  foreach ($cand in @(Get-VM | Where-Object { $_.Notes -like 'vmlab-standby*' })) {
+    if (-not $imageFilter -or $cand.Notes -like "vmlab-standby;$imageFilter;*" -or $cand.Notes -eq 'vmlab-standby-building') {
+      Remove-VmAndDisks $cand.Name
+    }
+  }
+}
+
 # The 'vmlab' account's credentials in a VM (each image has its own password).
 function Cred($vmName) {
   $i = Image-Of $vmName
   if (-not $i) { throw "can't tell which image $vmName was made from, so vmlab can't sign in to it" }
   New-Object PSCredential('vmlab', (ConvertTo-SecureString $imageInfo[$i].password -AsPlainText -Force))
 }
+
 function Done($obj) { $obj.ok = $true; $obj.sec = [math]::Round($sw.Elapsed.TotalSeconds, 1); $obj | ConvertTo-Json -Depth 4 | Set-Content $Result -Encoding UTF8 }
-# One PowerShell Direct session per VM, reused while it still answers (a restarted or recreated VM gets a new one).
+
+# One PowerShell Direct session per VM, reused while it stays open.
 function Session {
   $s = $sessions[$Name]
-  if ($s -and $s.State -eq 'Opened') { try { Invoke-Command -Session $s { } -ErrorAction Stop; return $s } catch { } }
-  if ($s) { Remove-PSSession $s -ErrorAction SilentlyContinue }
-  if ((Get-VM -Name $Name).State -ne 'Running') { throw "$Name is off (VMs don't start again after this PC restarts). Start it: vmlab start $Name" }
-  $s = New-PSSession -VMName $Name -Credential (Cred $Name); $sessions[$Name] = $s; $s
+  if ($s -and $s.State -eq 'Opened') { return $s }
+  if ($s) { Remove-PSSession $s -ErrorAction SilentlyContinue; $sessions.Remove($Name) }
+  $v = Get-VM -Name $Name
+  if ($v.State -ne 'Running') { throw "$Name is off (VMs don't start again after this PC restarts). Start it: vmlab start $Name" }
+  $s = New-PSSession -VMName $Name -Credential (Cred $Name)
+  $sessions[$Name] = $s
+  $vmSessionMeta[$Name] = @{ Id = $v.Id; Boot = (Get-Date) - $v.Uptime }
+  $s
 }
+
+# Runs a scriptblock inside the VM over PowerShell Direct.
+# Only idempotent probes/reads pass -AllowRetry; user-script verbs NEVER retry so a script that ends the session runs once.
+function Invoke-Vm([scriptblock]$ScriptBlock, [object[]]$ArgumentList, [switch]$AllowRetry) {
+  $max = if ($AllowRetry) { 2 } else { 1 }
+  for ($attempt = 0; $attempt -lt $max; $attempt++) {
+    $s = Session
+    try {
+      if ($null -ne $ArgumentList) { return Invoke-Command -Session $s -ArgumentList $ArgumentList -ScriptBlock $ScriptBlock -ErrorAction Stop }
+      else { return Invoke-Command -Session $s -ScriptBlock $ScriptBlock -ErrorAction Stop }
+    } catch {
+      $broken = ($s.State -ne 'Opened') -or ($_.Exception -is [System.Management.Automation.Remoting.PSRemotingTransportException])
+      if ($broken) {
+        Remove-PSSession $s -ErrorAction SilentlyContinue; $sessions.Remove($Name); $vmSessionMeta.Remove($Name)
+        if ($AllowRetry -and $attempt -eq 0) { continue }
+        if (-not $AllowRetry) { throw "the script ended the VM session ($($_.Exception.Message))" }
+      }
+      throw
+    }
+  }
+}
+
 # Copy-VMFile needs the VM's Guest Service Interface (on for VMs from vmlab 0.3 and later; older ones get it now).
 function Enable-Gsi {
+  if ($gsiEnabled[$Name]) { return }
   $gsi = Get-VMIntegrationService -VMName $Name -Name 'Guest Service Interface'
-  if (-not $gsi.Enabled) { Enable-VMIntegrationService -VMName $Name -Name 'Guest Service Interface' }
-  for ($i = 0; $i -lt 20 -and (Get-VMIntegrationService -VMName $Name -Name 'Guest Service Interface').PrimaryStatusDescription -ne 'OK'; $i++) { Start-Sleep -Milliseconds 500 }
+  if (-not $gsi.Enabled) {
+    Enable-VMIntegrationService -VMName $Name -Name 'Guest Service Interface'
+    for ($i = 0; $i -lt 10 -and (Get-VMIntegrationService -VMName $Name -Name 'Guest Service Interface').PrimaryStatusDescription -ne 'OK'; $i++) { Start-Sleep -Milliseconds 500 }
+  }
+  $gsiEnabled[$Name] = $true
 }
-# 'vmlab ui': the job that runs vmlab-ui.exe in the VM with the caller's arguments. vmlab-ui is copied in the first
-# time; its folder is named after its content, so a newer vmlab brings its own copy. The arguments travel as JSON in
-# an environment variable, because PowerShell 5.1 drops double quotes from arguments it passes to a program.
-function UiJob($s) {
-  "`$env:VMLAB_UI_ARGS = '$($UiArgs -replace "'", "''")'`r`n& '$(Ui-Exe $s)'"
-}
-# vmlab-ui.exe in the VM (it also records the screen), copied in on first use.
-function Ui-Exe($s) {
+
+# vmlab-ui.exe in the VM (it also records the screen), copied in on first use and cached per worker/VM.
+function Ui-Exe {
   $exe = Join-Path $PSScriptRoot 'vmlab-ui.exe'
   if (-not (Test-Path -LiteralPath $exe)) { throw 'this vmlab build has no UI tools (vmlab-ui.exe is missing). Release builds include them; see build.ps1.' }
   if (-not $script:uiHash) { $script:uiHash = (Get-FileHash -LiteralPath $exe).Hash.Substring(0, 16) }
   $vmExe = "C:\vmlab\ui\$($script:uiHash)\vmlab-ui.exe"
-  if (-not (Invoke-Command -Session $s -ArgumentList $vmExe -ScriptBlock { param($p) Test-Path -LiteralPath $p })) {
-    Enable-Gsi
-    Copy-VMFile -Name $Name -SourcePath $exe -DestinationPath $vmExe -FileSource Host -CreateFullPath -Force
+  if ($uiDeployed[$Name] -ne $vmExe) {
+    if (-not (Invoke-Vm -AllowRetry -ArgumentList @($vmExe) -ScriptBlock { param($p) Test-Path -LiteralPath $p })) {
+      Enable-Gsi
+      Copy-VMFile -Name $Name -SourcePath $exe -DestinationPath $vmExe -FileSource Host -CreateFullPath -Force
+    }
+    $uiDeployed[$Name] = $vmExe
   }
   $vmExe
 }
-# 'vmlab record --start': a desktop job that starts the recorder in the background and returns once it has its first
-# frame, so commands keep running while it records. Only one recording per VM at a time.
-function RecordJob($s) {
-  $exe = Ui-Exe $s
-  $state = Invoke-Command -Session $s -ScriptBlock {
-    if (@(Get-CimInstance Win32_Process -Filter "Name='vmlab-ui.exe'" | Where-Object CommandLine -match '__record').Count) { 'running' }
-    elseif (Test-Path C:\vmlab\rec\result.json) { 'done' }
-  }
-  if ($state -eq 'running') { throw "$Name is already being recorded. Stop it first: vmlab record $Name --stop <file.mp4>" }
-  if ($state -eq 'done') { throw "a finished recording of $Name hasn't been saved yet: vmlab record $Name --stop <file.mp4>" }
+
+function UiJob {
+  "`$env:VMLAB_UI_ARGS = '$($UiArgs -replace "'", "''")'`r`n& '$(Ui-Exe)'"
+}
+
+function RecordJob {
+  $exe = Ui-Exe
   $a = "'__record', '$Fps', '$MaxEdge', '$(if ($Cursor -eq 'true') { 1 } else { 0 })', '$Duration'"
   @"
 `$d = 'C:\vmlab\rec'; Remove-Item `$d -Recurse -Force -ErrorAction SilentlyContinue; New-Item -ItemType Directory `$d | Out-Null
@@ -82,38 +217,412 @@ Stop-Process -Id `$p.Id -Force -ErrorAction SilentlyContinue; Remove-Item `$d -R
 [Console]::Error.WriteLine(`$e); exit 1
 "@
 }
+
 # Copies a file out of the VM as plain bytes into $hostFile (a staging file the service named), keeping 5 GB free.
-function Pull-File($s, $vmPath, $hostFile) {
+# Uses 4 MB chunks (stays well below PSRP CLIXML's ~13 MB cliff to prevent 0x05 errors), bounded retry, and optional
+# adaptive per-chunk GZip with strict host-side decompressed bounds against zip-bombs.
+function Pull-File([string]$vmPath, [string]$hostFile, [switch]$TryCompress) {
+  $chunkSize = 4MB
   $budget = (New-Object IO.DriveInfo ([IO.Path]::GetPathRoot($hostFile))).AvailableFreeSpace - 5GB
   $f = [IO.File]::Create($hostFile)
   try {
-    $pos = 0L
+    $pos = 0L; $written = 0L
     while ($true) {
-      $chunk = Invoke-Command -Session $s -ArgumentList $vmPath, $pos -ScriptBlock {
-        param($p, $o) $f = [IO.File]::OpenRead($p)
-        try { $b = New-Object byte[] 16MB; $f.Position = $o; $n = $f.Read($b, 0, $b.Length); if ($n -lt $b.Length) { [Array]::Resize([ref]$b, $n) }; ,$b }
-        finally { $f.Dispose() }
+      $res = $null
+      for ($try = 0; $try -lt 3; $try++) {
+        try {
+          $s = Session
+          $res = Invoke-Command -Session $s -ArgumentList $vmPath, $pos, $chunkSize, ([bool]$TryCompress) -ErrorAction Stop -ScriptBlock {
+            param($p, $o, $sz, $tryGz)
+            $fs = [IO.File]::OpenRead($p)
+            try {
+              $b = New-Object byte[] $sz
+              $fs.Position = $o
+              $n = 0
+              while ($n -lt $b.Length) {
+                $r = $fs.Read($b, $n, $b.Length - $n)
+                if ($r -eq 0) { break }
+                $n += $r
+              }
+              if ($n -eq 0) { return @{ d = [byte[]]@(); n = 0; gz = $false } }
+              if ($n -lt $b.Length) { [Array]::Resize([ref]$b, $n) }
+              $gz = $false
+              if ($tryGz -and $n -ge 65536) {
+                $probeLen = [Math]::Min($n, 16384)
+                $pms = New-Object IO.MemoryStream
+                $pgz = New-Object IO.Compression.GZipStream($pms, [IO.Compression.CompressionLevel]::Fastest, $true)
+                $pgz.Write($b, 0, $probeLen); $pgz.Dispose()
+                if ($pms.Length -lt [int]($probeLen * 0.85)) {
+                  $ms = New-Object IO.MemoryStream
+                  $gs = New-Object IO.Compression.GZipStream($ms, [IO.Compression.CompressionLevel]::Fastest, $true)
+                  $gs.Write($b, 0, $n); $gs.Dispose()
+                  if ($ms.Length -lt $n) { $b = $ms.ToArray(); $gz = $true }
+                  $ms.Dispose()
+                }
+                $pms.Dispose()
+              }
+              @{ d = $b; n = $n; gz = $gz }
+            } finally { $fs.Dispose() }
+          }
+          break
+        } catch {
+          if ($try -eq 2) { throw }
+          if ($sessions[$Name]) { Remove-PSSession $sessions[$Name] -ErrorAction SilentlyContinue; $sessions.Remove($Name); $vmSessionMeta.Remove($Name) }
+          Start-Sleep -Milliseconds 150
+        }
       }
-      if ($chunk -isnot [byte[]] -or $chunk.Length -gt 16MB) { throw 'the VM sent something other than file data' }
-      if ($chunk.Length -eq 0) { break }
-      $pos += $chunk.Length
-      if ($pos -gt $budget) { throw "not enough free disk space on this PC to copy $vmPath" }
-      $f.Write($chunk, 0, $chunk.Length)
+      if ($null -eq $res -or $res.d -isnot [byte[]] -or $res.d.Length -gt $chunkSize) { throw 'the VM sent something other than file data' }
+      $rawLen = [int]$res.n
+      if ($rawLen -eq 0 -and $res.d.Length -eq 0) { break }
+      if ($rawLen -le 0 -or $rawLen -gt $chunkSize) { throw 'the VM sent something other than file data' }
+      if ($res.gz) {
+        $ms = New-Object IO.MemoryStream(,$res.d)
+        $gs = New-Object IO.Compression.GZipStream($ms, [IO.Compression.CompressionMode]::Decompress)
+        try {
+          $buf = New-Object byte[] 65536; $chunkOut = 0
+          while (($r = $gs.Read($buf, 0, $buf.Length)) -gt 0) {
+            $chunkOut += $r
+            if ($chunkOut -gt $chunkSize) { throw 'the VM sent something other than file data' }
+            $written += $r
+            if ($written -gt $budget) { throw "not enough free disk space on this PC to copy $vmPath" }
+            $f.Write($buf, 0, $r)
+          }
+          if ($chunkOut -ne $rawLen) { throw 'the VM sent something other than file data' }
+        } finally { $gs.Dispose(); $ms.Dispose() }
+      } else {
+        if ($res.d.Length -ne $rawLen) { throw 'the VM sent something other than file data' }
+        $written += $res.d.Length
+        if ($written -gt $budget) { throw "not enough free disk space on this PC to copy $vmPath" }
+        $f.Write($res.d, 0, $res.d.Length)
+      }
+      $pos += $rawLen
+      if ($rawLen -lt $chunkSize) { break }
     }
   } finally { $f.Dispose() }
 }
-# Waits until the VM's desktop is signed in and its guest helper is running.
-function Wait-Desktop {
-  Progress 'Starting Windows'
-  $ready = $false; $up = $false; $cred = Cred $Name
-  while (-not $ready -and $sw.Elapsed.TotalSeconds -lt 300) {
-    Start-Sleep 1
-    try {
-      $ready = Invoke-Command -VMName $Name -Credential $cred -ErrorAction Stop -ScriptBlock { (Test-Path C:\vmlab\outbox\alive.txt) -and (((Get-Date) - (Get-Item C:\vmlab\outbox\alive.txt).LastWriteTime).TotalSeconds -lt 10) }
-      if (-not $up) { $up = $true; Progress 'Signing in' }
-    } catch { }
+
+# Ensures a VM is running, waiting briefly if it is mid-transition (e.g. immediately after Stop-VM -TurnOff).
+function Ensure-VmRunning([string]$vmName, [int]$waitSec = 30) {
+  $t = [Diagnostics.Stopwatch]::StartNew()
+  while ($t.Elapsed.TotalSeconds -lt $waitSec) {
+    $st = (Get-VM -Name $vmName).State.ToString()
+    if ($st -notin 'Stopping', 'Saving', 'Pausing', 'Resetting') { break }
+    Start-Sleep -Milliseconds 200
   }
-  if (-not $ready) { throw "VM '$Name' did not reach its desktop within 5 minutes" }
+  $st = (Get-VM -Name $vmName).State.ToString()
+  if ($st -eq 'Paused') { Resume-VM -Name $vmName }
+  elseif ($st -ne 'Running') { Start-VM -Name $vmName }
+}
+
+# Disables Windows Automatic Repair (WinRE) on existing base images so repeated hard TurnOff shutdowns never
+# trap 'vmlab start' in WinRE. Uses bcdedit /export -> /store /set -> /import so the EFI BCD hive is committed
+# synchronously to disk and survives an immediate Stop-VM -TurnOff -Force.
+function Ensure-NoWinRE {
+  if ($noWinRe[$Name]) { return }
+  try {
+    $ok = Invoke-Vm -AllowRetry -ScriptBlock {
+      $cur = (& bcdedit.exe /enum '{current}' 2>$null) -join "`n"
+      if ($cur -match 'recoveryenabled\s+No' -and $cur -match 'bootstatuspolicy\s+IgnoreAllFailures') { return $true }
+      New-Item -ItemType Directory -Force 'C:\vmlab' | Out-Null
+      $tmp = "C:\vmlab\bcd-$([guid]::NewGuid().ToString('N').Substring(0,8)).tmp"
+      try {
+        & bcdedit.exe /export $tmp 2>$null | Out-Null
+        if ($LASTEXITCODE -ne 0) { return $false }
+        & bcdedit.exe /store $tmp /set '{default}' recoveryenabled No 2>$null | Out-Null
+        & bcdedit.exe /store $tmp /set '{default}' bootstatuspolicy ignoreallfailures 2>$null | Out-Null
+        & bcdedit.exe /import $tmp 2>$null | Out-Null
+        if ($LASTEXITCODE -ne 0) { return $false }
+        try { Write-VolumeCache -DriveLetter C -ErrorAction SilentlyContinue } catch { }
+        return $true
+      } finally {
+        Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+      }
+    }
+    if ($ok) { $noWinRe[$Name] = $true }
+  } catch { }
+}
+
+# Guest-side helper snippet injected into the PS Direct session to verify pipe server PID (anti-squatting)
+# and run isolated warm-spare child processes for exec --admin.
+$script:GuestClientInit = @'
+if (-not ('VmlabAdminNet' -as [type])) {
+  Add-Type -AssemblyName System.Web.Extensions
+  Add-Type -TypeDefinition @"
+using System;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading.Tasks;
+using Microsoft.Win32.SafeHandles;
+
+public static class VmlabAdminNet {
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool GetNamedPipeServerProcessId(SafePipeHandle h, out uint pid);
+
+    public static Task<string> ReadTailAsync(StreamReader reader, int maxChars) {
+        return Task.Run(() => {
+            var sb = new StringBuilder();
+            var buf = new char[8192];
+            bool truncated = false;
+            int n;
+            while ((n = reader.Read(buf, 0, buf.Length)) > 0) {
+                sb.Append(buf, 0, n);
+                if (sb.Length > maxChars * 2) {
+                    sb.Remove(0, sb.Length - maxChars);
+                    truncated = true;
+                }
+            }
+            if (sb.Length > maxChars) {
+                sb.Remove(0, sb.Length - maxChars);
+                truncated = true;
+            }
+            return truncated ? "...(only the last 256 KB of output is shown)...\n" + sb.ToString() : sb.ToString();
+        });
+    }
+}
+"@
+}
+if (-not $script:vmlabJs) {
+  $script:vmlabJs = New-Object System.Web.Script.Serialization.JavaScriptSerializer
+  $script:vmlabJs.MaxJsonLength = 16777216
+}
+function Protect-VmlabAdminDir {
+  $adminDir = 'C:\vmlab\admin'
+  if (-not (Test-Path -LiteralPath $adminDir)) { New-Item -ItemType Directory -Force $adminDir | Out-Null }
+  if (-not $script:adminDirSecured) {
+    $acl = New-Object System.Security.AccessControl.DirectorySecurity
+    $acl.SetAccessRuleProtection($true, $false)
+    foreach ($sid in 'S-1-5-18', 'S-1-5-32-544') {
+      $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule((New-Object System.Security.Principal.SecurityIdentifier $sid), [System.Security.AccessControl.FileSystemRights]::FullControl, ([System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit), [System.Security.AccessControl.PropagationFlags]::None, [System.Security.AccessControl.AccessControlType]::Allow)))
+    }
+    Set-Acl -LiteralPath $adminDir -AclObject $acl
+    $script:adminDirSecured = $true
+  }
+}
+function Write-FileFlushed([string]$path, [byte[]]$bytes) {
+  $fs = New-Object System.IO.FileStream($path, [System.IO.FileMode]::Create, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+  try { $fs.Write($bytes, 0, $bytes.Length); $fs.Flush($true) } finally { $fs.Dispose() }
+}
+function Protect-HelperFile([string]$path) {
+  $acl = New-Object System.Security.AccessControl.FileSecurity
+  $acl.SetAccessRuleProtection($true, $false)
+  foreach ($sid in 'S-1-5-18', 'S-1-5-32-544') {
+    $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule((New-Object System.Security.Principal.SecurityIdentifier $sid), [System.Security.AccessControl.FileSystemRights]::FullControl, [System.Security.AccessControl.AccessControlType]::Allow)))
+  }
+  $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule((New-Object System.Security.Principal.SecurityIdentifier 'S-1-5-32-545'), [System.Security.AccessControl.FileSystemRights]::ReadAndExecute, [System.Security.AccessControl.AccessControlType]::Allow)))
+  Set-Acl -LiteralPath $path -AclObject $acl
+}
+function Verify-HelperPid([uint32]$serverPid) {
+  if ($serverPid -eq 0) { return $false }
+  $pidFile = 'C:\vmlab\admin\helper.pid'
+  if (Test-Path -LiteralPath $pidFile) {
+    $saved = (Get-Content -LiteralPath $pidFile -Raw -ErrorAction SilentlyContinue)
+    if ($saved -and $saved.Trim() -eq "$serverPid") { return $true }
+  }
+  $proc = Get-CimInstance Win32_Process -Filter "ProcessId=$serverPid" -ErrorAction SilentlyContinue
+  if (-not $proc) { return $false }
+  if ($proc.SessionId -le 0) { return $false }
+  if ($proc.ExecutablePath -notmatch '(?i)\\WindowsPowerShell\\v1\.0\\powershell\.exe$') { return $false }
+  if ($proc.CommandLine -notmatch '(?i)-File\s+"?C:\\vmlab\\guest-helper\.ps1"?(\s|$)') { return $false }
+  Protect-VmlabAdminDir
+  Set-Content -LiteralPath $pidFile -Value "$serverPid" -Encoding ASCII
+  return $true
+}
+function Invoke-VerifiedPipe([string]$payloadJson, [int]$connectMs = 5000) {
+  $p = New-Object System.IO.Pipes.NamedPipeClientStream('.', 'vmlab-desktop', [System.IO.Pipes.PipeDirection]::InOut, [System.IO.Pipes.PipeOptions]::None, [System.Security.Principal.TokenImpersonationLevel]::Identification)
+  $sent = $false
+  try {
+    try { $p.Connect($connectMs) } catch { return @{ connectFailed = $true; dead = $true; err = $_.Exception.Message } }
+    [uint32]$spid = 0
+    if (-not [VmlabAdminNet]::GetNamedPipeServerProcessId($p.SafePipeHandle, [ref]$spid) -or -not (Verify-HelperPid $spid)) {
+      if ($spid -gt 0) { try { Stop-Process -Id $spid -Force -ErrorAction SilentlyContinue } catch { } }
+      return @{ connectFailed = $true; dead = $true; squatted = $true; err = "untrusted process $spid on guest pipe" }
+    }
+    $w = New-Object System.IO.StreamWriter($p, (New-Object Text.UTF8Encoding $false), 8192, $true); $w.AutoFlush = $true
+    $rd = New-Object System.IO.StreamReader($p, [Text.Encoding]::UTF8, $false, 8192, $true)
+    $w.WriteLine($payloadJson)
+    $sent = $true
+    $line = $rd.ReadLine()
+    if (-not $line) { return @{ connectFailed = $false; dead = $true; err = 'empty response' } }
+    $d = $script:vmlabJs.DeserializeObject($line)
+    return @{ ok = $true; data = $d }
+  } catch {
+    return @{ connectFailed = (-not $sent); dead = $true; err = $_.Exception.Message }
+  } finally {
+    $p.Dispose()
+  }
+}
+'@
+
+# Ensures the hardened Named Pipe guest helper (\\.\pipe\vmlab-desktop) and job-worker.ps1 are running inside the VM.
+# Auto-upgrades already-built base images and recovers a dead helper via schtasks /run /tn vmlab-guest.
+function Ensure-FastHelper {
+  if (-not $script:helperBytes -or -not $script:workerBytes) { return $false }
+  if ($helperReady[$Name] -eq $script:helperHash) { return $true }
+  $ok = Invoke-Vm -AllowRetry -ArgumentList @($script:GuestClientInit, $script:helperBytes, $script:workerBytes, $script:helperHash, $script:workerHash) -ScriptBlock {
+    param([string]$init, [byte[]]$hBytes, [byte[]]$wBytes, [string]$expectedHash, [string]$expectedWorkerHash)
+    . ([scriptblock]::Create($init))
+    Protect-VmlabAdminDir
+    # Always verify job-worker.ps1 hash (guards against zero-filled files after a hard TurnOff).
+    $workerPath = 'C:\vmlab\job-worker.ps1'
+    $curWorkerHash = if (Test-Path -LiteralPath $workerPath) { try { (Get-FileHash -LiteralPath $workerPath -Algorithm SHA256).Hash.Substring(0, 16) } catch { '' } } else { '' }
+    if ($curWorkerHash -ne $expectedWorkerHash) {
+      New-Item -ItemType Directory -Force 'C:\vmlab' | Out-Null
+      Write-FileFlushed $workerPath $wBytes
+      Protect-HelperFile $workerPath
+      try { Write-VolumeCache -DriveLetter C -ErrorAction SilentlyContinue } catch { }
+    }
+    $ping = Invoke-VerifiedPipe '{"op":"ping"}' 250
+    if ($ping.ok -and $ping.data['ok'] -and $ping.data['ver'] -eq $expectedHash) {
+      return $true
+    }
+    New-Item -ItemType Directory -Force 'C:\vmlab\inbox', 'C:\vmlab\outbox' | Out-Null
+    Write-FileFlushed 'C:\vmlab\guest-helper.ps1' $hBytes
+    Protect-HelperFile 'C:\vmlab\guest-helper.ps1'
+    try { Write-VolumeCache -DriveLetter C -ErrorAction SilentlyContinue } catch { }
+    Remove-Item -LiteralPath 'C:\vmlab\admin\helper.pid' -Force -ErrorAction SilentlyContinue
+
+    # Detect whether a live v1 helper (no pipe, fresh alive.txt) is currently running on an older base image.
+    $v1Alive = $false
+    if (-not $ping.ok) {
+      $aliveFresh = (Test-Path 'C:\vmlab\outbox\alive.txt') -and (((Get-Date) - (Get-Item 'C:\vmlab\outbox\alive.txt').LastWriteTime).TotalSeconds -lt 5)
+      if ($aliveFresh) {
+        $v1Alive = @(Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -match 'guest-helper\.ps1' }).Count -gt 0
+      }
+    }
+
+    if ($v1Alive) {
+      $launch = "Start-Process powershell.exe -WindowStyle Hidden -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File','C:\vmlab\guest-helper.ps1'"
+      Set-Content 'C:\vmlab\inbox\upgrade-helper.tmp' "# timeout=15`r`n$launch" -Encoding UTF8
+      Move-Item 'C:\vmlab\inbox\upgrade-helper.tmp' 'C:\vmlab\inbox\upgrade-helper.ps1' -Force
+      $t1 = [Diagnostics.Stopwatch]::StartNew()
+      while ($t1.Elapsed.TotalSeconds -lt 6) {
+        Start-Sleep -Milliseconds 150
+        $p2 = Invoke-VerifiedPipe '{"op":"ping"}' 250
+        if ($p2.ok -and $p2.data['ok'] -and $p2.data['ver'] -eq $expectedHash) { return $true }
+      }
+      Remove-Item 'C:\vmlab\inbox\upgrade-helper.ps1' -Force -ErrorAction SilentlyContinue
+    }
+
+    # Dead helper, older v2 helper, or v1 handoff did not finish: restart directly via the interactive logon task.
+    Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" -ErrorAction SilentlyContinue |
+      Where-Object { $_.CommandLine -match 'guest-helper\.ps1' } |
+      ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+    & schtasks.exe /query /tn vmlab-guest 2>$null | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+      $a = New-ScheduledTaskAction -Execute powershell.exe -Argument '-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File C:\vmlab\guest-helper.ps1'
+      $t = New-ScheduledTaskTrigger -AtLogOn -User vmlab
+      $pr = New-ScheduledTaskPrincipal -UserId vmlab -LogonType Interactive -RunLevel Limited
+      $st = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -Priority 4
+      Register-ScheduledTask vmlab-guest -Action $a -Trigger $t -Principal $pr -Settings $st -Force | Out-Null
+    }
+    & schtasks.exe /run /tn vmlab-guest 2>$null | Out-Null
+    $t0 = [Diagnostics.Stopwatch]::StartNew()
+    while ($t0.Elapsed.TotalSeconds -lt 10) {
+      Start-Sleep -Milliseconds 150
+      $p3 = Invoke-VerifiedPipe '{"op":"ping"}' 250
+      if ($p3.ok -and $p3.data['ok'] -and $p3.data['ver'] -eq $expectedHash) { return $true }
+    }
+    $false
+  }
+  if ($ok) { $helperReady[$Name] = $script:helperHash }
+  [bool]$ok
+}
+
+# Waits until the VM's desktop is signed in and its guest helper is running. Gates PowerShell Direct on Hyper-V's
+# Heartbeat == OK (avoids a 30 s PS Direct timeout during boot), caches the opened PSSession in $sessions[$Name],
+# disables WinRE Automatic Repair on existing images, and kick-starts the guest helper via schtasks if needed.
+function Wait-Desktop([switch]$AllowRetryStart) {
+  Progress 'Starting Windows'
+  $hbOk = $false; $waitedForBoot = $false; $retriedStart = $false
+  while (-not $hbOk -and $sw.Elapsed.TotalSeconds -lt 300) {
+    $st = (Get-VM -Name $Name).State.ToString()
+    if ($st -in 'Off', 'Saved') {
+      if ($AllowRetryStart -and -not $retriedStart) {
+        $retriedStart = $true
+        Ensure-VmRunning $Name
+        $waitedForBoot = $true
+        Start-Sleep -Milliseconds 300
+        continue
+      }
+      throw "VM '$Name' stopped (state: $st) while waiting for its desktop"
+    }
+    $hb = Get-VMIntegrationService -VMName $Name -Name 'Heartbeat' -ErrorAction SilentlyContinue
+    if ($hb -and $hb.PrimaryStatusDescription -eq 'OK') { $hbOk = $true; break }
+    $waitedForBoot = $true
+    Start-Sleep -Milliseconds 300
+  }
+  if (-not $hbOk) { throw "VM '$Name' did not reach its desktop within 5 minutes" }
+  Progress 'Signing in'
+  if ($waitedForBoot) { Start-Sleep -Milliseconds 1500 }
+  $ready = $false; $s = $null; $cred = Cred $Name; $psConnectedAt = $null; $kickedTask = $false
+  while (-not $ready -and $sw.Elapsed.TotalSeconds -lt 300) {
+    $st = (Get-VM -Name $Name).State.ToString()
+    if ($st -in 'Off', 'Saved') {
+      if ($s) { Remove-PSSession $s -ErrorAction SilentlyContinue; $s = $null }
+      if ($AllowRetryStart -and -not $retriedStart) {
+        $retriedStart = $true
+        Ensure-VmRunning $Name
+        Start-Sleep -Milliseconds 300
+        while ($sw.Elapsed.TotalSeconds -lt 300) {
+          $st2 = (Get-VM -Name $Name).State.ToString()
+          if ($st2 -in 'Off', 'Saved') { throw "VM '$Name' stopped (state: $st2) while waiting for its desktop" }
+          $hb2 = Get-VMIntegrationService -VMName $Name -Name 'Heartbeat' -ErrorAction SilentlyContinue
+          if ($hb2 -and $hb2.PrimaryStatusDescription -eq 'OK') { Start-Sleep -Milliseconds 1500; break }
+          Start-Sleep -Milliseconds 300
+        }
+        continue
+      }
+      throw "VM '$Name' stopped (state: $st) while waiting for its desktop"
+    }
+    try {
+      if (-not $s -or $s.State -ne 'Opened') {
+        if ($s) { Remove-PSSession $s -ErrorAction SilentlyContinue }
+        $s = New-PSSession -VMName $Name -Credential $cred -ErrorAction Stop
+        if ($null -eq $psConnectedAt) { $psConnectedAt = $sw.Elapsed.TotalSeconds }
+      }
+      $hostUtc = [DateTime]::UtcNow.ToFileTimeUtc()
+      $kick = (-not $kickedTask) -and ($null -ne $psConnectedAt) -and (($sw.Elapsed.TotalSeconds - $psConnectedAt) -ge 10)
+      if ($kick) { $kickedTask = $true }
+      $ready = Invoke-Command -Session $s -ArgumentList $hostUtc, $kick -ErrorAction Stop -ScriptBlock {
+        param([long]$utcFt, [bool]$kickTask)
+        $hostNow = [DateTime]::FromFileTimeUtc($utcFt).ToLocalTime()
+        if ([Math]::Abs(((Get-Date) - $hostNow).TotalSeconds) -gt 5) {
+          try { Set-Date -Date $hostNow | Out-Null } catch { }
+        }
+        $p = New-Object System.IO.Pipes.NamedPipeClientStream('.', 'vmlab-desktop', [System.IO.Pipes.PipeDirection]::InOut, [System.IO.Pipes.PipeOptions]::None, [System.Security.Principal.TokenImpersonationLevel]::Identification)
+        try {
+          $p.Connect(150)
+          $w = New-Object System.IO.StreamWriter($p, (New-Object Text.UTF8Encoding $false), 4096, $true); $w.AutoFlush = $true
+          $r = New-Object System.IO.StreamReader($p, [Text.Encoding]::UTF8, $false, 4096, $true)
+          $w.WriteLine('{"op":"ping"}')
+          $line = $r.ReadLine()
+          if ($line -and $line.Contains('"ok":true')) { return $true }
+        } catch { } finally { $p.Dispose() }
+        if ((Test-Path C:\vmlab\outbox\alive.txt) -and (((Get-Date) - (Get-Item C:\vmlab\outbox\alive.txt).LastWriteTime).TotalSeconds -lt 10)) { return $true }
+        if ($kickTask) {
+          if (@(Get-Process -Name explorer -ErrorAction SilentlyContinue).Count -gt 0) {
+            & schtasks.exe /run /tn vmlab-guest 2>$null | Out-Null
+          }
+        }
+        $false
+      }
+      if (-not $ready) { Start-Sleep -Milliseconds 250 }
+    } catch {
+      if ($s) { Remove-PSSession $s -ErrorAction SilentlyContinue; $s = $null }
+      Start-Sleep -Milliseconds 500
+    }
+  }
+  if (-not $ready) {
+    if ($s) { Remove-PSSession $s -ErrorAction SilentlyContinue }
+    throw "VM '$Name' did not reach its desktop within 5 minutes"
+  }
+  if ($sessions[$Name] -and $sessions[$Name] -ne $s) { Remove-PSSession $sessions[$Name] -ErrorAction SilentlyContinue }
+  $sessions[$Name] = $s
+  $vNow = Get-VM -Name $Name
+  $vmSessionMeta[$Name] = @{ Id = $vNow.Id; Boot = (Get-Date) - $vNow.Uptime }
+  Ensure-NoWinRE
+  $null = Ensure-FastHelper
 }
 # Lines starting with '@progress ' are passed on to the caller while the request runs.
 function Progress($m) { Write-Output "@progress $m" }
@@ -142,25 +651,71 @@ function Wrapper($scriptPath, [switch]$Desktop) {
   "[Console]::OutputEncoding = New-Object Text.UTF8Encoding `$false`r`n$unlock& '$scriptPath' | Out-Default`r`nexit `$LASTEXITCODE"
 }
 
-. (Join-Path $PSScriptRoot 'network.ps1')
-
 # A VM's Notes say 'vmlab;<SID of the user who created it>'. Only that user can use it, or with -AllowAdmin also an
 # elevated administrator. VMs made by vmlab 0.2 and earlier say just 'vmlab' and are shared by all vmlab users.
+# Internal standby VMs ('vmlab-standby...') never match Test-Owner and never appear in listings.
 function Test-Owner([string]$notes, [string]$owner, [string]$admin, [switch]$AllowAdmin) {
   $notes -eq 'vmlab' -or ($owner -and $notes -eq "vmlab;$owner") -or ($AllowAdmin -and $admin -eq 'true' -and $notes -like 'vmlab;*')
 }
 
+# Atomically claims a Saved-State standby VM under a machine-wide named mutex and re-verifies ownership by VM Id.
+function Try-ClaimStandby([string]$targetName, [string]$expectedNote, [string]$owner) {
+  $mtx = New-Object System.Threading.Mutex($false, 'Global\vmlab-standby-claim')
+  $locked = $false
+  try {
+    try { $locked = $mtx.WaitOne(30000) } catch [System.Threading.AbandonedMutexException] { $locked = $true }
+    if (-not $locked) { return $false }
+    if (Get-VM -Name $targetName -ErrorAction SilentlyContinue) { throw "a VM named '$targetName' already exists" }
+    $sb = Get-VM | Where-Object { $_.Notes -eq $expectedNote -and $_.State -eq 'Saved' } | Select-Object -First 1
+    if (-not $sb) { return $false }
+    $sbId = $sb.Id
+    try {
+      Set-VM -VM $sb -Notes "vmlab;$owner" -ErrorAction Stop
+      try {
+        Rename-VM -VM $sb -NewName $targetName -ErrorAction Stop
+      } catch {
+        try { Set-VM -VM $sb -Notes $expectedNote -ErrorAction SilentlyContinue } catch { }
+        return $false
+      }
+      $verify = Get-VM -Id $sbId -ErrorAction Stop
+      if ($verify.Name -ne $targetName -or $verify.Notes -ne "vmlab;$owner") {
+        return $false
+      }
+      return $true
+    } catch {
+      return $false
+    }
+  } finally {
+    if ($locked) { try { $mtx.ReleaseMutex() } catch { } }
+    $mtx.Dispose()
+  }
+}
+
 function Invoke-Request([string]$Verb, [string]$Name, [string]$Script, [string]$Src, [string]$Dst,
-                        [int]$Timeout = 600, [int]$Cpu = 4, [int]$MemGB = 4, [string]$Offline, [string]$Owner, [string]$Admin, [string]$UiArgs, [int]$Fps = 15, [int]$MaxEdge, [string]$Cursor, [int]$Duration, [string]$Image, [string]$NewImage, [string]$Result) {
+                        [int]$Timeout = 600, [int]$Cpu = 4, [int]$MemGB = 4, [string]$Offline, [string]$Owner, [string]$Admin, [string]$UiArgs,
+                        [int]$Fps = 15, [int]$MaxEdge, [string]$Cursor, [int]$Duration, [string]$Image, [string]$NewImage,
+                        [string]$JobId, [int]$VmGen = 0, [string]$AllowStandby = 'true', [string]$Result) {
 $sw = [Diagnostics.Stopwatch]::StartNew()
 try {
   Read-Images
-  # Only the caller's own vmlab VMs can be touched; other VMs on this PC are off limits.
-  if ($Verb -notin 'new', 'list', 'images', 'image-rm') {
+  if ($Name -and $VmGen -gt 0 -and $vmGens[$Name] -ne $VmGen) {
+    Clear-VmCache $Name
+    $vmGens[$Name] = $VmGen
+  }
+  # Only the caller's own vmlab VMs can be touched; other VMs (and internal standby VMs) are off limits.
+  if ($Verb -notin 'new', 'list', 'images', 'image-rm', 'standby-prepare', 'standby-prune') {
     $vm = Get-VM -Name $Name -ErrorAction SilentlyContinue
     if (-not $vm -or -not (Test-Owner $vm.Notes $Owner $Admin -AllowAdmin)) {
       $mine = @(Get-VM | Where-Object { Test-Owner $_.Notes $Owner $Admin } | ForEach-Object Name)
       throw $(if ($mine) { "no VM named '$Name'. Your VMs: $($mine -join ', ')" } else { "no VM named '$Name'. You have no VMs yet." })
+    }
+    # If this VM was restarted or replaced externally outside vmlab, drop stale cached session/handles before invoking.
+    if ($sessions[$Name] -and $vmSessionMeta[$Name]) {
+      $meta = $vmSessionMeta[$Name]
+      $bootNow = (Get-Date) - $vm.Uptime
+      if ($vm.State -ne 'Running' -or $vm.Id -ne $meta.Id -or [Math]::Abs(($bootNow - $meta.Boot).TotalSeconds) -gt 15) {
+        Clear-VmCache $Name
+      }
     }
   }
   switch ($Verb) {
@@ -178,33 +733,139 @@ try {
       if (-not $imageInfo[$Image]) { throw "no image named '$Image'. Images: $($imageInfo.Keys -join ', ') (see: vmlab images)" }
       $base = Join-Path $images $imageInfo[$Image].file
       if (-not (Test-Path -LiteralPath $base)) { throw "the file of image '$Image' is missing: $base" }
-      Progress "Creating $Name from image '$Image' ($Cpu $(if ($Cpu -eq 1) { 'core' } else { 'cores' }), $MemGB GB)"
+
+      # Fast path: atomically claim a Saved-State standby VM when requesting default config for the default image.
+      $claimedStandby = $false
+      if ($AllowStandby -ne 'false' -and (Test-StandbyEnabled) -and $Offline -ne 'true' -and $Cpu -eq 4 -and $MemGB -eq 4 -and $Image -eq $defaultImage) {
+        $gw = Get-DefaultSwitchGateway
+        $expectedNote = Get-ExpectedStandbyNote $Image $gw
+        if ($expectedNote -and (Try-ClaimStandby $Name $expectedNote $Owner)) {
+          $claimedStandby = $true
+          try {
+            Progress "Starting $Name from image '$Image' (standby)"
+            Start-VM -Name $Name
+            Wait-Desktop
+          } catch {
+            Remove-VmAndDisks $Name
+            throw
+          }
+        }
+      }
+
+      if (-not $claimedStandby) {
+        Progress "Creating $Name from image '$Image' ($Cpu $(if ($Cpu -eq 1) { 'core' } else { 'cores' }), $MemGB GB)"
+        $vhd = Join-Path $clones "$Name.vhdx"
+        try {
+          New-VHD -Path $vhd -ParentPath $base -Differencing | Out-Null
+          New-VM -Name $Name -Generation 2 -MemoryStartupBytes ([int64]$MemGB * 1GB) -VHDPath $vhd -SwitchName 'Default Switch' | Out-Null
+          # Throwaway: turned off (not saved) when the PC shuts down, and not started again afterwards.
+          Set-VM -Name $Name -ProcessorCount $Cpu -StaticMemory -CheckpointType Standard -AutomaticCheckpointsEnabled $false -AutomaticStopAction TurnOff -AutomaticStartAction Nothing -Notes "vmlab;$Owner"
+          try { Set-VMKeyProtector -VMName $Name -NewLocalKeyProtector; Enable-VMTPM -VMName $Name } catch { }
+          try { Set-VMVideo -VMName $Name -HorizontalResolution 1920 -VerticalResolution 1080 -ResolutionType Single } catch { }
+          if ($Offline -eq 'true') { Remove-VMNetworkAdapter -VMName $Name } else { Set-InternetOnly $Name }
+          Enable-VMIntegrationService -VMName $Name -Name 'Guest Service Interface'
+          Start-VM -Name $Name
+          Wait-Desktop
+        } catch {
+          Remove-VmAndDisks $Name
+          throw
+        }
+      }
+      # Record generation for auto-named VMs too so the first 'exec' keeps the warm PSSession opened in Wait-Desktop.
+      $vmGens[$Name] = if ($VmGen -gt 0) { $VmGen } else { 1 }
+      $os = $imageInfo[$Image].windows
+      if (-not $os) {
+        $os = Invoke-Vm -AllowRetry -ScriptBlock {
+          $v = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
+          "$((Get-CimInstance Win32_OperatingSystem).Caption -replace '^Microsoft ', ''), $($v.CurrentBuild).$($v.UBR)"
+        }
+      }
+      Done @{ name = $Name; image = $Image; cpu = $Cpu; memGB = $MemGB; windows = "$os"; standby = $claimedStandby }
+    }
+    'standby-prepare' {
+      # Internal service-only verb: keeps at most 1 Saved-State standby VM (0 GB idle RAM) for the default image.
+      if (-not (Test-StandbyEnabled)) {
+        Remove-StandbyVms
+        Done @{ ready = $false; skipped = 'disabled' }; return
+      }
+      if (-not $imageInfo[$defaultImage]) { Done @{ ready = $false; skipped = 'no-image' }; return }
+      $base = Join-Path $images $imageInfo[$defaultImage].file
+      if (-not (Test-Path -LiteralPath $base)) { Done @{ ready = $false; skipped = 'no-image' }; return }
+      $gw = Get-DefaultSwitchGateway
+      $expectedNote = Get-ExpectedStandbyNote $defaultImage $gw
+      if (-not $expectedNote) { Done @{ ready = $false; skipped = 'no-gateway' }; return }
+      $valid = @()
+      foreach ($cand in @(Get-VM | Where-Object { $_.Notes -like 'vmlab-standby*' })) {
+        if ($cand.Notes -eq $expectedNote -and $cand.State -eq 'Saved' -and $valid.Count -eq 0) {
+          $valid += $cand
+        } else {
+          Remove-VmAndDisks $cand.Name
+        }
+      }
+      if ($valid.Count -gt 0) { Done @{ ready = $true; created = $false; name = $valid[0].Name }; return }
+      $freeGB = (Get-CimInstance Win32_OperatingSystem).FreePhysicalMemory / 1MB
+      New-Item -ItemType Directory -Force $clones | Out-Null
+      $diskGB = (New-Object IO.DriveInfo ([IO.Path]::GetPathRoot($clones))).AvailableFreeSpace / 1GB
+      if ($freeGB -lt 6 -or $diskGB -lt 24) { Done @{ ready = $false; skipped = 'low-resources' }; return }
+      $Name = 'vmlab-standby-' + [guid]::NewGuid().ToString('N').Substring(0, 6)
       $vhd = Join-Path $clones "$Name.vhdx"
       try {
-      New-VHD -Path $vhd -ParentPath $base -Differencing | Out-Null
-      New-VM -Name $Name -Generation 2 -MemoryStartupBytes ([int64]$MemGB * 1GB) -VHDPath $vhd -SwitchName 'Default Switch' | Out-Null
-      # Throwaway: turned off (not saved) when the PC shuts down, and not started again afterwards.
-      Set-VM -Name $Name -ProcessorCount $Cpu -StaticMemory -AutomaticCheckpointsEnabled $false -AutomaticStopAction TurnOff -AutomaticStartAction Nothing -Notes "vmlab;$Owner"
-      try { Set-VMKeyProtector -VMName $Name -NewLocalKeyProtector; Enable-VMTPM -VMName $Name } catch { }
-      try { Set-VMVideo -VMName $Name -HorizontalResolution 1920 -VerticalResolution 1080 -ResolutionType Single } catch { }
-      # Offline: no network adapter at all. Otherwise internet only.
-      if ($Offline -eq 'true') { Remove-VMNetworkAdapter -VMName $Name } else { Set-InternetOnly $Name }
-      # Lets the host copy files into the VM with Copy-VMFile (host to guest only; the VM can't use it to reach the host).
-      Enable-VMIntegrationService -VMName $Name -Name 'Guest Service Interface'
-      Start-VM -Name $Name
-      Wait-Desktop
+        New-VHD -Path $vhd -ParentPath $base -Differencing | Out-Null
+        New-VM -Name $Name -Generation 2 -MemoryStartupBytes (4GB) -VHDPath $vhd -SwitchName 'Default Switch' | Out-Null
+        Set-VM -Name $Name -ProcessorCount 4 -StaticMemory -CheckpointType Standard -AutomaticCheckpointsEnabled $false -AutomaticStopAction TurnOff -AutomaticStartAction Nothing -Notes 'vmlab-standby-building'
+        try { Set-VMKeyProtector -VMName $Name -NewLocalKeyProtector; Enable-VMTPM -VMName $Name } catch { }
+        try { Set-VMVideo -VMName $Name -HorizontalResolution 1920 -VerticalResolution 1080 -ResolutionType Single } catch { }
+        Set-InternetOnly $Name
+        Enable-VMIntegrationService -VMName $Name -Name 'Guest Service Interface'
+        Start-VM -Name $Name
+        Wait-Desktop
+        $null = Ui-Exe
+        try { Invoke-Vm -AllowRetry -ScriptBlock { Write-VolumeCache -DriveLetter C -ErrorAction SilentlyContinue } } catch { }
+        Checkpoint-VM -Name $Name -SnapshotName $script:cleanCheckpoint
+        Clear-VmCache $Name
+        Save-VM -Name $Name
+        Set-VM -Name $Name -Notes $expectedNote
       } catch {
-        # Leave nothing behind: this VM and disk were made by this request (the name was free).
-        Get-VM -Name $Name -ErrorAction SilentlyContinue | ForEach-Object { Stop-VM -VM $_ -TurnOff -Force -ErrorAction SilentlyContinue; Remove-VM -VM $_ -Force }
-        Remove-Item -LiteralPath $vhd -Force -ErrorAction SilentlyContinue
+        Remove-VmAndDisks $Name
         throw
       }
-      # Which Windows the image is, for 'vmlab images' (the service saves it the first time).
-      $os = Invoke-Command -Session (Session) -ScriptBlock {
-        $v = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
-        "$((Get-CimInstance Win32_OperatingSystem).Caption -replace '^Microsoft ', ''), $($v.CurrentBuild).$($v.UBR)"
+      Done @{ ready = $true; created = $true; name = $Name }
+    }
+    'standby-prune' {
+      Remove-StandbyVms $Image
+      Done @{}
+    }
+    'reset' {
+      $snap = Get-VMSnapshot -VMName $Name -Name $script:cleanCheckpoint -ErrorAction SilentlyContinue
+      Clear-VmCache $Name
+      if ($snap) {
+        Progress "Resetting $Name"
+        Restore-VMSnapshot -VMSnapshot $snap -Confirm:$false
+        Ensure-VmRunning $Name
+        Wait-Desktop -AllowRetryStart
+      } else {
+        # Cold-created (or older) VM with no clean checkpoint yet: recreate its differencing disk from the same base
+        # image, boot to a clean desktop, and lazily take vmlab-clean so subsequent resets restore in seconds.
+        $img = Image-Of $Name
+        if (-not $img -or -not $imageInfo[$img]) { throw "can't tell which image $Name was made from, so vmlab can't reset it" }
+        $base = Join-Path $images $imageInfo[$img].file
+        if (-not (Test-Path -LiteralPath $base)) { throw "the file of image '$img' is missing: $base" }
+        Progress "Resetting $Name (fresh disk from image '$img')"
+        $oldFiles = Get-VmCloneFiles $Name
+        $drive = @(Get-VMHardDiskDrive -VMName $Name)[0]
+        Stop-VM -Name $Name -TurnOff -Force -ErrorAction SilentlyContinue
+        $newVhd = Join-Path $clones "$Name.vhdx"
+        if ($drive) { Remove-VMHardDiskDrive -VMHardDiskDrive $drive }
+        foreach ($f in $oldFiles) { Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue }
+        New-VHD -Path $newVhd -ParentPath $base -Differencing | Out-Null
+        Add-VMHardDiskDrive -VMName $Name -Path $newVhd | Out-Null
+        Set-VM -Name $Name -CheckpointType Standard
+        Start-VM -Name $Name
+        Wait-Desktop -AllowRetryStart
+        Progress 'Snapshotting clean state'
+        Checkpoint-VM -Name $Name -SnapshotName $script:cleanCheckpoint
       }
-      Done @{ name = $Name; image = $Image; cpu = $Cpu; memGB = $MemGB; windows = "$os" }
+      Done @{}
     }
     'images' {
       $use = @{}; foreach ($v in Get-VM | Where-Object Notes -match '^vmlab(;|$)') { $i = Image-Of $v.Name; if ($i) { $use[$i]++ } }
@@ -218,20 +879,19 @@ try {
       if (-not $imageInfo[$Image]) { throw "no image named '$Image'" }
       $using = @(Get-VM | Where-Object Notes -match '^vmlab(;|$)' | Where-Object { (Image-Of $_.Name) -eq $Image } | ForEach-Object Name)
       if ($using) { throw "image '$Image' is used by $($using.Count) VM(s) ($($using -join ', ')). Delete them first: vmlab rm <vm>" }
+      Remove-StandbyVms $Image
       $p = Join-Path $images $imageInfo[$Image].file
       if (Test-Path -LiteralPath $p) { Set-ItemProperty -LiteralPath $p IsReadOnly $false; Remove-Item -LiteralPath $p -Force }
       Done @{}
     }
     'image-save' {
-      # A VM's disk, merged with its image, becomes a new image. The VM must have been shut down cleanly ('vmlab stop',
-      # not turned off), so Windows has written everything to disk. Its 'vmlab' account and password stay as they are.
       if (-not $NewImage) { throw 'missing image name' }
       if ($imageInfo[$NewImage]) { throw "an image named '$NewImage' already exists" }
       $src = Image-Of $Name
       if (-not $src) { throw "can't tell which image $Name was made from" }
       $dst = Join-Path $images "$NewImage.vhdx"
       if (Test-Path -LiteralPath $dst) { throw "$dst already exists" }
-      if ($sessions[$Name]) { Remove-PSSession $sessions[$Name] -ErrorAction SilentlyContinue; $sessions.Remove($Name) }
+      Clear-VmCache $Name
       if ((Get-VM -Name $Name).State -ne 'Off') { throw "$Name is running. Shut it down cleanly first, so Windows has written everything to its disk: vmlab stop $Name" }
       Progress "Saving $Name as image '$NewImage' (a few minutes)"
       try { Convert-VHD -Path (@(Get-VMHardDiskDrive -VMName $Name)[0].Path) -DestinationPath $dst -VHDType Dynamic }
@@ -240,36 +900,89 @@ try {
       Done @{ source = $src; file = "$NewImage.vhdx"; sizeGB = [math]::Round((Get-Item -LiteralPath $dst).Length / 1GB, 1) }
     }
     { $_ -in 'exec', 'ui', 'record-start' } {
-      $id = 'job-' + [guid]::NewGuid().ToString('N').Substring(0, 8)
-      $s = Session
-      if (-not (Invoke-Command -Session $s -ScriptBlock { @(Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" | Where-Object CommandLine -match 'guest-helper').Count })) {
-        throw "$Name's desktop helper isn't running, so nothing can run on its desktop. Recreate the VM: vmlab rm $Name; vmlab new $Name"
-      }
-      $code = switch ($Verb) { 'ui' { UiJob $s } 'record-start' { RecordJob $s } default { Get-Content $Script -Raw } }
-      $wrap = "# timeout=$Timeout`r`n" + (Wrapper "C:\vmlab\outbox\$id.script.ps1" -Desktop)
-      Invoke-Command -Session $s -ArgumentList $id, $code, $wrap -ScriptBlock {
-        param($id, $b, $w)
-        Set-Content "C:\vmlab\outbox\$id.script.ps1" $b -Encoding UTF8
-        Set-Content "C:\vmlab\inbox\$id.tmp" $w -Encoding UTF8; Move-Item "C:\vmlab\inbox\$id.tmp" "C:\vmlab\inbox\$id.ps1"
-      }
-      $r = Invoke-Command -Session $s -ArgumentList $id, ($Timeout + 30), $Tail -ScriptBlock {
-        param($id, $limit, $tail) $t0 = Get-Date
-        while (-not (Test-Path "C:\vmlab\outbox\$id.exit") -and ((Get-Date) - $t0).TotalSeconds -lt $limit) { Start-Sleep -Milliseconds 50 }
-        $read = [scriptblock]::Create($tail)
-        $r = @{ stdout = & $read "C:\vmlab\outbox\$id.out"; stderr = & $read "C:\vmlab\outbox\$id.err"; exit = (& $read "C:\vmlab\outbox\$id.exit").Trim() }
-        if ($r.exit) { Remove-Item "C:\vmlab\outbox\$id.*" -Force -ErrorAction SilentlyContinue }
-        $r
-      }
+      if (-not $JobId) { $JobId = 'job-' + [guid]::NewGuid().ToString('N').Substring(0, 8) }
       if ($Verb -eq 'record-start') {
-        if ($r.exit -ne '0') { throw $(if ("$($r.stderr)".Trim()) { "$($r.stderr)".Trim() } else { "the recording didn't start ($($r.exit))" }) }
-        Done @{}
+        $recState = Invoke-Vm -AllowRetry -ScriptBlock {
+          if (@(Get-CimInstance Win32_Process -Filter "Name='vmlab-ui.exe'" | Where-Object CommandLine -match '__record').Count) { 'running' }
+          elseif (Test-Path C:\vmlab\rec\result.json) { 'done' }
+        }
+        if ($recState -eq 'running') { throw "$Name is already being recorded. Stop it first: vmlab record $Name --stop <file.mp4>" }
+        if ($recState -eq 'done') { throw "a finished recording of $Name hasn't been saved yet: vmlab record $Name --stop <file.mp4>" }
       }
-      Done @{ exit = $(if ($r.exit) { $r.exit } else { 'no result (VM busy?)' }); stdout = "$($r.stdout)"; stderr = "$($r.stderr)" }
+      Ensure-NoWinRE
+      $fast = Ensure-FastHelper
+      if ($fast) {
+        $reqPayload = switch ($Verb) {
+          'ui'           { @{ op = 'ui'; jobId = $JobId; exe = [string](Ui-Exe); uiArgs = [string]$UiArgs; timeout = [int]$Timeout } }
+          'record-start' { @{ op = 'record-start'; exe = [string](Ui-Exe); fps = [int]$Fps; maxEdge = [int]$MaxEdge; cursor = $(if ($Cursor -eq 'true') { 1 } else { 0 }); duration = [int]$Duration } }
+          default        { @{ op = 'exec'; jobId = $JobId; code = [IO.File]::ReadAllText($Script); timeout = [int]$Timeout } }
+        }
+        $reqJson = $reqPayload | ConvertTo-Json -Compress
+        $r = $null
+        for ($pipeAttempt = 0; $pipeAttempt -lt 2; $pipeAttempt++) {
+          $r = Invoke-Vm -ArgumentList @($script:GuestClientInit, $reqJson) -ScriptBlock {
+            param([string]$init, [string]$payloadJson)
+            . ([scriptblock]::Create($init))
+            $resp = Invoke-VerifiedPipe $payloadJson 5000
+            if ($resp.ok) {
+              $d = $resp.data
+              return @{ exit = "$($d['exit'])"; stdout = "$($d['stdout'])"; stderr = "$($d['stderr'])" }
+            }
+            return @{ dead = $true; connectFailed = [bool]$resp.connectFailed; err = "$($resp.err)" }
+          }
+          # Only recover and retry if we failed BEFORE sending the payload (e.g. helper died between commands); never replay!
+          if ($r.dead -and $r.connectFailed -and $pipeAttempt -eq 0) {
+            $helperReady.Remove($Name)
+            if (Ensure-FastHelper) { continue }
+          }
+          break
+        }
+        if ($r.dead) {
+          $helperReady.Remove($Name)
+          throw "$Name's desktop helper isn't running ($($r.err)). Start or reset the VM: vmlab start $Name"
+        }
+        if ($Verb -eq 'record-start') {
+          if ($r.exit -ne '0') { throw $(if ("$($r.stderr)".Trim()) { "$($r.stderr)".Trim() } else { "the recording didn't start ($($r.exit))" }) }
+          Done @{}
+        } else {
+          Done @{ exit = $(if ($r.exit) { $r.exit } else { 'no result (VM busy?)' }); stdout = "$($r.stdout)"; stderr = "$($r.stderr)" }
+        }
+      } else {
+        # Bounded fallback ONLY when a genuine v1 inbox helper is confirmed alive; never wait indefinitely on a dead helper.
+        $code = switch ($Verb) { 'ui' { UiJob } 'record-start' { RecordJob } default { [IO.File]::ReadAllText($Script) } }
+        $wrap = "# timeout=$Timeout`r`n" + (Wrapper "C:\vmlab\outbox\$JobId.script.ps1" -Desktop)
+        $r = Invoke-Vm -ArgumentList @($JobId, $code, $wrap, ($Timeout + 30), $Tail) -ScriptBlock {
+          param($id, $b, $w, $limit, $tail)
+          $alive = (Test-Path C:\vmlab\outbox\alive.txt) -and (((Get-Date) - (Get-Item C:\vmlab\outbox\alive.txt).LastWriteTime).TotalSeconds -lt 5) -and
+                   (@(Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -match 'guest-helper\.ps1' }).Count -gt 0)
+          if (-not $alive) { return @{ dead = $true } }
+          Set-Content "C:\vmlab\outbox\$id.script.ps1" $b -Encoding UTF8
+          Set-Content "C:\vmlab\inbox\$id.tmp" $w -Encoding UTF8; Move-Item "C:\vmlab\inbox\$id.tmp" "C:\vmlab\inbox\$id.ps1"
+          $t0 = [Diagnostics.Stopwatch]::StartNew()
+          while ((Test-Path "C:\vmlab\inbox\$id.ps1") -and $t0.Elapsed.TotalSeconds -lt 5) { Start-Sleep -Milliseconds 50 }
+          if (Test-Path "C:\vmlab\inbox\$id.ps1") {
+            Remove-Item "C:\vmlab\inbox\$id.ps1", "C:\vmlab\outbox\$id.script.ps1" -Force -ErrorAction SilentlyContinue
+            return @{ dead = $true }
+          }
+          while (-not (Test-Path "C:\vmlab\outbox\$id.exit") -and $t0.Elapsed.TotalSeconds -lt $limit) { Start-Sleep -Milliseconds 50 }
+          $read = [scriptblock]::Create($tail)
+          $res = @{ stdout = & $read "C:\vmlab\outbox\$id.out"; stderr = & $read "C:\vmlab\outbox\$id.err"; exit = (& $read "C:\vmlab\outbox\$id.exit").Trim() }
+          if ($res.exit) { Remove-Item "C:\vmlab\outbox\$id.*" -Force -ErrorAction SilentlyContinue }
+          $res
+        }
+        if ($r.dead) {
+          throw "$Name's desktop helper isn't running, so nothing can run on its desktop. Start or reset the VM: vmlab start $Name"
+        }
+        if ($Verb -eq 'record-start') {
+          if ($r.exit -ne '0') { throw $(if ("$($r.stderr)".Trim()) { "$($r.stderr)".Trim() } else { "the recording didn't start ($($r.exit))" }) }
+          Done @{}
+        } else {
+          Done @{ exit = $(if ($r.exit) { $r.exit } else { 'no result (VM busy?)' }); stdout = "$($r.stdout)"; stderr = "$($r.stderr)" }
+        }
+      }
     }
     'record-stop' {
-      # Asks the recorder to stop (it finishes the MP4 first), then copies the MP4 out like 'cp' does.
-      $s = Session
-      $res = Invoke-Command -Session $s -ScriptBlock {
+      $res = Invoke-Vm -AllowRetry -ScriptBlock {
         $d = 'C:\vmlab\rec'
         $running = @(Get-CimInstance Win32_Process -Filter "Name='vmlab-ui.exe'" | Where-Object CommandLine -match '__record').Count
         if (-not $running -and -not (Test-Path "$d\result.json")) { return 'none' }
@@ -283,39 +996,115 @@ try {
       $rec = $res | ConvertFrom-Json
       try {
         if (-not $rec.ok) { throw "the recording failed: $($rec.error)" }
-        Pull-File $s 'C:\vmlab\rec\recording.mp4' $Dst
-      } finally { Invoke-Command -Session $s -ScriptBlock { Remove-Item C:\vmlab\rec -Recurse -Force -ErrorAction SilentlyContinue } }
+        Pull-File 'C:\vmlab\rec\recording.mp4' $Dst
+      } finally { try { Invoke-Vm -AllowRetry -ScriptBlock { Remove-Item C:\vmlab\rec -Recurse -Force -ErrorAction SilentlyContinue } } catch { } }
       Done @{ frames = $rec.frames; fps = $rec.fps; width = $rec.width; height = $rec.height; seconds = $rec.seconds; bytes = $rec.bytes; stopReason = $rec.stopReason }
     }
     'exec-admin' {
-      # Same wrapper as 'exec', run elevated in a PowerShell Direct session (no desktop), with the same time limit.
-      $id = 'job-' + [guid]::NewGuid().ToString('N').Substring(0, 8)
-      $r = Invoke-Command -Session (Session) -ArgumentList $id, (Get-Content $Script -Raw), (Wrapper "C:\vmlab\admin\$id.script.ps1"), $Timeout, $Tail -ScriptBlock {
-        param($id, $b, $w, $timeout, $tail)
-        $dir = 'C:\vmlab\admin'; New-Item -ItemType Directory -Force $dir | Out-Null
-        Set-Content "$dir\$id.script.ps1" $b -Encoding UTF8; Set-Content "$dir\$id.ps1" $w -Encoding UTF8
-        $p = Start-Process powershell.exe -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "$dir\$id.ps1") -WindowStyle Hidden -PassThru `
-          -RedirectStandardOutput "$dir\$id.out" -RedirectStandardError "$dir\$id.err"
-        $null = $p.Handle
-        if (-not $p.WaitForExit($timeout * 1000)) { & taskkill /PID $p.Id /T /F | Out-Null; $exit = 'timeout' } else { $p.WaitForExit(); $exit = "$($p.ExitCode)" }
-        $read = [scriptblock]::Create($tail)
-        $r = @{ stdout = & $read "$dir\$id.out"; stderr = & $read "$dir\$id.err"; exit = $exit }
-        Remove-Item "$dir\$id.*" -Force -ErrorAction SilentlyContinue
-        $r
+      # Run elevated inside a pre-spawned warm spare powershell.exe child (full OS-process isolation: Add-Type,
+      # [Console]::WriteLine, [Environment]::Exit(N), CWD C:\Windows\System32; never kills wsmprovhost or replays).
+      if (-not $JobId) { $JobId = 'job-' + [guid]::NewGuid().ToString('N').Substring(0, 8) }
+      Ensure-NoWinRE
+      $r = Invoke-Vm -ArgumentList @($script:GuestClientInit, $JobId, [IO.File]::ReadAllText($Script), $Timeout, $script:workerBytes, $script:workerHash) -ScriptBlock {
+        param([string]$init, [string]$id, [string]$code, [int]$timeout, [byte[]]$wBytes, [string]$wHash)
+        . ([scriptblock]::Create($init))
+        Protect-VmlabAdminDir
+        $worker = 'C:\vmlab\job-worker.ps1'
+        $curW = if (Test-Path -LiteralPath $worker) { try { (Get-FileHash -LiteralPath $worker -Algorithm SHA256).Hash.Substring(0, 16) } catch { '' } } else { '' }
+        if ($wBytes -and ($script:adminWorkerVer -ne $wHash -or $curW -ne $wHash)) {
+          Write-FileFlushed $worker $wBytes
+          Protect-HelperFile $worker
+          $script:adminWorkerVer = $wHash
+        }
+        function Start-AdminSpare {
+          $psi = New-Object System.Diagnostics.ProcessStartInfo 'powershell.exe'
+          $psi.Arguments = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + $worker + '"'
+          $psi.WorkingDirectory = 'C:\Windows\System32'
+          $psi.UseShellExecute = $false
+          $psi.CreateNoWindow = $true
+          $psi.RedirectStandardInput = $true
+          $psi.RedirectStandardOutput = $true
+          $psi.RedirectStandardError = $true
+          $psi.StandardOutputEncoding = [Text.Encoding]::UTF8
+          $psi.StandardErrorEncoding = [Text.Encoding]::UTF8
+          $pr = [System.Diagnostics.Process]::Start($psi)
+          @{ P = $pr; ReadyTask = $pr.StandardOutput.ReadLineAsync() }
+        }
+        if (-not $script:adminSpares) { $script:adminSpares = New-Object System.Collections.Generic.Queue[hashtable] }
+        $sp = $null
+        while ($script:adminSpares.Count -gt 0) {
+          $cand = $script:adminSpares.Dequeue()
+          if (-not $cand.P.HasExited) { $sp = $cand; break }
+          try { $cand.P.Dispose() } catch { }
+        }
+        if (-not $sp) { $sp = Start-AdminSpare }
+        # Refill 2 spares immediately so back-to-back exec --admin calls hit an already-warm child process.
+        while ($script:adminSpares.Count -lt 2) {
+          try { $script:adminSpares.Enqueue((Start-AdminSpare)) } catch { break }
+        }
+        $p = $sp.P
+        $dir = 'C:\vmlab\admin'
+        $jobScript = "$dir\$id.script.ps1"
+        $pidFile = "$dir\pid-$id.txt"
+        $cancelFlag = "$dir\cancel-$id.flag"
+        Remove-Item -LiteralPath $cancelFlag -Force -ErrorAction SilentlyContinue
+        Set-Content -LiteralPath $jobScript -Value $code -Encoding UTF8
+        try {
+          if (-not $sp.ReadyTask.Wait(15000)) {
+            try { & taskkill /PID $p.Id /T /F 2>$null | Out-Null } catch { }
+            throw 'warm admin PowerShell worker did not become ready'
+          }
+          Set-Content -LiteralPath $pidFile -Value "$($p.Id)" -Encoding ASCII
+          $outTask = [VmlabAdminNet]::ReadTailAsync($p.StandardOutput, 262144)
+          $errTask = [VmlabAdminNet]::ReadTailAsync($p.StandardError, 262144)
+          $p.StandardInput.WriteLine($jobScript)
+          $p.StandardInput.Close()
+          $sw = [Diagnostics.Stopwatch]::StartNew()
+          $timedOut = $false; $cancelled = $false
+          while (-not $p.WaitForExit(50)) {
+            if ($sw.Elapsed.TotalSeconds -ge $timeout) { $timedOut = $true; break }
+            if ([IO.File]::Exists($cancelFlag)) {
+              try { [IO.File]::Delete($cancelFlag) } catch { }
+              $cancelled = $true; break
+            }
+          }
+          if ($timedOut -or $cancelled) {
+            try { & taskkill /PID $p.Id /T /F 2>$null | Out-Null } catch { }
+            try { $p.Kill() } catch { }
+          } else {
+            $p.WaitForExit()
+          }
+          $stdout = if ($outTask.Wait(2000)) { $outTask.Result } else { '' }
+          $stderr = if ($errTask.Wait(2000)) { $errTask.Result } else { '' }
+          $exit = if ($timedOut) { 'timeout' } elseif ($cancelled) { 'cancelled' } else { "$($p.ExitCode)" }
+          @{ exit = $exit; stdout = $stdout; stderr = $stderr }
+        } finally {
+          try { $p.Dispose() } catch { }
+          Remove-Item -LiteralPath $jobScript, $pidFile, $cancelFlag -Force -ErrorAction SilentlyContinue
+        }
       }
       Done @{ exit = $r.exit; stdout = "$($r.stdout)"; stderr = "$($r.stderr)" }
     }
     'stop' {
-      # A clean Windows shutdown. The VM and its disk stay, so 'vmlab start' brings back everything copied into it.
-      if ($sessions[$Name]) { Remove-PSSession $sessions[$Name] -ErrorAction SilentlyContinue; $sessions.Remove($Name) }
-      if ($vm.State -ne 'Off') { Progress "Shutting down $Name"; Stop-VM -Name $Name -Force }
+      Clear-VmCache $Name
+      $t = [Diagnostics.Stopwatch]::StartNew()
+      while ($t.Elapsed.TotalSeconds -lt 30) {
+        $st = (Get-VM -Name $Name).State.ToString()
+        if ($st -notin 'Stopping', 'Saving') { break }
+        Start-Sleep -Milliseconds 200
+      }
+      $st = (Get-VM -Name $Name).State.ToString()
+      if ($st -ne 'Off') { Progress "Shutting down $Name"; Stop-VM -Name $Name -Force }
       Done @{}
     }
     'console' {
-      # For 'vmlab open': vmconnect would start an enhanced session (Remote Desktop), which asks for the password and
-      # signs in a second time. With Remote Desktop off in the VM, it shows the signed-in desktop (a basic session).
-      # vmlab itself never uses Remote Desktop (it uses PowerShell Direct).
-      Invoke-Command -Session (Session) -ScriptBlock {
+      $st = (Get-VM -Name $Name).State.ToString()
+      if ($st -in 'Starting', 'Resuming') { Wait-Desktop }
+      elseif ($st -eq 'Stopping') {
+        $t = [Diagnostics.Stopwatch]::StartNew()
+        while ($t.Elapsed.TotalSeconds -lt 15 -and (Get-VM -Name $Name).State.ToString() -eq 'Stopping') { Start-Sleep -Milliseconds 200 }
+      }
+      Invoke-Vm -AllowRetry -ScriptBlock {
         foreach ($svc in 'TermService', 'vmicrdv') {
           if ((Get-Service $svc -ErrorAction SilentlyContinue).StartType -ne 'Disabled') { Set-Service $svc -StartupType Disabled; Stop-Service $svc -Force -ErrorAction SilentlyContinue }
         }
@@ -323,29 +1112,42 @@ try {
       Done @{}
     }
     'start' {
-      # VMs are turned off when this PC shuts down; this brings one back to its signed-in desktop.
-      if ($vm.State -ne 'Running') { Start-VM -Name $Name }
-      Wait-Desktop
+      Clear-VmCache $Name
+      Ensure-VmRunning $Name
+      Wait-Desktop -AllowRetryStart
       Done @{}
     }
     'cancel' {
-      # The caller went away (Ctrl+C): stop its job in the VM so the next command doesn't wait for it.
-      Invoke-Command -VMName $Name -Credential (Cred $Name) -ScriptBlock {
-        Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" | Where-Object CommandLine -match 'C:\\vmlab\\(outbox|admin)\\job-' |
-          ForEach-Object { & taskkill /PID $_.ProcessId /T /F | Out-Null }
+      # The caller went away (Ctrl+C): cancel ONLY this specific job's process tree, never touching recordings or other jobs.
+      Invoke-Command -VMName $Name -Credential (Cred $Name) -ArgumentList $JobId -ScriptBlock {
+        param([string]$jid)
+        New-Item -ItemType Directory -Force 'C:\vmlab', 'C:\vmlab\admin' | Out-Null
+        if ($jid) {
+          Set-Content -LiteralPath "C:\vmlab\cancel-$jid.flag" -Value '1' -Encoding ASCII
+          Set-Content -LiteralPath "C:\vmlab\admin\cancel-$jid.flag" -Value '1' -Encoding ASCII
+          foreach ($pf in "C:\vmlab\outbox\pid-$jid.txt", "C:\vmlab\admin\pid-$jid.txt") {
+            if (Test-Path -LiteralPath $pf) {
+              $pidText = (Get-Content -LiteralPath $pf -Raw -ErrorAction SilentlyContinue)
+              if ($pidText -and $pidText.Trim() -match '^\d+$') {
+                & taskkill /PID ([int]$pidText.Trim()) /T /F 2>$null | Out-Null
+              }
+            }
+          }
+        }
+        # Legacy v1 inbox job fallback only (matches legacy job script path, never vmlab-ui.exe __record).
+        Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" -ErrorAction SilentlyContinue |
+          Where-Object { $_.CommandLine -match 'C:\\vmlab\\(outbox|admin)\\job-' } |
+          ForEach-Object { & taskkill /PID $_.ProcessId /T /F 2>$null | Out-Null }
       }
       Done @{}
     }
     'cp-in' {
-      # Copy-VMFile is ~4x faster than copying over PowerShell Direct. A folder travels as one zip (many small files
-      # are slow to send one by one), and its contents go into $Dst, so copying it again updates it instead of nesting.
       Enable-Gsi
-      $s = Session
       if (Test-Path -LiteralPath $Src -PathType Container) {
         $zip = "$Src.zip"; $vmZip = "C:\vmlab\in\$([guid]::NewGuid().ToString('N')).zip"
         [IO.Compression.ZipFile]::CreateFromDirectory($Src, $zip, [IO.Compression.CompressionLevel]::NoCompression, $false)
         Copy-VMFile -Name $Name -SourcePath $zip -DestinationPath $vmZip -FileSource Host -CreateFullPath -Force
-        Invoke-Command -Session $s -ArgumentList $vmZip, $Dst -ScriptBlock {
+        Invoke-Vm -AllowRetry -ArgumentList @($vmZip, $Dst) -ScriptBlock {
           param($z, $d)
           Add-Type -AssemblyName System.IO.Compression.FileSystem
           New-Item -ItemType Directory -Force $d | Out-Null
@@ -353,25 +1155,20 @@ try {
           try {
             foreach ($e in $a.Entries) {
               $t = Join-Path $d $e.FullName
-              if (-not $e.Name) { New-Item -ItemType Directory -Force $t | Out-Null; continue }  # folder entry
+              if (-not $e.Name) { New-Item -ItemType Directory -Force $t | Out-Null; continue }
               New-Item -ItemType Directory -Force (Split-Path $t) | Out-Null
               [IO.Compression.ZipFileExtensions]::ExtractToFile($e, $t, $true)
             }
           } finally { $a.Dispose(); Remove-Item $z -Force }
         }
       } else {
-        # Copying a file onto an existing folder puts it inside that folder.
-        $target = Invoke-Command -Session $s -ArgumentList $Dst, (Split-Path $Src -Leaf) -ScriptBlock { param($d, $leaf) if (Test-Path -LiteralPath $d -PathType Container) { Join-Path $d $leaf } else { $d } }
+        $target = Invoke-Vm -AllowRetry -ArgumentList @($Dst, (Split-Path $Src -Leaf)) -ScriptBlock { param($d, $leaf) if (Test-Path -LiteralPath $d -PathType Container) { Join-Path $d $leaf } else { $d } }
         Copy-VMFile -Name $Name -SourcePath $Src -DestinationPath $target -FileSource Host -CreateFullPath -Force
       }
       Done @{}
     }
     'cp-out' {
-      # The VM only sends bytes; it never names a file on this PC. A folder comes as one zip (also faster than many
-      # small files), which the service unpacks as the caller after checking every name in it. $Dst is a staging file
-      # the service named.
-      $s = Session
-      $item = Invoke-Command -Session $s -ArgumentList $Src -ScriptBlock {
+      $item = Invoke-Vm -AllowRetry -ArgumentList @($Src) -ScriptBlock {
         param($p)
         $i = Get-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue
         if (-not $i) { throw "not found in the VM: $p" }
@@ -379,22 +1176,34 @@ try {
         if (-not $i.Parent) { throw "can't copy a whole drive out of the VM; copy a folder" }
         Add-Type -AssemblyName System.IO.Compression.FileSystem
         $z = "C:\vmlab\out-$([guid]::NewGuid().ToString('N')).zip"
-        [IO.Compression.ZipFile]::CreateFromDirectory($i.FullName, $z, [IO.Compression.CompressionLevel]::NoCompression, $false)
+        [IO.Compression.ZipFile]::CreateFromDirectory($i.FullName, $z, [IO.Compression.CompressionLevel]::Fastest, $false)
         @{ path = $z; dir = $true }
       }
-      try { Pull-File $s $item.path $Dst }
+      try { Pull-File $item.path $Dst -TryCompress:(-not $item.dir) }
       finally {
-        if ($item.dir) { Invoke-Command -Session $s -ArgumentList $item.path -ScriptBlock { param($z) Remove-Item -LiteralPath $z -Force -ErrorAction SilentlyContinue } }
+        if ($item.dir) { try { Invoke-Vm -AllowRetry -ArgumentList @($item.path) -ScriptBlock { param($z) Remove-Item -LiteralPath $z -Force -ErrorAction SilentlyContinue } } catch { } }
       }
       Done @{ dir = [bool]$item.dir }
     }
     'screenshot' {
       Add-Type -AssemblyName System.Drawing
-      $svc  = Get-CimInstance -Namespace root\virtualization\v2 -ClassName Msvm_VirtualSystemManagementService
-      $sys  = Get-CimInstance -Namespace root\virtualization\v2 -ClassName Msvm_ComputerSystem -Filter "ElementName='$Name'"
-      $vssd = Get-CimAssociatedInstance -InputObject $sys -ResultClassName Msvm_VirtualSystemSettingData | Where-Object VirtualSystemType -eq 'Microsoft:Hyper-V:System:Realized'
       $W = 1920; $H = 1080
-      $bytes = [byte[]](Invoke-CimMethod -InputObject $svc -MethodName GetVirtualSystemThumbnailImage -Arguments @{ TargetSystem = $vssd; WidthPixels = [uint16]$W; HeightPixels = [uint16]$H }).ImageData
+      $bytes = $null
+      for ($try = 0; $try -lt 2; $try++) {
+        try {
+          if (-not $script:cimSvc) { $script:cimSvc = Get-CimInstance -Namespace root\virtualization\v2 -ClassName Msvm_VirtualSystemManagementService }
+          if (-not $vssds[$Name]) {
+            $sys = Get-CimInstance -Namespace root\virtualization\v2 -ClassName Msvm_ComputerSystem -Filter "ElementName='$Name'"
+            $vssds[$Name] = Get-CimAssociatedInstance -InputObject $sys -ResultClassName Msvm_VirtualSystemSettingData | Where-Object VirtualSystemType -eq 'Microsoft:Hyper-V:System:Realized'
+          }
+          $bytes = [byte[]](Invoke-CimMethod -InputObject $script:cimSvc -MethodName GetVirtualSystemThumbnailImage -Arguments @{ TargetSystem = $vssds[$Name]; WidthPixels = [uint16]$W; HeightPixels = [uint16]$H } -ErrorAction Stop).ImageData
+          break
+        } catch {
+          $vssds.Remove($Name); $script:cimSvc = $null
+          if ($try -eq 1) { throw }
+        }
+      }
+      if ($null -eq $bytes -or $bytes.Length -eq 0) { throw "VM '$Name' returned an empty screen (is it still booting?)" }
       $bmp  = New-Object System.Drawing.Bitmap $W, $H, ([System.Drawing.Imaging.PixelFormat]::Format16bppRgb565)
       $d = $bmp.LockBits((New-Object System.Drawing.Rectangle 0, 0, $W, $H), 'WriteOnly', $bmp.PixelFormat)
       [System.Runtime.InteropServices.Marshal]::Copy($bytes, 0, $d.Scan0, [Math]::Min($bytes.Length, $d.Stride * $H))
@@ -402,13 +1211,29 @@ try {
       Done @{}
     }
     'rm' {
-      if ($sessions[$Name]) { Remove-PSSession $sessions[$Name] -ErrorAction SilentlyContinue; $sessions.Remove($Name) }
-      Stop-VM -Name $Name -TurnOff -Force -ErrorAction SilentlyContinue
-      Remove-VM -Name $Name -Force
-      Remove-Item (Join-Path $clones "$Name.vhdx") -Force -ErrorAction SilentlyContinue
+      Remove-VmAndDisks $Name
       Done @{}
     }
-    'list' { Done @{ vms = @(Get-VM | Where-Object { Test-Owner $_.Notes $Owner $Admin } | ForEach-Object { @{ name = $_.Name; state = "$($_.State)"; uptime = [int]$_.Uptime.TotalMinutes; cpu = $_.ProcessorCount; memGB = [int]($_.MemoryStartup / 1GB); image = "$(Image-Of $_.Name)" } }) } }
+    'list' {
+      $all = @(Get-VM)
+      $standbyEnabled = Test-StandbyEnabled
+      $standbyState = 'off'
+      if ($standbyEnabled) {
+        $gw = try { Get-DefaultSwitchGateway } catch { $null }
+        $expectedSb = if ($gw) { Get-ExpectedStandbyNote $defaultImage $gw } else { $null }
+        if ($expectedSb -and @($all | Where-Object { $_.Notes -eq $expectedSb -and $_.State -eq 'Saved' }).Count -gt 0) {
+          $standbyState = 'ready'
+        } elseif (@($all | Where-Object { $_.Notes -eq 'vmlab-standby-building' }).Count -gt 0) {
+          $standbyState = 'preparing'
+        } else {
+          $standbyState = 'idle'
+        }
+      }
+      Done @{
+        vms = @($all | Where-Object { Test-Owner $_.Notes $Owner $Admin } | ForEach-Object { @{ name = $_.Name; state = "$($_.State)"; uptime = [int]$_.Uptime.TotalMinutes; cpu = $_.ProcessorCount; memGB = [int]($_.MemoryStartup / 1GB); image = "$(Image-Of $_.Name)" } })
+        standby = $standbyState
+      }
+    }
     default { throw "unknown verb $Verb" }
   }
 } catch {
@@ -419,6 +1244,7 @@ try {
 # Load the Hyper-V module, System.Drawing and zip support now, so the first request is fast too.
 $null = Get-VM -Name 'vmlab-warmup' -ErrorAction SilentlyContinue
 Add-Type -AssemblyName System.Drawing, System.IO.Compression.FileSystem
+[Console]::Out.WriteLine('@ready')
 while ($null -ne ($line = [Console]::In.ReadLine())) {
   $r = $line | ConvertFrom-Json
   $p = @{}; foreach ($k in $r.PSObject.Properties) { $p[$k.Name] = $k.Value }

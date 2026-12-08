@@ -161,6 +161,13 @@ static class Cli
                 Client.Check(await Client.Call(new JsonObject { ["verb"] = "start", ["name"] = a[1] }, progress: m => Console.Error.WriteLine(m + "...")));
                 Console.Error.WriteLine($"{a[1]} is ready");
                 return 0;
+            case "reset":
+                {
+                    if (a.Length != 2) throw new ArgumentException("usage: vmlab reset <vm>");
+                    var r = Client.Check(await Client.Call(new JsonObject { ["verb"] = "reset", ["name"] = a[1] }, progress: m => Console.Error.WriteLine(m + "...")));
+                    Console.Error.WriteLine($"{a[1]} is reset ({r["sec"]} s)");
+                    return 0;
+                }
             case "screenshot":
                 if (a.Length != 3) throw new ArgumentException("usage: vmlab screenshot <vm> <file.png>");
                 Client.Check(await Client.Call(new JsonObject { ["verb"] = "screenshot", ["name"] = a[1], ["dst"] = Path.GetFullPath(a[2]) }));
@@ -183,9 +190,11 @@ static class Cli
                 }
             case "list":
                 {
-                    if (a.Length != 1) throw new ArgumentException("usage: vmlab list");
+                    bool json = a.Length == 2 && a[1] == "--json";
+                    if (a.Length > 2 || (a.Length == 2 && !json)) throw new ArgumentException("usage: vmlab list [--json]");
                     var r = Client.Check(await Client.Call(new JsonObject { ["verb"] = "list" }));
                     var vms = r["vms"]!.AsArray();
+                    if (json) { Console.WriteLine(vms.ToJsonString()); return 0; }
                     if (vms.Count == 0) { Console.WriteLine("no VMs"); return 0; }
                     foreach (var v in vms) Console.WriteLine($"{v!["name"],-24} {v["state"],-8} {v["uptime"],4} min  {Cores(v["cpu"]),-8} {v["memGB"],2} GB  {v["image"]}{(v["windows"] is { } w ? $" ({w})" : "")}");
                     return 0;
@@ -194,10 +203,19 @@ static class Cli
                 {
                     if (a.Length != 1) throw new ArgumentException("usage: vmlab status");
                     var r = Client.Check(await Client.Call(new JsonObject { ["verb"] = "ping" }, 10));
-                    var vms = Client.Check(await Client.Call(new JsonObject { ["verb"] = "list" }))["vms"]!.AsArray().Where(v => v!["state"]?.GetValue<string>() == "Running").ToList();
+                    var list = Client.Check(await Client.Call(new JsonObject { ["verb"] = "list" }));
+                    var vms = list["vms"]!.AsArray().Where(v => v!["state"]?.GetValue<string>() == "Running").ToList();
                     var load = vms.Count == 0 ? "No VMs running." : $"{vms.Count} VM{(vms.Count == 1 ? "" : "s")} running ({vms.Sum(v => v!["cpu"]?.GetValue<int>() ?? 0)} cores, {vms.Sum(v => v!["memGB"]?.GetValue<int>() ?? 0)} GB).";
                     var images = r["images"]?.AsArray() ?? [];
-                    Console.WriteLine($"vmlab service {r["version"]} is running. {load} {images.Count} image{(images.Count == 1 ? "" : "s")} (default: {r["defaultImage"]}; see vmlab images).");
+                    var sbState = list["standby"]?.GetValue<string>() ?? (r["standbyEnabled"]?.GetValue<bool>() == true ? "idle" : "off");
+                    var sbText = sbState switch
+                    {
+                        "ready" => $" Standby: ready ({r["defaultImage"]}).",
+                        "preparing" => $" Standby: preparing ({r["defaultImage"]}).",
+                        "idle" => $" Standby: on (prepares when idle).",
+                        _ => " Standby: off.",
+                    };
+                    Console.WriteLine($"vmlab service {r["version"]} is running. {load}{sbText} {images.Count} image{(images.Count == 1 ? "" : "s")} (default: {r["defaultImage"]}; see vmlab images).");
                     foreach (var i in images)
                         if (DateTime.TryParse(i!["evalExpires"]?.GetValue<string>(), out var expires))
                         {
