@@ -134,10 +134,29 @@ Invoke-Command -VMName $vm -Credential $cred -ScriptBlock {
   Remove-Item C:\vmlab\outbox\* -Force -ErrorAction SilentlyContinue
   # The answer file holds the VM password in plain text; it is no longer needed.
   Remove-Item C:\Windows\Panther\unattend.xml -Force -ErrorAction SilentlyContinue
+  # Harden guest helper scripts read-only for Users and create admin-only C:\vmlab\admin.
+  $adminDir = 'C:\vmlab\admin'
+  New-Item -ItemType Directory -Force $adminDir | Out-Null
+  $dAcl = New-Object System.Security.AccessControl.DirectorySecurity
+  $dAcl.SetAccessRuleProtection($true, $false)
+  foreach ($sid in 'S-1-5-18', 'S-1-5-32-544') {
+    $dAcl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule((New-Object System.Security.Principal.SecurityIdentifier $sid), [System.Security.AccessControl.FileSystemRights]::FullControl, ([System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit), [System.Security.AccessControl.PropagationFlags]::None, [System.Security.AccessControl.AccessControlType]::Allow)))
+  }
+  Set-Acl -LiteralPath $adminDir -AclObject $dAcl
+  foreach ($hf in 'C:\vmlab\guest-helper.ps1', 'C:\vmlab\job-worker.ps1') {
+    if (Test-Path -LiteralPath $hf) {
+      $fAcl = New-Object System.Security.AccessControl.FileSecurity
+      $fAcl.SetAccessRuleProtection($true, $false)
+      foreach ($sid in 'S-1-5-18', 'S-1-5-32-544') {
+        $fAcl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule((New-Object System.Security.Principal.SecurityIdentifier $sid), [System.Security.AccessControl.FileSystemRights]::FullControl, [System.Security.AccessControl.AccessControlType]::Allow)))
+      }
+      $fAcl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule((New-Object System.Security.Principal.SecurityIdentifier 'S-1-5-32-545'), [System.Security.AccessControl.FileSystemRights]::ReadAndExecute, [System.Security.AccessControl.AccessControlType]::Allow)))
+      Set-Acl -LiteralPath $hf -AclObject $fAcl
+    }
+  }
   # Prevent Windows Automatic Repair (WinRE) from trapping throwaway VMs after hard TurnOff shutdowns.
   & bcdedit.exe /set '{default}' recoveryenabled No 2>$null | Out-Null
   & bcdedit.exe /set '{default}' bootstatuspolicy ignoreallfailures 2>$null | Out-Null
-  Set-Content -LiteralPath 'C:\vmlab\no-winre.ok' -Value '1' -Encoding ASCII
 }
 Stop-VM $vm -Force
 } finally { Get-VM -Id $vmId -ErrorAction SilentlyContinue | ForEach-Object { if ($_.State -ne 'Off') { Stop-VM -VM $_ -TurnOff -Force -ErrorAction SilentlyContinue }; Remove-VM -VM $_ -Force } }

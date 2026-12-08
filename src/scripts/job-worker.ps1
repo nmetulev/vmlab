@@ -8,6 +8,10 @@ $ErrorActionPreference = 'Continue'
 [Console]::Out.Flush()
 $scriptPath = [Console]::In.ReadLine()
 if (-not $scriptPath) { exit 0 }
+# Refresh Machine + User PATH from the registry so pre-spawned warm spares see tools installed by prior jobs.
+$mPath = [Environment]::GetEnvironmentVariable('Path', 'Machine')
+$uPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+if ($mPath -or $uPath) { $env:Path = (@($mPath, $uPath) | Where-Object { $_ }) -join ';' }
 $global:LASTEXITCODE = 0
 try {
   & $scriptPath | Out-Default

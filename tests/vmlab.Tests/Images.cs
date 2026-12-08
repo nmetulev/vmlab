@@ -39,6 +39,13 @@ public class Images
         Assert.False(Config.Parse("""{"allowedSids":["S-1-5-21-1"],"standby":false}""").EffectiveStandby);
         Assert.True(Config.Parse("""{"allowedSids":["S-1-5-21-1","S-1-5-21-2"],"standby":true}""").EffectiveStandby);
     }
+
+    [Theory]
+    [InlineData("--standby")]
+    [InlineData("--standby", "--force")]
+    [InlineData("--standby", "maybe")]
+    public void SetupRejectsMissingOrInvalidStandbyValue(params string[] args) =>
+        Assert.Throws<ArgumentException>(() => Setup.Install(args));
 }
 
 public class Outcomes

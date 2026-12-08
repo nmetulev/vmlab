@@ -13,13 +13,6 @@ $ErrorActionPreference = 'Stop'
 $in = 'C:\vmlab\inbox'; $out = 'C:\vmlab\outbox'
 New-Item -ItemType Directory -Force $in, $out | Out-Null
 
-# Replace any older guest-helper instance (e.g. during live auto-upgrade on an already-built base image).
-try {
-  Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" -ErrorAction SilentlyContinue |
-    Where-Object { $_.ProcessId -ne $PID -and $_.CommandLine -match 'guest-helper\.ps1' } |
-    ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
-} catch { }
-
 Add-Type -AssemblyName System.Web.Extensions
 Add-Type -TypeDefinition @"
 using System;
@@ -28,6 +21,7 @@ using System.IO.Pipes;
 using System.Runtime.InteropServices;
 using System.Security.AccessControl;
 using System.Text;
+using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Win32.SafeHandles;
 
@@ -43,6 +37,9 @@ public static class VmlabGuestNet {
     static extern SafePipeHandle CreateNamedPipeW(
         string lpName, uint dwOpenMode, uint dwPipeMode, uint nMaxInstances,
         uint nOutBufferSize, uint nInBufferSize, uint nDefaultTimeOut, ref SECURITY_ATTRIBUTES lpSecurityAttributes);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool CancelIoEx(SafeHandle hFile, IntPtr lpOverlapped);
 
     public static NamedPipeServerStream CreateHardenedServer(string pipeName, PipeSecurity security) {
         byte[] sd = security.GetSecurityDescriptorBinaryForm();
@@ -62,25 +59,111 @@ public static class VmlabGuestNet {
         }
     }
 
-    public static Task<string> ReadTailAsync(StreamReader reader, int maxChars) {
-        return Task.Run(() => {
-            var sb = new StringBuilder();
-            var buf = new char[8192];
-            bool truncated = false;
-            int n;
-            while ((n = reader.Read(buf, 0, buf.Length)) > 0) {
-                sb.Append(buf, 0, n);
-                if (sb.Length > maxChars * 2) {
-                    sb.Remove(0, sb.Length - maxChars);
-                    truncated = true;
+    public static string ReadLineBounded(PipeStream pipe, int maxBytes, int timeoutMs) {
+        var ms = new MemoryStream();
+        var buf = new byte[4096];
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        while (true) {
+            int rem = timeoutMs - (int)sw.ElapsedMilliseconds;
+            if (rem <= 0) {
+                try { CancelIoEx(pipe.SafePipeHandle, IntPtr.Zero); } catch { }
+                throw new TimeoutException("pipe read timed out");
+            }
+            var t = pipe.ReadAsync(buf, 0, buf.Length);
+            if (!t.Wait(rem)) {
+                try { CancelIoEx(pipe.SafePipeHandle, IntPtr.Zero); } catch { }
+                try { t.Wait(200); } catch { }
+                throw new TimeoutException("pipe read timed out");
+            }
+            int n = t.Result;
+            if (n == 0) break;
+            int nl = Array.IndexOf(buf, (byte)'\n', 0, n);
+            int take = nl >= 0 ? nl : n;
+            if (ms.Length + take > maxBytes) throw new InvalidDataException("pipe message too large");
+            ms.Write(buf, 0, take);
+            if (nl >= 0) break;
+        }
+        if (ms.Length == 0) return null;
+        var arr = ms.ToArray();
+        int len = arr.Length;
+        if (len > 0 && arr[len - 1] == (byte)'\r') len--;
+        return Encoding.UTF8.GetString(arr, 0, len);
+    }
+
+    public static void WriteLineBounded(PipeStream pipe, string line, int timeoutMs, bool waitForClose) {
+        var data = Encoding.UTF8.GetBytes(line + "\n");
+        var t = pipe.WriteAsync(data, 0, data.Length);
+        if (!t.Wait(timeoutMs)) {
+            try { CancelIoEx(pipe.SafePipeHandle, IntPtr.Zero); } catch { }
+            try { t.Wait(200); } catch { }
+            throw new TimeoutException("pipe write timed out");
+        }
+        t.GetAwaiter().GetResult();
+        if (waitForClose) {
+            // Wait briefly for client to finish reading and close its end (EOF) so Disconnect() does not discard buffered bytes.
+            var eofBuf = new byte[1];
+            try {
+                var rt = pipe.ReadAsync(eofBuf, 0, 1);
+                if (!rt.Wait(Math.Min(timeoutMs, 5000))) {
+                    try { CancelIoEx(pipe.SafePipeHandle, IntPtr.Zero); } catch { }
+                    try { rt.Wait(200); } catch { }
                 }
+            } catch { }
+        }
+    }
+
+    public sealed class TailCapture : IDisposable {
+        readonly StreamReader _reader;
+        readonly SafeHandle _handle;
+        readonly int _maxChars;
+        readonly object _lock = new object();
+        readonly StringBuilder _sb = new StringBuilder();
+        bool _truncated;
+        readonly Task _task;
+
+        public TailCapture(StreamReader reader, int maxChars) {
+            _reader = reader;
+            _maxChars = maxChars;
+            var fs = reader.BaseStream as FileStream;
+            _handle = fs != null ? fs.SafeFileHandle : null;
+            _task = Task.Run(() => {
+                var buf = new char[8192];
+                try {
+                    int n;
+                    while ((n = _reader.Read(buf, 0, buf.Length)) > 0) {
+                        lock (_lock) {
+                            _sb.Append(buf, 0, n);
+                            if (_sb.Length > _maxChars * 2) {
+                                _sb.Remove(0, _sb.Length - _maxChars);
+                                _truncated = true;
+                            }
+                        }
+                    }
+                } catch { }
+            });
+        }
+
+        public string Finish(int waitMs) {
+            if (!_task.Wait(waitMs)) {
+                if (_handle != null && !_handle.IsInvalid && !_handle.IsClosed) {
+                    try { CancelIoEx(_handle, IntPtr.Zero); } catch { }
+                }
+                try { _task.Wait(200); } catch { }
             }
-            if (sb.Length > maxChars) {
-                sb.Remove(0, sb.Length - maxChars);
-                truncated = true;
+            lock (_lock) {
+                if (_sb.Length > _maxChars) {
+                    _sb.Remove(0, _sb.Length - _maxChars);
+                    _truncated = true;
+                }
+                return _truncated ? "...(only the last 256 KB of output is shown)...\n" + _sb.ToString() : _sb.ToString();
             }
-            return truncated ? "...(only the last 256 KB of output is shown)...\n" + sb.ToString() : sb.ToString();
-        });
+        }
+
+        public void Dispose() {
+            if (!_task.IsCompleted && _handle != null && !_handle.IsInvalid && !_handle.IsClosed) {
+                try { CancelIoEx(_handle, IntPtr.Zero); } catch { }
+            }
+        }
     }
 }
 "@
@@ -155,21 +238,19 @@ function Stop-AllSpares {
 function Invoke-FastExec([string]$JobId, [string]$Code, [int]$TimeoutSec) {
   if (-not $JobId) { $JobId = 'job-' + [guid]::NewGuid().ToString('N').Substring(0, 8) }
   $cancelFlag = "C:\vmlab\cancel-$JobId.flag"
-  $pidFile = "$out\pid-$JobId.txt"
-  Remove-Item -LiteralPath $cancelFlag -Force -ErrorAction SilentlyContinue
   Unlock-DesktopFocus
   $jobScript = "$out\$JobId.script.ps1"
   Set-Content -LiteralPath $jobScript -Value $Code -Encoding UTF8
   $sp = Take-SpareWorker
   $p = $sp.P
+  $outCap = $null; $errCap = $null
   try {
-    if (-not $sp.ReadyTask.Wait(15000)) {
+    if (-not $sp.ReadyTask.Wait(15000) -or $sp.ReadyTask.Result -ne '@ready') {
       try { & taskkill /PID $p.Id /T /F 2>$null | Out-Null } catch { }
       throw 'warm PowerShell worker did not become ready'
     }
-    Set-Content -LiteralPath $pidFile -Value "$($p.Id)" -Encoding ASCII
-    $outTask = [VmlabGuestNet]::ReadTailAsync($p.StandardOutput, 262144)
-    $errTask = [VmlabGuestNet]::ReadTailAsync($p.StandardError, 262144)
+    $outCap = New-Object VmlabGuestNet+TailCapture ($p.StandardOutput, 262144)
+    $errCap = New-Object VmlabGuestNet+TailCapture ($p.StandardError, 262144)
     $p.StandardInput.WriteLine($jobScript)
     $p.StandardInput.Close()
     $sw = [Diagnostics.Stopwatch]::StartNew()
@@ -187,21 +268,21 @@ function Invoke-FastExec([string]$JobId, [string]$Code, [int]$TimeoutSec) {
     } else {
       $p.WaitForExit()
     }
-    $stdout = if ($outTask.Wait(2000)) { $outTask.Result } else { '' }
-    $stderr = if ($errTask.Wait(2000)) { $errTask.Result } else { '' }
+    $stdout = $outCap.Finish(1500)
+    $stderr = $errCap.Finish(1500)
     $exit = if ($timedOut) { 'timeout' } elseif ($cancelled) { 'cancelled' } else { "$($p.ExitCode)" }
     @{ exit = $exit; stdout = $stdout; stderr = $stderr }
   } finally {
+    if ($outCap) { $outCap.Dispose() }
+    if ($errCap) { $errCap.Dispose() }
     try { $p.Dispose() } catch { }
-    Remove-Item -LiteralPath $jobScript, $pidFile, $cancelFlag -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $jobScript, $cancelFlag -Force -ErrorAction SilentlyContinue
   }
 }
 
 function Invoke-FastUi([string]$JobId, [string]$Exe, [string]$UiArgs, [int]$TimeoutSec) {
   if (-not $JobId) { $JobId = 'job-' + [guid]::NewGuid().ToString('N').Substring(0, 8) }
   $cancelFlag = "C:\vmlab\cancel-$JobId.flag"
-  $pidFile = "$out\pid-$JobId.txt"
-  Remove-Item -LiteralPath $cancelFlag -Force -ErrorAction SilentlyContinue
   Unlock-DesktopFocus
   $psi = New-Object System.Diagnostics.ProcessStartInfo
   $psi.FileName = $Exe
@@ -213,10 +294,10 @@ function Invoke-FastUi([string]$JobId, [string]$Exe, [string]$UiArgs, [int]$Time
   $psi.StandardErrorEncoding = [Text.Encoding]::UTF8
   $psi.EnvironmentVariables['VMLAB_UI_ARGS'] = $UiArgs
   $p = [System.Diagnostics.Process]::Start($psi)
+  $outCap = $null; $errCap = $null
   try {
-    Set-Content -LiteralPath $pidFile -Value "$($p.Id)" -Encoding ASCII
-    $outTask = [VmlabGuestNet]::ReadTailAsync($p.StandardOutput, 262144)
-    $errTask = [VmlabGuestNet]::ReadTailAsync($p.StandardError, 262144)
+    $outCap = New-Object VmlabGuestNet+TailCapture ($p.StandardOutput, 262144)
+    $errCap = New-Object VmlabGuestNet+TailCapture ($p.StandardError, 262144)
     $sw = [Diagnostics.Stopwatch]::StartNew()
     $timedOut = $false; $cancelled = $false
     while (-not $p.WaitForExit(50)) {
@@ -232,13 +313,15 @@ function Invoke-FastUi([string]$JobId, [string]$Exe, [string]$UiArgs, [int]$Time
     } else {
       $p.WaitForExit()
     }
-    $stdout = if ($outTask.Wait(2000)) { $outTask.Result } else { '' }
-    $stderr = if ($errTask.Wait(2000)) { $errTask.Result } else { '' }
+    $stdout = $outCap.Finish(1500)
+    $stderr = $errCap.Finish(1500)
     $exit = if ($timedOut) { 'timeout' } elseif ($cancelled) { 'cancelled' } else { "$($p.ExitCode)" }
     @{ exit = $exit; stdout = $stdout; stderr = $stderr }
   } finally {
+    if ($outCap) { $outCap.Dispose() }
+    if ($errCap) { $errCap.Dispose() }
     try { $p.Dispose() } catch { }
-    Remove-Item -LiteralPath $pidFile, $cancelFlag -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $cancelFlag -Force -ErrorAction SilentlyContinue
   }
 }
 
@@ -277,19 +360,52 @@ $pipeSec.AddAccessRule((New-Object System.IO.Pipes.PipeAccessRule((New-Object Sy
 $pipeSec.AddAccessRule((New-Object System.IO.Pipes.PipeAccessRule((New-Object System.Security.Principal.SecurityIdentifier 'S-1-5-32-544'), [System.IO.Pipes.PipeAccessRights]::FullControl, [System.Security.AccessControl.AccessControlType]::Allow)))
 $pipeSec.AddAccessRule((New-Object System.IO.Pipes.PipeAccessRule(([Security.Principal.WindowsIdentity]::GetCurrent().User), [System.IO.Pipes.PipeAccessRights]::ReadWrite, [System.Security.AccessControl.AccessControlType]::Allow)))
 
+# Serialize startup with a per-session named mutex so simultaneous Run-key / logon-task launches never mutually kill.
+$startMtx = New-Object System.Threading.Mutex($false, 'Local\vmlab-guest-helper-startup')
+$gotStartMtx = $false
 $pipe = $null
-for ($attempt = 0; $attempt -lt 25 -and $null -eq $pipe; $attempt++) {
+try {
+  try { $gotStartMtx = $startMtx.WaitOne(15000) } catch [System.Threading.AbandonedMutexException] { $gotStartMtx = $true }
+  if (-not $gotStartMtx) { exit 0 }
+
+  # If a healthy instance at this exact hash is already serving the pipe, keep it and exit cleanly.
   try {
-    $pipe = [VmlabGuestNet]::CreateHardenedServer('vmlab-desktop', $pipeSec)
-  } catch {
-    Start-Sleep -Milliseconds 200
+    $probe = New-Object System.IO.Pipes.NamedPipeClientStream('.', 'vmlab-desktop', [System.IO.Pipes.PipeDirection]::InOut, [System.IO.Pipes.PipeOptions]::Asynchronous, [System.Security.Principal.TokenImpersonationLevel]::Identification)
+    try {
+      $probe.Connect(200)
+      [VmlabGuestNet]::WriteLineBounded($probe, '{"op":"ping"}', 1000, $false)
+      $pLine = [VmlabGuestNet]::ReadLineBounded($probe, 65536, 1000)
+      if ($pLine) {
+        $pObj = From-Json $pLine
+        if ($pObj['ok'] -and $pObj['ver'] -eq $script:myHash) { exit 0 }
+      }
+    } finally { $probe.Dispose() }
+  } catch { }
+
+  # Replace any older or wedged guest-helper instance before creating the single hardened pipe server.
+  try {
+    Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" -ErrorAction SilentlyContinue |
+      Where-Object { $_.ProcessId -ne $PID -and $_.CommandLine -match 'guest-helper\.ps1' } |
+      ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+  } catch { }
+
+  for ($attempt = 0; $attempt -lt 25 -and $null -eq $pipe; $attempt++) {
+    try {
+      $pipe = [VmlabGuestNet]::CreateHardenedServer('vmlab-desktop', $pipeSec)
+    } catch {
+      Start-Sleep -Milliseconds 200
+    }
   }
+} finally {
+  if ($gotStartMtx) { try { $startMtx.ReleaseMutex() } catch { } }
+  $startMtx.Dispose()
 }
 if ($null -eq $pipe) { exit 1 }
 
 Ensure-Spares 2
 try {
   while ($true) {
+    $connected = $false
     try {
       $ar = $pipe.BeginWaitForConnection($null, $null)
       while (-not $ar.IsCompleted) {
@@ -297,10 +413,8 @@ try {
         Set-Content -LiteralPath "$out\alive.txt" -Value (Get-Date -Format o) -Encoding ASCII
       }
       $pipe.EndWaitForConnection($ar)
-      $reader = New-Object System.IO.StreamReader($pipe, [Text.Encoding]::UTF8, $false, 8192, $true)
-      $writer = New-Object System.IO.StreamWriter($pipe, (New-Object Text.UTF8Encoding $false), 8192, $true)
-      $writer.AutoFlush = $true
-      $line = $reader.ReadLine()
+      $connected = $true
+      $line = [VmlabGuestNet]::ReadLineBounded($pipe, 8388608, 10000)
       if ($line) {
         $req = From-Json $line
         $op = $req['op']
@@ -311,14 +425,14 @@ try {
           'record-start' { Invoke-RecordStart $req['exe'] ([int]$req['fps']) ([int]$req['maxEdge']) ([int]$req['cursor']) ([int]$req['duration']) }
           default        { @{ exit = '1'; stdout = ''; stderr = "unknown op: $op" } }
         }
-        $writer.WriteLine((To-Json $resp))
-        $pipe.WaitForPipeDrain()
+        [VmlabGuestNet]::WriteLineBounded($pipe, (To-Json $resp), 15000, $true)
         Set-Content -LiteralPath "$out\alive.txt" -Value (Get-Date -Format o) -Encoding ASCII
       }
     } catch {
-      # Ignore broken client pipe (e.g. cancelled caller) and keep the hardened server handle alive.
+      # Ignore broken/stalled client pipes (e.g. cancelled caller) and keep the hardened server handle alive.
+      if (-not $connected) { Start-Sleep -Milliseconds 100 }
     } finally {
-      if ($pipe.IsConnected) { try { $pipe.Disconnect() } catch { } }
+      try { $pipe.Disconnect() } catch { }
     }
     Ensure-Spares 2
   }

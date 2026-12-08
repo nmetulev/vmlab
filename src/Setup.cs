@@ -17,6 +17,8 @@ static partial class Setup
     {
         string? image = Opt(a, "--image"), user = Opt(a, "--user"), userSid = Opt(a, "--user-sid"), standbyOpt = Opt(a, "--standby");
         bool force = a.Contains("--force"), eval = a.Contains("--eval");
+        if (a.Contains("--standby") && (standbyOpt is null || standbyOpt.StartsWith('-')))
+            throw new ArgumentException("--standby must be 'on' or 'off'");
         bool? standbySetting = standbyOpt?.ToLowerInvariant() switch
         {
             null => null,
@@ -97,11 +99,13 @@ static partial class Setup
         // The service only stops when its exe or the image changes (setup --user, for example, doesn't interrupt anyone).
         var self = Environment.ProcessPath!;
         bool newExe = !SameFile(self, Paths.Exe);
+        bool stoppedService = false;
         if (ServiceExists("vmlab") && (newExe || (newImage is not null && oldFile is not null)))
         {
             Say("Stopping the vmlab service");
             Run("sc.exe", "stop vmlab", check: false);
             if (!WaitFor("STOPPED")) throw new InvalidOperationException("the vmlab service didn't stop, so nothing was changed. Try again in a minute.");
+            stoppedService = true;
         }
         try
         {
@@ -117,9 +121,9 @@ static partial class Setup
             }
             ExtractScripts(Paths.Scripts);
             if (newImage is not null) SwapImage(imageName, newImage, cfg, new ImageInfo { File = $"{imageName}.vhdx", Password = password!, EvalExpires = eval ? DateTime.Today.AddDays(Eval.Days).ToString("yyyy-MM-dd") : null, Owner = sid });
-            // Remove any stale/unknown hidden standby VMs when upgrading/downgrading or turning standby off.
-            if (newExe || newImage is not null || !cfg.EffectiveStandby) RemoveStandbyVms();
             cfg.Save();
+            // Remove any stale/unknown hidden standby VMs after saving config so a running service sees the new setting first.
+            if (newExe || newImage is not null || !cfg.EffectiveStandby) RemoveStandbyVms();
         }
         finally
         {
@@ -136,6 +140,8 @@ static partial class Setup
         // The service builds each pipe instance's access list when it creates it; one request makes it create a new one
         // that lets the new user in, without a restart.
         if (newUser) try { Client.Call(new System.Text.Json.Nodes.JsonObject { ["verb"] = "ping" }, 10).Wait(); } catch { }
+        if (standbySetting.HasValue && !stoppedService)
+            try { Client.Call(new System.Text.Json.Nodes.JsonObject { ["verb"] = "standby-reconcile" }, 10).Wait(); } catch { }
         AddToPath();
         if (newImage is not null) Say($"Image '{imageName}' is ready{(string.Equals(cfg.DefaultImage, imageName, StringComparison.OrdinalIgnoreCase) ? " (the default)" : $". Use it with: vmlab new --image {imageName}")}");
         if (eval)
@@ -236,16 +242,34 @@ static partial class Setup
         return null;
     }
 
-    // vmlab VMs (of every user); with imageFile, walks parent VHD/AVHDX chains to match VMs made from that image file.
-    static string[] VmlabVms(string? imageFile = null) =>
-        RunOut("powershell.exe", "-NoProfile -Command \"Get-VM | ? Notes -match '^vmlab(;|$)' | ? { " +
-            (imageFile is null ? "$true" : $"$c = (@(Get-VMHardDiskDrive -VM $_)[0]).Path; $ok = $false; for ($i=0; $i -lt 16 -and $c; $i++) {{ $p = (Get-VHD -Path $c -EA SilentlyContinue).ParentPath; if (-not $p) {{ break }}; if ([IO.Path]::GetFileName($p) -eq '{imageFile}') {{ $ok = $true; break }}; $c = $p }}; $ok") +
-            " } | % Name\"").Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+    // vmlab VMs (of every user); with imageFile, walks parent VHD/AVHDX chains comparing canonical full paths against
+    // images\<imageFile>, failing closed if any VM's disk chain cannot be resolved to a base image.
+    static string[] VmlabVms(string? imageFile = null)
+    {
+        if (imageFile is null)
+            return RunOut("powershell.exe", "-NoProfile -Command \"Get-VM | ? Notes -match '^vmlab(;|$)' | % Name\"")
+                .Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        var target = Path.GetFullPath(Path.Combine(Paths.Images, imageFile)).Replace("'", "''");
+        var imgDir = (Path.GetFullPath(Paths.Images).TrimEnd('\\') + "\\").Replace("'", "''");
+        var lines = RunOut("powershell.exe",
+            $"-NoProfile -Command \"$t='{target}'; $imgDir='{imgDir}'; Get-VM | ? Notes -match '^vmlab(;|$)' | % {{ $c=(@(Get-VMHardDiskDrive -VM $_)[0]).Path; $m=$false; $r=$false; for ($i=0; $i -lt 64 -and $c; $i++) {{ $p=(Get-VHD -Path $c -EA SilentlyContinue).ParentPath; if (-not $p) {{ break }}; $pf=[IO.Path]::GetFullPath($p); if ($pf -ieq $t) {{ $m=$true; $r=$true; break }}; if ($pf.StartsWith($imgDir,'OrdinalIgnoreCase')) {{ $r=$true; break }}; $c=$p }}; if ($m) {{ 'M:' + $_.Name }} elseif (-not $r) {{ 'U:' + $_.Name }} }}\"")
+            .Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        var unknown = lines.Where(l => l.StartsWith("U:")).Select(l => l[2..]).ToArray();
+        if (unknown.Length > 0)
+            throw new InvalidOperationException($"can't tell which image VM(s) use ({string.Join(", ", unknown)}); delete or fix them before replacing '{imageFile}'");
+        return lines.Where(l => l.StartsWith("M:")).Select(l => l[2..]).ToArray();
+    }
 
-    static string[] StandbyVms(string? imageFile = null) =>
-        RunOut("powershell.exe", "-NoProfile -Command \"Get-VM | ? Notes -like 'vmlab-standby*' | ? { " +
-            (imageFile is null ? "$true" : $"$c = (@(Get-VMHardDiskDrive -VM $_)[0]).Path; $ok = $false; for ($i=0; $i -lt 16 -and $c; $i++) {{ $p = (Get-VHD -Path $c -EA SilentlyContinue).ParentPath; if (-not $p) {{ break }}; if ([IO.Path]::GetFileName($p) -eq '{imageFile}') {{ $ok = $true; break }}; $c = $p }}; $ok") +
-            " } | % Name\"").Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+    static string[] StandbyVms(string? imageFile = null)
+    {
+        if (imageFile is null)
+            return RunOut("powershell.exe", "-NoProfile -Command \"Get-VM | ? Notes -like 'vmlab-standby*' | % Name\"")
+                .Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        var target = Path.GetFullPath(Path.Combine(Paths.Images, imageFile)).Replace("'", "''");
+        return RunOut("powershell.exe",
+            $"-NoProfile -Command \"$t='{target}'; Get-VM | ? Notes -like 'vmlab-standby*' | ? {{ $c=(@(Get-VMHardDiskDrive -VM $_)[0]).Path; $ok=$false; for ($i=0; $i -lt 64 -and $c; $i++) {{ $p=(Get-VHD -Path $c -EA SilentlyContinue).ParentPath; if (-not $p) {{ break }}; if ([IO.Path]::GetFullPath($p) -ieq $t) {{ $ok=$true; break }}; $c=$p }}; $ok }} | % Name\"")
+            .Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+    }
 
     static void RemoveStandbyVms()
     {

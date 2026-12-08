@@ -31,13 +31,13 @@ static class ServiceHost
 
 sealed partial class PipeServer : BackgroundService
 {
-    static readonly HashSet<string> Verbs = ["new", "start", "reset", "exec", "exec-admin", "ui", "record-start", "record-stop", "cp-in", "cp-out", "screenshot", "rm", "list", "ping", "images", "image-rm", "image-default", "image-save", "stop", "console"];
+    static readonly HashSet<string> Verbs = ["new", "start", "reset", "exec", "exec-admin", "ui", "record-start", "record-stop", "cp-in", "cp-out", "screenshot", "rm", "list", "ping", "images", "image-rm", "image-default", "image-save", "stop", "console", "standby-reconcile"];
     readonly ConcurrentDictionary<string, SemaphoreSlim> _vmLocks = new(StringComparer.OrdinalIgnoreCase);
     readonly ConcurrentDictionary<string, int> _vmGen = new(StringComparer.OrdinalIgnoreCase);
     readonly SemaphoreSlim _standbyGate = new(1, 1);
     readonly SemaphoreSlim _standbyClaimLock = new(1, 1);
     int _activeRequests;
-    long _lastActivityTicks;
+    long _lastActivityTicks = Environment.TickCount64;
     readonly string _tmp = Path.Combine(Paths.Data, "tmp");
     // Warm vmlab-core.ps1 workers with VM affinity so cached PSSession/CIM handles stay hot per VM.
     readonly Lock _idleLock = new();
@@ -53,11 +53,12 @@ sealed partial class PipeServer : BackgroundService
         foreach (var d in Directory.GetDirectories(_tmp).Where(d => !Path.GetFileName(d).StartsWith("setup-"))) try { Directory.Delete(d, true); } catch { }
         foreach (var f in Directory.GetFiles(_tmp)) try { File.Delete(f); } catch { }
         Log($"vmlab {Program.Version} started (shell: {Worker.ResolveShell(_preferPwsh)})");
+        Interlocked.Exchange(ref _lastActivityTicks, Environment.TickCount64);
         _ = Task.Run(async () =>
         {
             try { var w = await Worker.StartAsync(stop); ReturnWorker(w, null); }
             catch (Exception e) { Log($"warmup worker failed: {e.Message}"); }
-            ScheduleStandbyReplenish(stop, startupDelayMs: 10_000, idleDelayMs: 60_000);
+            ScheduleStandbyReplenish(stop, startupDelayMs: 60_000, idleDelayMs: 60_000);
         }, stop);
         // The first instance fails if another program already holds the pipe name, instead of sharing it.
         var first = PipeOptions.FirstPipeInstance;
@@ -146,7 +147,7 @@ sealed partial class PipeServer : BackgroundService
 
         var name = req["name"]?.GetValue<string>();
         if (name is not null && !NameRx().IsMatch(name)) throw new ArgumentException("VM names are 2-40 letters, digits, '.', '_' or '-'");
-        if (name is null && verb is not ("new" or "list" or "images" or "image-rm" or "image-default")) throw new ArgumentException("missing VM name");
+        if (name is null && verb is not ("new" or "list" or "images" or "image-rm" or "image-default" or "standby-reconcile")) throw new ArgumentException("missing VM name");
         var image = req["image"]?.GetValue<string>();
         if (image is not null && !Config.ValidName(image)) throw new ArgumentException("image names are 2-40 letters, digits, '.', '_' or '-'");
 
@@ -156,6 +157,16 @@ sealed partial class PipeServer : BackgroundService
         string owner = ""; bool admin = false;
         pipe.RunAsClient(() => { using var id = WindowsIdentity.GetCurrent(); owner = id.User!.Value; admin = new WindowsPrincipal(id).IsInRole(WindowsBuiltInRole.Administrator); });
         args.AddRange(["-Owner", owner, "-Admin", admin ? "true" : "false"]);
+        if (verb == "standby-reconcile")
+        {
+            if (!admin) throw new UnauthorizedAccessException("only an administrator can reconcile standby");
+            var cfg = Config.Load();
+            if (!cfg.EffectiveStandby)
+                _ = Task.Run(async () => { try { await RunCoreAsync(["-Verb", "standby-prune"], 120, null, stop); } catch { } }, stop);
+            else
+                ScheduleStandbyReplenish(stop, startupDelayMs: 5_000, idleDelayMs: 60_000);
+            return new JsonObject { ["ok"] = true, ["standbyEnabled"] = cfg.EffectiveStandby };
+        }
         if (verb == "image-default")
         {
             // The image 'vmlab new' uses when none is named, for every user of this PC.
@@ -178,6 +189,12 @@ sealed partial class PipeServer : BackgroundService
         var stage = Path.Combine(_tmp, Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(stage);
         string? exportFrom = null, exportTo = null, exportLeaf = null;
+        bool tracked = verb is not ("list" or "ping" or "images");
+        if (tracked)
+        {
+            Interlocked.Increment(ref _activeRequests);
+            Interlocked.Exchange(ref _lastActivityTicks, Environment.TickCount64);
+        }
         try
         {
             switch (verb)
@@ -252,17 +269,16 @@ sealed partial class PipeServer : BackgroundService
             bool claimedStandbySlot = false;
             if (verb == "new")
             {
-                // At most one concurrent 'new' attempts to claim the single standby VM; any parallel 'new' goes straight to cold boot.
-                claimedStandbySlot = _standbyClaimLock.Wait(0);
+                // Only acquire the standby claim slot for standby-eligible default 'new' requests so cold --offline or
+                // custom-sized 'new' requests never starve a concurrent default 'new' from claiming the ready standby.
+                bool standbyEligible = req["offline"]?.GetValue<bool>() != true
+                    && (req["cpu"]?.GetValue<int>() ?? 4) == 4
+                    && (req["memGB"]?.GetValue<int>() ?? 4) == 4
+                    && (image is null || string.Equals(image, Config.Load().DefaultImage, StringComparison.OrdinalIgnoreCase));
+                claimedStandbySlot = standbyEligible && _standbyClaimLock.Wait(0);
                 args.AddRange(["-AllowStandby", claimedStandbySlot ? "true" : "false"]);
             }
             JsonObject r;
-            bool tracked = verb is not ("list" or "ping" or "images");
-            if (tracked)
-            {
-                Interlocked.Increment(ref _activeRequests);
-                Interlocked.Exchange(ref _lastActivityTicks, Environment.TickCount64);
-            }
             try
             {
                 if (name is not null)
@@ -282,11 +298,6 @@ sealed partial class PipeServer : BackgroundService
             finally
             {
                 if (claimedStandbySlot) _standbyClaimLock.Release();
-                if (tracked)
-                {
-                    Interlocked.Exchange(ref _lastActivityTicks, Environment.TickCount64);
-                    Interlocked.Decrement(ref _activeRequests);
-                }
                 lk?.Release();
             }
             if (r["ok"]?.GetValue<bool>() == true)
@@ -304,7 +315,15 @@ sealed partial class PipeServer : BackgroundService
             }
             return r;
         }
-        finally { try { Directory.Delete(stage, true); } catch { } }
+        finally
+        {
+            if (tracked)
+            {
+                Interlocked.Exchange(ref _lastActivityTicks, Environment.TickCount64);
+                Interlocked.Decrement(ref _activeRequests);
+            }
+            try { Directory.Delete(stage, true); } catch { }
+        }
     }
 
     void ScheduleStandbyReplenish(CancellationToken stop, int startupDelayMs, int idleDelayMs)
@@ -322,8 +341,7 @@ sealed partial class PipeServer : BackgroundService
                     // background standby building never competes with foreground work or benchmarks.
                     while (!stop.IsCancellationRequested)
                     {
-                        var last = Interlocked.Read(ref _lastActivityTicks);
-                        var idleMs = last == 0 ? idleDelayMs : Environment.TickCount64 - last;
+                        var idleMs = Environment.TickCount64 - Interlocked.Read(ref _lastActivityTicks);
                         if (Volatile.Read(ref _activeRequests) == 0 && idleMs >= idleDelayMs) break;
                         await Task.Delay(1000, stop);
                     }
@@ -462,6 +480,8 @@ sealed partial class PipeServer : BackgroundService
         }
         finally { try { File.Delete(result); } catch { } }
         var affinityVm = vmName ?? parsed?["name"]?.GetValue<string>();
+        if (affinityVm is not null && affinityVm.StartsWith("vmlab-standby-", StringComparison.OrdinalIgnoreCase))
+            affinityVm = null;
         if (done) ReturnWorker(w, affinityVm); else w.Stop();
         if (parsed is not null) return parsed;
         return new JsonObject { ["ok"] = false, ["error"] = "vmlab-core failed: " + w.Errors() };
@@ -488,6 +508,7 @@ sealed partial class PipeServer : BackgroundService
         {
             var shell = ResolveShell(_preferPwsh);
             try { return await StartShellAsync(shell, cancel); }
+            catch (OperationCanceledException) when (cancel.IsCancellationRequested) { throw; }
             catch when (!shell.Equals("powershell.exe", StringComparison.OrdinalIgnoreCase))
             {
                 _preferPwsh = false;

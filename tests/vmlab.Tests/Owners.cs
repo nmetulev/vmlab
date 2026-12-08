@@ -39,6 +39,7 @@ public class Owners
     [InlineData("vmlab-standby", Alice, "true", true, "False")]     // internal standby VM: never exposed
     [InlineData("vmlab-standby;default;100-1;172.25.0.1;abcd", Alice, "true", true, "False")]
     [InlineData("vmlab-standby-building", Alice, "true", true, "False")]
+    [InlineData("vmlab-standby-building;default", Alice, "true", true, "False")]
     public void OnlyTheCreatorUsesAVm(string notes, string caller, string admin, bool allowAdmin, string expected) =>
         Assert.Equal(expected, Ps.Run("vmlab-core.ps1", "Test-Owner", $"Test-Owner '{notes}' '{caller}' '{admin}'{(allowAdmin ? " -AllowAdmin" : "")}"));
 }
@@ -311,18 +312,281 @@ public class CoreFunctions
     }
 
     [Fact]
+    public void EnsureVmRunningWaitsForStartingWithoutDoubleStart()
+    {
+        var script = @"
+          $script:states = @('Starting', 'Starting', 'Running', 'Running')
+          $script:idx = 0
+          $script:started = 0
+          function Get-VM([string]$Name) {
+            $s = $script:states[[Math]::Min($script:idx, $script:states.Length - 1)]
+            $script:idx++
+            [pscustomobject]@{ State = $s }
+          }
+          function Start-VM([string]$Name) { $script:started++ }
+          function Resume-VM([string]$Name) { throw 'unexpected Resume-VM' }
+          Ensure-VmRunning 'demo' 5
+          ""started=$script:started"""
+        ;
+        Assert.Equal("started=0", Ps.Run("vmlab-core.ps1", "Ensure-VmRunning", script));
+    }
+
+    [Fact]
     public void CancelOnlyTargetsItsOwnJobAndNeverKillsRecorder()
     {
-        // Scenario 14.6: vmlab-core.ps1 cancel uses per-job cancel flags and PID files, and its legacy WMI filter
-        // only matches powershell.exe legacy inbox jobs — never vmlab-ui.exe __record processes.
+        // B8 + Scenario 14.6: vmlab-core.ps1 cancel signals guest-helper via cancel-$jid.flag (never reading a
+        // desktop-writable outbox PID file), reads only admin-only C:\vmlab\admin\pid-$jid.txt, scopes legacy WMI
+        // fallback strictly to $escapedJid, and never touches vmlab-ui.exe __record processes.
         var coreText = File.ReadAllText(Path.Combine(ScriptsDir, "vmlab-core.ps1"));
         var cancelIdx = coreText.IndexOf("'cancel' {", StringComparison.Ordinal);
         Assert.True(cancelIdx > 0);
         var nextVerbIdx = coreText.IndexOf("'cp-in' {", cancelIdx, StringComparison.Ordinal);
         var cancelCode = string.Join("\n", coreText[cancelIdx..nextVerbIdx].Split('\n').Where(l => !l.TrimStart().StartsWith('#')));
         Assert.Contains("cancel-$jid.flag", cancelCode);
-        Assert.Contains("pid-$jid.txt", cancelCode);
+        Assert.Contains(@"C:\vmlab\admin\pid-$jid.txt", cancelCode);
+        Assert.DoesNotContain(@"C:\vmlab\outbox\pid-", cancelCode);
+        Assert.Contains("$escapedJid", cancelCode);
         Assert.Contains("Name='powershell.exe'", cancelCode);
         Assert.DoesNotContain("vmlab-ui.exe", cancelCode);
+    }
+
+    [Fact]
+    public void BrokenPipeUnconditionalDisconnectAllowsImmediateReuse()
+    {
+        // B1: When a client disconnects abruptly so pipe.IsConnected becomes false, unconditional Disconnect()
+        // resets the single hardened server handle so the next client connects immediately without spinning.
+        var helperPath = Path.Combine(ScriptsDir, "guest-helper.ps1");
+        var helperText = File.ReadAllText(helperPath);
+        Assert.DoesNotContain("if ($pipe.IsConnected)", helperText);
+        Assert.Contains("try { $pipe.Disconnect() } catch { }", helperText);
+
+        var pipeName = "vmlab-test-b1-" + Guid.NewGuid().ToString("N")[..8];
+        var typeMatch = System.Text.RegularExpressions.Regex.Match(helperText, @"Add-Type -TypeDefinition @""([\s\S]*?)""@");
+        Assert.True(typeMatch.Success);
+        var csDef = typeMatch.Groups[1].Value;
+        var csFile = Path.Combine(Path.GetTempPath(), pipeName + ".cs");
+        File.WriteAllText(csFile, csDef);
+        try
+        {
+            var code = $$"""
+                $ErrorActionPreference = 'Stop'
+                Add-Type -TypeDefinition (Get-Content -LiteralPath '{{csFile}}' -Raw)
+                $sec = New-Object System.IO.Pipes.PipeSecurity
+                $sec.AddAccessRule((New-Object System.IO.Pipes.PipeAccessRule(([Security.Principal.WindowsIdentity]::GetCurrent().User), [System.IO.Pipes.PipeAccessRights]::FullControl, [System.Security.AccessControl.AccessControlType]::Allow)))
+                $srv = [VmlabGuestNet]::CreateHardenedServer('{{pipeName}}', $sec)
+                try {
+                  # Client 1 connects and disconnects immediately without reading (simulating Ctrl+C mid-call).
+                  $ar = $srv.BeginWaitForConnection($null, $null)
+                  $c1 = New-Object System.IO.Pipes.NamedPipeClientStream('.', '{{pipeName}}', [System.IO.Pipes.PipeDirection]::InOut, [System.IO.Pipes.PipeOptions]::Asynchronous)
+                  $c1.Connect(2000)
+                  $srv.EndWaitForConnection($ar)
+                  $c1.Dispose()
+                  try { [VmlabGuestNet]::WriteLineBounded($srv, '{"ok":true}', 1000, $true) } catch { }
+                  $isConnAfterBreak = $srv.IsConnected
+                  try { $srv.Disconnect() } catch { }
+
+                  # Client 2 must immediately succeed on the reused single-instance server handle.
+                  $ar2 = $srv.BeginWaitForConnection($null, $null)
+                  $c2 = New-Object System.IO.Pipes.NamedPipeClientStream('.', '{{pipeName}}', [System.IO.Pipes.PipeDirection]::InOut, [System.IO.Pipes.PipeOptions]::Asynchronous)
+                  $c2.Connect(2000)
+                  $srv.EndWaitForConnection($ar2)
+                  [VmlabGuestNet]::WriteLineBounded($c2, '{"op":"ping"}', 1000, $false)
+                  $req = [VmlabGuestNet]::ReadLineBounded($srv, 65536, 1000)
+                  $psBg = [powershell]::Create()
+                  $null = $psBg.AddScript('param($s) [VmlabGuestNet]::WriteLineBounded($s, ''{"ok":true,"reused":true}'', 2000, $true)').AddArgument($srv)
+                  $bgAr = $psBg.BeginInvoke()
+                  $resp = [VmlabGuestNet]::ReadLineBounded($c2, 65536, 2000)
+                  $c2.Dispose()
+                  $null = $psBg.EndInvoke($bgAr)
+                  $psBg.Dispose()
+                  try { $srv.Disconnect() } catch { }
+                  "conn=$isConnAfterBreak;req=$req;resp=$resp"
+                } finally { $srv.Dispose() }
+                """;
+            var outText = RunPs(code);
+            Assert.Contains("req={\"op\":\"ping\"}", outText);
+            Assert.Contains("resp={\"ok\":true,\"reused\":true}", outText);
+        }
+        finally { try { File.Delete(csFile); } catch { } }
+    }
+
+    [Fact]
+    public void StandbyResetPreservesOwnerNotesAfterSnapshotRestore()
+    {
+        // B2: Resetting a standby-claimed VM restores vmlab-clean (taken while Notes was vmlab-standby-building;default).
+        // reset must save the owner's Notes before Restore-VMSnapshot and immediately re-apply them afterwards.
+        var corePath = Path.Combine(ScriptsDir, "vmlab-core.ps1");
+        var resFile = Path.Combine(Path.GetTempPath(), $"vmlab-b2-{Guid.NewGuid():N}.json");
+        try
+        {
+            var code = $$"""
+                $ErrorActionPreference = 'Stop'
+                $ast = [Management.Automation.Language.Parser]::ParseFile('{{corePath}}', [ref]$null, [ref]$null)
+                foreach ($fn in 'Clear-VmCache','Test-Owner','Invoke-WithStandbyLock','Done','Invoke-Request') {
+                  . ([scriptblock]::Create($ast.Find({ param($a) $a -is [Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq $fn }, $true).Extent.Text))
+                }
+                $sessions = @{}; $vmSessionMeta = @{}; $vssds = @{}; $uiDeployed = @{}; $gsiEnabled = @{}; $helperReady = @{}; $noWinRe = @{}; $vmGens = @{}
+                $script:cleanCheckpoint = 'vmlab-clean'
+                $script:vmState = [pscustomobject]@{ Id = [guid]::NewGuid(); Name = 'my-vm'; Notes = 'vmlab;S-1-5-21-1-1001'; State = 'Running'; Uptime = [TimeSpan]::FromMinutes(1) }
+                function Read-Images { $script:cfg = [pscustomobject]@{}; $script:defaultImage = 'default'; $script:imageInfo = @{} }
+                function Progress($m) { }
+                function Get-VM { param([string]$Name, $ErrorAction) if ($Name -eq 'my-vm' -or -not $Name) { $script:vmState } }
+                function Get-VMSnapshot { param([string]$VMName, [string]$Name, $ErrorAction) [pscustomobject]@{ Name = $Name } }
+                function Restore-VMSnapshot { param($VMSnapshot, [switch]$Confirm) $script:vmState.Notes = 'vmlab-standby-building;default' }
+                function Set-VM { param([string]$Name, [string]$Notes) $script:vmState.Notes = $Notes }
+                function Ensure-VmRunning($n) { }
+                function Wait-Desktop([switch]$AllowRetryStart) { }
+                Invoke-Request -Verb 'reset' -Name 'my-vm' -Owner 'S-1-5-21-1-1001' -Admin 'false' -Result '{{resFile}}'
+                $script:vmState.Notes
+                """;
+            var notesAfter = RunPs(code);
+            Assert.Equal("vmlab;S-1-5-21-1-1001", notesAfter);
+            var res = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(resFile))!.AsObject();
+            Assert.True(res["ok"]!.GetValue<bool>());
+        }
+        finally { try { File.Delete(resFile); } catch { } }
+    }
+
+    [Fact]
+    public void TailCapturePreservesStdoutWhenChildInheritsPipeHandles()
+    {
+        // B3: When a job spawns a lingering child that inherits stdout/stderr pipe handles, TailCapture.Finish must
+        // preserve all captured output instead of returning empty string on EOF wait timeout.
+        var helperText = File.ReadAllText(Path.Combine(ScriptsDir, "guest-helper.ps1"));
+        var typeMatch = System.Text.RegularExpressions.Regex.Match(helperText, @"Add-Type -TypeDefinition @""([\s\S]*?)""@");
+        Assert.True(typeMatch.Success);
+        var dir = Directory.CreateTempSubdirectory("vmlab-b3-").FullName;
+        try
+        {
+            var csFile = Path.Combine(dir, "net.cs");
+            var jobScript = Path.Combine(dir, "job.ps1");
+            var childPidFile = Path.Combine(dir, "child.pid");
+            File.WriteAllText(csFile, typeMatch.Groups[1].Value);
+            File.WriteAllText(jobScript, $$"""
+                $cp = Start-Process -NoNewWindow -PassThru ping -ArgumentList '-n 10 127.0.0.1'
+                Set-Content -LiteralPath '{{childPidFile}}' -Value "$($cp.Id)" -Encoding ASCII
+                Write-Output 'after-bg-marker'
+                """);
+            var workerPath = Path.Combine(ScriptsDir, "job-worker.ps1");
+            var code = $$"""
+                $ErrorActionPreference = 'Stop'
+                Add-Type -TypeDefinition (Get-Content -LiteralPath '{{csFile}}' -Raw)
+                $psi = New-Object System.Diagnostics.ProcessStartInfo 'powershell.exe'
+                $psi.Arguments = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "{{workerPath}}"'
+                $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
+                $psi.RedirectStandardInput = $true; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
+                $psi.StandardOutputEncoding = [Text.Encoding]::UTF8; $psi.StandardErrorEncoding = [Text.Encoding]::UTF8
+                $p = [System.Diagnostics.Process]::Start($psi)
+                $outCap = $null; $errCap = $null
+                try {
+                  $ready = $p.StandardOutput.ReadLine()
+                  if ($ready -ne '@ready') { throw "not ready: $ready" }
+                  $outCap = New-Object VmlabGuestNet+TailCapture ($p.StandardOutput, 262144)
+                  $errCap = New-Object VmlabGuestNet+TailCapture ($p.StandardError, 262144)
+                  $p.StandardInput.WriteLine('{{jobScript}}')
+                  $p.StandardInput.Close()
+                  $null = $p.WaitForExit(15000)
+                  $stdout = $outCap.Finish(750)
+                  $stderr = $errCap.Finish(250)
+                  Write-Output $stdout
+                } finally {
+                  if ($outCap) { $outCap.Dispose() }
+                  if ($errCap) { $errCap.Dispose() }
+                  try { $p.Dispose() } catch { }
+                  if (Test-Path '{{childPidFile}}') {
+                    $cid = [int](Get-Content '{{childPidFile}}' -Raw).Trim()
+                    try { Stop-Process -Id $cid -Force -ErrorAction SilentlyContinue } catch { }
+                  }
+                }
+                """;
+            var stdout = RunPs(code);
+            Assert.Contains("after-bg-marker", stdout);
+        }
+        finally { try { Directory.Delete(dir, true); } catch { } }
+    }
+
+    [Fact]
+    public void VerifyHelperPidRejectsSpoofedCommandLineAndLivePidOverwrite()
+    {
+        // B4: Verify-HelperPid must anchor ExecutablePath & CommandLine end-to-end and refuse to overwrite helper.pid
+        // while a different legitimate saved PID is still alive.
+        var coreText = File.ReadAllText(Path.Combine(ScriptsDir, "vmlab-core.ps1"));
+        var initMatch = System.Text.RegularExpressions.Regex.Match(coreText, @"\$script:GuestClientInit\s*=\s*@'\r?\n([\s\S]*?)\r?\n'@");
+        Assert.True(initMatch.Success);
+        var dir = Directory.CreateTempSubdirectory("vmlab-b4-").FullName;
+        try
+        {
+            var pidFile = Path.Combine(dir, "helper.pid");
+            // Point the helper.pid path to our temp directory and neutralize ACL writes for unit testing.
+            var snippet = initMatch.Groups[1].Value
+                .Replace(@"C:\vmlab\admin\helper.pid", pidFile);
+            var snippetFile = Path.Combine(dir, "init.ps1");
+            File.WriteAllText(snippetFile, snippet);
+
+            var code = $$"""
+                $ErrorActionPreference = 'Stop'
+                . '{{snippetFile}}'
+                function Protect-VmlabAdminDir { }
+                $psExe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+                $script:mockProcs = @{
+                  1001 = [pscustomobject]@{ ProcessId = 1001; SessionId = 1; ExecutablePath = $psExe; CommandLine = "`"$psExe`" -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File C:\vmlab\guest-helper.ps1" }
+                  1002 = [pscustomobject]@{ ProcessId = 1002; SessionId = 1; ExecutablePath = $psExe; CommandLine = 'powershell.exe -Command "evil; # -File C:\vmlab\guest-helper.ps1"' }
+                  1003 = [pscustomobject]@{ ProcessId = 1003; SessionId = 1; ExecutablePath = 'C:\Temp\powershell.exe'; CommandLine = 'powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File C:\vmlab\guest-helper.ps1' }
+                  1004 = [pscustomobject]@{ ProcessId = 1004; SessionId = 0; ExecutablePath = $psExe; CommandLine = 'powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File C:\vmlab\guest-helper.ps1' }
+                }
+                function Get-CimInstance {
+                  param($ClassName, $Filter, $ErrorAction)
+                  if ($Filter -match 'ProcessId=(\d+)') { return $script:mockProcs[[int]$Matches[1]] }
+                  $null
+                }
+                $rSpoof = Verify-HelperPid 1002
+                $rBadPath = Verify-HelperPid 1003
+                $rSess0 = Verify-HelperPid 1004
+                $rGood = Verify-HelperPid 1001
+
+                # Simulate an alive saved PID (this test process itself) and confirm a different PID is rejected without overwriting helper.pid.
+                $me = [System.Diagnostics.Process]::GetCurrentProcess()
+                $myTicks = $me.StartTime.ToUniversalTime().Ticks
+                Set-Content -LiteralPath '{{pidFile}}' -Value "$($me.Id);$myTicks" -Encoding ASCII
+                $rOverwrite = Verify-HelperPid 1001
+                $savedAfter = (Get-Content -LiteralPath '{{pidFile}}' -Raw).Trim()
+                $rSelf = Verify-HelperPid ([uint32]$me.Id)
+                "spoof=$rSpoof;badPath=$rBadPath;sess0=$rSess0;good=$rGood;overwrite=$rOverwrite;self=$rSelf;kept=$($savedAfter -eq ""$($me.Id);$myTicks"")"
+                """;
+            Assert.Equal("spoof=False;badPath=False;sess0=False;good=True;overwrite=False;self=True;kept=True", RunPs(code));
+        }
+        finally { try { Directory.Delete(dir, true); } catch { } }
+    }
+
+    [Fact]
+    public void ImageOfMatchesCanonicalFullPathDespiteCheckpointBasenameCollision()
+    {
+        // B5: A VM named 'default' made from images\custom.vhdx with a checkpoint has parent clones\default.vhdx ->
+        // images\custom.vhdx. Image-Of must match canonical full paths against $images and return 'custom', not 'default'.
+        var script = @"
+          $images = 'C:\ProgramData\vmlab\images'
+          $imageInfo = @{
+            default = [pscustomobject]@{ file = 'default.vhdx' }
+            custom  = [pscustomobject]@{ file = 'custom.vhdx' }
+          }
+          $script:parents = @{
+            'C:\ProgramData\vmlab\clones\default_GUID.avhdx' = 'C:\ProgramData\vmlab\clones\default.vhdx'
+            'C:\ProgramData\vmlab\clones\default.vhdx'       = 'C:\ProgramData\vmlab\images\custom.vhdx'
+            'C:\ProgramData\vmlab\clones\orphan.vhdx'        = 'C:\Other\missing.vhdx'
+          }
+          function Get-VMHardDiskDrive {
+            param($VMName, $ErrorAction)
+            if ($VMName -eq 'default') { [pscustomobject]@{ Path = 'C:\ProgramData\vmlab\clones\default_GUID.avhdx' } }
+            elseif ($VMName -eq 'orphan') { [pscustomobject]@{ Path = 'C:\ProgramData\vmlab\clones\orphan.vhdx' } }
+          }
+          function Get-VHD {
+            param($Path, $ErrorAction)
+            [pscustomobject]@{ ParentPath = $script:parents[$Path] }
+          }
+          $a = Image-Of 'default'
+          $b = Image-Of 'orphan'
+          ""a=$a;bIsNull=$($null -eq $b)"""
+        ;
+        Assert.Equal("a=custom;bIsNull=True", Ps.Run("vmlab-core.ps1", "Image-Of", script));
     }
 }

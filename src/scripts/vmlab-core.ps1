@@ -53,21 +53,36 @@ function Test-StandbyEnabled {
   return (@($script:cfg.allowedSids).Count -le 1)
 }
 
-# The image a VM was made from: walks the differencing VHD/AVHDX chain up to $images so VMs with checkpoints resolve too.
+# The image a VM was made from: walks the differencing VHD/AVHDX chain up to $images comparing canonical full paths
+# so VMs named after another image (with checkpoints) never collide on filename alone.
 function Image-Of($vmName) {
   $d = @(Get-VMHardDiskDrive -VMName $vmName -ErrorAction SilentlyContinue)[0]
   if (-not $d -or -not $d.Path) { return $null }
   $cur = $d.Path
-  for ($depth = 0; $depth -lt 16 -and $cur; $depth++) {
+  for ($depth = 0; $depth -lt 64 -and $cur; $depth++) {
     $parent = try { (Get-VHD -Path $cur -ErrorAction SilentlyContinue).ParentPath } catch { $null }
     if (-not $parent) { break }
-    $leaf = [IO.Path]::GetFileName($parent)
+    $parentFull = try { [IO.Path]::GetFullPath($parent) } catch { $parent }
     foreach ($k in $imageInfo.Keys) {
-      if ($leaf -eq $imageInfo[$k].file) { return $k }
+      $imgFull = try { [IO.Path]::GetFullPath((Join-Path $images $imageInfo[$k].file)) } catch { Join-Path $images $imageInfo[$k].file }
+      if ([StringComparer]::OrdinalIgnoreCase.Equals($parentFull, $imgFull)) { return $k }
     }
     $cur = $parent
   }
   $null
+}
+
+function Invoke-WithStandbyLock([scriptblock]$Body, [int]$TimeoutMs = 30000) {
+  $mtx = New-Object System.Threading.Mutex($false, 'Global\vmlab-standby-claim')
+  $locked = $false
+  try {
+    try { $locked = $mtx.WaitOne($TimeoutMs) } catch [System.Threading.AbandonedMutexException] { $locked = $true }
+    if (-not $locked) { throw 'timed out waiting for standby lock' }
+    & $Body
+  } finally {
+    if ($locked) { try { $mtx.ReleaseMutex() } catch { } }
+    $mtx.Dispose()
+  }
 }
 
 function Get-ImageFileIdentity([string]$imageName) {
@@ -85,21 +100,23 @@ function Get-ExpectedStandbyNote([string]$imageName, [string]$gw) {
   "vmlab-standby;$imageName;$fid;$gw;$($script:helperHash)"
 }
 
-# Collects every VHDX/AVHDX/MRT/RCT file under $clones belonging to a VM (including checkpoints and renamed standby disks),
-# stopping strictly before $images so base images are never touched.
-function Get-VmCloneFiles([string]$vmName) {
+# Collects every VHDX/AVHDX/MRT/RCT file under $clones proven to belong to a VM object (including checkpoints and
+# renamed standby disks), stopping strictly before $images so base images are never touched.
+function Get-VmCloneFiles($vmOrName) {
   $clonesPrefix = $clones.TrimEnd('\') + '\'
   $paths = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
   $seeds = New-Object System.Collections.Generic.List[string]
+  $vmObj = if ($vmOrName -is [string]) { Get-VM -Name $vmOrName -ErrorAction SilentlyContinue } else { $vmOrName }
+  if (-not $vmObj) { return @() }
   try {
-    foreach ($d in @(Get-VMHardDiskDrive -VMName $vmName -ErrorAction SilentlyContinue)) { if ($d.Path) { $seeds.Add($d.Path) } }
-    foreach ($sn in @(Get-VMSnapshot -VMName $vmName -ErrorAction SilentlyContinue)) {
+    foreach ($d in @(Get-VMHardDiskDrive -VM $vmObj -ErrorAction SilentlyContinue)) { if ($d.Path) { $seeds.Add($d.Path) } }
+    foreach ($sn in @(Get-VMSnapshot -VM $vmObj -ErrorAction SilentlyContinue)) {
       foreach ($d in @(Get-VMHardDiskDrive -VMSnapshot $sn -ErrorAction SilentlyContinue)) { if ($d.Path) { $seeds.Add($d.Path) } }
     }
   } catch { }
   foreach ($seed in $seeds) {
     $cur = $seed
-    for ($depth = 0; $depth -lt 16 -and $cur; $depth++) {
+    for ($depth = 0; $depth -lt 64 -and $cur; $depth++) {
       if (-not $cur.StartsWith($clonesPrefix, [StringComparison]::OrdinalIgnoreCase)) { break }
       $null = $paths.Add($cur)
       $null = $paths.Add([IO.Path]::ChangeExtension($cur, '.mrt'))
@@ -107,24 +124,50 @@ function Get-VmCloneFiles([string]$vmName) {
       $cur = try { (Get-VHD -Path $cur -ErrorAction SilentlyContinue).ParentPath } catch { $null }
     }
   }
-  $null = $paths.Add((Join-Path $clones "$vmName.vhdx"))
-  $null = $paths.Add((Join-Path $clones "$vmName.mrt"))
-  $null = $paths.Add((Join-Path $clones "$vmName.rct"))
   @($paths)
 }
 
-function Remove-VmAndDisks([string]$vmName) {
+function Remove-VmAndDisks([string]$vmName, [string]$FallbackVhd = '', [switch]$IgnoreMissing) {
   Clear-VmCache $vmName
-  $files = Get-VmCloneFiles $vmName
-  Stop-VM -Name $vmName -TurnOff -Force -ErrorAction SilentlyContinue
-  Remove-VM -Name $vmName -Force -ErrorAction SilentlyContinue
+  $v = Get-VM -Name $vmName -ErrorAction SilentlyContinue
+  if ($v) {
+    $vmId = $v.Id
+    $files = Get-VmCloneFiles $v
+    if ($v.State -ne 'Off') { Stop-VM -VM $v -TurnOff -Force -ErrorAction Stop }
+    Remove-VM -VM $v -Force -ErrorAction Stop
+    if (Get-VM -Id $vmId -ErrorAction SilentlyContinue) { throw "failed to remove VM '$vmName'" }
+    foreach ($f in $files) { Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue }
+  } elseif (-not $IgnoreMissing) {
+    throw "no VM named '$vmName'"
+  }
+  if ($FallbackVhd) {
+    foreach ($f in $FallbackVhd, ([IO.Path]::ChangeExtension($FallbackVhd, '.mrt')), ([IO.Path]::ChangeExtension($FallbackVhd, '.rct'))) {
+      Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue
+    }
+  }
+}
+
+# Removes a standby VM strictly by VM Id after confirming it is still marked as standby and confirmed removed before disk deletion.
+function Remove-StandbyVmById([guid]$vmId) {
+  $v = Get-VM -Id $vmId -ErrorAction SilentlyContinue
+  if (-not $v -or $v.Notes -notlike 'vmlab-standby*') { return }
+  Clear-VmCache $v.Name
+  $files = Get-VmCloneFiles $v
+  if ($v.State -ne 'Off') { Stop-VM -VM $v -TurnOff -Force -ErrorAction Stop }
+  Remove-VM -VM $v -Force -ErrorAction Stop
+  if (Get-VM -Id $vmId -ErrorAction SilentlyContinue) { return }
   foreach ($f in $files) { Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue }
 }
 
 function Remove-StandbyVms([string]$imageFilter = '') {
-  foreach ($cand in @(Get-VM | Where-Object { $_.Notes -like 'vmlab-standby*' })) {
-    if (-not $imageFilter -or $cand.Notes -like "vmlab-standby;$imageFilter;*" -or $cand.Notes -eq 'vmlab-standby-building') {
-      Remove-VmAndDisks $cand.Name
+  Invoke-WithStandbyLock {
+    foreach ($cand in @(Get-VM | Where-Object { $_.Notes -like 'vmlab-standby*' })) {
+      $match = if (-not $imageFilter) { $true } else {
+        $cand.Notes -like "vmlab-standby;$imageFilter;*" -or $cand.Notes -eq "vmlab-standby-building;$imageFilter"
+      }
+      if ($match) {
+        try { Remove-StandbyVmById $cand.Id } catch { }
+      }
     }
   }
 }
@@ -301,12 +344,12 @@ function Pull-File([string]$vmPath, [string]$hostFile, [switch]$TryCompress) {
   } finally { $f.Dispose() }
 }
 
-# Ensures a VM is running, waiting briefly if it is mid-transition (e.g. immediately after Stop-VM -TurnOff).
+# Ensures a VM is running, waiting briefly if it is mid-transition (e.g. immediately after Stop-VM -TurnOff or Start-VM).
 function Ensure-VmRunning([string]$vmName, [int]$waitSec = 30) {
   $t = [Diagnostics.Stopwatch]::StartNew()
   while ($t.Elapsed.TotalSeconds -lt $waitSec) {
     $st = (Get-VM -Name $vmName).State.ToString()
-    if ($st -notin 'Stopping', 'Saving', 'Pausing', 'Resetting') { break }
+    if ($st -notin 'Stopping', 'Saving', 'Pausing', 'Resetting', 'Starting', 'Resuming') { break }
     Start-Sleep -Milliseconds 200
   }
   $st = (Get-VM -Name $vmName).State.ToString()
@@ -329,7 +372,9 @@ function Ensure-NoWinRE {
         & bcdedit.exe /export $tmp 2>$null | Out-Null
         if ($LASTEXITCODE -ne 0) { return $false }
         & bcdedit.exe /store $tmp /set '{default}' recoveryenabled No 2>$null | Out-Null
+        if ($LASTEXITCODE -ne 0) { return $false }
         & bcdedit.exe /store $tmp /set '{default}' bootstatuspolicy ignoreallfailures 2>$null | Out-Null
+        if ($LASTEXITCODE -ne 0) { return $false }
         & bcdedit.exe /import $tmp 2>$null | Out-Null
         if ($LASTEXITCODE -ne 0) { return $false }
         try { Write-VolumeCache -DriveLetter C -ErrorAction SilentlyContinue } catch { }
@@ -342,14 +387,15 @@ function Ensure-NoWinRE {
   } catch { }
 }
 
-# Guest-side helper snippet injected into the PS Direct session to verify pipe server PID (anti-squatting)
-# and run isolated warm-spare child processes for exec --admin.
+# Guest-side helper snippet injected into the PS Direct session to verify pipe server PID (anti-squatting),
+# enforce bounded pipe I/O, and run isolated warm-spare child processes for exec --admin.
 $script:GuestClientInit = @'
 if (-not ('VmlabAdminNet' -as [type])) {
   Add-Type -AssemblyName System.Web.Extensions
   Add-Type -TypeDefinition @"
 using System;
 using System.IO;
+using System.IO.Pipes;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading.Tasks;
@@ -359,25 +405,103 @@ public static class VmlabAdminNet {
     [DllImport("kernel32.dll", SetLastError = true)]
     public static extern bool GetNamedPipeServerProcessId(SafePipeHandle h, out uint pid);
 
-    public static Task<string> ReadTailAsync(StreamReader reader, int maxChars) {
-        return Task.Run(() => {
-            var sb = new StringBuilder();
-            var buf = new char[8192];
-            bool truncated = false;
-            int n;
-            while ((n = reader.Read(buf, 0, buf.Length)) > 0) {
-                sb.Append(buf, 0, n);
-                if (sb.Length > maxChars * 2) {
-                    sb.Remove(0, sb.Length - maxChars);
-                    truncated = true;
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool CancelIoEx(SafeHandle hFile, IntPtr lpOverlapped);
+
+    public static string ReadLineBounded(PipeStream pipe, int maxBytes, int timeoutMs) {
+        var ms = new MemoryStream();
+        var buf = new byte[4096];
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        while (true) {
+            int rem = timeoutMs - (int)sw.ElapsedMilliseconds;
+            if (rem <= 0) {
+                try { CancelIoEx(pipe.SafePipeHandle, IntPtr.Zero); } catch { }
+                throw new TimeoutException("pipe read timed out");
+            }
+            var t = pipe.ReadAsync(buf, 0, buf.Length);
+            if (!t.Wait(rem)) {
+                try { CancelIoEx(pipe.SafePipeHandle, IntPtr.Zero); } catch { }
+                try { t.Wait(200); } catch { }
+                throw new TimeoutException("pipe read timed out");
+            }
+            int n = t.Result;
+            if (n == 0) break;
+            int nl = Array.IndexOf(buf, (byte)'\n', 0, n);
+            int take = nl >= 0 ? nl : n;
+            if (ms.Length + take > maxBytes) throw new InvalidDataException("pipe message too large");
+            ms.Write(buf, 0, take);
+            if (nl >= 0) break;
+        }
+        if (ms.Length == 0) return null;
+        var arr = ms.ToArray();
+        int len = arr.Length;
+        if (len > 0 && arr[len - 1] == (byte)'\r') len--;
+        return Encoding.UTF8.GetString(arr, 0, len);
+    }
+
+    public static void WriteLineBounded(PipeStream pipe, string line, int timeoutMs) {
+        var data = Encoding.UTF8.GetBytes(line + "\n");
+        var t = pipe.WriteAsync(data, 0, data.Length);
+        if (!t.Wait(timeoutMs)) {
+            try { CancelIoEx(pipe.SafePipeHandle, IntPtr.Zero); } catch { }
+            try { t.Wait(200); } catch { }
+            throw new TimeoutException("pipe write timed out");
+        }
+        t.GetAwaiter().GetResult();
+    }
+
+    public sealed class TailCapture : IDisposable {
+        readonly StreamReader _reader;
+        readonly SafeHandle _handle;
+        readonly int _maxChars;
+        readonly object _lock = new object();
+        readonly StringBuilder _sb = new StringBuilder();
+        bool _truncated;
+        readonly Task _task;
+
+        public TailCapture(StreamReader reader, int maxChars) {
+            _reader = reader;
+            _maxChars = maxChars;
+            var fs = reader.BaseStream as FileStream;
+            _handle = fs != null ? fs.SafeFileHandle : null;
+            _task = Task.Run(() => {
+                var buf = new char[8192];
+                try {
+                    int n;
+                    while ((n = _reader.Read(buf, 0, buf.Length)) > 0) {
+                        lock (_lock) {
+                            _sb.Append(buf, 0, n);
+                            if (_sb.Length > _maxChars * 2) {
+                                _sb.Remove(0, _sb.Length - _maxChars);
+                                _truncated = true;
+                            }
+                        }
+                    }
+                } catch { }
+            });
+        }
+
+        public string Finish(int waitMs) {
+            if (!_task.Wait(waitMs)) {
+                if (_handle != null && !_handle.IsInvalid && !_handle.IsClosed) {
+                    try { CancelIoEx(_handle, IntPtr.Zero); } catch { }
                 }
+                try { _task.Wait(200); } catch { }
             }
-            if (sb.Length > maxChars) {
-                sb.Remove(0, sb.Length - maxChars);
-                truncated = true;
+            lock (_lock) {
+                if (_sb.Length > _maxChars) {
+                    _sb.Remove(0, _sb.Length - _maxChars);
+                    _truncated = true;
+                }
+                return _truncated ? "...(only the last 256 KB of output is shown)...\n" + _sb.ToString() : _sb.ToString();
             }
-            return truncated ? "...(only the last 256 KB of output is shown)...\n" + sb.ToString() : sb.ToString();
-        });
+        }
+
+        public void Dispose() {
+            if (!_task.IsCompleted && _handle != null && !_handle.IsInvalid && !_handle.IsClosed) {
+                try { CancelIoEx(_handle, IntPtr.Zero); } catch { }
+            }
+        }
     }
 }
 "@
@@ -415,21 +539,48 @@ function Protect-HelperFile([string]$path) {
 function Verify-HelperPid([uint32]$serverPid) {
   if ($serverPid -eq 0) { return $false }
   $pidFile = 'C:\vmlab\admin\helper.pid'
+  $savedPid = 0; $savedTicks = 0L
   if (Test-Path -LiteralPath $pidFile) {
-    $saved = (Get-Content -LiteralPath $pidFile -Raw -ErrorAction SilentlyContinue)
-    if ($saved -and $saved.Trim() -eq "$serverPid") { return $true }
+    $raw = (Get-Content -LiteralPath $pidFile -Raw -ErrorAction SilentlyContinue)
+    if ($raw) {
+      $parts = $raw.Trim().Split(';')
+      if ($parts[0] -match '^\d+$') { $savedPid = [int]$parts[0] }
+      if ($parts.Length -ge 2 -and $parts[1] -match '^\d+$') { $savedTicks = [long]$parts[1] }
+    }
+  }
+  if ($savedPid -gt 0) {
+    $savedProc = try { [System.Diagnostics.Process]::GetProcessById($savedPid) } catch { $null }
+    $savedAlive = $false
+    if ($savedProc) {
+      try {
+        if (-not $savedProc.HasExited) {
+          $savedAlive = ($savedTicks -eq 0L) -or ($savedProc.StartTime.ToUniversalTime().Ticks -eq $savedTicks)
+        }
+      } catch { }
+      finally { $savedProc.Dispose() }
+    }
+    if ($savedPid -eq [int]$serverPid) {
+      if ($savedAlive) { return $true }
+    } elseif ($savedAlive) {
+      return $false
+    }
   }
   $proc = Get-CimInstance Win32_Process -Filter "ProcessId=$serverPid" -ErrorAction SilentlyContinue
-  if (-not $proc) { return $false }
-  if ($proc.SessionId -le 0) { return $false }
-  if ($proc.ExecutablePath -notmatch '(?i)\\WindowsPowerShell\\v1\.0\\powershell\.exe$') { return $false }
-  if ($proc.CommandLine -notmatch '(?i)-File\s+"?C:\\vmlab\\guest-helper\.ps1"?(\s|$)') { return $false }
+  if (-not $proc -or $proc.SessionId -le 0) { return $false }
+  $psExe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+  if (-not $proc.ExecutablePath -or $proc.ExecutablePath -ine $psExe) { return $false }
+  $exeRx = '(?:"?(?:' + [regex]::Escape($psExe) + '|powershell(?:\.exe)?)"?)'
+  $cmdRx = '(?i)^' + $exeRx + '\s+-NoProfile(?:\s+-WindowStyle\s+Hidden)?\s+-ExecutionPolicy\s+Bypass\s+-File\s+"?C:\\vmlab\\guest-helper\.ps1"?$'
+  if (-not $proc.CommandLine -or $proc.CommandLine.Trim() -notmatch $cmdRx) { return $false }
+  $ticks = 0L
+  $dp = try { [System.Diagnostics.Process]::GetProcessById([int]$serverPid) } catch { $null }
+  if ($dp) { try { $ticks = $dp.StartTime.ToUniversalTime().Ticks } catch { } finally { $dp.Dispose() } }
   Protect-VmlabAdminDir
-  Set-Content -LiteralPath $pidFile -Value "$serverPid" -Encoding ASCII
+  Set-Content -LiteralPath $pidFile -Value "$serverPid;$ticks" -Encoding ASCII
   return $true
 }
-function Invoke-VerifiedPipe([string]$payloadJson, [int]$connectMs = 5000) {
-  $p = New-Object System.IO.Pipes.NamedPipeClientStream('.', 'vmlab-desktop', [System.IO.Pipes.PipeDirection]::InOut, [System.IO.Pipes.PipeOptions]::None, [System.Security.Principal.TokenImpersonationLevel]::Identification)
+function Invoke-VerifiedPipe([string]$payloadJson, [int]$connectMs = 5000, [int]$readTimeoutMs = 600000) {
+  $p = New-Object System.IO.Pipes.NamedPipeClientStream('.', 'vmlab-desktop', [System.IO.Pipes.PipeDirection]::InOut, [System.IO.Pipes.PipeOptions]::Asynchronous, [System.Security.Principal.TokenImpersonationLevel]::Identification)
   $sent = $false
   try {
     try { $p.Connect($connectMs) } catch { return @{ connectFailed = $true; dead = $true; err = $_.Exception.Message } }
@@ -438,11 +589,10 @@ function Invoke-VerifiedPipe([string]$payloadJson, [int]$connectMs = 5000) {
       if ($spid -gt 0) { try { Stop-Process -Id $spid -Force -ErrorAction SilentlyContinue } catch { } }
       return @{ connectFailed = $true; dead = $true; squatted = $true; err = "untrusted process $spid on guest pipe" }
     }
-    $w = New-Object System.IO.StreamWriter($p, (New-Object Text.UTF8Encoding $false), 8192, $true); $w.AutoFlush = $true
-    $rd = New-Object System.IO.StreamReader($p, [Text.Encoding]::UTF8, $false, 8192, $true)
-    $w.WriteLine($payloadJson)
+    # Mark uncertain delivery BEFORE initiating the pipe write so a partial write never triggers an automatic replay.
     $sent = $true
-    $line = $rd.ReadLine()
+    [VmlabAdminNet]::WriteLineBounded($p, $payloadJson, 15000)
+    $line = [VmlabAdminNet]::ReadLineBounded($p, 8388608, $readTimeoutMs)
     if (-not $line) { return @{ connectFailed = $false; dead = $true; err = 'empty response' } }
     $d = $script:vmlabJs.DeserializeObject($line)
     return @{ ok = $true; data = $d }
@@ -455,7 +605,7 @@ function Invoke-VerifiedPipe([string]$payloadJson, [int]$connectMs = 5000) {
 '@
 
 # Ensures the hardened Named Pipe guest helper (\\.\pipe\vmlab-desktop) and job-worker.ps1 are running inside the VM.
-# Auto-upgrades already-built base images and recovers a dead helper via schtasks /run /tn vmlab-guest.
+# Auto-upgrades already-built base images, enforces read-only helper ACLs, and recovers a dead helper via schtasks.
 function Ensure-FastHelper {
   if (-not $script:helperBytes -or -not $script:workerBytes) { return $false }
   if ($helperReady[$Name] -eq $script:helperHash) { return $true }
@@ -463,7 +613,7 @@ function Ensure-FastHelper {
     param([string]$init, [byte[]]$hBytes, [byte[]]$wBytes, [string]$expectedHash, [string]$expectedWorkerHash)
     . ([scriptblock]::Create($init))
     Protect-VmlabAdminDir
-    # Always verify job-worker.ps1 hash (guards against zero-filled files after a hard TurnOff).
+    # Always verify job-worker.ps1 hash and read-only ACL (guards against zero-filled files and fresh images).
     $workerPath = 'C:\vmlab\job-worker.ps1'
     $curWorkerHash = if (Test-Path -LiteralPath $workerPath) { try { (Get-FileHash -LiteralPath $workerPath -Algorithm SHA256).Hash.Substring(0, 16) } catch { '' } } else { '' }
     if ($curWorkerHash -ne $expectedWorkerHash) {
@@ -471,9 +621,12 @@ function Ensure-FastHelper {
       Write-FileFlushed $workerPath $wBytes
       Protect-HelperFile $workerPath
       try { Write-VolumeCache -DriveLetter C -ErrorAction SilentlyContinue } catch { }
+    } elseif (Test-Path -LiteralPath $workerPath) {
+      Protect-HelperFile $workerPath
     }
-    $ping = Invoke-VerifiedPipe '{"op":"ping"}' 250
+    $ping = Invoke-VerifiedPipe '{"op":"ping"}' 250 2000
     if ($ping.ok -and $ping.data['ok'] -and $ping.data['ver'] -eq $expectedHash) {
+      if (Test-Path -LiteralPath 'C:\vmlab\guest-helper.ps1') { Protect-HelperFile 'C:\vmlab\guest-helper.ps1' }
       return $true
     }
     New-Item -ItemType Directory -Force 'C:\vmlab\inbox', 'C:\vmlab\outbox' | Out-Null
@@ -492,22 +645,24 @@ function Ensure-FastHelper {
     }
 
     if ($v1Alive) {
-      $launch = "Start-Process powershell.exe -WindowStyle Hidden -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File','C:\vmlab\guest-helper.ps1'"
-      Set-Content 'C:\vmlab\inbox\upgrade-helper.tmp' "# timeout=15`r`n$launch" -Encoding UTF8
+      $launch = "Start-Process powershell.exe -WindowStyle Hidden -ArgumentList '-NoProfile','-WindowStyle','Hidden','-ExecutionPolicy','Bypass','-File','C:\vmlab\guest-helper.ps1'"
+      Set-Content 'C:\vmlab\inbox\upgrade-helper.tmp' "# timeout=30`r`n$launch" -Encoding UTF8
       Move-Item 'C:\vmlab\inbox\upgrade-helper.tmp' 'C:\vmlab\inbox\upgrade-helper.ps1' -Force
       $t1 = [Diagnostics.Stopwatch]::StartNew()
-      while ($t1.Elapsed.TotalSeconds -lt 6) {
-        Start-Sleep -Milliseconds 150
-        $p2 = Invoke-VerifiedPipe '{"op":"ping"}' 250
+      while ($t1.Elapsed.TotalSeconds -lt 20) {
+        Start-Sleep -Milliseconds 200
+        $p2 = Invoke-VerifiedPipe '{"op":"ping"}' 250 2000
         if ($p2.ok -and $p2.data['ok'] -and $p2.data['ver'] -eq $expectedHash) { return $true }
       }
       Remove-Item 'C:\vmlab\inbox\upgrade-helper.ps1' -Force -ErrorAction SilentlyContinue
     }
 
     # Dead helper, older v2 helper, or v1 handoff did not finish: restart directly via the interactive logon task.
+    & schtasks.exe /end /tn vmlab-guest 2>$null | Out-Null
     Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" -ErrorAction SilentlyContinue |
       Where-Object { $_.CommandLine -match 'guest-helper\.ps1' } |
       ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+    Start-Sleep -Milliseconds 300
     & schtasks.exe /query /tn vmlab-guest 2>$null | Out-Null
     if ($LASTEXITCODE -ne 0) {
       $a = New-ScheduledTaskAction -Execute powershell.exe -Argument '-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File C:\vmlab\guest-helper.ps1'
@@ -518,10 +673,16 @@ function Ensure-FastHelper {
     }
     & schtasks.exe /run /tn vmlab-guest 2>$null | Out-Null
     $t0 = [Diagnostics.Stopwatch]::StartNew()
-    while ($t0.Elapsed.TotalSeconds -lt 10) {
-      Start-Sleep -Milliseconds 150
-      $p3 = Invoke-VerifiedPipe '{"op":"ping"}' 250
+    $retriedRun = $false
+    while ($t0.Elapsed.TotalSeconds -lt 30) {
+      Start-Sleep -Milliseconds 200
+      $p3 = Invoke-VerifiedPipe '{"op":"ping"}' 250 2000
       if ($p3.ok -and $p3.data['ok'] -and $p3.data['ver'] -eq $expectedHash) { return $true }
+      if (-not $retriedRun -and $t0.Elapsed.TotalSeconds -ge 15) {
+        $retriedRun = $true
+        $aliveCount = @(Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -match 'guest-helper\.ps1' }).Count
+        if ($aliveCount -eq 0) { & schtasks.exe /run /tn vmlab-guest 2>$null | Out-Null }
+      }
     }
     $false
   }
@@ -555,7 +716,7 @@ function Wait-Desktop([switch]$AllowRetryStart) {
   if (-not $hbOk) { throw "VM '$Name' did not reach its desktop within 5 minutes" }
   Progress 'Signing in'
   if ($waitedForBoot) { Start-Sleep -Milliseconds 1500 }
-  $ready = $false; $s = $null; $cred = Cred $Name; $psConnectedAt = $null; $kickedTask = $false
+  $ready = $false; $s = $null; $cred = Cred $Name; $psConnectedAt = $null; $lastKickAt = $null
   while (-not $ready -and $sw.Elapsed.TotalSeconds -lt 300) {
     $st = (Get-VM -Name $Name).State.ToString()
     if ($st -in 'Off', 'Saved') {
@@ -582,31 +743,26 @@ function Wait-Desktop([switch]$AllowRetryStart) {
         if ($null -eq $psConnectedAt) { $psConnectedAt = $sw.Elapsed.TotalSeconds }
       }
       $hostUtc = [DateTime]::UtcNow.ToFileTimeUtc()
-      $kick = (-not $kickedTask) -and ($null -ne $psConnectedAt) -and (($sw.Elapsed.TotalSeconds - $psConnectedAt) -ge 10)
-      if ($kick) { $kickedTask = $true }
-      $ready = Invoke-Command -Session $s -ArgumentList $hostUtc, $kick -ErrorAction Stop -ScriptBlock {
-        param([long]$utcFt, [bool]$kickTask)
+      $tryKick = ($null -ne $psConnectedAt) -and (($sw.Elapsed.TotalSeconds - $psConnectedAt) -ge 10) -and ($null -eq $lastKickAt -or ($sw.Elapsed.TotalSeconds - $lastKickAt) -ge 15)
+      $probe = Invoke-Command -Session $s -ArgumentList $script:GuestClientInit, $hostUtc, $tryKick -ErrorAction Stop -ScriptBlock {
+        param([string]$init, [long]$utcFt, [bool]$kickTask)
+        . ([scriptblock]::Create($init))
         $hostNow = [DateTime]::FromFileTimeUtc($utcFt).ToLocalTime()
         if ([Math]::Abs(((Get-Date) - $hostNow).TotalSeconds) -gt 5) {
           try { Set-Date -Date $hostNow | Out-Null } catch { }
         }
-        $p = New-Object System.IO.Pipes.NamedPipeClientStream('.', 'vmlab-desktop', [System.IO.Pipes.PipeDirection]::InOut, [System.IO.Pipes.PipeOptions]::None, [System.Security.Principal.TokenImpersonationLevel]::Identification)
-        try {
-          $p.Connect(150)
-          $w = New-Object System.IO.StreamWriter($p, (New-Object Text.UTF8Encoding $false), 4096, $true); $w.AutoFlush = $true
-          $r = New-Object System.IO.StreamReader($p, [Text.Encoding]::UTF8, $false, 4096, $true)
-          $w.WriteLine('{"op":"ping"}')
-          $line = $r.ReadLine()
-          if ($line -and $line.Contains('"ok":true')) { return $true }
-        } catch { } finally { $p.Dispose() }
-        if ((Test-Path C:\vmlab\outbox\alive.txt) -and (((Get-Date) - (Get-Item C:\vmlab\outbox\alive.txt).LastWriteTime).TotalSeconds -lt 10)) { return $true }
-        if ($kickTask) {
-          if (@(Get-Process -Name explorer -ErrorAction SilentlyContinue).Count -gt 0) {
-            & schtasks.exe /run /tn vmlab-guest 2>$null | Out-Null
-          }
+        $ping = Invoke-VerifiedPipe '{"op":"ping"}' 150 2000
+        if ($ping.ok -and $ping.data['ok']) { return @{ ready = $true; kicked = $false } }
+        if ((Test-Path C:\vmlab\outbox\alive.txt) -and (((Get-Date) - (Get-Item C:\vmlab\outbox\alive.txt).LastWriteTime).TotalSeconds -lt 10)) { return @{ ready = $true; kicked = $false } }
+        $kicked = $false
+        if ($kickTask -and @(Get-Process -Name explorer -ErrorAction SilentlyContinue).Count -gt 0) {
+          & schtasks.exe /run /tn vmlab-guest 2>$null | Out-Null
+          $kicked = $true
         }
-        $false
+        @{ ready = $false; kicked = $kicked }
       }
+      if ($probe.kicked) { $lastKickAt = $sw.Elapsed.TotalSeconds }
+      $ready = [bool]$probe.ready
       if (-not $ready) { Start-Sleep -Milliseconds 250 }
     } catch {
       if ($s) { Remove-PSSession $s -ErrorAction SilentlyContinue; $s = $null }
@@ -622,7 +778,9 @@ function Wait-Desktop([switch]$AllowRetryStart) {
   $vNow = Get-VM -Name $Name
   $vmSessionMeta[$Name] = @{ Id = $vNow.Id; Boot = (Get-Date) - $vNow.Uptime }
   Ensure-NoWinRE
-  $null = Ensure-FastHelper
+  if ($script:helperBytes -and -not (Ensure-FastHelper)) {
+    throw "VM '$Name' reached its desktop, but its guest helper did not start"
+  }
 }
 # Lines starting with '@progress ' are passed on to the caller while the request runs.
 function Progress($m) { Write-Output "@progress $m" }
@@ -746,7 +904,7 @@ try {
             Start-VM -Name $Name
             Wait-Desktop
           } catch {
-            Remove-VmAndDisks $Name
+            try { Remove-VmAndDisks $Name -IgnoreMissing } catch { }
             throw
           }
         }
@@ -767,7 +925,7 @@ try {
           Start-VM -Name $Name
           Wait-Desktop
         } catch {
-          Remove-VmAndDisks $Name
+          try { Remove-VmAndDisks $Name -FallbackVhd $vhd -IgnoreMissing } catch { }
           throw
         }
       }
@@ -794,15 +952,18 @@ try {
       $gw = Get-DefaultSwitchGateway
       $expectedNote = Get-ExpectedStandbyNote $defaultImage $gw
       if (-not $expectedNote) { Done @{ ready = $false; skipped = 'no-gateway' }; return }
-      $valid = @()
-      foreach ($cand in @(Get-VM | Where-Object { $_.Notes -like 'vmlab-standby*' })) {
-        if ($cand.Notes -eq $expectedNote -and $cand.State -eq 'Saved' -and $valid.Count -eq 0) {
-          $valid += $cand
-        } else {
-          Remove-VmAndDisks $cand.Name
+      $existingStandby = Invoke-WithStandbyLock {
+        $valid = @()
+        foreach ($cand in @(Get-VM | Where-Object { $_.Notes -like 'vmlab-standby*' })) {
+          if ($cand.Notes -eq $expectedNote -and $cand.State -eq 'Saved' -and $valid.Count -eq 0) {
+            $valid += $cand
+          } else {
+            try { Remove-StandbyVmById $cand.Id } catch { }
+          }
         }
+        if ($valid.Count -gt 0) { $valid[0].Name } else { $null }
       }
-      if ($valid.Count -gt 0) { Done @{ ready = $true; created = $false; name = $valid[0].Name }; return }
+      if ($existingStandby) { Done @{ ready = $true; created = $false; name = $existingStandby }; return }
       $freeGB = (Get-CimInstance Win32_OperatingSystem).FreePhysicalMemory / 1MB
       New-Item -ItemType Directory -Force $clones | Out-Null
       $diskGB = (New-Object IO.DriveInfo ([IO.Path]::GetPathRoot($clones))).AvailableFreeSpace / 1GB
@@ -812,21 +973,21 @@ try {
       try {
         New-VHD -Path $vhd -ParentPath $base -Differencing | Out-Null
         New-VM -Name $Name -Generation 2 -MemoryStartupBytes (4GB) -VHDPath $vhd -SwitchName 'Default Switch' | Out-Null
-        Set-VM -Name $Name -ProcessorCount 4 -StaticMemory -CheckpointType Standard -AutomaticCheckpointsEnabled $false -AutomaticStopAction TurnOff -AutomaticStartAction Nothing -Notes 'vmlab-standby-building'
+        Set-VM -Name $Name -ProcessorCount 4 -StaticMemory -CheckpointType Standard -AutomaticCheckpointsEnabled $false -AutomaticStopAction TurnOff -AutomaticStartAction Nothing -Notes "vmlab-standby-building;$defaultImage"
         try { Set-VMKeyProtector -VMName $Name -NewLocalKeyProtector; Enable-VMTPM -VMName $Name } catch { }
         try { Set-VMVideo -VMName $Name -HorizontalResolution 1920 -VerticalResolution 1080 -ResolutionType Single } catch { }
         Set-InternetOnly $Name
         Enable-VMIntegrationService -VMName $Name -Name 'Guest Service Interface'
         Start-VM -Name $Name
         Wait-Desktop
-        $null = Ui-Exe
+        if (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'vmlab-ui.exe')) { try { $null = Ui-Exe } catch { } }
         try { Invoke-Vm -AllowRetry -ScriptBlock { Write-VolumeCache -DriveLetter C -ErrorAction SilentlyContinue } } catch { }
         Checkpoint-VM -Name $Name -SnapshotName $script:cleanCheckpoint
         Clear-VmCache $Name
         Save-VM -Name $Name
         Set-VM -Name $Name -Notes $expectedNote
       } catch {
-        Remove-VmAndDisks $Name
+        try { Remove-VmAndDisks $Name -FallbackVhd $vhd -IgnoreMissing } catch { }
         throw
       }
       Done @{ ready = $true; created = $true; name = $Name }
@@ -839,30 +1000,47 @@ try {
       $snap = Get-VMSnapshot -VMName $Name -Name $script:cleanCheckpoint -ErrorAction SilentlyContinue
       Clear-VmCache $Name
       if ($snap) {
+        $savedNotes = $vm.Notes
         Progress "Resetting $Name"
-        Restore-VMSnapshot -VMSnapshot $snap -Confirm:$false
+        Invoke-WithStandbyLock {
+          Restore-VMSnapshot -VMSnapshot $snap -Confirm:$false
+          if ($savedNotes) { Set-VM -Name $Name -Notes $savedNotes }
+        }
         Ensure-VmRunning $Name
         Wait-Desktop -AllowRetryStart
       } else {
         # Cold-created (or older) VM with no clean checkpoint yet: recreate its differencing disk from the same base
-        # image, boot to a clean desktop, and lazily take vmlab-clean so subsequent resets restore in seconds.
+        # image at a fresh path, swap in place preserving Gen 2 UEFI boot order, boot, and lazily take vmlab-clean.
         $img = Image-Of $Name
         if (-not $img -or -not $imageInfo[$img]) { throw "can't tell which image $Name was made from, so vmlab can't reset it" }
         $base = Join-Path $images $imageInfo[$img].file
         if (-not (Test-Path -LiteralPath $base)) { throw "the file of image '$img' is missing: $base" }
         Progress "Resetting $Name (fresh disk from image '$img')"
-        $oldFiles = Get-VmCloneFiles $Name
+        $oldFiles = Get-VmCloneFiles $vm
         $drive = @(Get-VMHardDiskDrive -VMName $Name)[0]
-        Stop-VM -Name $Name -TurnOff -Force -ErrorAction SilentlyContinue
-        $newVhd = Join-Path $clones "$Name.vhdx"
-        if ($drive) { Remove-VMHardDiskDrive -VMHardDiskDrive $drive }
-        foreach ($f in $oldFiles) { Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue }
+        if ((Get-VM -Name $Name).State -ne 'Off') { Stop-VM -Name $Name -TurnOff -Force }
+        $tOff = [Diagnostics.Stopwatch]::StartNew()
+        while ((Get-VM -Name $Name).State -ne 'Off' -and $tOff.Elapsed.TotalSeconds -lt 30) { Start-Sleep -Milliseconds 200 }
+        if ((Get-VM -Name $Name).State -ne 'Off') { throw "VM '$Name' did not turn off within 30 s" }
+        $newVhd = Join-Path $clones "$Name-$([guid]::NewGuid().ToString('N').Substring(0, 6)).vhdx"
         New-VHD -Path $newVhd -ParentPath $base -Differencing | Out-Null
-        Add-VMHardDiskDrive -VMName $Name -Path $newVhd | Out-Null
+        try {
+          if ($drive) { Set-VMHardDiskDrive -VMHardDiskDrive $drive -Path $newVhd }
+          else { Add-VMHardDiskDrive -VMName $Name -Path $newVhd | Out-Null }
+          $bootDrive = @(Get-VMHardDiskDrive -VMName $Name)[0]
+          if ($bootDrive) { try { Set-VMFirmware -VMName $Name -FirstBootDevice $bootDrive } catch { } }
+        } catch {
+          Remove-Item -LiteralPath $newVhd -Force -ErrorAction SilentlyContinue
+          throw
+        }
+        foreach ($f in $oldFiles) {
+          if ($f -ine $newVhd) { Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue }
+        }
         Set-VM -Name $Name -CheckpointType Standard
         Start-VM -Name $Name
         Wait-Desktop -AllowRetryStart
         Progress 'Snapshotting clean state'
+        try { Invoke-Vm -AllowRetry -ScriptBlock { Write-VolumeCache -DriveLetter C -ErrorAction SilentlyContinue } } catch { }
         Checkpoint-VM -Name $Name -SnapshotName $script:cleanCheckpoint
       }
       Done @{}
@@ -875,10 +1053,16 @@ try {
       }) }
     }
     'image-rm' {
-      # Any user's VM made from it keeps it, since the VM's disk only holds changes on top of the image.
+      # Any user's VM made from it keeps it, since the VM's disk only holds changes on top of the image. Fail closed if unresolved.
       if (-not $imageInfo[$Image]) { throw "no image named '$Image'" }
-      $using = @(Get-VM | Where-Object Notes -match '^vmlab(;|$)' | Where-Object { (Image-Of $_.Name) -eq $Image } | ForEach-Object Name)
+      $using = @(); $unknown = @()
+      foreach ($v in @(Get-VM | Where-Object Notes -match '^vmlab(;|$)')) {
+        $imgOf = Image-Of $v.Name
+        if ($imgOf -eq $Image) { $using += $v.Name }
+        elseif (-not $imgOf) { $unknown += $v.Name }
+      }
       if ($using) { throw "image '$Image' is used by $($using.Count) VM(s) ($($using -join ', ')). Delete them first: vmlab rm <vm>" }
+      if ($unknown) { throw "can't tell which image $($unknown.Count) VM(s) use ($($unknown -join ', ')); refusing to delete '$Image'" }
       Remove-StandbyVms $Image
       $p = Join-Path $images $imageInfo[$Image].file
       if (Test-Path -LiteralPath $p) { Set-ItemProperty -LiteralPath $p IsReadOnly $false; Remove-Item -LiteralPath $p -Force }
@@ -918,12 +1102,13 @@ try {
           default        { @{ op = 'exec'; jobId = $JobId; code = [IO.File]::ReadAllText($Script); timeout = [int]$Timeout } }
         }
         $reqJson = $reqPayload | ConvertTo-Json -Compress
+        $pipeReadMs = if ($Verb -eq 'record-start') { 30000 } else { ([int]$Timeout + 30) * 1000 }
         $r = $null
         for ($pipeAttempt = 0; $pipeAttempt -lt 2; $pipeAttempt++) {
-          $r = Invoke-Vm -ArgumentList @($script:GuestClientInit, $reqJson) -ScriptBlock {
-            param([string]$init, [string]$payloadJson)
+          $r = Invoke-Vm -ArgumentList @($script:GuestClientInit, $reqJson, $pipeReadMs) -ScriptBlock {
+            param([string]$init, [string]$payloadJson, [int]$readMs)
             . ([scriptblock]::Create($init))
-            $resp = Invoke-VerifiedPipe $payloadJson 5000
+            $resp = Invoke-VerifiedPipe $payloadJson 5000 $readMs
             if ($resp.ok) {
               $d = $resp.data
               return @{ exit = "$($d['exit'])"; stdout = "$($d['stdout'])"; stderr = "$($d['stderr'])" }
@@ -1047,16 +1232,16 @@ try {
         $jobScript = "$dir\$id.script.ps1"
         $pidFile = "$dir\pid-$id.txt"
         $cancelFlag = "$dir\cancel-$id.flag"
-        Remove-Item -LiteralPath $cancelFlag -Force -ErrorAction SilentlyContinue
         Set-Content -LiteralPath $jobScript -Value $code -Encoding UTF8
+        $outCap = $null; $errCap = $null
         try {
-          if (-not $sp.ReadyTask.Wait(15000)) {
+          if (-not $sp.ReadyTask.Wait(15000) -or $sp.ReadyTask.Result -ne '@ready') {
             try { & taskkill /PID $p.Id /T /F 2>$null | Out-Null } catch { }
             throw 'warm admin PowerShell worker did not become ready'
           }
           Set-Content -LiteralPath $pidFile -Value "$($p.Id)" -Encoding ASCII
-          $outTask = [VmlabAdminNet]::ReadTailAsync($p.StandardOutput, 262144)
-          $errTask = [VmlabAdminNet]::ReadTailAsync($p.StandardError, 262144)
+          $outCap = New-Object VmlabAdminNet+TailCapture ($p.StandardOutput, 262144)
+          $errCap = New-Object VmlabAdminNet+TailCapture ($p.StandardError, 262144)
           $p.StandardInput.WriteLine($jobScript)
           $p.StandardInput.Close()
           $sw = [Diagnostics.Stopwatch]::StartNew()
@@ -1074,11 +1259,13 @@ try {
           } else {
             $p.WaitForExit()
           }
-          $stdout = if ($outTask.Wait(2000)) { $outTask.Result } else { '' }
-          $stderr = if ($errTask.Wait(2000)) { $errTask.Result } else { '' }
+          $stdout = $outCap.Finish(1500)
+          $stderr = $errCap.Finish(1500)
           $exit = if ($timedOut) { 'timeout' } elseif ($cancelled) { 'cancelled' } else { "$($p.ExitCode)" }
           @{ exit = $exit; stdout = $stdout; stderr = $stderr }
         } finally {
+          if ($outCap) { $outCap.Dispose() }
+          if ($errCap) { $errCap.Dispose() }
           try { $p.Dispose() } catch { }
           Remove-Item -LiteralPath $jobScript, $pidFile, $cancelFlag -Force -ErrorAction SilentlyContinue
         }
@@ -1104,6 +1291,8 @@ try {
         $t = [Diagnostics.Stopwatch]::StartNew()
         while ($t.Elapsed.TotalSeconds -lt 15 -and (Get-VM -Name $Name).State.ToString() -eq 'Stopping') { Start-Sleep -Milliseconds 200 }
       }
+      $stNow = (Get-VM -Name $Name).State.ToString()
+      if ($stNow -ne 'Running') { throw "$Name is off (state: $stNow). Start it: vmlab start $Name" }
       Invoke-Vm -AllowRetry -ScriptBlock {
         foreach ($svc in 'TermService', 'vmicrdv') {
           if ((Get-Service $svc -ErrorAction SilentlyContinue).StartType -ne 'Disabled') { Set-Service $svc -StartupType Disabled; Stop-Service $svc -Force -ErrorAction SilentlyContinue }
@@ -1119,25 +1308,27 @@ try {
     }
     'cancel' {
       # The caller went away (Ctrl+C): cancel ONLY this specific job's process tree, never touching recordings or other jobs.
+      # Desktop jobs are terminated as non-elevated 'vmlab' by guest-helper.ps1 via cancel-$jid.flag (never trusting a
+      # desktop-writable PID file); elevated --admin job PIDs live only in admin-only C:\vmlab\admin\.
       Invoke-Command -VMName $Name -Credential (Cred $Name) -ArgumentList $JobId -ScriptBlock {
         param([string]$jid)
         New-Item -ItemType Directory -Force 'C:\vmlab', 'C:\vmlab\admin' | Out-Null
         if ($jid) {
           Set-Content -LiteralPath "C:\vmlab\cancel-$jid.flag" -Value '1' -Encoding ASCII
           Set-Content -LiteralPath "C:\vmlab\admin\cancel-$jid.flag" -Value '1' -Encoding ASCII
-          foreach ($pf in "C:\vmlab\outbox\pid-$jid.txt", "C:\vmlab\admin\pid-$jid.txt") {
-            if (Test-Path -LiteralPath $pf) {
-              $pidText = (Get-Content -LiteralPath $pf -Raw -ErrorAction SilentlyContinue)
-              if ($pidText -and $pidText.Trim() -match '^\d+$') {
-                & taskkill /PID ([int]$pidText.Trim()) /T /F 2>$null | Out-Null
-              }
+          $adminPidFile = "C:\vmlab\admin\pid-$jid.txt"
+          if (Test-Path -LiteralPath $adminPidFile) {
+            $pidText = (Get-Content -LiteralPath $adminPidFile -Raw -ErrorAction SilentlyContinue)
+            if ($pidText -and $pidText.Trim() -match '^\d+$') {
+              & taskkill /PID ([int]$pidText.Trim()) /T /F 2>$null | Out-Null
             }
           }
+          # Legacy v1 inbox job fallback strictly scoped to this job ID (never touches vmlab-ui.exe __record).
+          $escapedJid = [regex]::Escape($jid)
+          Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" -ErrorAction SilentlyContinue |
+            Where-Object { $_.CommandLine -match "C:\\vmlab\\outbox\\$escapedJid(\.script)?\.ps1" } |
+            ForEach-Object { & taskkill /PID $_.ProcessId /T /F 2>$null | Out-Null }
         }
-        # Legacy v1 inbox job fallback only (matches legacy job script path, never vmlab-ui.exe __record).
-        Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" -ErrorAction SilentlyContinue |
-          Where-Object { $_.CommandLine -match 'C:\\vmlab\\(outbox|admin)\\job-' } |
-          ForEach-Object { & taskkill /PID $_.ProcessId /T /F 2>$null | Out-Null }
       }
       Done @{}
     }
@@ -1223,7 +1414,7 @@ try {
         $expectedSb = if ($gw) { Get-ExpectedStandbyNote $defaultImage $gw } else { $null }
         if ($expectedSb -and @($all | Where-Object { $_.Notes -eq $expectedSb -and $_.State -eq 'Saved' }).Count -gt 0) {
           $standbyState = 'ready'
-        } elseif (@($all | Where-Object { $_.Notes -eq 'vmlab-standby-building' }).Count -gt 0) {
+        } elseif (@($all | Where-Object { $_.Notes -like 'vmlab-standby-building*' }).Count -gt 0) {
           $standbyState = 'preparing'
         } else {
           $standbyState = 'idle'
