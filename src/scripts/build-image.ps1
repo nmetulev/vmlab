@@ -51,10 +51,21 @@ if ($Image -match '\.iso$') {
     $s = (Get-Partition -DiskNumber $disk.Number -PartitionNumber $efi.PartitionNumber).DriveLetter
     $w = (Get-Partition -DiskNumber $disk.Number -PartitionNumber $winP.PartitionNumber).DriveLetter
     Expand-WindowsImage -ImagePath $wim -Index $pick.ImageIndex -ApplyPath "${w}:\" | Out-Null
-    # Use the image's own bcdboot when it has one: the host's can fail on an older Windows (Windows 10 on a 26xxx host: 193).
-    $bcd = "${w}:\Windows\System32\bcdboot.exe"; if (-not (Test-Path $bcd)) { $bcd = 'bcdboot' }
-    $bcdOut = & $bcd "${w}:\Windows" /s "${s}:" /f UEFI 2>&1
-    if ($LASTEXITCODE -ne 0) { throw "bcdboot failed ($LASTEXITCODE): $bcdOut" }
+    # Use the image's own bcdboot when it works: the host's can fail on an older Windows (Windows 10 on a 26xxx host: 193),
+    # while on WDAC/Code Integrity hosts running the image's bcdboot can be blocked (0xC0E90002), so fall back to the host's.
+    $bcdArgs = "${w}:\Windows", '/s', "${s}:", '/f', 'UEFI'
+    $imgBcd = "${w}:\Windows\System32\bcdboot.exe"
+    $bcdOk = $false; $imgErr = $null
+    if (Test-Path $imgBcd) {
+      try {
+        $imgOut = & $imgBcd @bcdArgs 2>&1
+        if ($LASTEXITCODE -eq 0) { $bcdOk = $true } else { $imgErr = "image bcdboot failed ($LASTEXITCODE): $imgOut" }
+      } catch { $imgErr = "image bcdboot failed: $($_.Exception.Message)" }
+    }
+    if (-not $bcdOk) {
+      $bcdOut = & bcdboot @bcdArgs 2>&1
+      if ($LASTEXITCODE -ne 0) { throw ("bcdboot failed ($LASTEXITCODE): $bcdOut" + $(if ($imgErr) { " (after $imgErr)" })) }
+    }
     } finally { Dismount-VHD -Path $Out }
   } finally { Dismount-DiskImage -ImagePath $Image -ErrorAction SilentlyContinue | Out-Null }
 } elseif ($Image -match '\.vhdx?$') {
