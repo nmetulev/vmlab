@@ -28,6 +28,7 @@ static partial class Program
           -a, --app <app>        process name, window title or PID          -w, --window <hwnd>  a window from list-windows
           <selector>             a visible label ("Save as"), an AutomationId (stable), or a slug from inspect/search
           --type <type>, --class-name <name>, --root <selector>   narrow a selector that matches several elements
+          --no-activate          don't activate the app before click or send-keys (-a/-w optional with click --at or send-keys --via send-input)
         """;
 
     static readonly HashSet<string> Flags = ["-i", "--interactive", "--hide-disabled", "--hide-offscreen", "--contains", "--gone", "--double", "--right", "--verbatim", "--no-activate"];
@@ -99,6 +100,8 @@ sealed partial class Ui(IServiceProvider services, Program.Args a)
     UiTarget _target = null!;
     string Sel => a.Positional.Count > 0 ? a.Positional[0] : $"--type {a.Opt("type")}";
 
+    internal Action<long> Activate { get; init; } = ActivateWin32;
+
     public async Task<int> RunAsync()
     {
         if (a.Verb == "list-windows") return ListWindows();
@@ -106,6 +109,8 @@ sealed partial class Ui(IServiceProvider services, Program.Args a)
             || (a.Verb == "send-keys" && a.Opt("via") == "send-input" && a.Opt("target") is null));
         if (a.Opt("app") is null && a.Opt("window") is null)
         {
+            if (a.Has("no-activate") && a.Verb == "send-keys" && a.Opt("via") != "send-input")
+                throw new UsageException("send-keys without -a/-w needs --via send-input and --no-activate");
             if (!noTargetNeeded)
                 throw new UsageException("say which app: -a <process name, window title or PID>, or -w <hwnd> from list-windows");
             _target = new UiTarget();
@@ -209,7 +214,6 @@ sealed partial class Ui(IServiceProvider services, Program.Args a)
     {
         var mouse = services.GetRequiredService<IMouseInput>();
         int x, y; long hwnd; string what;
-        bool atMode = a.Opt("at") is not null;
         if (a.Opt("at") is { } at)
         {
             if (a.Positional.Count > 0 || Filtered) throw new UsageException("use either a selector or --at x,y");
@@ -224,12 +228,11 @@ sealed partial class Ui(IServiceProvider services, Program.Args a)
             hwnd = e.WindowHandle ?? _target.WindowHandle; what = $"{Label(e)} at {x},{y}";
         }
         bool noActivate = a.Has("no-activate");
-        bool allowSameProcess = atMode && !_target.IsExplicitWindow;
-        // A click goes wherever the mouse is, so bring the app in front unless it (or its popup) already is, or --no-activate was asked for.
-        if (!noActivate) BringToFront(hwnd, allowSameProcess);
+        // A click goes wherever the mouse is, so bring the app in front unless it (or a popup it owns) already is, or --no-activate was asked for.
+        if (!noActivate) BringToFront(hwnd);
         mouse.MoveCursor(x, y);
         await Task.Delay(50, _ct);
-        EnsureFront(hwnd, allowSameProcess, noActivate);
+        EnsureFront(hwnd, noActivate);
         mouse.Click(x, y, a.Has("double"), a.Has("right"), settleMs: 0);
         Console.WriteLine($"{(a.Has("double") ? "Double-clicked" : a.Has("right") ? "Right-clicked" : "Clicked")} {what}");
         return 0;
@@ -245,6 +248,9 @@ sealed partial class Ui(IServiceProvider services, Program.Args a)
             "send-input" => KeyTransport.SendInput,
             var v => throw new UsageException($"--via is post-message or send-input, not '{v}'"),
         };
+        bool noActivate = a.Has("no-activate");
+        if (noActivate && a.Opt("target") is not null)
+            throw new UsageException("--no-activate can't be combined with --target");
         var query = services.GetRequiredService<ISystemUiQuery>();
         long hwnd = _target.WindowHandle;
         UiElement? target = null;
@@ -253,14 +259,18 @@ sealed partial class Ui(IServiceProvider services, Program.Args a)
             target = await _ui.FindSingleElementAsync(_target, _parser.Parse(t), false, _ct) ?? throw new InvalidOperationException($"no element matches '{t}'");
             hwnd = target.WindowHandle ?? hwnd;
         }
-        bool noActivate = a.Has("no-activate");
-        bool allowSameProcess = target is null && !_target.IsExplicitWindow;
         if (hwnd == 0 && !(noActivate && transport == KeyTransport.SendInput))
             throw new InvalidOperationException($"{_target.ProcessName} has no window to send keys to");
-        if (!noActivate) BringToFront(hwnd, allowSameProcess);
+        if (!noActivate) BringToFront(hwnd);
         if (target is not null) await _ui.FocusAsync(_target, target, _ct);
         var to = hwnd;
-        if (transport == KeyTransport.SendInput) EnsureFront(hwnd, allowSameProcess, noActivate);
+        if (transport == KeyTransport.SendInput)
+        {
+            EnsureFront(hwnd, noActivate);
+            // KeyboardInput re-checks ForegroundBelongsTo(to) every 16 chars; pass the active window so typing into an
+            // owned popup isn't aborted mid-string, or 0 when --no-activate explicitly opts out of that guard.
+            to = noActivate ? 0 : (long)query.GetForegroundWindow();
+        }
         // Posted keys go to one window; a control inside it (or an owned popup) that has focus must get them itself.
         else if (query.GetFocusedWindow(hwnd) is var focused and not 0 && BelongsToWindow(query, focused, hwnd)) to = focused;
         services.GetRequiredService<IKeyboardInput>().Send(to, actions, transport);
@@ -346,43 +356,40 @@ sealed partial class Ui(IServiceProvider services, Program.Args a)
         return false;
     }
 
-    // Checks whether the current foreground window already belongs to the target (including owned popups/menus, and
-    // unowned same-process windows like floating toolbars when targeting by app name rather than an explicit -w handle).
-    internal static ForegroundCheck CheckForeground(ISystemUiQuery query, long targetHwnd, int targetPid, bool allowSameProcess)
+    // Checks whether the current foreground window already belongs to the target (including owned popups/menus).
+    internal static ForegroundCheck CheckForeground(ISystemUiQuery query, long targetHwnd)
     {
         long fg = query.GetForegroundWindow();
         if (fg == 0) return ForegroundCheck.NoInteractiveDesktop;
         if (targetHwnd == 0) return ForegroundCheck.Proceed;
-        if (BelongsToWindow(query, fg, targetHwnd)) return ForegroundCheck.Proceed;
-        if (allowSameProcess && targetPid > 0)
-        {
-            uint fgPid = query.GetProcessIdForWindow(fg);
-            if (fgPid == 0 && Root(query, fg) is var fgRoot && fgRoot != fg) fgPid = query.GetProcessIdForWindow(fgRoot);
-            if (fgPid == (uint)targetPid) return ForegroundCheck.Proceed;
-        }
-        return ForegroundCheck.ForegroundNotTarget;
+        return BelongsToWindow(query, fg, targetHwnd) ? ForegroundCheck.Proceed : ForegroundCheck.ForegroundNotTarget;
     }
 
     // Jobs in a vmlab VM run from a background process, which Windows doesn't let take the foreground until a key has
     // been pressed. Alt+F15 counts as one without opening menus.
-    void BringToFront(long hwnd, bool allowSameProcess)
+    void BringToFront(long hwnd)
     {
         if (hwnd == 0) return;
         var query = services.GetRequiredService<ISystemUiQuery>();
         var root = Root(query, hwnd);
-        if (CheckForeground(query, root, _target.ProcessId, allowSameProcess) == ForegroundCheck.Proceed) return;
+        if (CheckForeground(query, root) == ForegroundCheck.Proceed) return;
         services.GetRequiredService<IKeyboardInput>().Send(0, KeyStringParser.Parse("alt+f15"), KeyTransport.SendInput);
-        if (IsIconic((nint)root)) ShowWindow((nint)root, 9 /* SW_RESTORE */);
-        SetForegroundWindow((nint)root);
-        for (int i = 0; i < 20 && CheckForeground(query, root, _target.ProcessId, allowSameProcess) != ForegroundCheck.Proceed; i++) Thread.Sleep(25);
+        Activate(root);
+        for (int i = 0; i < 20 && CheckForeground(query, root) != ForegroundCheck.Proceed; i++) Thread.Sleep(25);
     }
 
-    void EnsureFront(long hwnd, bool allowSameProcess, bool noActivate)
+    static void ActivateWin32(long root)
+    {
+        if (IsIconic((nint)root)) ShowWindow((nint)root, 9 /* SW_RESTORE */);
+        SetForegroundWindow((nint)root);
+    }
+
+    void EnsureFront(long hwnd, bool noActivate)
     {
         var query = services.GetRequiredService<ISystemUiQuery>();
         var c = noActivate
             ? (query.GetForegroundWindow() == 0 ? ForegroundCheck.NoInteractiveDesktop : ForegroundCheck.Proceed)
-            : CheckForeground(query, hwnd, _target.ProcessId, allowSameProcess);
+            : CheckForeground(query, hwnd);
         if (c != ForegroundCheck.Proceed)
             throw new InvalidOperationException(c == ForegroundCheck.NoInteractiveDesktop
                 ? "the desktop is locked or not signed in, so no input can be sent"

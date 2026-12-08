@@ -56,41 +56,43 @@ public class UiArgs
 public class UiPopupActivation
 {
     const long MainHwnd = 0x1000;
+    const long MainChildHwnd = 0x1001;
     const long PopupHwnd = 0x2000;
-    const long SubmenuHwnd = 0x2001;
-    const long OverlayHwnd = 0x3000;
+    const long PopupChildHwnd = 0x2001;
+    const long SubmenuHwnd = 0x2002;
+    const long SiblingHwnd = 0x3000;
     const long OtherAppHwnd = 0x9000;
     const int AppPid = 4242;
     const int OtherPid = 9999;
 
     [Fact]
-    public void ForegroundCheckAllowsOwnedPopupsAndMenus()
+    public void ForegroundCheckAllowsOwnedPopupsAndRejectsUnownedSiblings()
     {
         var q = new FakeSystemUiQuery
         {
+            Roots = { [MainChildHwnd] = MainHwnd, [PopupChildHwnd] = PopupHwnd },
             Owners = { [PopupHwnd] = MainHwnd, [SubmenuHwnd] = PopupHwnd },
-            Pids = { [MainHwnd] = AppPid, [PopupHwnd] = AppPid, [SubmenuHwnd] = AppPid, [OverlayHwnd] = AppPid, [OtherAppHwnd] = OtherPid },
+            Pids = { [MainHwnd] = AppPid, [PopupHwnd] = AppPid, [SubmenuHwnd] = AppPid, [SiblingHwnd] = AppPid, [OtherAppHwnd] = OtherPid },
         };
 
         // Locked desktop always reports NoInteractiveDesktop.
         q.Foreground = 0;
-        Assert.Equal(ForegroundCheck.NoInteractiveDesktop, UiRunner.CheckForeground(q, MainHwnd, AppPid, allowSameProcess: true));
+        Assert.Equal(ForegroundCheck.NoInteractiveDesktop, UiRunner.CheckForeground(q, MainHwnd));
 
-        // Direct target, owned popup, and nested submenu all pass even when allowSameProcess is false.
-        foreach (var fg in new[] { MainHwnd, PopupHwnd, SubmenuHwnd })
+        // Direct target, child control, owned popup, popup child, and nested submenu all pass.
+        foreach (var fg in new[] { MainHwnd, MainChildHwnd, PopupHwnd, PopupChildHwnd, SubmenuHwnd })
         {
             q.Foreground = fg;
-            Assert.Equal(ForegroundCheck.Proceed, UiRunner.CheckForeground(q, MainHwnd, AppPid, allowSameProcess: false));
+            Assert.Equal(ForegroundCheck.Proceed, UiRunner.CheckForeground(q, MainHwnd));
         }
 
-        // Unowned same-process window (e.g. floating overlay toolbar) passes for app-level targeting, not explicit -w.
-        q.Foreground = OverlayHwnd;
-        Assert.Equal(ForegroundCheck.Proceed, UiRunner.CheckForeground(q, MainHwnd, AppPid, allowSameProcess: true));
-        Assert.Equal(ForegroundCheck.ForegroundNotTarget, UiRunner.CheckForeground(q, MainHwnd, AppPid, allowSameProcess: false));
+        // Unowned sibling window of the same process (e.g. a second Notepad window) is NOT accepted.
+        q.Foreground = SiblingHwnd;
+        Assert.Equal(ForegroundCheck.ForegroundNotTarget, UiRunner.CheckForeground(q, MainHwnd));
 
         // Unrelated app window never passes.
         q.Foreground = OtherAppHwnd;
-        Assert.Equal(ForegroundCheck.ForegroundNotTarget, UiRunner.CheckForeground(q, MainHwnd, AppPid, allowSameProcess: true));
+        Assert.Equal(ForegroundCheck.ForegroundNotTarget, UiRunner.CheckForeground(q, MainHwnd));
     }
 
     [Fact]
@@ -102,32 +104,65 @@ public class UiPopupActivation
             Owners = { [0x5000] = 0x5001, [0x5001] = 0x5000 },
         };
         Assert.False(UiRunner.BelongsToWindow(q, 0x5000, MainHwnd));
-        Assert.Equal(ForegroundCheck.ForegroundNotTarget, UiRunner.CheckForeground(q, MainHwnd, AppPid, allowSameProcess: false));
+        Assert.Equal(ForegroundCheck.ForegroundNotTarget, UiRunner.CheckForeground(q, MainHwnd));
     }
 
     [Fact]
-    public async Task ClickAtSkipsActivationWhenOwnedPopupOrOverlayIsForeground()
+    public async Task ClickAtSkipsActivationWhenOwnedPopupIsForeground()
     {
         var q = new FakeSystemUiQuery
         {
             Foreground = PopupHwnd,
             Owners = { [PopupHwnd] = MainHwnd },
-            Pids = { [MainHwnd] = AppPid, [PopupHwnd] = AppPid, [OverlayHwnd] = AppPid },
+            Pids = { [MainHwnd] = AppPid, [PopupHwnd] = AppPid },
         };
         var mouse = new FakeMouseInput();
         var keys = new FakeKeyboardInput();
+        var activated = new List<long>();
         using var sp = BuildServices(q, mouse, keys, new UiTarget { ProcessId = AppPid, ProcessName = "MyApp", WindowHandle = MainHwnd });
 
-        // Owned popup already foreground: no Alt+F15 unlock, click lands directly.
-        Assert.Equal(0, await new UiRunner(sp, UiProgram.Parse(["click", "--at", "250,180", "-a", "MyApp"])).RunAsync());
+        // Owned popup already foreground: no Alt+F15 unlock or window activation, click lands directly.
+        Assert.Equal(0, await new UiRunner(sp, UiProgram.Parse(["click", "--at", "250,180", "-a", "MyApp"])) { Activate = activated.Add }.RunAsync());
+        Assert.Empty(activated);
         Assert.Empty(keys.Sent);
         Assert.Equal([(250, 180)], mouse.Clicks);
+    }
 
-        // Unowned same-process overlay toolbar foreground: also skips activation for -a MyApp click --at.
-        q.Foreground = OverlayHwnd;
-        Assert.Equal(0, await new UiRunner(sp, UiProgram.Parse(["click", "--at", "260,220", "-a", "MyApp"])).RunAsync());
-        Assert.Empty(keys.Sent);
-        Assert.Equal([(250, 180), (260, 220)], mouse.Clicks);
+    [Fact]
+    public async Task UnownedSameProcessSiblingTriggersActivationAndFailsIfBlocked()
+    {
+        // Regression test (H2): two unowned windows in the same process (MainHwnd targeted, SiblingHwnd foreground).
+        var q = new FakeSystemUiQuery
+        {
+            Foreground = SiblingHwnd,
+            Pids = { [MainHwnd] = AppPid, [SiblingHwnd] = AppPid },
+        };
+        var mouse = new FakeMouseInput();
+        var keys = new FakeKeyboardInput();
+        var activated = new List<long>();
+        void ActivateAndFocus(long h) { activated.Add(h); q.Foreground = h; }
+        using var sp = BuildServices(q, mouse, keys, new UiTarget { ProcessId = AppPid, ProcessName = "MyApp", WindowHandle = MainHwnd });
+
+        // send-keys --via send-input activates MainHwnd instead of typing into SiblingHwnd.
+        Assert.Equal(0, await new UiRunner(sp, UiProgram.Parse(["send-keys", "text=hello", "-a", "DocA", "--via", "send-input"])) { Activate = ActivateAndFocus }.RunAsync());
+        Assert.Equal([MainHwnd], activated);
+        Assert.Equal(MainHwnd, keys.Sent[^1].Hwnd);
+
+        // send-keys (post-message) also activates MainHwnd when SiblingHwnd is foreground.
+        q.Foreground = SiblingHwnd;
+        Assert.Equal(0, await new UiRunner(sp, UiProgram.Parse(["send-keys", "text=world", "-a", "DocA"])) { Activate = ActivateAndFocus }.RunAsync());
+        Assert.Equal([MainHwnd, MainHwnd], activated);
+
+        // click --at with -a also activates MainHwnd when SiblingHwnd is foreground.
+        q.Foreground = SiblingHwnd;
+        Assert.Equal(0, await new UiRunner(sp, UiProgram.Parse(["click", "--at", "120,140", "-a", "DocA"])) { Activate = ActivateAndFocus }.RunAsync());
+        Assert.Equal([MainHwnd, MainHwnd, MainHwnd], activated);
+
+        // If activation fails (e.g. explicit -w target cannot take foreground), EnsureFront refuses to inject.
+        q.Foreground = SiblingHwnd;
+        var err = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            new UiRunner(sp, UiProgram.Parse(["click", "--at", "120,140", "-w", $"0x{MainHwnd:X}"])) { Activate = _ => { } }.RunAsync());
+        Assert.Contains("another window is in front", err.Message);
     }
 
     [Fact]
@@ -136,23 +171,25 @@ public class UiPopupActivation
         var q = new FakeSystemUiQuery { Foreground = OtherAppHwnd, Pids = { [MainHwnd] = AppPid, [OtherAppHwnd] = OtherPid } };
         var mouse = new FakeMouseInput();
         var keys = new FakeKeyboardInput();
+        var activated = new List<long>();
         using var sp = BuildServices(q, mouse, keys, new UiTarget { ProcessId = AppPid, ProcessName = "MyApp", WindowHandle = MainHwnd });
 
         // Works with -a <app> and without -a <app>.
-        Assert.Equal(0, await new UiRunner(sp, UiProgram.Parse(["click", "--at", "100,200", "-a", "MyApp", "--no-activate"])).RunAsync());
-        Assert.Equal(0, await new UiRunner(sp, UiProgram.Parse(["click", "--at", "110,210", "--no-activate"])).RunAsync());
+        Assert.Equal(0, await new UiRunner(sp, UiProgram.Parse(["click", "--at", "100,200", "-a", "MyApp", "--no-activate"])) { Activate = activated.Add }.RunAsync());
+        Assert.Equal(0, await new UiRunner(sp, UiProgram.Parse(["click", "--at", "110,210", "--no-activate"])) { Activate = activated.Add }.RunAsync());
+        Assert.Empty(activated);
         Assert.Empty(keys.Sent);
         Assert.Equal([(100, 200), (110, 210)], mouse.Clicks);
 
         // Still fails cleanly when the desktop is locked (no foreground window).
         q.Foreground = 0;
         var err = await Assert.ThrowsAsync<InvalidOperationException>(() =>
-            new UiRunner(sp, UiProgram.Parse(["click", "--at", "100,200", "--no-activate"])).RunAsync());
+            new UiRunner(sp, UiProgram.Parse(["click", "--at", "100,200", "--no-activate"])) { Activate = activated.Add }.RunAsync());
         Assert.Contains("locked", err.Message);
     }
 
     [Fact]
-    public async Task SendKeysPreservesOpenPopupAndSupportsNoActivate()
+    public async Task SendKeysPassesPopupOrZeroHwndForSendInputAndHandlesPostMessageFocus()
     {
         var q = new FakeSystemUiQuery
         {
@@ -163,24 +200,71 @@ public class UiPopupActivation
         };
         var mouse = new FakeMouseInput();
         var keys = new FakeKeyboardInput();
+        var activated = new List<long>();
         using var sp = BuildServices(q, mouse, keys, new UiTarget { ProcessId = AppPid, ProcessName = "MyApp", WindowHandle = MainHwnd });
 
-        // send-input with owned popup foreground skips Alt+F15 and sends keys.
-        Assert.Equal(0, await new UiRunner(sp, UiProgram.Parse(["send-keys", "down", "-a", "MyApp", "--via", "send-input"])).RunAsync());
+        // Regression test (H1): >16-char send-input into an owned popup passes PopupHwnd (the active foreground
+        // window), not MainHwnd, so KeyboardInput's 16-char chunk foreground re-check does not abort mid-string.
+        Assert.Equal(0, await new UiRunner(sp, UiProgram.Parse(["send-keys", "text=12345678901234567890", "-a", "MyApp", "--via", "send-input"])) { Activate = activated.Add }.RunAsync());
+        Assert.Empty(activated);
         Assert.Single(keys.Sent);
+        Assert.Equal(PopupHwnd, keys.Sent[0].Hwnd);
         Assert.Equal(KeyTransport.SendInput, keys.Sent[0].Transport);
 
-        // post-message routes to the focused owned popup without activating main window.
-        Assert.Equal(0, await new UiRunner(sp, UiProgram.Parse(["send-keys", "enter", "-a", "MyApp"])).RunAsync());
-        Assert.Equal(2, keys.Sent.Count);
-        Assert.Equal(PopupHwnd, keys.Sent[1].Hwnd);
-        Assert.Equal(KeyTransport.PostMessage, keys.Sent[1].Transport);
-
-        // --no-activate allows send-input even when another process holds foreground and without -a.
+        // Regression test (H1): -a MyApp --via send-input --no-activate passes hwnd=0 so >16-char typing into an
+        // external popup is not aborted by KeyboardInput's per-chunk ForegroundBelongsTo(mainHwnd) check.
         q.Foreground = OtherAppHwnd;
-        Assert.Equal(0, await new UiRunner(sp, UiProgram.Parse(["send-keys", "esc", "--via", "send-input", "--no-activate"])).RunAsync());
+        Assert.Equal(0, await new UiRunner(sp, UiProgram.Parse(["send-keys", "text=12345678901234567890", "-a", "MyApp", "--via", "send-input", "--no-activate"])) { Activate = activated.Add }.RunAsync());
+        Assert.Equal(2, keys.Sent.Count);
+        Assert.Equal(0, keys.Sent[1].Hwnd);
+        Assert.Equal(KeyTransport.SendInput, keys.Sent[1].Transport);
+
+        // Targetless send-input with --no-activate also passes hwnd=0.
+        Assert.Equal(0, await new UiRunner(sp, UiProgram.Parse(["send-keys", "esc", "--via", "send-input", "--no-activate"])) { Activate = activated.Add }.RunAsync());
         Assert.Equal(3, keys.Sent.Count);
         Assert.Equal(0, keys.Sent[2].Hwnd);
+
+        // post-message routes to the focused owned popup without activating main window.
+        q.Foreground = PopupHwnd;
+        Assert.Equal(0, await new UiRunner(sp, UiProgram.Parse(["send-keys", "enter", "-a", "MyApp"])) { Activate = activated.Add }.RunAsync());
+        Assert.Equal(4, keys.Sent.Count);
+        Assert.Equal(PopupHwnd, keys.Sent[3].Hwnd);
+        Assert.Equal(KeyTransport.PostMessage, keys.Sent[3].Transport);
+
+        // post-message ignores a focused window that doesn't belong to target, falling back to MainHwnd.
+        q.Foreground = MainHwnd;
+        q.Focused[MainHwnd] = OtherAppHwnd;
+        Assert.Equal(0, await new UiRunner(sp, UiProgram.Parse(["send-keys", "enter", "-a", "MyApp"])) { Activate = activated.Add }.RunAsync());
+        Assert.Equal(5, keys.Sent.Count);
+        Assert.Equal(MainHwnd, keys.Sent[4].Hwnd);
+        Assert.Empty(activated);
+    }
+
+    [Theory]
+    [InlineData("click", "--at", "100,200")]
+    [InlineData("click", "Save", "--no-activate")]
+    [InlineData("send-keys", "down", "--no-activate")]
+    [InlineData("send-keys", "down", "--via", "send-input", "--target", "Edit", "--no-activate")]
+    [InlineData("send-keys", "down", "-a", "MyApp", "--target", "Edit", "--no-activate")]
+    [InlineData("invoke", "Save", "--no-activate")]
+    public async Task DisallowedNoActivateAndTargetlessCombinationsFail(params string[] argv)
+    {
+        var q = new FakeSystemUiQuery { Foreground = MainHwnd };
+        using var sp = BuildServices(q, new FakeMouseInput(), new FakeKeyboardInput(), new UiTarget { ProcessId = AppPid, ProcessName = "MyApp", WindowHandle = MainHwnd });
+        var ex = await Assert.ThrowsAnyAsync<Exception>(() => new UiRunner(sp, UiProgram.Parse(argv)).RunAsync());
+        Assert.Equal("UsageException", ex.GetType().Name);
+        if (argv is ["send-keys", "down", "--no-activate"])
+            Assert.Contains("--via send-input", ex.Message);
+    }
+
+    [Fact]
+    public async Task SendKeysWithoutWindowHandleFailsUnlessNoActivateSendInput()
+    {
+        var q = new FakeSystemUiQuery { Foreground = OtherAppHwnd };
+        using var sp = BuildServices(q, new FakeMouseInput(), new FakeKeyboardInput(), new UiTarget { ProcessId = AppPid, ProcessName = "MyApp", WindowHandle = 0 });
+        var ex = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            new UiRunner(sp, UiProgram.Parse(["send-keys", "enter", "-a", "MyApp"])).RunAsync());
+        Assert.Contains("no window", ex.Message);
     }
 
     static ServiceProvider BuildServices(FakeSystemUiQuery q, FakeMouseInput mouse, FakeKeyboardInput keys, UiTarget target)
