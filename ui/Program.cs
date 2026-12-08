@@ -20,8 +20,8 @@ static partial class Program
           invoke <selector> -a <app>                 press a button, menu item, tab or toggle          (alias: press)
           set-value <selector> <value> -a <app>       replace the text of a text box (or a slider's value)
           get-value <selector> -a <app>               print an element's text or value                  (alias: read)
-          click <selector> -a <app> | --at <x,y>      mouse click on an element or a screen point [--double] [--right]
-          send-keys <keys> -a <app> [--target <selector>] [--via post-message|send-input] [--verbatim]   (alias: type)
+          click <selector> -a <app> | --at <x,y>      mouse click on an element or a screen point [--double] [--right] [--no-activate]
+          send-keys <keys> -a <app> [--target <selector>] [--via post-message|send-input] [--verbatim] [--no-activate]   (alias: type)
                                                      keys: text, enter, tab, esc, ctrl+a, alt+f4, ...
           wait-for <selector> -a <app> [--value <text>] [--contains] [--gone] [-t <ms>]   wait until it appears (default 5000 ms)
 
@@ -30,7 +30,7 @@ static partial class Program
           --type <type>, --class-name <name>, --root <selector>   narrow a selector that matches several elements
         """;
 
-    static readonly HashSet<string> Flags = ["-i", "--interactive", "--hide-disabled", "--hide-offscreen", "--contains", "--gone", "--double", "--right", "--verbatim"];
+    static readonly HashSet<string> Flags = ["-i", "--interactive", "--hide-disabled", "--hide-offscreen", "--contains", "--gone", "--double", "--right", "--verbatim", "--no-activate"];
     static readonly HashSet<string> Valued = ["-a", "--app", "-w", "--window", "--type", "--class-name", "--root", "-d", "--depth", "--max", "-t", "--timeout", "--value", "--at", "--target", "--via"];
     static readonly Dictionary<string, string> Aliases = new() { ["find"] = "search", ["press"] = "invoke", ["read"] = "get-value", ["type"] = "send-keys", ["keys"] = "send-keys", ["wait"] = "wait-for", ["windows"] = "list-windows" };
 
@@ -102,9 +102,19 @@ sealed partial class Ui(IServiceProvider services, Program.Args a)
     public async Task<int> RunAsync()
     {
         if (a.Verb == "list-windows") return ListWindows();
-        if (a.Opt("app") is null && a.Opt("window") is null) throw new UsageException("say which app: -a <process name, window title or PID>, or -w <hwnd> from list-windows");
-        long? hwnd = a.Opt("window") is { } w ? ParseHandle(w) : null;
-        _target = await services.GetRequiredService<IUiTargetResolver>().ResolveAsync(a.Opt("app"), hwnd, _ct);
+        bool noTargetNeeded = a.Has("no-activate") && ((a.Verb == "click" && a.Opt("at") is not null)
+            || (a.Verb == "send-keys" && a.Opt("via") == "send-input" && a.Opt("target") is null));
+        if (a.Opt("app") is null && a.Opt("window") is null)
+        {
+            if (!noTargetNeeded)
+                throw new UsageException("say which app: -a <process name, window title or PID>, or -w <hwnd> from list-windows");
+            _target = new UiTarget();
+        }
+        else
+        {
+            long? hwnd = a.Opt("window") is { } w ? ParseHandle(w) : null;
+            _target = await services.GetRequiredService<IUiTargetResolver>().ResolveAsync(a.Opt("app"), hwnd, _ct);
+        }
         switch (a.Verb)
         {
             case "inspect": return await Inspect();
@@ -199,6 +209,7 @@ sealed partial class Ui(IServiceProvider services, Program.Args a)
     {
         var mouse = services.GetRequiredService<IMouseInput>();
         int x, y; long hwnd; string what;
+        bool atMode = a.Opt("at") is not null;
         if (a.Opt("at") is { } at)
         {
             if (a.Positional.Count > 0 || Filtered) throw new UsageException("use either a selector or --at x,y");
@@ -212,11 +223,13 @@ sealed partial class Ui(IServiceProvider services, Program.Args a)
             (x, y) = ((int)(e.X + e.Width / 2), (int)(e.Y + e.Height / 2));
             hwnd = e.WindowHandle ?? _target.WindowHandle; what = $"{Label(e)} at {x},{y}";
         }
-        // A click goes wherever the mouse is, so only click while the app's window is in front.
-        BringToFront(hwnd);
+        bool noActivate = a.Has("no-activate");
+        bool allowSameProcess = atMode && !_target.IsExplicitWindow;
+        // A click goes wherever the mouse is, so bring the app in front unless it (or its popup) already is, or --no-activate was asked for.
+        if (!noActivate) BringToFront(hwnd, allowSameProcess);
         mouse.MoveCursor(x, y);
         await Task.Delay(50, _ct);
-        EnsureFront(hwnd);
+        EnsureFront(hwnd, allowSameProcess, noActivate);
         mouse.Click(x, y, a.Has("double"), a.Has("right"), settleMs: 0);
         Console.WriteLine($"{(a.Has("double") ? "Double-clicked" : a.Has("right") ? "Right-clicked" : "Clicked")} {what}");
         return 0;
@@ -240,13 +253,16 @@ sealed partial class Ui(IServiceProvider services, Program.Args a)
             target = await _ui.FindSingleElementAsync(_target, _parser.Parse(t), false, _ct) ?? throw new InvalidOperationException($"no element matches '{t}'");
             hwnd = target.WindowHandle ?? hwnd;
         }
-        if (hwnd == 0) throw new InvalidOperationException($"{_target.ProcessName} has no window to send keys to");
-        BringToFront(hwnd);
+        bool noActivate = a.Has("no-activate");
+        bool allowSameProcess = target is null && !_target.IsExplicitWindow;
+        if (hwnd == 0 && !(noActivate && transport == KeyTransport.SendInput))
+            throw new InvalidOperationException($"{_target.ProcessName} has no window to send keys to");
+        if (!noActivate) BringToFront(hwnd, allowSameProcess);
         if (target is not null) await _ui.FocusAsync(_target, target, _ct);
         var to = hwnd;
-        if (transport == KeyTransport.SendInput) EnsureFront(hwnd);
-        // Posted keys go to one window; a control inside it that has focus must get them itself.
-        else if (query.GetFocusedWindow(hwnd) is var focused and not 0 && query.GetRootWindow(focused) == query.GetRootWindow(hwnd)) to = focused;
+        if (transport == KeyTransport.SendInput) EnsureFront(hwnd, allowSameProcess, noActivate);
+        // Posted keys go to one window; a control inside it (or an owned popup) that has focus must get them itself.
+        else if (query.GetFocusedWindow(hwnd) is var focused and not 0 && BelongsToWindow(query, focused, hwnd)) to = focused;
         services.GetRequiredService<IKeyboardInput>().Send(to, actions, transport);
         Console.WriteLine($"Sent {actions.Count} key action{(actions.Count == 1 ? "" : "s")} via {(transport == KeyTransport.SendInput ? "send-input" : "post-message")}");
         if (transport == KeyTransport.PostMessage && (IsXaml(query.GetWindowClassName(hwnd)) || IsXaml(query.GetWindowClassName(to))))
@@ -308,29 +324,71 @@ sealed partial class Ui(IServiceProvider services, Program.Args a)
         s.StartsWith("0x", StringComparison.OrdinalIgnoreCase) ? Convert.ToInt64(s[2..], 16)
         : long.TryParse(s, out var h) ? h : throw new UsageException($"-w needs a window handle from list-windows, not '{s}'");
 
-    // Jobs in a vmlab VM run from a background process, which Windows doesn't let take the foreground until a key has
-    // been pressed. Alt+F15 counts as one without opening menus.
-    void BringToFront(long hwnd)
+    internal static long Root(ISystemUiQuery query, long hwnd) =>
+        query.GetRootWindow(hwnd) is var r and not 0 ? r : hwnd;
+
+    // True when candidate is target itself, shares its top-level root, or is owned by it (e.g. a popup menu or flyout).
+    internal static bool BelongsToWindow(ISystemUiQuery query, long candidateHwnd, long targetHwnd)
     {
-        if (hwnd == 0) return;
-        var root = GetAncestor((nint)hwnd, 2 /* GA_ROOT */);
-        if (root == 0) root = (nint)hwnd;
-        if (ForegroundGuard.CheckForeground(root) == ForegroundCheck.Proceed) return;
-        services.GetRequiredService<IKeyboardInput>().Send(0, KeyStringParser.Parse("alt+f15"), KeyTransport.SendInput);
-        if (IsIconic(root)) ShowWindow(root, 9 /* SW_RESTORE */);
-        SetForegroundWindow(root);
-        for (int i = 0; i < 20 && ForegroundGuard.CheckForeground(root) != ForegroundCheck.Proceed; i++) Thread.Sleep(25);
+        if (candidateHwnd == 0 || targetHwnd == 0) return false;
+        long targetRoot = Root(query, targetHwnd);
+        long candRoot = Root(query, candidateHwnd);
+        if (candidateHwnd == targetHwnd || candRoot == targetRoot) return true;
+        long cur = candRoot;
+        for (int hop = 0; hop < 8; hop++)
+        {
+            long owner = query.GetWindowOwner(cur);
+            if (owner == 0 || owner == cur) break;
+            long ownerRoot = Root(query, owner);
+            if (owner == targetHwnd || owner == targetRoot || ownerRoot == targetRoot) return true;
+            cur = ownerRoot;
+        }
+        return false;
     }
 
-    static void EnsureFront(long hwnd)
+    // Checks whether the current foreground window already belongs to the target (including owned popups/menus, and
+    // unowned same-process windows like floating toolbars when targeting by app name rather than an explicit -w handle).
+    internal static ForegroundCheck CheckForeground(ISystemUiQuery query, long targetHwnd, int targetPid, bool allowSameProcess)
     {
-        if (hwnd != 0 && ForegroundGuard.CheckForeground(hwnd) is var c and not ForegroundCheck.Proceed)
+        long fg = query.GetForegroundWindow();
+        if (fg == 0) return ForegroundCheck.NoInteractiveDesktop;
+        if (targetHwnd == 0) return ForegroundCheck.Proceed;
+        if (BelongsToWindow(query, fg, targetHwnd)) return ForegroundCheck.Proceed;
+        if (allowSameProcess && targetPid > 0)
+        {
+            uint fgPid = query.GetProcessIdForWindow(fg);
+            if (fgPid == 0 && Root(query, fg) is var fgRoot && fgRoot != fg) fgPid = query.GetProcessIdForWindow(fgRoot);
+            if (fgPid == (uint)targetPid) return ForegroundCheck.Proceed;
+        }
+        return ForegroundCheck.ForegroundNotTarget;
+    }
+
+    // Jobs in a vmlab VM run from a background process, which Windows doesn't let take the foreground until a key has
+    // been pressed. Alt+F15 counts as one without opening menus.
+    void BringToFront(long hwnd, bool allowSameProcess)
+    {
+        if (hwnd == 0) return;
+        var query = services.GetRequiredService<ISystemUiQuery>();
+        var root = Root(query, hwnd);
+        if (CheckForeground(query, root, _target.ProcessId, allowSameProcess) == ForegroundCheck.Proceed) return;
+        services.GetRequiredService<IKeyboardInput>().Send(0, KeyStringParser.Parse("alt+f15"), KeyTransport.SendInput);
+        if (IsIconic((nint)root)) ShowWindow((nint)root, 9 /* SW_RESTORE */);
+        SetForegroundWindow((nint)root);
+        for (int i = 0; i < 20 && CheckForeground(query, root, _target.ProcessId, allowSameProcess) != ForegroundCheck.Proceed; i++) Thread.Sleep(25);
+    }
+
+    void EnsureFront(long hwnd, bool allowSameProcess, bool noActivate)
+    {
+        var query = services.GetRequiredService<ISystemUiQuery>();
+        var c = noActivate
+            ? (query.GetForegroundWindow() == 0 ? ForegroundCheck.NoInteractiveDesktop : ForegroundCheck.Proceed)
+            : CheckForeground(query, hwnd, _target.ProcessId, allowSameProcess);
+        if (c != ForegroundCheck.Proceed)
             throw new InvalidOperationException(c == ForegroundCheck.NoInteractiveDesktop
                 ? "the desktop is locked or not signed in, so no input can be sent"
                 : "another window is in front of the app, so the input could go to the wrong place");
     }
 
-    [LibraryImport("user32.dll")] private static partial nint GetAncestor(nint hwnd, uint flags);
     [LibraryImport("user32.dll")] [return: MarshalAs(UnmanagedType.Bool)] private static partial bool SetForegroundWindow(nint hwnd);
     [LibraryImport("user32.dll")] [return: MarshalAs(UnmanagedType.Bool)] private static partial bool ShowWindow(nint hwnd, int cmd);
     [LibraryImport("user32.dll")] [return: MarshalAs(UnmanagedType.Bool)] private static partial bool IsIconic(nint hwnd);
