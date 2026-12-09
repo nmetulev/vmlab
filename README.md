@@ -185,8 +185,8 @@ vmlab ui vm1 inspect -a MyApp -i                              # what you can act
 vmlab ui vm1 set-value NameBox "Ada" -a MyApp                 # a label, an AutomationId, or a slug from inspect
 vmlab ui vm1 invoke Greet -a MyApp
 vmlab ui vm1 wait-for Result --value "Hello, Ada!" -a MyApp   # waits up to 5 s (-t <ms>)
-vmlab ui vm1 send-keys "ctrl+a text=Grace" -a MyApp --via send-input
-vmlab ui vm1 click Greet -a MyApp                             # or --at x,y
+vmlab ui vm1 send-keys "ctrl+a text=Grace" -a MyApp --via send-input   # --no-activate skips bringing the app to front
+vmlab ui vm1 click Greet -a MyApp                                      # or --at x,y [--no-activate]
 ```
 To get a video of the test, start a recording first and save it at the end. It records the whole VM screen in the
 background, so the `ui` and `exec` commands run as usual meanwhile:
