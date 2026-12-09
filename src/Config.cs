@@ -1,3 +1,5 @@
+using System.Security.AccessControl;
+using System.Security.Principal;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 
@@ -32,13 +34,63 @@ sealed partial class Config
     public List<string> AllowedSids { get; set; } = [];
     public SortedDictionary<string, ImageInfo> Images { get; set; } = new(StringComparer.OrdinalIgnoreCase);
     public string DefaultImage { get; set; } = DefaultName;
+    // null = auto (on for single-user PCs, off by default on multi-user / shared hosts).
+    public bool? Standby { get; set; }
+    public bool EffectiveStandby => Standby ?? AllowedSids.Count <= 1;
 
     static readonly object Lock = new();
 
+    internal static MutexSecurity AdminMutexSecurity()
+    {
+        var sec = new MutexSecurity();
+        sec.AddAccessRule(new MutexAccessRule(new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null), MutexRights.FullControl, AccessControlType.Allow));
+        sec.AddAccessRule(new MutexAccessRule(new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null), MutexRights.FullControl, AccessControlType.Allow));
+        return sec;
+    }
+
+    internal static Mutex CreateAdminMutex(string name) =>
+        MutexAcl.Create(false, name, out _, AdminMutexSecurity());
+
+    static T WithConfigLock<T>(Func<T> action)
+    {
+        lock (Lock)
+        {
+            Mutex? m = null;
+            bool locked = false;
+            try
+            {
+                m = CreateAdminMutex(@"Global\vmlab-config");
+                try { locked = m.WaitOne(15_000); }
+                catch (AbandonedMutexException) { locked = true; }
+                if (!locked) throw new TimeoutException("timed out waiting for config lock");
+            }
+            catch (UnauthorizedAccessException)
+            {
+                // Unprivileged read-only caller or test: fall back to process-local lock.
+                m?.Dispose();
+                m = null;
+            }
+            try { return action(); }
+            finally
+            {
+                if (locked && m is not null) { try { m.ReleaseMutex(); } catch { } }
+                m?.Dispose();
+            }
+        }
+    }
+
     public static Config Load()
     {
-        if (!System.IO.File.Exists(Paths.ConfigFile)) return new Config();
-        return Parse(System.IO.File.ReadAllText(Paths.ConfigFile));
+        for (int i = 0; i < 3; i++)
+        {
+            try
+            {
+                if (!System.IO.File.Exists(Paths.ConfigFile)) return new Config();
+                return Parse(System.IO.File.ReadAllText(Paths.ConfigFile));
+            }
+            catch (IOException) when (i < 2) { Thread.Sleep(50); }
+        }
+        return new Config();
     }
 
     internal static Config Parse(string json)
@@ -48,6 +100,7 @@ sealed partial class Config
         {
             AllowedSids = j["allowedSids"]?.AsArray().Select(x => x!.GetValue<string>()).ToList() ?? [],
             DefaultImage = j["defaultImage"]?.GetValue<string>() ?? DefaultName,
+            Standby = j["standby"]?.GetValue<bool>(),
         };
         foreach (var (name, v) in j["images"]?.AsObject() ?? [])
             c.Images[name] = new ImageInfo
@@ -66,19 +119,25 @@ sealed partial class Config
         var images = new JsonObject();
         foreach (var (name, i) in Images)
             images[name] = new JsonObject { ["file"] = i.File, ["password"] = i.Password, ["evalExpires"] = i.EvalExpires, ["windows"] = i.Windows, ["owner"] = i.Owner };
-        System.IO.File.WriteAllText(Paths.ConfigFile, new JsonObject
+        var root = new JsonObject
         {
             ["allowedSids"] = new JsonArray(AllowedSids.Select(s => (JsonNode)s).ToArray()),
             ["defaultImage"] = DefaultImage,
             ["images"] = images,
-        }.ToJsonString(new() { WriteIndented = true }));
+        };
+        if (Standby.HasValue) root["standby"] = Standby.Value;
+        var tmp = $"{Paths.ConfigFile}.{Guid.NewGuid():N}.tmp";
+        try
+        {
+            System.IO.File.WriteAllText(tmp, root.ToJsonString(new() { WriteIndented = true }));
+            System.IO.File.Move(tmp, Paths.ConfigFile, overwrite: true);
+        }
+        finally { try { if (System.IO.File.Exists(tmp)) System.IO.File.Delete(tmp); } catch { } }
     }
 
-    // Load, change and save in one step, so changes from two requests at once don't overwrite each other.
-    public static void Update(Action<Config> change)
-    {
-        lock (Lock) { var c = Load(); change(c); c.Save(); }
-    }
+    // Load, change and save in one step across service and setup, so concurrent updates don't overwrite each other.
+    public static Config Update(Action<Config> change) =>
+        WithConfigLock(() => { var c = Load(); change(c); c.Save(); return c; });
 
     public ImageInfo Image(string name) =>
         Images.TryGetValue(name, out var i) ? i : throw new ArgumentException(

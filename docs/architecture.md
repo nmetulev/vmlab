@@ -57,10 +57,10 @@ flowchart LR
     Core --> Net["Default Switch +<br/>internet-only rules<br/>(or no network: --offline)"]
     Core -- "PowerShell Direct<br/>(no network)" --> VM
     subgraph VM["Windows VM"]
-        Inbox["C:\vmlab\inbox"] --> Helper["Guest helper<br/>(signed-in desktop)"]
+        PipeG["\\.\pipe\vmlab-desktop<br/>(hardened single-instance pipe)"] --> Helper["Guest helper<br/>(signed-in desktop)"]
+        Helper --> Spare["Warm spare powershell.exe<br/>(job-worker.ps1)"]
         Helper --> UiExe["vmlab-ui.exe<br/>(vmlab ui: UI Automation;<br/>vmlab record: MP4 in the background)"]
-        Helper --> Outbox["C:\vmlab\outbox"]
-        Admin["Admin jobs<br/>(elevated, no desktop)"]
+        Admin["Admin jobs<br/>(elevated warm spare in C:\vmlab\admin)"]
     end
 ```
 
@@ -76,25 +76,37 @@ workers, with the Hyper-V module loaded and a PowerShell Direct session open per
 second:
 
 - Each VM records who created it, and only that user (or an elevated admin) can use it.
-- A new VM gets a **copy-on-write disk** on top of a read-only base image (its parent disk is also how vmlab knows,
+- A new VM gets a **copy-on-write disk** on top of a read-only base image (its parent disk chain is also how vmlab knows,
   later, which image and password a VM has). `vmlab image save` merges a stopped VM's disk with its image into a new
-  image. It starts in seconds, uses little space,
-  and deleting it throws away every change. VMs are turned off, not saved, when your PC shuts down, and don't come back
-  until `vmlab start`.
+  image. When standby is enabled (default on single-user PCs, default off on multi-user/shared hosts; toggle with
+  `vmlab setup --standby on|off`), the service keeps at most one **saved-state standby VM** (0 GB idle RAM, hidden from
+  `vmlab list` and `list --json`, keyed on the default image's name, file identity, current gateway, and helper version,
+  replenished only after 60 s of real idleness). Default `vmlab new` claims it atomically in a few seconds; `--offline`,
+  custom `--cpu`/`--memory`, or non-default `--image` boot cold without checkpoint overhead. `vmlab reset` restores a
+  VM's `vmlab-clean` Hyper-V Standard Checkpoint in seconds (or recreates a cold VM's differencing disk and snapshots it
+  lazily for future resets). Startup gates PowerShell Direct on Hyper-V `Heartbeat == OK`, caches the opened session,
+  and disables WinRE Automatic Repair so repeated hard power-offs never strand `vmlab start`.
 - The VM is on Hyper-V's Default Switch with **internet-only rules** enforced by Hyper-V in both directions: private
   IPv4 ranges (so your PC and other VMs too), multicast, broadcast and all IPv6 are blocked; only DNS and DHCP with the
   switch's gateway are allowed. Code inside the VM can't undo them. Public addresses your PC routes over a VPN are not
   blocked. `--offline` VMs have no network adapter at all.
 - vmlab-core talks to the VM over **PowerShell Direct**, which goes through Hyper-V itself rather than the network.
   Copies into the VM use Hyper-V's `Copy-VMFile`, which is also host-to-VM only, so the VM can't use it to reach your PC.
-  Copies out of the VM come back as plain bytes (a folder as one zip) into a staging file the service names. The
-  service then unpacks them as you, after checking that every file name stays inside the folder you copy to. So a
-  VM never decides which file on your PC gets written.
+  Copies out of the VM (and recordings) come back in 4 MB chunks with transient-error retries (and adaptive per-chunk
+  GZip with host-side decompressed size bounds for compressible files, or `Fastest` zip compression for folders) into a
+  staging file the service names. The service then unpacks them as you, after checking that every file name stays inside
+  the folder you copy to. So a VM never decides which file on your PC gets written.
 
 Inside the VM, the **guest helper** starts when the `vmlab` account signs in, so it runs on the real desktop where
-UI apps and UI automation work. It watches `C:\vmlab\inbox` for jobs and writes their output and exit code to
-`C:\vmlab\outbox`. Admin jobs (`exec --admin`) don't go through the helper: vmlab-core runs them elevated over
-PowerShell Direct, without a desktop.
+UI apps and UI automation work. It listens on a single hardened local named pipe (`\\.\pipe\vmlab-desktop`,
+`FILE_FLAG_FIRST_PIPE_INSTANCE`, max 1 instance, ReadWrite-only user ACL, client-side `TokenImpersonationLevel.Identification`
++ `GetNamedPipeServerProcessId` verified against admin-only `C:\vmlab\admin\helper.pid`). Desktop `exec` and elevated
+`exec --admin` run each job in a **pre-spawned warm spare `powershell.exe` child process** (`job-worker.ps1`), preserving
+full OS-process isolation (`Add-Type`, `[Console]::WriteLine`, `[Environment]::Exit(N)`, default CWD `C:\Windows\System32`)
+without paying PowerShell startup on the hot path. `vmlab ui` and `vmlab record --start` launch `vmlab-ui.exe` directly
+over the pipe, and Ctrl+C uses per-job cancel flags/PIDs so cancelling an `exec` never interrupts a running recording.
+On already-built base images, vmlab auto-upgrades the helper on first connect and recovers a dead helper via
+`schtasks /run /tn vmlab-guest`.
 
 `vmlab ui` is a desktop job too. vmlab.exe carries a small `vmlab-ui.exe` (built on the UI Automation engine behind
 `winapp ui`), which setup installs next to the scripts. The first `vmlab ui` call on a VM copies it in with
@@ -125,25 +137,25 @@ sequenceDiagram
     end
     Svc->>Core: run exec as you (script saved to a staging folder)
     Core->>Core: is vm1 yours? (else: "no VM named vm1")
-    Core->>Helper: is the helper running? (else: error right away)
-    Core->>Helper: write job.script.ps1 + wrapper job.ps1 to the inbox
-    Helper->>Helper: run the job (UTF-8 output, exit code, time limit)
-    Helper-->>Core: job.out, job.err, job.exit in the outbox
+    Core->>Helper: connect to \\.\pipe\vmlab-desktop + verify helper PID
+    Helper->>Helper: run script in a pre-spawned warm spare (job-worker.ps1)
+    Helper-->>Core: JSON response (exit code, stdout, stderr)
     Core-->>Svc: result JSON
     Svc-->>CLI: stdout, stderr, exit code
-    Note over CLI,Svc: Ctrl+C closes the pipe: the service stops Core and kills the job in the VM
+    Note over CLI,Svc: Ctrl+C closes the pipe: the service stops Core and writes a per-job cancel flag in C:\vmlab\cancel
 ```
 
 The CLI sends the request and waits. If another command is already running on that VM, the service says so and
-queues this one. vmlab-core checks that the guest helper is alive, so a broken VM fails at once instead of after the
-time limit. It then drops two files into the VM: your script, and a small wrapper that makes output UTF-8 and the exit
-code that of your script's `exit N` (or else the last program it ran).
+queues this one. vmlab-core verifies ownership and connects over PowerShell Direct to the guest helper's hardened
+local named pipe (`\\.\pipe\vmlab-desktop`), checking the pipe server's PID against admin-only
+`C:\vmlab\admin\helper.pid` so a broken or squatted helper is caught immediately.
 
-The helper runs the job on the desktop, kills it if it runs past the time limit (default 10 minutes, `--timeout`),
-and writes the output and exit code to the outbox. vmlab-core reads them back (at most the last 256 KB of each) and
-deletes the job's files, and the CLI prints them and exits with
-the same code, so a failing test fails your script too. If you press Ctrl+C, the pipe closes. The service notices,
-stops vmlab-core, and kills the job inside the VM, so the next command doesn't have to wait for it.
+The helper dispatches the script to a pre-spawned warm spare `powershell.exe` child (`job-worker.ps1`), which refreshes
+`PATH` from the registry, runs the script with UTF-8 output and full OS-process isolation, and returns its exit code
+plus up to the last 256 KB of stdout and stderr over the pipe. The CLI prints them and exits with the same code, so a
+failing test fails your script too. If you press Ctrl+C, the pipe closes. The service notices, stops vmlab-core, and
+cancels only that job (writing a per-job flag under read-only `C:\vmlab\cancel\` for desktop jobs, or terminating the
+admin PID stored under `C:\vmlab\admin\` for `--admin` jobs) so any active screen recording keeps running untouched.
 
 `exec`, `ui` and `cp` can also return one JSON result (`--json`, and MCP's structuredContent): `outcome` says whether
 the command ran (`ok`, `script_failed` with the script's own `exit`) or vmlab couldn't run it (`timeout`, `vm_error`,

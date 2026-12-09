@@ -31,11 +31,18 @@ static class ServiceHost
 
 sealed partial class PipeServer : BackgroundService
 {
-    static readonly HashSet<string> Verbs = ["new", "start", "exec", "exec-admin", "ui", "record-start", "record-stop", "cp-in", "cp-out", "screenshot", "rm", "list", "ping", "images", "image-rm", "image-default", "image-save", "stop", "console"];
+    static readonly HashSet<string> Verbs = ["new", "start", "reset", "exec", "exec-admin", "ui", "record-start", "record-stop", "cp-in", "cp-out", "screenshot", "rm", "list", "ping", "images", "image-rm", "image-default", "image-save", "stop", "console", "standby-reconcile"];
     readonly ConcurrentDictionary<string, SemaphoreSlim> _vmLocks = new(StringComparer.OrdinalIgnoreCase);
+    readonly ConcurrentDictionary<string, int> _vmGen = new(StringComparer.OrdinalIgnoreCase);
+    readonly SemaphoreSlim _standbyGate = new(1, 1);
+    readonly SemaphoreSlim _standbyClaimLock = new(1, 1);
+    int _activeRequests;
+    long _lastActivityTicks = Environment.TickCount64;
     readonly string _tmp = Path.Combine(Paths.Data, "tmp");
-    // Warm vmlab-core.ps1 workers. Requests for different VMs run in parallel, each on its own worker.
-    readonly ConcurrentBag<Worker> _idle = new();
+    // Warm vmlab-core.ps1 workers with VM affinity so cached PSSession/CIM handles stay hot per VM.
+    readonly Lock _idleLock = new();
+    readonly List<Worker> _idle = [];
+    static volatile bool _preferPwsh = true;
 
     [GeneratedRegex(@"^[A-Za-z0-9][A-Za-z0-9_.-]{1,39}$")] private static partial Regex NameRx();
 
@@ -45,8 +52,14 @@ sealed partial class PipeServer : BackgroundService
         // Staging left over from a crash (setup's own folders belong to a setup that may be running).
         foreach (var d in Directory.GetDirectories(_tmp).Where(d => !Path.GetFileName(d).StartsWith("setup-"))) try { Directory.Delete(d, true); } catch { }
         foreach (var f in Directory.GetFiles(_tmp)) try { File.Delete(f); } catch { }
-        Log($"vmlab {Program.Version} started");
-        _idle.Add(Worker.Start());
+        Log($"vmlab {Program.Version} started (shell: {Worker.ResolveShell(_preferPwsh)})");
+        Interlocked.Exchange(ref _lastActivityTicks, Environment.TickCount64);
+        _ = Task.Run(async () =>
+        {
+            try { var w = await Worker.StartAsync(stop); ReturnWorker(w, null); }
+            catch (Exception e) { Log($"warmup worker failed: {e.Message}"); }
+            ScheduleStandbyReplenish(stop, startupDelayMs: 60_000, idleDelayMs: 60_000);
+        }, stop);
         // The first instance fails if another program already holds the pipe name, instead of sharing it.
         var first = PipeOptions.FirstPipeInstance;
         while (!stop.IsCancellationRequested)
@@ -127,13 +140,16 @@ sealed partial class PipeServer : BackgroundService
             return new JsonObject
             {
                 ["ok"] = true, ["version"] = Program.Version, ["defaultImage"] = cfg.DefaultImage,
+                ["standbyEnabled"] = cfg.EffectiveStandby,
                 ["images"] = new JsonArray(cfg.Images.Select(i => (JsonNode)new JsonObject { ["name"] = i.Key, ["evalExpires"] = i.Value.EvalExpires }).ToArray()),
             };
         }
 
         var name = req["name"]?.GetValue<string>();
         if (name is not null && !NameRx().IsMatch(name)) throw new ArgumentException("VM names are 2-40 letters, digits, '.', '_' or '-'");
-        if (name is null && verb is not ("new" or "list" or "images" or "image-rm" or "image-default")) throw new ArgumentException("missing VM name");
+        if (name is not null && name.StartsWith("vmlab-standby", StringComparison.OrdinalIgnoreCase))
+            throw new ArgumentException("VM names starting with 'vmlab-standby' are reserved for internal standby VMs");
+        if (name is null && verb is not ("new" or "list" or "images" or "image-rm" or "image-default" or "standby-reconcile")) throw new ArgumentException("missing VM name");
         var image = req["image"]?.GetValue<string>();
         if (image is not null && !Config.ValidName(image)) throw new ArgumentException("image names are 2-40 letters, digits, '.', '_' or '-'");
 
@@ -143,10 +159,25 @@ sealed partial class PipeServer : BackgroundService
         string owner = ""; bool admin = false;
         pipe.RunAsClient(() => { using var id = WindowsIdentity.GetCurrent(); owner = id.User!.Value; admin = new WindowsPrincipal(id).IsInRole(WindowsBuiltInRole.Administrator); });
         args.AddRange(["-Owner", owner, "-Admin", admin ? "true" : "false"]);
+        if (verb == "standby-reconcile")
+        {
+            if (!admin) throw new UnauthorizedAccessException("only an administrator can reconcile standby");
+            var cfg = Config.Load();
+            if (!cfg.EffectiveStandby)
+                _ = Task.Run(async () => { try { await RunCoreAsync(["-Verb", "standby-prune"], 120, null, stop); } catch { } }, stop);
+            else
+                ScheduleStandbyReplenish(stop, startupDelayMs: 5_000, idleDelayMs: 60_000);
+            return new JsonObject { ["ok"] = true, ["standbyEnabled"] = cfg.EffectiveStandby };
+        }
         if (verb == "image-default")
         {
             // The image 'vmlab new' uses when none is named, for every user of this PC.
             Config.Update(c => { c.Image(image ?? throw new ArgumentException("missing image")); c.DefaultImage = image; });
+            _ = Task.Run(async () =>
+            {
+                try { await RunCoreAsync(["-Verb", "standby-prune"], 120, null, stop); } catch { }
+                ScheduleStandbyReplenish(stop, startupDelayMs: 60_000, idleDelayMs: 60_000);
+            }, stop);
             return new JsonObject { ["ok"] = true };
         }
         if (verb == "image-rm")
@@ -160,6 +191,12 @@ sealed partial class PipeServer : BackgroundService
         var stage = Path.Combine(_tmp, Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(stage);
         string? exportFrom = null, exportTo = null, exportLeaf = null;
+        bool tracked = verb is not ("list" or "ping" or "images");
+        if (tracked)
+        {
+            Interlocked.Increment(ref _activeRequests);
+            Interlocked.Exchange(ref _lastActivityTicks, Environment.TickCount64);
+        }
         try
         {
             switch (verb)
@@ -222,6 +259,14 @@ sealed partial class PipeServer : BackgroundService
                     args.AddRange(["-Dst", exportFrom]);
                     break;
             }
+            string? jobId = verb is "exec" or "exec-admin" or "ui" ? "job-" + Guid.NewGuid().ToString("N")[..8] : null;
+            if (jobId is not null) args.AddRange(["-JobId", jobId]);
+            // Compute standby eligibility before acquiring per-VM lock so config I/O errors can never leak _vmLocks.
+            bool standbyEligible = verb == "new"
+                && req["offline"]?.GetValue<bool>() != true
+                && (req["cpu"]?.GetValue<int>() ?? 4) == 4
+                && (req["memGB"]?.GetValue<int>() ?? 4) == 4
+                && (image is null || string.Equals(image, Config.Load().DefaultImage, StringComparison.OrdinalIgnoreCase));
             // Commands for one VM run one at a time, except rm: deleting a VM stuck in a long command shouldn't wait.
             var lk = name is null || verb == "rm" ? null : _vmLocks.GetOrAdd(name, _ => new SemaphoreSlim(1, 1));
             if (lk is not null && !lk.Wait(0))
@@ -229,16 +274,46 @@ sealed partial class PipeServer : BackgroundService
                 await progress($"{name} is busy with another command; waiting for it to finish");
                 await lk.WaitAsync(gone);
             }
+            bool claimedStandbySlot = false;
             JsonObject r;
             try
             {
-                r = await RunCoreAsync(args, timeout + 300, progress, gone);
-                // The caller left before the command finished: stop its job in the VM too, so the next command can run.
-                if (gone.IsCancellationRequested && !stop.IsCancellationRequested && verb is "exec" or "exec-admin")
-                    await RunCoreAsync(["-Verb", "cancel", "-Name", name!, "-Owner", owner, "-Admin", admin ? "true" : "false"], 120, null, stop);
+                if (verb == "new")
+                {
+                    // Only acquire the standby claim slot for standby-eligible default 'new' requests so cold --offline or
+                    // custom-sized 'new' requests never starve a concurrent default 'new' from claiming the ready standby.
+                    claimedStandbySlot = standbyEligible && _standbyClaimLock.Wait(0);
+                    args.AddRange(["-AllowStandby", claimedStandbySlot ? "true" : "false"]);
+                }
+                if (name is not null)
+                {
+                    int gen = verb is "new" or "start" or "reset" or "stop" or "rm" ? _vmGen.AddOrUpdate(name, 1, (_, v) => v + 1) : _vmGen.GetOrAdd(name, 1);
+                    args.AddRange(["-VmGen", gen.ToString()]);
+                }
+                // Do not kill the worker on caller disconnect during 'reset' so Restore-VMSnapshot + Notes re-apply cannot be torn.
+                var runCancel = verb == "reset" ? stop : gone;
+                r = await RunCoreAsync(args, timeout + 300, progress, runCancel, name);
+                // The caller left before the command finished: stop ONLY this job in the VM so recordings keep running.
+                if (gone.IsCancellationRequested && !stop.IsCancellationRequested && verb is "exec" or "exec-admin" or "ui")
+                {
+                    var cancelArgs = new List<string> { "-Verb", "cancel", "-Name", name!, "-Owner", owner, "-Admin", admin ? "true" : "false", "-JobKind", verb == "exec-admin" ? "admin" : "desktop" };
+                    if (jobId is not null) cancelArgs.AddRange(["-JobId", jobId]);
+                    await RunCoreAsync(cancelArgs, 120, null, stop, name);
+                }
             }
-            finally { lk?.Release(); }
-            if (r["ok"]?.GetValue<bool>() == true) UpdateImages(verb, req, r, image, owner);
+            finally
+            {
+                if (claimedStandbySlot) _standbyClaimLock.Release();
+                lk?.Release();
+            }
+            if (r["ok"]?.GetValue<bool>() == true)
+            {
+                if (verb == "new" && r["name"]?.GetValue<string>() is { Length: > 0 } createdName)
+                    _vmGen.TryAdd(createdName, 1);
+                UpdateImages(verb, req, r, image, owner);
+                if (verb is "new" or "rm" or "image-rm")
+                    ScheduleStandbyReplenish(stop, startupDelayMs: 60_000, idleDelayMs: 60_000);
+            }
             if (r["ok"]?.GetValue<bool>() == true && exportFrom is not null)
             {
                 if (r["dir"]?.GetValue<bool>() == true) UserFiles.ExportZip(pipe, exportFrom, exportTo!, gone);
@@ -246,7 +321,57 @@ sealed partial class PipeServer : BackgroundService
             }
             return r;
         }
-        finally { try { Directory.Delete(stage, true); } catch { } }
+        finally
+        {
+            if (tracked)
+            {
+                Interlocked.Exchange(ref _lastActivityTicks, Environment.TickCount64);
+                Interlocked.Decrement(ref _activeRequests);
+            }
+            try { Directory.Delete(stage, true); } catch { }
+        }
+    }
+
+    void ScheduleStandbyReplenish(CancellationToken stop, int startupDelayMs, int idleDelayMs)
+    {
+        if (stop.IsCancellationRequested) return;
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await Task.Delay(startupDelayMs, stop);
+                if (!await _standbyGate.WaitAsync(0, stop)) return;
+                try
+                {
+                    // Wait for real idleness (>= 60 s since last mutating/VM command, and zero active commands) so
+                    // background standby building never competes with foreground work or benchmarks.
+                    while (!stop.IsCancellationRequested)
+                    {
+                        var idleMs = Environment.TickCount64 - Interlocked.Read(ref _lastActivityTicks);
+                        if (Volatile.Read(ref _activeRequests) == 0 && idleMs >= idleDelayMs) break;
+                        await Task.Delay(1000, stop);
+                    }
+                    if (stop.IsCancellationRequested) return;
+                    var cfg = Config.Load();
+                    if (!cfg.EffectiveStandby)
+                    {
+                        await RunCoreAsync(["-Verb", "standby-prune"], 120, null, stop);
+                        return;
+                    }
+                    if (cfg.Images.Count == 0) return;
+                    var r = await RunCoreAsync(["-Verb", "standby-prepare"], 600, null, stop);
+                    if (r["created"]?.GetValue<bool>() == true)
+                        Log($"standby ready: {r["name"]} ({r["sec"]}s)");
+                    else if (r["skipped"]?.GetValue<string>() is { } sk)
+                        Log($"standby skipped: {sk}");
+                    else if (r["ok"]?.GetValue<bool>() != true)
+                        Log($"standby failed: {r["error"]}");
+                }
+                finally { _standbyGate.Release(); }
+            }
+            catch (OperationCanceledException) { }
+            catch (Exception e) { Log($"standby error: {e.Message}"); }
+        }, stop);
     }
 
     // Image changes the core made are recorded in config.json (only the service writes it while it runs).
@@ -297,54 +422,144 @@ sealed partial class PipeServer : BackgroundService
 
     [GeneratedRegex(@"^[A-Za-z]:[\\/]")] private static partial Regex AbsPathRx();
 
+    Worker? TakeIdleWorker(string? vmName)
+    {
+        lock (_idleLock)
+        {
+            for (int i = _idle.Count - 1; i >= 0; i--)
+                if (_idle[i].P.HasExited) { _idle[i].Stop(); _idle.RemoveAt(i); }
+            if (_idle.Count == 0) return null;
+            int pick = -1;
+            if (vmName is not null)
+                pick = _idle.FindIndex(x => x.KnownVms.Contains(vmName));
+            if (pick < 0)
+            {
+                // Prefer the worker with the fewest active VM sessions so hot VM-affinity workers stay warm.
+                pick = 0;
+                for (int i = 1; i < _idle.Count; i++)
+                    if (_idle[i].KnownVms.Count < _idle[pick].KnownVms.Count) pick = i;
+            }
+            var w = _idle[pick];
+            _idle.RemoveAt(pick);
+            return w;
+        }
+    }
+
+    void ReturnWorker(Worker w, string? vmName)
+    {
+        if (vmName is not null) w.KnownVms.Add(vmName);
+        lock (_idleLock)
+        {
+            if (!w.P.HasExited && _idle.Count < 4) { _idle.Add(w); return; }
+        }
+        w.Stop();
+    }
+
     // Runs one request on a warm vmlab-core.ps1 worker and passes its '@progress ' lines to the caller. Ends early if the
     // caller leaves or the time is up; that worker is then stopped, since it may still be busy.
-    async Task<JsonObject> RunCoreAsync(List<string> args, int timeoutSec, Func<string, Task>? progress, CancellationToken cancel)
+    async Task<JsonObject> RunCoreAsync(List<string> args, int timeoutSec, Func<string, Task>? progress, CancellationToken cancel, string? vmName = null)
     {
         var result = Path.Combine(_tmp, $"result-{Guid.NewGuid():N}.json");
         var req = new JsonObject { ["Result"] = result };
         for (int i = 0; i + 1 < args.Count; i += 2) req[args[i].TrimStart('-')] = args[i + 1];
+        var reqJson = req.ToJsonString();
+
         Worker? w = null;
-        while (_idle.TryTake(out var idle)) { if (!idle.P.HasExited) { w = idle; break; } idle.Stop(); }
-        w ??= Worker.Start();
-        using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancel); cts.CancelAfter(TimeSpan.FromSeconds(timeoutSec));
         bool done = false;
-        try
+        for (int attempt = 0; attempt < 2; attempt++)
         {
-            await w.P.StandardInput.WriteLineAsync(req.ToJsonString()); await w.P.StandardInput.FlushAsync();
-            while (await w.P.StandardOutput.ReadLineAsync(cts.Token) is { } l)
+            var pooled = attempt == 0 ? TakeIdleWorker(vmName) : null;
+            w = pooled ?? await Worker.StartAsync(cancel);
+            using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancel); cts.CancelAfter(TimeSpan.FromSeconds(timeoutSec));
+            bool wrote = false;
+            try
             {
-                if (l == "@done") { done = true; break; }
-                if (progress is not null && l.StartsWith("@progress ")) await progress(l["@progress ".Length..]);
+                await w.P.StandardInput.WriteLineAsync(reqJson); await w.P.StandardInput.FlushAsync();
+                wrote = true;
+                while (await w.P.StandardOutput.ReadLineAsync(cts.Token) is { } l)
+                {
+                    if (l == "@done") { done = true; break; }
+                    if (progress is not null && l.StartsWith("@progress ")) await progress(l["@progress ".Length..]);
+                }
+                break;
+            }
+            catch (OperationCanceledException)
+            {
+                w.Stop();
+                return new JsonObject { ["ok"] = false, ["error"] = cancel.IsCancellationRequested ? "cancelled" : $"timed out after {timeoutSec}s" };
+            }
+            catch (Exception e) when (e is IOException or ObjectDisposedException)
+            {
+                w.Stop();
+                // If an idle pooled worker died before accepting input, transparently start a fresh worker once.
+                if (pooled is not null && !wrote && attempt == 0) continue;
+                return new JsonObject { ["ok"] = false, ["error"] = "vmlab-core failed: " + (w.Errors() is { Length: > 0 } errs ? errs : e.Message) };
             }
         }
-        catch (OperationCanceledException)
-        {
-            w.Stop();
-            return new JsonObject { ["ok"] = false, ["error"] = cancel.IsCancellationRequested ? "cancelled" : $"timed out after {timeoutSec}s" };
-        }
-        if (done && _idle.Count < 4) _idle.Add(w); else w.Stop();
+        JsonObject? parsed = null;
         try
         {
-            if (File.Exists(result)) return JsonNode.Parse(File.ReadAllText(result).TrimStart('\uFEFF'))!.AsObject();
-            return new JsonObject { ["ok"] = false, ["error"] = "vmlab-core failed: " + w.Errors() };
+            if (File.Exists(result)) parsed = JsonNode.Parse(File.ReadAllText(result).TrimStart('\uFEFF'))!.AsObject();
         }
         finally { try { File.Delete(result); } catch { } }
+        var affinityVm = vmName ?? parsed?["name"]?.GetValue<string>();
+        if (affinityVm is not null && affinityVm.StartsWith("vmlab-standby-", StringComparison.OrdinalIgnoreCase))
+            affinityVm = null;
+        if (done && w is not null) ReturnWorker(w, affinityVm); else w?.Stop();
+        if (parsed is not null) return parsed;
+        return new JsonObject { ["ok"] = false, ["error"] = "vmlab-core failed: " + (w?.Errors() ?? "worker exited") };
     }
 
-    sealed class Worker
+    internal sealed class Worker
     {
         public required Process P;
+        public HashSet<string> KnownVms { get; } = new(StringComparer.OrdinalIgnoreCase);
         readonly System.Collections.Concurrent.ConcurrentQueue<string> _err = new();
 
-        public static Worker Start()
+        internal static string ResolveShell(bool preferPwsh, string? programFiles = null)
         {
-            var psi = new ProcessStartInfo("powershell.exe") { UseShellExecute = false, CreateNoWindow = true, RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true };
+            if (preferPwsh)
+            {
+                var pf = programFiles ?? Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
+                var pwsh = Path.Combine(pf, "PowerShell", "7", "pwsh.exe");
+                if (File.Exists(pwsh)) return pwsh;
+            }
+            return "powershell.exe";
+        }
+
+        public static async Task<Worker> StartAsync(CancellationToken cancel)
+        {
+            var shell = ResolveShell(_preferPwsh);
+            try { return await StartShellAsync(shell, cancel); }
+            catch (OperationCanceledException) when (cancel.IsCancellationRequested) { throw; }
+            catch when (!shell.Equals("powershell.exe", StringComparison.OrdinalIgnoreCase))
+            {
+                _preferPwsh = false;
+                Log("pwsh worker failed to start; falling back to powershell.exe");
+                return await StartShellAsync("powershell.exe", cancel);
+            }
+        }
+
+        static async Task<Worker> StartShellAsync(string shell, CancellationToken cancel)
+        {
+            var psi = new ProcessStartInfo(shell) { UseShellExecute = false, CreateNoWindow = true, RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true };
             foreach (var x in new[] { "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", Path.Combine(Paths.Scripts, "vmlab-core.ps1") }) psi.ArgumentList.Add(x);
             var w = new Worker { P = Process.Start(psi)! };
             w.P.ErrorDataReceived += (s, e) => { if (e.Data is { } d) { w._err.Enqueue(d); while (w._err.Count > 50) w._err.TryDequeue(out _); } };
             w.P.BeginErrorReadLine();
-            return w;
+            using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancel);
+            cts.CancelAfter(TimeSpan.FromSeconds(30));
+            try
+            {
+                while (await w.P.StandardOutput.ReadLineAsync(cts.Token) is { } line)
+                    if (line == "@ready") return w;
+                throw new InvalidOperationException("worker exited before ready: " + w.Errors());
+            }
+            catch
+            {
+                w.Stop();
+                throw;
+            }
         }
 
         public string Errors() => string.Join("\n", _err);

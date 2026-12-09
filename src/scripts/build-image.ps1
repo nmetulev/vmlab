@@ -82,7 +82,7 @@ try {
   if ($arch -ne $hostArch) { throw "This image is $arch Windows, but this PC is $hostArch. Use an image made for $hostArch." }
   $state = "$(Get-Content "${w}:\Windows\Setup\State\State.ini" -ErrorAction SilentlyContinue)"
   if ($state -notmatch 'IMAGE_STATE_GENERALIZE_RESEAL_TO_OOBE|IMAGE_STATE_UNDEPLOYABLE' -and $state) { throw "This VHDX is an already set-up Windows (not generalized). Use a sysprepped VHDX or an ISO." }
-  New-Item -ItemType Directory -Force "${w}:\Windows\Panther", "${w}:\vmlab\inbox", "${w}:\vmlab\outbox" | Out-Null
+  New-Item -ItemType Directory -Force "${w}:\Windows\Panther", "${w}:\vmlab\outbox" | Out-Null
   # Hyper-V gives VMs a clock in this PC's *system* time zone (on Cloud PCs often UTC, even when the user's session
   # shows local time), so the guest must use the same zone or its clock is off by hours.
   $tz = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\TimeZoneInformation').TimeZoneKeyName
@@ -93,6 +93,7 @@ try {
   (Get-Content (Join-Path $here 'unattend.xml') -Raw).Replace('__PASSWORD__', (& $x $Password)).Replace('__ARCH__', $hostArch).Replace('__TIMEZONE__', (& $x $tz)).Replace('__LANG__', (& $x $lang)) |
     Set-Content "${w}:\Windows\Panther\unattend.xml" -Encoding UTF8
   Copy-Item (Join-Path $here 'guest-helper.ps1') "${w}:\vmlab\guest-helper.ps1" -Force
+  Copy-Item (Join-Path $here 'job-worker.ps1') "${w}:\vmlab\job-worker.ps1" -Force
   & reg load HKLM\VMLAB_IMG "${w}:\Windows\System32\config\SOFTWARE" | Out-Null
   try {
     & reg add 'HKLM\VMLAB_IMG\Microsoft\Windows\CurrentVersion\Run' /v vmlab-guest /t REG_SZ /d 'powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File C:\vmlab\guest-helper.ps1' /f | Out-Null
@@ -110,10 +111,16 @@ Set-VM -Name $vm -ProcessorCount 4 -StaticMemory -AutomaticCheckpointsEnabled $f
 try { Set-VMKeyProtector -VMName $vm -NewLocalKeyProtector; Enable-VMTPM -VMName $vm } catch { }
 Start-VM $vm
 $cred = New-Object PSCredential('vmlab', (ConvertTo-SecureString $Password -AsPlainText -Force))
-$sw = [Diagnostics.Stopwatch]::StartNew(); $ok = $false; $next = 60
+$sw = [Diagnostics.Stopwatch]::StartNew(); $ok = $false; $next = 60; $probeEvery = 0
 while (-not $ok -and $sw.Elapsed.TotalMinutes -lt 40) {
-  Start-Sleep 15
+  Start-Sleep 5
   if ($sw.Elapsed.TotalSeconds -ge $next) { Say ("Still setting up Windows ({0:N0} min)" -f $sw.Elapsed.TotalMinutes); $next += 60 }
+  $hb = Get-VMIntegrationService -VMName $vm -ErrorAction SilentlyContinue | Where-Object { $_.Id -like '*84E2B2A2-4929-4248-A510-B1A808F04F11*' -or $_.Name -eq 'Heartbeat' } | Select-Object -First 1
+  $hbOk = $hb -and ($hb.PrimaryOperationalStatus -eq 'Ok' -or $hb.PrimaryStatusDescription -eq 'OK')
+  if (-not $hbOk) {
+    $probeEvery++
+    if ($sw.Elapsed.TotalSeconds -lt 30 -or ($probeEvery % 3) -ne 0) { continue }
+  }
   try { $ok = Invoke-Command -VMName $vm -Credential $cred -ErrorAction Stop -ScriptBlock { (Test-Path C:\vmlab\outbox\alive.txt) -and (((Get-Date) - (Get-Item C:\vmlab\outbox\alive.txt).LastWriteTime).TotalSeconds -lt 10) } } catch { }
 }
 if (-not $ok) { throw 'The image did not reach a signed-in desktop within 40 minutes.' }
@@ -131,6 +138,62 @@ Invoke-Command -VMName $vm -Credential $cred -ScriptBlock {
   Remove-Item C:\vmlab\outbox\* -Force -ErrorAction SilentlyContinue
   # The answer file holds the VM password in plain text; it is no longer needed.
   Remove-Item C:\Windows\Panther\unattend.xml -Force -ErrorAction SilentlyContinue
+  # Harden C:\vmlab root (strip inherited Authenticated Users:Modify from C:\), keep admin/cancel protected,
+  # and allow Users write access only to leaf folders (outbox, rec).
+  $adminSid = New-Object System.Security.Principal.SecurityIdentifier 'S-1-5-32-544'
+  $sysSid   = New-Object System.Security.Principal.SecurityIdentifier 'S-1-5-18'
+  $usrSid   = New-Object System.Security.Principal.SecurityIdentifier 'S-1-5-32-545'
+  $inherit  = [System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit
+  $noProp   = [System.Security.AccessControl.PropagationFlags]::None
+  $allow    = [System.Security.AccessControl.AccessControlType]::Allow
+  New-Item -ItemType Directory -Force 'C:\vmlab', 'C:\vmlab\admin', 'C:\vmlab\cancel', 'C:\vmlab\outbox', 'C:\vmlab\rec' | Out-Null
+  foreach ($roDir in 'C:\vmlab', 'C:\vmlab\cancel') {
+    $dAcl = New-Object System.Security.AccessControl.DirectorySecurity
+    $dAcl.SetOwner($adminSid)
+    $dAcl.SetAccessRuleProtection($true, $false)
+    $dAcl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($sysSid,   [System.Security.AccessControl.FileSystemRights]::FullControl,    $inherit, $noProp, $allow)))
+    $dAcl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($adminSid, [System.Security.AccessControl.FileSystemRights]::FullControl,    $inherit, $noProp, $allow)))
+    $dAcl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($usrSid,   [System.Security.AccessControl.FileSystemRights]::ReadAndExecute, $inherit, $noProp, $allow)))
+    Set-Acl -LiteralPath $roDir -AclObject $dAcl
+  }
+  $aAcl = New-Object System.Security.AccessControl.DirectorySecurity
+  $aAcl.SetOwner($adminSid)
+  $aAcl.SetAccessRuleProtection($true, $false)
+  $aAcl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($sysSid,   [System.Security.AccessControl.FileSystemRights]::FullControl, $inherit, $noProp, $allow)))
+  $aAcl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($adminSid, [System.Security.AccessControl.FileSystemRights]::FullControl, $inherit, $noProp, $allow)))
+  Set-Acl -LiteralPath 'C:\vmlab\admin' -AclObject $aAcl
+  foreach ($rwDir in 'C:\vmlab\outbox', 'C:\vmlab\rec') {
+    $wAcl = New-Object System.Security.AccessControl.DirectorySecurity
+    $wAcl.SetOwner($adminSid)
+    $wAcl.SetAccessRuleProtection($true, $false)
+    $wAcl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($sysSid,   [System.Security.AccessControl.FileSystemRights]::FullControl, $inherit, $noProp, $allow)))
+    $wAcl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($adminSid, [System.Security.AccessControl.FileSystemRights]::FullControl, $inherit, $noProp, $allow)))
+    $wAcl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($usrSid,   [System.Security.AccessControl.FileSystemRights]::Modify,      $inherit, $noProp, $allow)))
+    Set-Acl -LiteralPath $rwDir -AclObject $wAcl
+  }
+  Copy-Item -LiteralPath 'C:\vmlab\job-worker.ps1' -Destination 'C:\vmlab\admin\job-worker.ps1' -Force -ErrorAction SilentlyContinue
+  if (Test-Path -LiteralPath 'C:\vmlab\admin\job-worker.ps1') {
+    $afAcl = New-Object System.Security.AccessControl.FileSecurity
+    $afAcl.SetOwner($adminSid)
+    $afAcl.SetAccessRuleProtection($true, $false)
+    $afAcl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($sysSid,   [System.Security.AccessControl.FileSystemRights]::FullControl, $allow)))
+    $afAcl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($adminSid, [System.Security.AccessControl.FileSystemRights]::FullControl, $allow)))
+    Set-Acl -LiteralPath 'C:\vmlab\admin\job-worker.ps1' -AclObject $afAcl
+  }
+  foreach ($hf in 'C:\vmlab\guest-helper.ps1', 'C:\vmlab\job-worker.ps1') {
+    if (Test-Path -LiteralPath $hf) {
+      $fAcl = New-Object System.Security.AccessControl.FileSecurity
+      $fAcl.SetOwner($adminSid)
+      $fAcl.SetAccessRuleProtection($true, $false)
+      $fAcl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($sysSid,   [System.Security.AccessControl.FileSystemRights]::FullControl,    $allow)))
+      $fAcl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($adminSid, [System.Security.AccessControl.FileSystemRights]::FullControl,    $allow)))
+      $fAcl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($usrSid,   [System.Security.AccessControl.FileSystemRights]::ReadAndExecute, $allow)))
+      Set-Acl -LiteralPath $hf -AclObject $fAcl
+    }
+  }
+  # Prevent Windows Automatic Repair (WinRE) from trapping throwaway VMs after hard TurnOff shutdowns.
+  & bcdedit.exe /set '{default}' recoveryenabled No 2>$null | Out-Null
+  & bcdedit.exe /set '{default}' bootstatuspolicy ignoreallfailures 2>$null | Out-Null
 }
 Stop-VM $vm -Force
 } finally { Get-VM -Id $vmId -ErrorAction SilentlyContinue | ForEach-Object { if ($_.State -ne 'Off') { Stop-VM -VM $_ -TurnOff -Force -ErrorAction SilentlyContinue }; Remove-VM -VM $_ -Force } }

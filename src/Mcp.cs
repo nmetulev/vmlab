@@ -23,12 +23,12 @@ static class Mcp
         ["name"] = name, ["description"] = desc,
         ["inputSchema"] = new JsonObject { ["type"] = "object", ["properties"] = props, ["required"] = new JsonArray(required.Select(r => (JsonNode)r).ToArray()) },
         ["annotations"] = name is "vm_list" or "vm_wait" or "vm_images" ? new JsonObject { ["readOnlyHint"] = true }
-            : new JsonObject { ["readOnlyHint"] = false, ["destructiveHint"] = name is "vm_rm" or "vm_copy_out" or "vm_screenshot" or "vm_record", ["openWorldHint"] = name is "vm_new" or "vm_exec" or "vm_exec_admin" },
+            : new JsonObject { ["readOnlyHint"] = false, ["destructiveHint"] = name is "vm_rm" or "vm_reset" or "vm_copy_out" or "vm_screenshot" or "vm_record", ["openWorldHint"] = name is "vm_new" or "vm_exec" or "vm_exec_admin" },
     };
     static JsonObject S(string d) => new() { ["type"] = "string", ["description"] = d };
     static JsonObject N(string d) => new() { ["type"] = "number", ["description"] = d };
 
-    static JsonArray Tools() => new(
+    internal static JsonArray Tools() => new(
         Tool("vm_new", "Create a fresh throwaway Windows VM (signed in, unlocked desktop, internet only) from a base image (see vm_images; default: the default image). Takes about a minute; delete it with vm_rm when done. Returns its name, image and Windows build.",
             new() { ["name"] = S("optional name"), ["image"] = S("base image name (default: the default image)"), ["cpu"] = N("virtual processors, 1-16 (default 4)"), ["memory_gb"] = N("memory in GB, 2-32 (default 4)"),
                 ["offline"] = new JsonObject { ["type"] = "boolean", ["description"] = "no network at all (default false: internet only)" } }),
@@ -46,6 +46,7 @@ static class Mcp
         Tool("vm_copy_out", "Copy a file or folder from the VM to this PC. A folder's contents go into host_path; a file copied onto a folder goes inside it. Existing files are overwritten.", new() { ["vm"] = S("VM name"), ["vm_path"] = S("full path in the VM"), ["host_path"] = S("path on this PC, inside the folder vmlab mcp was started in") }, "vm", "vm_path", "host_path"),
         Tool("vm_screenshot", "Save a 1920x1080 PNG of the VM's screen to this PC.", new() { ["vm"] = S("VM name"), ["host_path"] = S("path of the .png on this PC, inside the folder vmlab mcp was started in") }, "vm", "host_path"),
         Tool("vm_start", "Start a VM that is off (VMs turn off when this PC restarts) and wait for its desktop.", new() { ["vm"] = S("VM name") }, "vm"),
+        Tool("vm_reset", "Reset a VM back to a clean post-boot desktop state (wipes all files and changes made since creation, much faster than vm_rm + vm_new).", new() { ["vm"] = S("VM name") }, "vm"),
         Tool("vm_rm", "Delete the VM and everything in it.", new() { ["vm"] = S("VM name") }, "vm"),
         Tool("vm_list", "List your VMs with their state, uptime, size and image (with its Windows build).", new()),
         Tool("vm_wait", "Keep waiting for a call that returned a job id (up to ~45 s per call), then return its result.", new() { ["job"] = S("job id") }, "job")
@@ -67,6 +68,7 @@ static class Mcp
             "vm_exec" => Client.Call(new() { ["verb"] = "exec", ["name"] = Arg("vm"), ["script"] = Arg("script"), ["timeout"] = Timeout() }, Timeout() + 180),
             "vm_exec_admin" => Client.Call(new() { ["verb"] = "exec-admin", ["name"] = Arg("vm"), ["script"] = Arg("script"), ["timeout"] = Timeout() }, Timeout() + 180),
             "vm_start" => Client.Call(new() { ["verb"] = "start", ["name"] = Arg("vm") }),
+            "vm_reset" => Client.Call(new() { ["verb"] = "reset", ["name"] = Arg("vm") }),
             "vm_record" => Arg("action") switch
             {
                 "start" => Client.Call(new() { ["verb"] = "record-start", ["name"] = Arg("vm"), ["fps"] = (int)(a["fps"]?.GetValue<double>() ?? 15), ["maxEdge"] = (int)(a["max_edge"]?.GetValue<double>() ?? 0), ["cursor"] = a["cursor"]?.GetValue<bool>() == true, ["durationSec"] = (int)(a["duration_sec"]?.GetValue<double>() ?? 0) }),
@@ -176,6 +178,7 @@ static class Mcp
             case "vm_rm": return ($"Deleted VM {A("vm")}.", false);
             case "vm_record": return (A("action") == "start" ? $"Recording {A("vm")}'s screen. Call vm_record with action 'stop' to save it." : Cli.RecordSummary(r, HostPath(_root, A("host_path"))) + ".", false);
             case "vm_start": return ($"{A("vm")} is running and signed in ({r["sec"]} s).", false);
+            case "vm_reset": return ($"Reset VM {A("vm")} to clean desktop ({r["sec"]} s).", false);
             default:
                 var vms = r["vms"]!.AsArray();
                 return (vms.Count == 0 ? "No VMs." : string.Join("\n", vms.Select(v => $"{v!["name"]}: {v["state"]}, up {v["uptime"]} min, {Cli.Cores(v["cpu"])}, {v["memGB"]} GB, image '{v["image"]}'{(v["windows"] is { } w ? $" ({w})" : "")}")), false);

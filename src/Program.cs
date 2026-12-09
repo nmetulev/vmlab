@@ -4,7 +4,7 @@ namespace Vmlab;
 
 static class Program
 {
-    public const string Version = "0.5.0-rc1";
+    public const string Version = "0.5.0-rc2";
 
     static async Task<int> Main(string[] args)
     {
@@ -55,8 +55,9 @@ static class Program
           vmlab record <vm> --stop <file.mp4> stop and save the recording
           vmlab open <vm>                     open the VM's window (needs Hyper-V Administrators)
           vmlab stop <vm> / vmlab start <vm>  shut down cleanly, keeping the disk / start again
+          vmlab reset <vm>                    reset a VM back to a clean post-boot desktop state
           vmlab rm <vm>... | --all            delete VMs
-          vmlab list                          list your VMs, with their image and Windows build
+          vmlab list [--json]                 list your VMs, with their image and Windows build
           vmlab images                        list base images (* = default)
           vmlab image save <vm> --name <image>   turn a stopped VM into a new image
           vmlab image default <image> | vmlab image rm <image>
@@ -67,6 +68,7 @@ static class Program
         Setup (as admin):  vmlab setup --image <windows.vhdx | windows.iso> [--name <image>]   (default name: default)
                     or:    vmlab setup --eval [--name <image>]   (Microsoft's free 90-day Windows 11 Enterprise evaluation, x64)
                            Rebuilding an image deletes its VMs: add --force.
+        Standby pool:            vmlab setup --standby on|off   (default: on for single-user PCs, off on shared hosts)
         Let another user in:     vmlab setup --user <DOMAIN\name>
         Remove:                  vmlab uninstall [--purge] [--force]
         """);

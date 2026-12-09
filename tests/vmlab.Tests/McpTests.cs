@@ -16,6 +16,16 @@ public class McpMessages
     [InlineData("""{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":7}}""", "params.name must be a string")]
     [InlineData("""{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"vm_rm","arguments":"x"}}""", "params.arguments must be an object")]
     public void BadRequestsAreNamed(string json, string? error) => Assert.Equal(error, Mcp.Invalid(JsonNode.Parse(json)!.AsObject()));
+
+    [Fact]
+    public void ToolsIncludeVmReset()
+    {
+        var reset = Mcp.Tools().Select(t => t!.AsObject()).FirstOrDefault(t => t["name"]?.GetValue<string>() == "vm_reset");
+        Assert.NotNull(reset);
+        Assert.Equal(true, reset!["annotations"]?["destructiveHint"]?.GetValue<bool>());
+        Assert.Equal(false, reset["annotations"]?["readOnlyHint"]?.GetValue<bool>());
+        Assert.Contains("vm", reset["inputSchema"]?["required"]?.AsArray().Select(x => x!.GetValue<string>()) ?? []);
+    }
 }
 
 public class McpHostPaths : IDisposable
