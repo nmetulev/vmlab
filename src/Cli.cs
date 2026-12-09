@@ -237,7 +237,9 @@ static class Cli
     // "default *  Windows 11 Enterprise Evaluation, 26100.1742   18.3 GB  2 VMs  evaluation until 2027-03-05"
     internal static string ImageLine(JsonObject i) =>
         $"{i["name"],-20} {(i["default"]?.GetValue<bool>() == true ? "*" : " ")} {i["windows"]?.GetValue<string>() ?? "(Windows version shows after its first VM)",-48} {i["sizeGB"],5} GB  {i["vms"]} VM{(i["vms"]?.GetValue<int>() == 1 ? "" : "s")}" +
-        (i["evalExpires"]?.GetValue<string>() is { } e ? $"  evaluation until {e}" : "") + (i["exists"]?.GetValue<bool>() == false ? "  (file missing)" : "");
+        (i["evalExpires"]?.GetValue<string>() is { } e ? $"  evaluation until {e}" : "") +
+        (string.Equals(i["adminUser"]?.GetValue<string>(), ImageInfo.LegacyAdminUser, StringComparison.OrdinalIgnoreCase) ? "  (legacy admin desktop)" : "") +
+        (i["exists"]?.GetValue<bool>() == false ? "  (file missing)" : "");
 
     internal static JsonObject ParseNewArgs(string[] a)
     {

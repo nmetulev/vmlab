@@ -351,10 +351,14 @@ function Invoke-RecordStart([string]$Exe, [int]$Fps, [int]$MaxEdge, [int]$Cursor
 }
 
 # Restrict pipe access strictly: SYSTEM & Administrators FullControl; signed-in user ReadWrite ONLY (no CreateNewInstance).
-$pipeSec = New-Object System.IO.Pipes.PipeSecurity
-$pipeSec.AddAccessRule((New-Object System.IO.Pipes.PipeAccessRule((New-Object System.Security.Principal.SecurityIdentifier 'S-1-5-18'), [System.IO.Pipes.PipeAccessRights]::FullControl, [System.Security.AccessControl.AccessControlType]::Allow)))
-$pipeSec.AddAccessRule((New-Object System.IO.Pipes.PipeAccessRule((New-Object System.Security.Principal.SecurityIdentifier 'S-1-5-32-544'), [System.IO.Pipes.PipeAccessRights]::FullControl, [System.Security.AccessControl.AccessControlType]::Allow)))
-$pipeSec.AddAccessRule((New-Object System.IO.Pipes.PipeAccessRule(([Security.Principal.WindowsIdentity]::GetCurrent().User), [System.IO.Pipes.PipeAccessRights]::ReadWrite, [System.Security.AccessControl.AccessControlType]::Allow)))
+function New-GuestPipeSecurity {
+  $sec = New-Object System.IO.Pipes.PipeSecurity
+  $sec.AddAccessRule((New-Object System.IO.Pipes.PipeAccessRule((New-Object System.Security.Principal.SecurityIdentifier 'S-1-5-18'), [System.IO.Pipes.PipeAccessRights]::FullControl, [System.Security.AccessControl.AccessControlType]::Allow)))
+  $sec.AddAccessRule((New-Object System.IO.Pipes.PipeAccessRule((New-Object System.Security.Principal.SecurityIdentifier 'S-1-5-32-544'), [System.IO.Pipes.PipeAccessRights]::FullControl, [System.Security.AccessControl.AccessControlType]::Allow)))
+  $sec.AddAccessRule((New-Object System.IO.Pipes.PipeAccessRule(([Security.Principal.WindowsIdentity]::GetCurrent().User), [System.IO.Pipes.PipeAccessRights]::ReadWrite, [System.Security.AccessControl.AccessControlType]::Allow)))
+  $sec
+}
+$pipeSec = New-GuestPipeSecurity
 
 # Serialize startup with a per-session named mutex so simultaneous Run-key / logon-task launches never mutually kill.
 $startMtx = New-Object System.Threading.Mutex($false, 'Local\vmlab-guest-helper-startup')

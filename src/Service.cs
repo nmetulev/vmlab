@@ -417,11 +417,7 @@ sealed partial class PipeServer : BackgroundService
                 Config.Update(c => c.Images.Remove(image!));
                 break;
             case "image-save":
-                Config.Update(c =>
-                {
-                    var src = c.Image(r["source"]!.GetValue<string>());
-                    c.Images[req["newImage"]!.GetValue<string>()] = new ImageInfo { File = r["file"]!.GetValue<string>(), Password = src.Password, EvalExpires = src.EvalExpires, Windows = src.Windows, Owner = owner };
-                });
+                Config.Update(c => RecordSavedImage(c, r["source"]!.GetValue<string>(), req["newImage"]!.GetValue<string>(), r["file"]!.GetValue<string>(), owner));
                 break;
             case "list":
                 {
@@ -437,7 +433,7 @@ sealed partial class PipeServer : BackgroundService
                     {
                         var info = c.Image(i!["name"]!.GetValue<string>());
                         i["default"] = string.Equals(i["name"]!.GetValue<string>(), c.DefaultImage, StringComparison.OrdinalIgnoreCase);
-                        i["windows"] = info.Windows; i["evalExpires"] = info.EvalExpires;
+                        i["windows"] = info.Windows; i["evalExpires"] = info.EvalExpires; i["adminUser"] = info.AdminUser;
                     }
                     break;
                 }
@@ -452,6 +448,16 @@ sealed partial class PipeServer : BackgroundService
             && (req["cpu"]?.GetValue<int>() ?? 4) == 4
             && (req["memGB"]?.GetValue<int>() ?? 4) == 4
             && (image is null || string.Equals(image, defaultImage, StringComparison.OrdinalIgnoreCase));
+    }
+
+    internal static void RecordSavedImage(Config c, string sourceName, string newName, string file, string owner)
+    {
+        var src = c.Image(sourceName);
+        c.Images[newName] = new ImageInfo
+        {
+            File = file, Password = src.Password, AdminUser = src.AdminUser,
+            EvalExpires = src.EvalExpires, Windows = src.Windows, Owner = owner,
+        };
     }
 
     static string Req(JsonObject r, string k) => r[k]?.GetValue<string>() is { Length: > 0 } v ? v : throw new ArgumentException($"missing {k}");

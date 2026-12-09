@@ -1,11 +1,12 @@
 # Builds the vmlab base image (master.vhdx) from a Windows VHDX or ISO. Run as admin (vmlab setup does this).
 #   1. Get a disk: copy the VHDX, or apply the ISO's install.wim/esd to a new VHDX.
 #   2. Check the Windows architecture matches this PC (an x64 image can't boot on an Arm64 PC, and vice versa).
-#   3. Add the answer file (local account, auto sign-in, never locks, the image's language, this PC's time zone), the guest
-#      helper, Developer Mode, shell policy keys, and Default-profile OneDrive Run cleanup.
-#   4. Boot once (internet only) until the desktop is ready, switch the guest helper to a logon task, remove the answer
-#      file, disable noisy background services, add helper Defender exclusions, shut down, and mark the disk read-only.
-# The VM password comes in a file only administrators can read (not on the command line); it is deleted once read.
+#   3. Add the answer file (Standard User 'vmlab' auto sign-in, admin 'vmlab-admin', never locks, the image's language,
+#      this PC's time zone), the guest helper, Developer Mode, shell policy keys, and Default-profile cleanup.
+#   4. Boot once (internet only) until the desktop is ready, switch the guest helper to a logon task, lock down C:\vmlab
+#      ACLs, remove the answer file, disable noisy background services, add helper Defender exclusions, shut down, and
+#      mark the disk read-only.
+# The vmlab-admin password comes in a file only administrators can read (not on the command line); it is deleted once read.
 param([Parameter(Mandatory)][string]$Image, [Parameter(Mandatory)][string]$Out, [Parameter(Mandatory)][string]$PasswordFile)
 $ErrorActionPreference = 'Stop'
 $Password = (Get-Content -LiteralPath $PasswordFile -Raw).Trim(); Remove-Item -LiteralPath $PasswordFile -Force
@@ -59,6 +60,37 @@ function Remove-OfflineDefaultOneDrive([string]$WinRoot) {
       }
     }
   } catch { }
+}
+function New-RandomPassword {
+  $b = New-Object byte[] 12
+  $rng = [Security.Cryptography.RandomNumberGenerator]::Create()
+  try { $rng.GetBytes($b) } finally { $rng.Dispose() }
+  'Vm!' + [BitConverter]::ToString($b).Replace('-', '')
+}
+function New-Unattend([string]$Template, [string]$AdminPassword, [string]$UserPassword, [string]$Arch, [string]$TimeZone, [string]$Lang) {
+  $x = { param($s) [Security.SecurityElement]::Escape($s) }
+  $Template.Replace('__ADMIN_PASSWORD__', (& $x $AdminPassword)).Replace('__USER_PASSWORD__', (& $x $UserPassword)).Replace('__ARCH__', $Arch).Replace('__TIMEZONE__', (& $x $TimeZone)).Replace('__LANG__', (& $x $Lang))
+}
+function Remove-UnattendFiles([string[]]$Paths = @(
+  'C:\Windows\Panther\unattend.xml',
+  'C:\Windows\Panther\Unattend\unattend.xml',
+  'C:\Windows\System32\Sysprep\unattend.xml',
+  'C:\Windows\System32\Sysprep\Panther\unattend.xml'
+)) {
+  foreach ($up in $Paths) {
+    if (-not (Test-Path -LiteralPath $up)) { continue }
+    $removed = $false
+    for ($try = 0; $try -lt 5 -and -not $removed; $try++) {
+      try {
+        Remove-Item -LiteralPath $up -Force -ErrorAction Stop
+        $removed = -not (Test-Path -LiteralPath $up)
+      } catch {
+        if ($try -eq 4) { throw "Failed to remove answer file ${up}: $($_.Exception.Message)" }
+        Start-Sleep -Milliseconds 500
+      }
+    }
+    if (Test-Path -LiteralPath $up) { throw "Answer file still present after deletion: $up" }
+  }
 }
 
 $Image = (Resolve-Path $Image).Path
@@ -128,8 +160,9 @@ try {
   # Windows setup stops and waits for someone to pick a language if the answer file names one the image doesn't have.
   $lang = if ("$(& dism.exe /English "/Image:${w}:\" /Get-Intl)" -match 'Default system UI language : ([A-Za-z]{2,3}-[A-Za-z0-9-]+)') { $Matches[1] } else { 'en-US' }
   Say "Windows language: $lang"
-  $x = { param($s) [Security.SecurityElement]::Escape($s) }
-  (Get-Content (Join-Path $here 'unattend.xml') -Raw).Replace('__PASSWORD__', (& $x $Password)).Replace('__ARCH__', $hostArch).Replace('__TIMEZONE__', (& $x $tz)).Replace('__LANG__', (& $x $lang)) |
+  # Give the Standard User 'vmlab' its own random password so it never shares credentials with 'vmlab-admin'.
+  $userPassword = New-RandomPassword
+  New-Unattend (Get-Content (Join-Path $here 'unattend.xml') -Raw) $Password $userPassword $hostArch $tz $lang |
     Set-Content "${w}:\Windows\Panther\unattend.xml" -Encoding UTF8
   Copy-Item (Join-Path $here 'guest-helper.ps1') "${w}:\vmlab\guest-helper.ps1" -Force
   Copy-Item (Join-Path $here 'job-worker.ps1') "${w}:\vmlab\job-worker.ps1" -Force
@@ -137,9 +170,18 @@ try {
   try {
     & reg add 'HKLM\VMLAB_IMG\Microsoft\Windows\CurrentVersion\Run' /v vmlab-guest /t REG_SZ /d 'C:\Windows\System32\conhost.exe --headless powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\vmlab\guest-helper.ps1' /f | Out-Null
     & reg add 'HKLM\VMLAB_IMG\Microsoft\Windows\CurrentVersion\AppModelUnlock' /v AllowDevelopmentWithoutDevLicense /t REG_DWORD /d 1 /f | Out-Null
+    & reg add 'HKLM\VMLAB_IMG\Policies\Microsoft\Windows\Personalization' /v NoLockScreen /t REG_DWORD /d 1 /f | Out-Null
     Set-OfflineGuestPolicies 'HKLM\VMLAB_IMG'
   } finally { $null = Invoke-RegUnload 'HKLM\VMLAB_IMG' }
   Remove-OfflineDefaultOneDrive "${w}:\"
+  # Disable screensaver in the default user hive so new profiles (vmlab, vmlab-admin) inherit it without FirstLogonCommands.
+  $defHive = "${w}:\Users\Default\NTUSER.DAT"
+  if (Test-Path -LiteralPath $defHive) {
+    & reg load HKU\VMLAB_DEF $defHive | Out-Null
+    try {
+      & reg add 'HKU\VMLAB_DEF\Control Panel\Desktop' /v ScreenSaveActive /t REG_SZ /d 0 /f | Out-Null
+    } finally { $null = Invoke-RegUnload 'HKU\VMLAB_DEF' }
+  }
 } finally { Dismount-VHD -Path $Out }
 
 Say 'First boot: Windows setup and first sign-in (about 5-10 minutes)'
@@ -151,7 +193,7 @@ Set-VM -Name $vm -ProcessorCount 4 -StaticMemory -AutomaticCheckpointsEnabled $f
 . (Join-Path $here 'network.ps1'); Set-InternetOnly $vm
 try { Set-VMKeyProtector -VMName $vm -NewLocalKeyProtector; Enable-VMTPM -VMName $vm } catch { }
 Start-VM $vm
-$cred = New-Object PSCredential('vmlab', (ConvertTo-SecureString $Password -AsPlainText -Force))
+$cred = New-Object PSCredential('vmlab-admin', (ConvertTo-SecureString $Password -AsPlainText -Force))
 $sw = [Diagnostics.Stopwatch]::StartNew(); $ok = $false; $next = 60; $probeEvery = 0
 while (-not $ok -and $sw.Elapsed.TotalMinutes -lt 40) {
   Start-Sleep 5
@@ -170,7 +212,21 @@ Start-Sleep 60
 # From now on start the guest helper with a logon task: Windows holds back Run-key programs for about a minute on a
 # new VM's first sign-in, and 'vmlab new' waits for the helper. Run it via 'conhost.exe --headless' so Windows 11
 # doesn't attach its console to Windows Terminal (otherwise killing WindowsTerminal kills the helper too).
-Invoke-Command -VMName $vm -Credential $cred -ScriptBlock {
+Invoke-Command -VMName $vm -Credential $cred -ArgumentList ([string]${function:Remove-UnattendFiles}) -ScriptBlock {
+  param([string]$removeUnattendBody)
+  $ErrorActionPreference = 'Stop'
+  # HKLM and power settings require admin (FirstLogonCommands is not used because AutoLogon signs in Standard User 'vmlab').
+  foreach ($cmd in @(
+    @('reg.exe',      'add', 'HKLM\SOFTWARE\Policies\Microsoft\Windows\Personalization', '/v', 'NoLockScreen', '/t', 'REG_DWORD', '/d', '1', '/f'),
+    @('reg.exe',      'add', 'HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\AppModelUnlock', '/v', 'AllowDevelopmentWithoutDevLicense', '/t', 'REG_DWORD', '/d', '1', '/f'),
+    @('powercfg.exe', '/change', 'monitor-timeout-ac', '0'),
+    @('powercfg.exe', '/change', 'standby-timeout-ac', '0'),
+    @('powercfg.exe', '/SETACVALUEINDEX', 'SCHEME_CURRENT', 'SUB_NONE', 'CONSOLELOCK', '0'),
+    @('powercfg.exe', '/SETACTIVE', 'SCHEME_CURRENT')
+  )) {
+    $out = & $cmd[0] $cmd[1..($cmd.Length - 1)] 2>&1
+    if ($LASTEXITCODE -ne 0) { throw "$($cmd -join ' ') failed ($LASTEXITCODE): $out" }
+  }
   $a = New-ScheduledTaskAction -Execute 'C:\Windows\System32\conhost.exe' -Argument '--headless powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\vmlab\guest-helper.ps1'
   $t = New-ScheduledTaskTrigger -AtLogOn -User vmlab
   $p = New-ScheduledTaskPrincipal -UserId vmlab -LogonType Interactive -RunLevel Limited
@@ -178,8 +234,8 @@ Invoke-Command -VMName $vm -Credential $cred -ScriptBlock {
   Register-ScheduledTask vmlab-guest -Action $a -Trigger $t -Principal $p -Settings $s -Force | Out-Null
   Remove-ItemProperty HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run -Name vmlab-guest
   Remove-Item C:\vmlab\outbox\* -Force -ErrorAction SilentlyContinue
-  # The answer file holds the VM password in plain text; it is no longer needed.
-  Remove-Item C:\Windows\Panther\unattend.xml -Force -ErrorAction SilentlyContinue
+  # The answer file holds the VM passwords in plain text; remove all known locations and fail if any remain.
+  & ([scriptblock]::Create($removeUnattendBody))
   # Harden C:\vmlab root (strip inherited Authenticated Users:Modify from C:\), keep admin/cancel protected,
   # and allow Users write access only to leaf folders (outbox, rec).
   $adminSid = New-Object System.Security.Principal.SecurityIdentifier 'S-1-5-32-544'
@@ -233,9 +289,13 @@ Invoke-Command -VMName $vm -Credential $cred -ScriptBlock {
       Set-Acl -LiteralPath $hf -AclObject $fAcl
     }
   }
-  # Prevent Windows Automatic Repair (WinRE) from trapping throwaway VMs after hard TurnOff shutdowns.
-  & bcdedit.exe /set '{default}' recoveryenabled No 2>$null | Out-Null
-  & bcdedit.exe /set '{default}' bootstatuspolicy ignoreallfailures 2>$null | Out-Null
+  # Prevent Windows Automatic Repair (WinRE) from trapping throwaway VMs after hard TurnOff shutdowns (best-effort).
+  $prevEap = $ErrorActionPreference
+  $ErrorActionPreference = 'Continue'
+  try {
+    & bcdedit.exe /set '{default}' recoveryenabled No 2>$null | Out-Null
+    & bcdedit.exe /set '{default}' bootstatuspolicy ignoreallfailures 2>$null | Out-Null
+  } finally { $ErrorActionPreference = $prevEap }
   # Trim noisy background services and remaining shell clutter in the base image (best-effort across Win10 LTSC / Win11 x64 & Arm64).
   # Keeps AppXSvc, ClipSVC, Developer Mode, Explorer, and UI Automation intact; does not disable Defender real-time protection.
   function Optimize-VmlabGuest {

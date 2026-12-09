@@ -6,11 +6,13 @@ using Microsoft.Windows.SDK.BuildTools.WinApp.UIAutomation.Recording;
 namespace VmlabUi;
 
 // 'vmlab-ui __record <fps> <max-edge> <cursor 0|1> <duration-sec>', started in the background on the VM's desktop by
-// 'vmlab record --start'. Records the whole desktop to C:\vmlab\rec\recording.mp4 until C:\vmlab\rec\stop appears (or
-// the duration ends), then writes result.json. 'started' appears once the first frame is captured.
+// 'vmlab record --start'. Records the whole desktop to C:\vmlab\rec\recording.mp4 until C:\vmlab\cancel\record.stop
+// (or legacy C:\vmlab\rec\stop) appears (or the duration ends), then writes result.json. 'started' appears once the
+// first frame is captured.
 static class Recorder
 {
     public const string Dir = @"C:\vmlab\rec";
+    public const string StopFile = @"C:\vmlab\cancel\record.stop";
 
     public static async Task<int> RunAsync(string[] argv)
     {
@@ -23,7 +25,7 @@ static class Recorder
             using var stop = new CancellationTokenSource();
             _ = Task.Run(async () =>
             {
-                while (!stop.IsCancellationRequested && !File.Exists(Path.Combine(Dir, "stop"))) await Task.Delay(200);
+                while (!stop.IsCancellationRequested && !File.Exists(StopFile) && !File.Exists(Path.Combine(Dir, "stop"))) await Task.Delay(200);
                 stop.Cancel();
             });
             var rec = await services.GetRequiredService<IUiRecordingService>().RecordDesktopAsync(o, stop.Token, _ => File.WriteAllText(Path.Combine(Dir, "started"), ""));

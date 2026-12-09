@@ -192,7 +192,7 @@ static partial class Setup
             }
             ExtractScripts(Paths.Scripts);
             if (newImage is not null)
-                SwapImage(imageName, newImage, new ImageInfo { File = $"{imageName}.vhdx", Password = password!, EvalExpires = eval ? DateTime.Today.AddDays(Eval.Days).ToString("yyyy-MM-dd") : null, Owner = sid }, force, serviceWasRunning, allowReplace: hadImageBeforeBuild);
+                SwapImage(imageName, newImage, new ImageInfo { File = $"{imageName}.vhdx", Password = password!, AdminUser = ImageInfo.CurrentAdminUser, EvalExpires = eval ? DateTime.Today.AddDays(Eval.Days).ToString("yyyy-MM-dd") : null, Owner = sid }, force, serviceWasRunning, allowReplace: hadImageBeforeBuild);
             // Reload and merge delta under cross-process config lock so concurrent live-service image changes are never clobbered.
             cfg = Config.Update(c =>
             {

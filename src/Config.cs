@@ -15,12 +15,17 @@ static class Paths
     public static readonly string ConfigFile = Path.Combine(Data, "config.json");
 }
 
-// One base image: its file in Paths.Images, the password of the 'vmlab' account in it, when it expires if it is
-// Microsoft's Windows evaluation (yyyy-MM-dd), which Windows it is (filled in when the first VM starts), and who made it.
+// One base image: its file in Paths.Images, the password of its admin account (adminUser: 'vmlab-admin' on newly built
+// images, defaulting to 'vmlab' for older single-account images), when it expires if it is Microsoft's Windows
+// evaluation (yyyy-MM-dd), which Windows it is (filled in when the first VM starts), and who made it.
 sealed class ImageInfo
 {
+    public const string LegacyAdminUser = "vmlab";
+    public const string CurrentAdminUser = "vmlab-admin";
+
     public string File { get; set; } = "";
     public string Password { get; set; } = "";
+    public string AdminUser { get; set; } = LegacyAdminUser;
     public string? EvalExpires { get; set; }
     public string? Windows { get; set; }
     public string? Owner { get; set; }
@@ -105,8 +110,12 @@ sealed partial class Config
         foreach (var (name, v) in j["images"]?.AsObject() ?? [])
             c.Images[name] = new ImageInfo
             {
-                File = v!["file"]!.GetValue<string>(), Password = v["password"]!.GetValue<string>(), EvalExpires = v["evalExpires"]?.GetValue<string>(),
-                Windows = v["windows"]?.GetValue<string>(), Owner = v["owner"]?.GetValue<string>(),
+                File = v!["file"]!.GetValue<string>(),
+                Password = v["password"]!.GetValue<string>(),
+                AdminUser = v["adminUser"]?.GetValue<string>() is { } au && !string.IsNullOrWhiteSpace(au) ? au.Trim() : ImageInfo.LegacyAdminUser,
+                EvalExpires = v["evalExpires"]?.GetValue<string>(),
+                Windows = v["windows"]?.GetValue<string>(),
+                Owner = v["owner"]?.GetValue<string>(),
             };
         // vmlab 0.4 and earlier had one image, master.vhdx: it becomes 'default', keeping its file so its VMs keep working.
         if (c.Images.Count == 0 && j["password"]?.GetValue<string>() is { Length: > 0 } pw)
@@ -114,11 +123,19 @@ sealed partial class Config
         return c;
     }
 
-    public void Save()
+    internal string ToJson()
     {
         var images = new JsonObject();
         foreach (var (name, i) in Images)
-            images[name] = new JsonObject { ["file"] = i.File, ["password"] = i.Password, ["evalExpires"] = i.EvalExpires, ["windows"] = i.Windows, ["owner"] = i.Owner };
+            images[name] = new JsonObject
+            {
+                ["file"] = i.File,
+                ["password"] = i.Password,
+                ["adminUser"] = string.IsNullOrWhiteSpace(i.AdminUser) ? ImageInfo.LegacyAdminUser : i.AdminUser.Trim(),
+                ["evalExpires"] = i.EvalExpires,
+                ["windows"] = i.Windows,
+                ["owner"] = i.Owner,
+            };
         var root = new JsonObject
         {
             ["allowedSids"] = new JsonArray(AllowedSids.Select(s => (JsonNode)s).ToArray()),
@@ -126,10 +143,15 @@ sealed partial class Config
             ["images"] = images,
         };
         if (Standby.HasValue) root["standby"] = Standby.Value;
+        return root.ToJsonString(new() { WriteIndented = true });
+    }
+
+    public void Save()
+    {
         var tmp = $"{Paths.ConfigFile}.{Guid.NewGuid():N}.tmp";
         try
         {
-            System.IO.File.WriteAllText(tmp, root.ToJsonString(new() { WriteIndented = true }));
+            System.IO.File.WriteAllText(tmp, ToJson());
             System.IO.File.Move(tmp, Paths.ConfigFile, overwrite: true);
         }
         finally { try { if (System.IO.File.Exists(tmp)) System.IO.File.Delete(tmp); } catch { } }

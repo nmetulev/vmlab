@@ -73,8 +73,8 @@ since October 2024. This is a practical guide, not legal advice; your license te
 |---|---|
 | `vmlab new [name]` | Create a fresh VM. Prints its name (and on stderr its image, Windows build, cores and memory). `--image <name>` picks a base image (default: the default image), `--cpu <n>` (1-16, default 4), `--memory <GB>` (2-32, default 4; Hyper-V Dynamic Memory by default: 1 GB min, 2 GB startup, `--memory` max, 20% buffer), `--static-memory` to pin full RAM up front (skips standby), `--offline` for no network at all. Default VMs resume from a saved-state standby (0 GB idle RAM) when enabled and ready. |
 | `vmlab reset <vm>` | Reset a VM back to a clean post-boot desktop state (wipes all files and changes made since creation). |
-| `vmlab exec <vm> -- '<command>'` | Run PowerShell on the VM's desktop as the `vmlab` user, which is in Administrators but not elevated (like any app you start yourself). UI apps, automation and screen recording all work. |
-| `vmlab exec <vm> --admin -- '<command>'` | Run elevated (as administrator) inside the VM, with no desktop: installs, certificates, services. |
+| `vmlab exec <vm> -- '<command>'` | Run PowerShell on the VM's desktop as `vmlab` (a Standard User, not in Administrators, on newly built images; older images show `(legacy admin desktop)` in `vmlab images` until rebuilt). UI apps, automation, screen recording and per-user installs (`Add-AppxPackage`) work here. |
+| `vmlab exec <vm> --admin -- '<command>'` | Run elevated as local administrator (`vmlab-admin` on newly built images), with no desktop: machine-wide installs, `Cert:\LocalMachine` certificates, services. |
 | `vmlab exec <vm> --file script.ps1` | Run a script file. |
 | `vmlab cp <src> <dst>` | Copy files or folders. Mark the VM side as `<vm>:<path>`. A folder's contents go into `<dst>`, so copying again updates it. |
 | `vmlab ui <vm> <command> ...` | Drive app UI on the VM's desktop, the way `winapp ui` does: `list-windows`, `inspect`, `search`, `invoke`, `set-value`, `get-value`, `click`, `send-keys`, `wait-for`. See [Test a Windows app](#test-a-windows-app). |
@@ -94,6 +94,11 @@ are handled by your shell first: `vmlab exec demo -- 'Get-Process | Select-Objec
 fails your script too. A PowerShell cmdlet that fails doesn't set an exit code by itself; start the command with
 `$ErrorActionPreference = 'Stop'` to make any error exit with 1. Commands stop after 10 minutes; change that with
 `--timeout <seconds>` (10 to 3600). Ctrl+C stops the command in the VM as well. Output is limited to the last 256 KB.
+On newly built images, `exec` (`vmlab`) and `exec --admin` (`vmlab-admin`) use separate user profiles (`$HOME`, `HKCU`,
+user `PATH`, `Cert:\CurrentUser`): put machine-wide installs and `Cert:\LocalMachine` certificates in `--admin`, and
+per-user installs (such as `Add-AppxPackage`) or user-profile setup in `vmlab exec`. Existing base images built before
+the Standard User split keep working unchanged (marked `(legacy admin desktop)` in `vmlab images`); rebuild them with
+`vmlab setup --image/--eval --force` to adopt the Standard User desktop.
 
 ## Images
 
@@ -109,7 +114,7 @@ vmlab images
 - **Save a prepared VM as an image** (tools installed, settings made): `vmlab stop vm1`, then
   `vmlab image save vm1 --name with-tools`. New VMs from it start with everything that was on vm1's disk. The VM must be
   stopped with `vmlab stop` first, so Windows has written everything to disk. It is not sysprepped: it keeps the same
-  `vmlab` account and password.
+  guest accounts and password.
 - `vmlab image default <name>` changes which image `vmlab new` uses; `vmlab image rm <name>` deletes an image no VM
   uses any more.
 - Rebuilding an image (`vmlab setup --image <file> --name <name>`) deletes only the VMs made from that image, and only
@@ -122,8 +127,9 @@ vmlab images
 debug by hand. It needs Hyper-V access (membership of the `Hyper-V Administrators` group, or an admin terminal).
 vmlab turns Remote Desktop off in the VM, so the window shows the desktop directly (a basic session) instead of asking
 you to sign in. If you open a vmlab VM from Hyper-V Manager instead and it asks for a password, turn off
-**View > Enhanced session**. If you do need the password: the account is `vmlab`, and its random password (one per
-image) is in `C:\ProgramData\vmlab\config.json`, which only administrators can read:
+**View > Enhanced session**. If you need administrator credentials (for a UAC prompt inside the VM, or Enhanced session),
+the admin account is `vmlab-admin` (`vmlab` on older base images built before the Standard User split), and its random
+password (one per image) is in `C:\ProgramData\vmlab\config.json`, which only administrators can read:
 ```powershell
 (Get-Content C:\ProgramData\vmlab\config.json | ConvertFrom-Json).images.default.password   # in an admin terminal
 ```
@@ -176,8 +182,8 @@ Build and sign an MSIX on your PC (for example with `winapp package .\MyApp.cspr
 vmlab new vm1
 vmlab cp .\MyApp.msix vm1:C:\pkg\MyApp.msix
 vmlab cp .\devcert.pfx vm1:C:\pkg\devcert.pfx
-vmlab exec vm1 --admin -- 'Import-PfxCertificate C:\pkg\devcert.pfx -CertStoreLocation Cert:\LocalMachine\TrustedPeople -Password (ConvertTo-SecureString password -AsPlainText -Force); Add-AppxPackage C:\pkg\MyApp.msix'
-vmlab exec vm1 -- 'Start-Process "shell:AppsFolder\$((Get-AppxPackage <Name>).PackageFamilyName)!App"'
+vmlab exec vm1 --admin -- 'Import-PfxCertificate C:\pkg\devcert.pfx -CertStoreLocation Cert:\LocalMachine\TrustedPeople -Password (ConvertTo-SecureString password -AsPlainText -Force)'
+vmlab exec vm1 -- 'Add-AppxPackage C:\pkg\MyApp.msix; Start-Process "shell:AppsFolder\$((Get-AppxPackage <Name>).PackageFamilyName)!App"'
 vmlab screenshot vm1 app.png
 ```
 Then drive the app and check the result, with the same commands, selectors and options as `winapp ui` (nothing to

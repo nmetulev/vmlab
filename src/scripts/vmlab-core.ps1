@@ -401,11 +401,15 @@ function Repair-InterruptedReset([int]$TimeoutMs = 0, [int]$TransitionWaitSec = 
   }
 }
 
-# The 'vmlab' account's credentials in a VM (each image has its own password).
+# The VM's admin account name (older single-account images omit adminUser and use 'vmlab').
+function Admin-User($info) {
+  if ($info -and $info.PSObject.Properties['adminUser'] -and -not [string]::IsNullOrWhiteSpace("$($info.adminUser)")) { "$($info.adminUser)".Trim() } else { 'vmlab' }
+}
+# The VM's admin account credentials (each image has its own password).
 function Cred($vmName) {
   $i = Image-Of $vmName
   if (-not $i) { throw "can't tell which image $vmName was made from, so vmlab can't sign in to it" }
-  New-Object PSCredential('vmlab', (ConvertTo-SecureString $imageInfo[$i].password -AsPlainText -Force))
+  New-Object PSCredential((Admin-User $imageInfo[$i]), (ConvertTo-SecureString $imageInfo[$i].password -AsPlainText -Force))
 }
 
 function Done($obj) { $obj.ok = $true; $obj.sec = [math]::Round($sw.Elapsed.TotalSeconds, 1); $obj | ConvertTo-Json -Depth 4 | Set-Content $Result -Encoding UTF8 }
@@ -539,7 +543,7 @@ function Ui-Exe {
 # Copies a file out of the VM as plain bytes into $hostFile (a staging file the service named), keeping 5 GB free.
 # Uses 4 MB chunks (stays well below PSRP CLIXML's ~13 MB cliff to prevent 0x05 errors), bounded retry, and optional
 # adaptive per-chunk GZip with strict host-side decompressed bounds against zip-bombs.
-function Pull-File([string]$vmPath, [string]$hostFile, [switch]$TryCompress) {
+function Pull-File([string]$vmPath, [string]$hostFile, [switch]$TryCompress, [switch]$NoReparsePoint) {
   $chunkSize = 4MB
   $budget = Get-HostFileBudget $hostFile
   $f = [IO.File]::Create($hostFile)
@@ -550,8 +554,21 @@ function Pull-File([string]$vmPath, [string]$hostFile, [switch]$TryCompress) {
       for ($try = 0; $try -lt 3; $try++) {
         try {
           $s = Session
-          $res = Invoke-Command -Session $s -ArgumentList $vmPath, $pos, $chunkSize, ([bool]$TryCompress) -ErrorAction Stop -ScriptBlock {
-            param($p, $o, $sz, $tryGz)
+          $res = Invoke-Command -Session $s -ArgumentList $vmPath, $pos, $chunkSize, ([bool]$TryCompress), ([bool]$NoReparsePoint) -ErrorAction Stop -ScriptBlock {
+            param($p, $o, $sz, $tryGz, $noReparse)
+            if ($noReparse) {
+              $full = [IO.Path]::GetFullPath($p)
+              $root = [IO.Path]::GetPathRoot($full).TrimEnd('\', '/')
+              $cur = $full.TrimEnd('\', '/')
+              while ($cur -and $cur.Length -gt $root.Length) {
+                if ((Test-Path -LiteralPath $cur) -and (([IO.File]::GetAttributes($cur) -band [IO.FileAttributes]::ReparsePoint) -ne 0)) {
+                  throw "refusing to trust reparse point at $cur"
+                }
+                $parent = [IO.Path]::GetDirectoryName($cur)
+                if (-not $parent -or $parent -eq $cur) { break }
+                $cur = $parent.TrimEnd('\', '/')
+              }
+            }
             $fs = [IO.File]::OpenRead($p)
             try {
               $b = New-Object byte[] $sz
@@ -584,7 +601,7 @@ function Pull-File([string]$vmPath, [string]$hostFile, [switch]$TryCompress) {
           }
           break
         } catch {
-          if ($try -eq 2) { throw }
+          if ($try -eq 2 -or $_.Exception.Message -like 'refusing to trust reparse point*') { throw }
           if ($sessions[$Name]) { Remove-PSSession $sessions[$Name] -ErrorAction SilentlyContinue; $sessions.Remove($Name); $vmSessionMeta.Remove($Name) }
           Start-Sleep -Milliseconds 150
         }
@@ -793,6 +810,17 @@ function Assert-NoReparsePoint([string]$path) {
     if (($attr -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
       throw "refusing to trust reparse point at $path"
     }
+  }
+}
+function Assert-NoReparsePointInPath([string]$path) {
+  $full = [IO.Path]::GetFullPath($path)
+  $root = [IO.Path]::GetPathRoot($full).TrimEnd('\', '/')
+  $cur = $full.TrimEnd('\', '/')
+  while ($cur -and $cur.Length -gt $root.Length) {
+    Assert-NoReparsePoint $cur
+    $parent = [IO.Path]::GetDirectoryName($cur)
+    if (-not $parent -or $parent -eq $cur) { break }
+    $cur = $parent.TrimEnd('\', '/')
   }
 }
 function Set-ProtectedDirAcl([string]$path, [string]$usersRights) {
@@ -1544,6 +1572,8 @@ try {
       Done @{}
     }
     'image-save' {
+      # A VM's disk, merged with its image, becomes a new image. The VM must have been shut down cleanly ('vmlab stop',
+      # not turned off), so Windows has written everything to disk. Its guest accounts and password stay as they are.
       if (-not $NewImage) { throw 'missing image name' }
       if ($imageInfo[$NewImage]) { throw "an image named '$NewImage' already exists" }
       $src = Image-Of $Name
@@ -1578,9 +1608,16 @@ try {
     { $_ -in 'exec', 'ui', 'record-start' } {
       if (-not $JobId) { $JobId = 'job-' + [guid]::NewGuid().ToString('N').Substring(0, 8) }
       if ($Verb -eq 'record-start') {
-        $recState = Invoke-Vm -AllowRetry -ScriptBlock {
+        $recState = Invoke-Vm -AllowRetry -ArgumentList @($script:GuestClientInit) -ScriptBlock {
+          param([string]$init)
+          . ([scriptblock]::Create($init))
+          Protect-VmlabTree
+          if (Test-Path -LiteralPath 'C:\vmlab\cancel\record.stop') {
+            Assert-NoReparsePoint 'C:\vmlab\cancel\record.stop'
+            Remove-Item -LiteralPath 'C:\vmlab\cancel\record.stop' -Force -ErrorAction SilentlyContinue
+          }
           if (@(Get-CimInstance Win32_Process -Filter "Name='vmlab-ui.exe'" | Where-Object CommandLine -match '__record').Count) { 'running' }
-          elseif (Test-Path C:\vmlab\rec\result.json) { 'done' }
+          elseif (Test-Path -LiteralPath 'C:\vmlab\rec\result.json') { 'done' }
         }
         if ($recState -eq 'running') { throw "$Name is already being recorded. Stop it first: vmlab record $Name --stop <file.mp4>" }
         if ($recState -eq 'done') { throw "a finished recording of $Name hasn't been saved yet: vmlab record $Name --stop <file.mp4>" }
@@ -1627,22 +1664,51 @@ try {
       }
     }
     'record-stop' {
-      $res = Invoke-Vm -AllowRetry -ScriptBlock {
+      $res = Invoke-Vm -AllowRetry -ArgumentList @($script:GuestClientInit) -ScriptBlock {
+        param([string]$init)
+        . ([scriptblock]::Create($init))
+        Protect-VmlabTree
         $d = 'C:\vmlab\rec'
+        $stopFile = 'C:\vmlab\cancel\record.stop'
+        $resultFile = "$d\result.json"
         $running = @(Get-CimInstance Win32_Process -Filter "Name='vmlab-ui.exe'" | Where-Object CommandLine -match '__record').Count
-        if (-not $running -and -not (Test-Path "$d\result.json")) { return 'none' }
-        if ($running) { New-Item -ItemType File "$d\stop" -Force | Out-Null }
+        if (-not $running -and -not (Test-Path -LiteralPath $resultFile)) { return 'none' }
+        if ($running) {
+          Assert-NoReparsePoint $stopFile
+          Set-Content -LiteralPath $stopFile -Value '1' -Encoding ASCII
+        }
         $t0 = Get-Date
-        while (-not (Test-Path "$d\result.json") -and ((Get-Date) - $t0).TotalSeconds -lt 120) { Start-Sleep -Milliseconds 200 }
-        if (Test-Path "$d\result.json") { Get-Content "$d\result.json" -Raw } else { 'timeout' }
+        while (-not (Test-Path -LiteralPath $resultFile) -and ((Get-Date) - $t0).TotalSeconds -lt 120) { Start-Sleep -Milliseconds 200 }
+        if (Test-Path -LiteralPath $resultFile) {
+          Assert-NoReparsePointInPath $resultFile
+          Get-Content -LiteralPath $resultFile -Raw
+        } else { 'timeout' }
       }
       if ($res -eq 'none') { throw "$Name isn't being recorded. Start a recording first: vmlab record $Name --start" }
       if ($res -eq 'timeout') { throw "the recorder in $Name didn't finish within 2 minutes" }
       $rec = $res | ConvertFrom-Json
       try {
         if (-not $rec.ok) { throw "the recording failed: $($rec.error)" }
-        Pull-File 'C:\vmlab\rec\recording.mp4' $Dst
-      } finally { try { Invoke-Vm -AllowRetry -ScriptBlock { if (Test-Path -LiteralPath 'C:\vmlab\rec') { Get-ChildItem -LiteralPath 'C:\vmlab\rec' -Force -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue } } } catch { } }
+        Pull-File 'C:\vmlab\rec\recording.mp4' $Dst -NoReparsePoint
+      } finally {
+        try {
+          Invoke-Vm -AllowRetry -ArgumentList @($script:GuestClientInit) -ScriptBlock {
+            param([string]$init)
+            . ([scriptblock]::Create($init))
+            Protect-VmlabTree
+            Remove-Item -LiteralPath 'C:\vmlab\cancel\record.stop' -Force -ErrorAction SilentlyContinue
+            # Remove only known flat non-reparse-point recording files (never elevated recursive delete on Users:Modify).
+            if ((Test-Path -LiteralPath 'C:\vmlab\rec') -and (([IO.File]::GetAttributes('C:\vmlab\rec') -band [IO.FileAttributes]::ReparsePoint) -eq 0)) {
+              foreach ($f in 'started', 'recording.mp4', 'result.json', 'result.json.tmp', 'stop') {
+                $p = "C:\vmlab\rec\$f"
+                if ((Test-Path -LiteralPath $p) -and (([IO.File]::GetAttributes($p) -band ([IO.FileAttributes]::ReparsePoint -bor [IO.FileAttributes]::Directory)) -eq 0)) {
+                  Remove-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue
+                }
+              }
+            }
+          }
+        } catch { }
+      }
       Done @{ frames = $rec.frames; fps = $rec.fps; width = $rec.width; height = $rec.height; seconds = $rec.seconds; bytes = $rec.bytes; stopReason = $rec.stopReason }
     }
     'exec-admin' {
@@ -1828,25 +1894,46 @@ try {
       $null = Assert-VmRunning $Name $vm
       Enable-Gsi
       if (Test-Path -LiteralPath $Src -PathType Container) {
-        $zip = "$Src.zip"; $vmZip = "C:\vmlab\in\$([guid]::NewGuid().ToString('N')).zip"
+        Invoke-Vm -AllowRetry -ArgumentList @($script:GuestClientInit) -ScriptBlock {
+          param([string]$init)
+          . ([scriptblock]::Create($init))
+          Protect-VmlabTree
+          New-Item -ItemType Directory -Force 'C:\vmlab\admin\in' | Out-Null
+        }
+        $zip = "$Src.zip"; $vmZip = "C:\vmlab\admin\in\$([guid]::NewGuid().ToString('N')).zip"
         [IO.Compression.ZipFile]::CreateFromDirectory($Src, $zip, [IO.Compression.CompressionLevel]::NoCompression, $false)
         Copy-VMFile -Name $Name -SourcePath $zip -DestinationPath $vmZip -FileSource Host -CreateFullPath -Force
-        Invoke-Vm -AllowRetry -ArgumentList @($vmZip, $Dst) -ScriptBlock {
-          param($z, $d)
+        Invoke-Vm -AllowRetry -ArgumentList @($script:GuestClientInit, $vmZip, $Dst) -ScriptBlock {
+          param([string]$init, $z, $d)
+          . ([scriptblock]::Create($init))
+          Protect-VmlabTree
           Add-Type -AssemblyName System.IO.Compression.FileSystem
+          Assert-NoReparsePointInPath $d
           New-Item -ItemType Directory -Force $d | Out-Null
+          Assert-NoReparsePointInPath $d
           $a = [IO.Compression.ZipFile]::OpenRead($z)
           try {
             foreach ($e in $a.Entries) {
               $t = Join-Path $d $e.FullName
+              Assert-NoReparsePointInPath $t
               if (-not $e.Name) { New-Item -ItemType Directory -Force $t | Out-Null; continue }
-              New-Item -ItemType Directory -Force (Split-Path $t) | Out-Null
+              $tp = [IO.Path]::GetDirectoryName($t)
+              Assert-NoReparsePointInPath $tp
+              New-Item -ItemType Directory -Force $tp | Out-Null
+              Assert-NoReparsePointInPath $t
               [IO.Compression.ZipFileExtensions]::ExtractToFile($e, $t, $true)
             }
-          } finally { $a.Dispose(); Remove-Item $z -Force }
+          } finally { $a.Dispose(); Remove-Item -LiteralPath $z -Force -ErrorAction SilentlyContinue }
         }
       } else {
-        $target = Invoke-Vm -AllowRetry -ArgumentList @($Dst, (Split-Path $Src -Leaf)) -ScriptBlock { param($d, $leaf) if (Test-Path -LiteralPath $d -PathType Container) { Join-Path $d $leaf } else { $d } }
+        $target = Invoke-Vm -AllowRetry -ArgumentList @($script:GuestClientInit, $Dst, (Split-Path $Src -Leaf)) -ScriptBlock {
+          param([string]$init, $d, $leaf)
+          . ([scriptblock]::Create($init))
+          Assert-NoReparsePointInPath $d
+          $t = if (Test-Path -LiteralPath $d -PathType Container) { Join-Path $d $leaf } else { $d }
+          Assert-NoReparsePointInPath $t
+          $t
+        }
         Copy-VMFile -Name $Name -SourcePath $Src -DestinationPath $target -FileSource Host -CreateFullPath -Force
       }
       Done @{}
