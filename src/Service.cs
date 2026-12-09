@@ -147,6 +147,8 @@ sealed partial class PipeServer : BackgroundService
 
         var name = req["name"]?.GetValue<string>();
         if (name is not null && !NameRx().IsMatch(name)) throw new ArgumentException("VM names are 2-40 letters, digits, '.', '_' or '-'");
+        if (name is not null && name.StartsWith("vmlab-standby", StringComparison.OrdinalIgnoreCase))
+            throw new ArgumentException("VM names starting with 'vmlab-standby' are reserved for internal standby VMs");
         if (name is null && verb is not ("new" or "list" or "images" or "image-rm" or "image-default" or "standby-reconcile")) throw new ArgumentException("missing VM name");
         var image = req["image"]?.GetValue<string>();
         if (image is not null && !Config.ValidName(image)) throw new ArgumentException("image names are 2-40 letters, digits, '.', '_' or '-'");
@@ -259,6 +261,12 @@ sealed partial class PipeServer : BackgroundService
             }
             string? jobId = verb is "exec" or "exec-admin" or "ui" ? "job-" + Guid.NewGuid().ToString("N")[..8] : null;
             if (jobId is not null) args.AddRange(["-JobId", jobId]);
+            // Compute standby eligibility before acquiring per-VM lock so config I/O errors can never leak _vmLocks.
+            bool standbyEligible = verb == "new"
+                && req["offline"]?.GetValue<bool>() != true
+                && (req["cpu"]?.GetValue<int>() ?? 4) == 4
+                && (req["memGB"]?.GetValue<int>() ?? 4) == 4
+                && (image is null || string.Equals(image, Config.Load().DefaultImage, StringComparison.OrdinalIgnoreCase));
             // Commands for one VM run one at a time, except rm: deleting a VM stuck in a long command shouldn't wait.
             var lk = name is null || verb == "rm" ? null : _vmLocks.GetOrAdd(name, _ => new SemaphoreSlim(1, 1));
             if (lk is not null && !lk.Wait(0))
@@ -267,30 +275,28 @@ sealed partial class PipeServer : BackgroundService
                 await lk.WaitAsync(gone);
             }
             bool claimedStandbySlot = false;
-            if (verb == "new")
-            {
-                // Only acquire the standby claim slot for standby-eligible default 'new' requests so cold --offline or
-                // custom-sized 'new' requests never starve a concurrent default 'new' from claiming the ready standby.
-                bool standbyEligible = req["offline"]?.GetValue<bool>() != true
-                    && (req["cpu"]?.GetValue<int>() ?? 4) == 4
-                    && (req["memGB"]?.GetValue<int>() ?? 4) == 4
-                    && (image is null || string.Equals(image, Config.Load().DefaultImage, StringComparison.OrdinalIgnoreCase));
-                claimedStandbySlot = standbyEligible && _standbyClaimLock.Wait(0);
-                args.AddRange(["-AllowStandby", claimedStandbySlot ? "true" : "false"]);
-            }
             JsonObject r;
             try
             {
+                if (verb == "new")
+                {
+                    // Only acquire the standby claim slot for standby-eligible default 'new' requests so cold --offline or
+                    // custom-sized 'new' requests never starve a concurrent default 'new' from claiming the ready standby.
+                    claimedStandbySlot = standbyEligible && _standbyClaimLock.Wait(0);
+                    args.AddRange(["-AllowStandby", claimedStandbySlot ? "true" : "false"]);
+                }
                 if (name is not null)
                 {
                     int gen = verb is "new" or "start" or "reset" or "stop" or "rm" ? _vmGen.AddOrUpdate(name, 1, (_, v) => v + 1) : _vmGen.GetOrAdd(name, 1);
                     args.AddRange(["-VmGen", gen.ToString()]);
                 }
-                r = await RunCoreAsync(args, timeout + 300, progress, gone, name);
+                // Do not kill the worker on caller disconnect during 'reset' so Restore-VMSnapshot + Notes re-apply cannot be torn.
+                var runCancel = verb == "reset" ? stop : gone;
+                r = await RunCoreAsync(args, timeout + 300, progress, runCancel, name);
                 // The caller left before the command finished: stop ONLY this job in the VM so recordings keep running.
                 if (gone.IsCancellationRequested && !stop.IsCancellationRequested && verb is "exec" or "exec-admin" or "ui")
                 {
-                    var cancelArgs = new List<string> { "-Verb", "cancel", "-Name", name!, "-Owner", owner, "-Admin", admin ? "true" : "false" };
+                    var cancelArgs = new List<string> { "-Verb", "cancel", "-Name", name!, "-Owner", owner, "-Admin", admin ? "true" : "false", "-JobKind", verb == "exec-admin" ? "admin" : "desktop" };
                     if (jobId is not null) cancelArgs.AddRange(["-JobId", jobId]);
                     await RunCoreAsync(cancelArgs, 120, null, stop, name);
                 }
@@ -456,22 +462,39 @@ sealed partial class PipeServer : BackgroundService
         var result = Path.Combine(_tmp, $"result-{Guid.NewGuid():N}.json");
         var req = new JsonObject { ["Result"] = result };
         for (int i = 0; i + 1 < args.Count; i += 2) req[args[i].TrimStart('-')] = args[i + 1];
-        var w = TakeIdleWorker(vmName) ?? await Worker.StartAsync(cancel);
-        using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancel); cts.CancelAfter(TimeSpan.FromSeconds(timeoutSec));
+        var reqJson = req.ToJsonString();
+
+        Worker? w = null;
         bool done = false;
-        try
+        for (int attempt = 0; attempt < 2; attempt++)
         {
-            await w.P.StandardInput.WriteLineAsync(req.ToJsonString()); await w.P.StandardInput.FlushAsync();
-            while (await w.P.StandardOutput.ReadLineAsync(cts.Token) is { } l)
+            var pooled = attempt == 0 ? TakeIdleWorker(vmName) : null;
+            w = pooled ?? await Worker.StartAsync(cancel);
+            using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancel); cts.CancelAfter(TimeSpan.FromSeconds(timeoutSec));
+            bool wrote = false;
+            try
             {
-                if (l == "@done") { done = true; break; }
-                if (progress is not null && l.StartsWith("@progress ")) await progress(l["@progress ".Length..]);
+                await w.P.StandardInput.WriteLineAsync(reqJson); await w.P.StandardInput.FlushAsync();
+                wrote = true;
+                while (await w.P.StandardOutput.ReadLineAsync(cts.Token) is { } l)
+                {
+                    if (l == "@done") { done = true; break; }
+                    if (progress is not null && l.StartsWith("@progress ")) await progress(l["@progress ".Length..]);
+                }
+                break;
             }
-        }
-        catch (OperationCanceledException)
-        {
-            w.Stop();
-            return new JsonObject { ["ok"] = false, ["error"] = cancel.IsCancellationRequested ? "cancelled" : $"timed out after {timeoutSec}s" };
+            catch (OperationCanceledException)
+            {
+                w.Stop();
+                return new JsonObject { ["ok"] = false, ["error"] = cancel.IsCancellationRequested ? "cancelled" : $"timed out after {timeoutSec}s" };
+            }
+            catch (Exception e) when (e is IOException or ObjectDisposedException)
+            {
+                w.Stop();
+                // If an idle pooled worker died before accepting input, transparently start a fresh worker once.
+                if (pooled is not null && !wrote && attempt == 0) continue;
+                return new JsonObject { ["ok"] = false, ["error"] = "vmlab-core failed: " + (w.Errors() is { Length: > 0 } errs ? errs : e.Message) };
+            }
         }
         JsonObject? parsed = null;
         try
@@ -482,9 +505,9 @@ sealed partial class PipeServer : BackgroundService
         var affinityVm = vmName ?? parsed?["name"]?.GetValue<string>();
         if (affinityVm is not null && affinityVm.StartsWith("vmlab-standby-", StringComparison.OrdinalIgnoreCase))
             affinityVm = null;
-        if (done) ReturnWorker(w, affinityVm); else w.Stop();
+        if (done && w is not null) ReturnWorker(w, affinityVm); else w?.Stop();
         if (parsed is not null) return parsed;
-        return new JsonObject { ["ok"] = false, ["error"] = "vmlab-core failed: " + w.Errors() };
+        return new JsonObject { ["ok"] = false, ["error"] = "vmlab-core failed: " + (w?.Errors() ?? "worker exited") };
     }
 
     internal sealed class Worker

@@ -111,12 +111,16 @@ Set-VM -Name $vm -ProcessorCount 4 -StaticMemory -AutomaticCheckpointsEnabled $f
 try { Set-VMKeyProtector -VMName $vm -NewLocalKeyProtector; Enable-VMTPM -VMName $vm } catch { }
 Start-VM $vm
 $cred = New-Object PSCredential('vmlab', (ConvertTo-SecureString $Password -AsPlainText -Force))
-$sw = [Diagnostics.Stopwatch]::StartNew(); $ok = $false; $next = 60
+$sw = [Diagnostics.Stopwatch]::StartNew(); $ok = $false; $next = 60; $probeEvery = 0
 while (-not $ok -and $sw.Elapsed.TotalMinutes -lt 40) {
   Start-Sleep 5
   if ($sw.Elapsed.TotalSeconds -ge $next) { Say ("Still setting up Windows ({0:N0} min)" -f $sw.Elapsed.TotalMinutes); $next += 60 }
-  $hb = Get-VMIntegrationService -VMName $vm -Name 'Heartbeat' -ErrorAction SilentlyContinue
-  if (-not $hb -or $hb.PrimaryStatusDescription -ne 'OK') { continue }
+  $hb = Get-VMIntegrationService -VMName $vm -ErrorAction SilentlyContinue | Where-Object { $_.Id -like '*84E2B2A2-4929-4248-A510-B1A808F04F11*' -or $_.Name -eq 'Heartbeat' } | Select-Object -First 1
+  $hbOk = $hb -and ($hb.PrimaryOperationalStatus -eq 'Ok' -or $hb.PrimaryStatusDescription -eq 'OK')
+  if (-not $hbOk) {
+    $probeEvery++
+    if ($sw.Elapsed.TotalSeconds -lt 30 -or ($probeEvery % 3) -ne 0) { continue }
+  }
   try { $ok = Invoke-Command -VMName $vm -Credential $cred -ErrorAction Stop -ScriptBlock { (Test-Path C:\vmlab\outbox\alive.txt) -and (((Get-Date) - (Get-Item C:\vmlab\outbox\alive.txt).LastWriteTime).TotalSeconds -lt 10) } } catch { }
 }
 if (-not $ok) { throw 'The image did not reach a signed-in desktop within 40 minutes.' }
@@ -134,23 +138,48 @@ Invoke-Command -VMName $vm -Credential $cred -ScriptBlock {
   Remove-Item C:\vmlab\outbox\* -Force -ErrorAction SilentlyContinue
   # The answer file holds the VM password in plain text; it is no longer needed.
   Remove-Item C:\Windows\Panther\unattend.xml -Force -ErrorAction SilentlyContinue
-  # Harden guest helper scripts read-only for Users and create admin-only C:\vmlab\admin.
-  $adminDir = 'C:\vmlab\admin'
-  New-Item -ItemType Directory -Force $adminDir | Out-Null
-  $dAcl = New-Object System.Security.AccessControl.DirectorySecurity
-  $dAcl.SetAccessRuleProtection($true, $false)
-  foreach ($sid in 'S-1-5-18', 'S-1-5-32-544') {
-    $dAcl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule((New-Object System.Security.Principal.SecurityIdentifier $sid), [System.Security.AccessControl.FileSystemRights]::FullControl, ([System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit), [System.Security.AccessControl.PropagationFlags]::None, [System.Security.AccessControl.AccessControlType]::Allow)))
+  # Harden C:\vmlab root (strip inherited Authenticated Users:Modify from C:\), keep admin/cancel protected,
+  # and allow Users write access only to leaf folders (outbox, rec).
+  $adminSid = New-Object System.Security.Principal.SecurityIdentifier 'S-1-5-32-544'
+  $sysSid   = New-Object System.Security.Principal.SecurityIdentifier 'S-1-5-18'
+  $usrSid   = New-Object System.Security.Principal.SecurityIdentifier 'S-1-5-32-545'
+  $inherit  = [System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit
+  $noProp   = [System.Security.AccessControl.PropagationFlags]::None
+  $allow    = [System.Security.AccessControl.AccessControlType]::Allow
+  New-Item -ItemType Directory -Force 'C:\vmlab', 'C:\vmlab\admin', 'C:\vmlab\cancel', 'C:\vmlab\outbox', 'C:\vmlab\rec' | Out-Null
+  foreach ($roDir in 'C:\vmlab', 'C:\vmlab\cancel') {
+    $dAcl = New-Object System.Security.AccessControl.DirectorySecurity
+    $dAcl.SetOwner($adminSid)
+    $dAcl.SetAccessRuleProtection($true, $false)
+    $dAcl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($sysSid,   [System.Security.AccessControl.FileSystemRights]::FullControl,    $inherit, $noProp, $allow)))
+    $dAcl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($adminSid, [System.Security.AccessControl.FileSystemRights]::FullControl,    $inherit, $noProp, $allow)))
+    $dAcl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($usrSid,   [System.Security.AccessControl.FileSystemRights]::ReadAndExecute, $inherit, $noProp, $allow)))
+    Set-Acl -LiteralPath $roDir -AclObject $dAcl
   }
-  Set-Acl -LiteralPath $adminDir -AclObject $dAcl
+  $aAcl = New-Object System.Security.AccessControl.DirectorySecurity
+  $aAcl.SetOwner($adminSid)
+  $aAcl.SetAccessRuleProtection($true, $false)
+  $aAcl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($sysSid,   [System.Security.AccessControl.FileSystemRights]::FullControl, $inherit, $noProp, $allow)))
+  $aAcl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($adminSid, [System.Security.AccessControl.FileSystemRights]::FullControl, $inherit, $noProp, $allow)))
+  Set-Acl -LiteralPath 'C:\vmlab\admin' -AclObject $aAcl
+  foreach ($rwDir in 'C:\vmlab\outbox', 'C:\vmlab\rec') {
+    $wAcl = New-Object System.Security.AccessControl.DirectorySecurity
+    $wAcl.SetOwner($adminSid)
+    $wAcl.SetAccessRuleProtection($true, $false)
+    $wAcl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($sysSid,   [System.Security.AccessControl.FileSystemRights]::FullControl, $inherit, $noProp, $allow)))
+    $wAcl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($adminSid, [System.Security.AccessControl.FileSystemRights]::FullControl, $inherit, $noProp, $allow)))
+    $wAcl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($usrSid,   [System.Security.AccessControl.FileSystemRights]::Modify,      $inherit, $noProp, $allow)))
+    Set-Acl -LiteralPath $rwDir -AclObject $wAcl
+  }
+  Copy-Item -LiteralPath 'C:\vmlab\job-worker.ps1' -Destination 'C:\vmlab\admin\job-worker.ps1' -Force -ErrorAction SilentlyContinue
   foreach ($hf in 'C:\vmlab\guest-helper.ps1', 'C:\vmlab\job-worker.ps1') {
     if (Test-Path -LiteralPath $hf) {
       $fAcl = New-Object System.Security.AccessControl.FileSecurity
+      $fAcl.SetOwner($adminSid)
       $fAcl.SetAccessRuleProtection($true, $false)
-      foreach ($sid in 'S-1-5-18', 'S-1-5-32-544') {
-        $fAcl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule((New-Object System.Security.Principal.SecurityIdentifier $sid), [System.Security.AccessControl.FileSystemRights]::FullControl, [System.Security.AccessControl.AccessControlType]::Allow)))
-      }
-      $fAcl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule((New-Object System.Security.Principal.SecurityIdentifier 'S-1-5-32-545'), [System.Security.AccessControl.FileSystemRights]::ReadAndExecute, [System.Security.AccessControl.AccessControlType]::Allow)))
+      $fAcl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($sysSid,   [System.Security.AccessControl.FileSystemRights]::FullControl,    $allow)))
+      $fAcl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($adminSid, [System.Security.AccessControl.FileSystemRights]::FullControl,    $allow)))
+      $fAcl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($usrSid,   [System.Security.AccessControl.FileSystemRights]::ReadAndExecute, $allow)))
       Set-Acl -LiteralPath $hf -AclObject $fAcl
     }
   }

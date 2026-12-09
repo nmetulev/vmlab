@@ -44,8 +44,24 @@ public class Images
     [InlineData("--standby")]
     [InlineData("--standby", "--force")]
     [InlineData("--standby", "maybe")]
-    public void SetupRejectsMissingOrInvalidStandbyValue(params string[] args) =>
-        Assert.Throws<ArgumentException>(() => Setup.Install(args));
+    [InlineData("--standby=off")]
+    [InlineData("--standy", "off")]
+    [InlineData("--unknown-flag")]
+    public void SetupRejectsMissingInvalidOrUnknownFlags(params string[] args) =>
+        Assert.Throws<ArgumentException>(() => Setup.ParseArgs(args));
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData(true, "--standby", "on")]
+    [InlineData(true, "--standby", "true")]
+    [InlineData(false, "--standby", "off")]
+    [InlineData(false, "--standby", "false")]
+    [InlineData(false, "--standby", "off", "--user-sid", "S-1-5-21-1", "--log-pipe", "vmlab-setup-123", "--log-pid", "456")]
+    public void SetupParsesValidStandbyValues(bool? expected, params string[] args)
+    {
+        var opts = Setup.ParseArgs(args);
+        Assert.Equal(expected, opts.Standby);
+    }
 }
 
 public class Outcomes

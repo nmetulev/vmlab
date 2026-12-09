@@ -38,10 +38,46 @@ sealed partial class Config
 
     static readonly object Lock = new();
 
+    static T WithConfigLock<T>(Func<T> action)
+    {
+        lock (Lock)
+        {
+            Mutex? m = null;
+            bool locked = false;
+            try
+            {
+                m = new Mutex(false, @"Global\vmlab-config");
+                try { locked = m.WaitOne(15_000); }
+                catch (AbandonedMutexException) { locked = true; }
+                if (!locked) throw new TimeoutException("timed out waiting for config lock");
+            }
+            catch (UnauthorizedAccessException)
+            {
+                // Unprivileged read-only caller or test: fall back to process-local lock.
+                m?.Dispose();
+                m = null;
+            }
+            try { return action(); }
+            finally
+            {
+                if (locked && m is not null) { try { m.ReleaseMutex(); } catch { } }
+                m?.Dispose();
+            }
+        }
+    }
+
     public static Config Load()
     {
-        if (!System.IO.File.Exists(Paths.ConfigFile)) return new Config();
-        return Parse(System.IO.File.ReadAllText(Paths.ConfigFile));
+        for (int i = 0; i < 3; i++)
+        {
+            try
+            {
+                if (!System.IO.File.Exists(Paths.ConfigFile)) return new Config();
+                return Parse(System.IO.File.ReadAllText(Paths.ConfigFile));
+            }
+            catch (IOException) when (i < 2) { Thread.Sleep(50); }
+        }
+        return new Config();
     }
 
     internal static Config Parse(string json)
@@ -77,14 +113,18 @@ sealed partial class Config
             ["images"] = images,
         };
         if (Standby.HasValue) root["standby"] = Standby.Value;
-        System.IO.File.WriteAllText(Paths.ConfigFile, root.ToJsonString(new() { WriteIndented = true }));
+        var tmp = $"{Paths.ConfigFile}.{Guid.NewGuid():N}.tmp";
+        try
+        {
+            System.IO.File.WriteAllText(tmp, root.ToJsonString(new() { WriteIndented = true }));
+            System.IO.File.Move(tmp, Paths.ConfigFile, overwrite: true);
+        }
+        finally { try { if (System.IO.File.Exists(tmp)) System.IO.File.Delete(tmp); } catch { } }
     }
 
-    // Load, change and save in one step, so changes from two requests at once don't overwrite each other.
-    public static void Update(Action<Config> change)
-    {
-        lock (Lock) { var c = Load(); change(c); c.Save(); }
-    }
+    // Load, change and save in one step across service and setup, so concurrent updates don't overwrite each other.
+    public static Config Update(Action<Config> change) =>
+        WithConfigLock(() => { var c = Load(); change(c); c.Save(); return c; });
 
     public ImageInfo Image(string name) =>
         Images.TryGetValue(name, out var i) ? i : throw new ArgumentException(

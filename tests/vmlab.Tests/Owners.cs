@@ -203,10 +203,14 @@ public class CoreFunctions
             File.WriteAllText(stateFile, $$"""{"Id":"sb-id-1","Name":"vmlab-standby-abc","Notes":"{{expectedNote}}","State":"Saved"}""");
             var corePath = Path.Combine(ScriptsDir, "vmlab-core.ps1");
 
+            var mutexName = "Local\\vmlab-test-" + Guid.NewGuid().ToString("N");
             string MakeCaller(string targetName, string owner) => $$"""
                 $ErrorActionPreference = 'Stop'
                 $ast = [Management.Automation.Language.Parser]::ParseFile('{{corePath}}', [ref]$null, [ref]$null)
-                . ([scriptblock]::Create($ast.Find({ param($a) $a -is [Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq 'Try-ClaimStandby' }, $true).Extent.Text))
+                foreach ($fn in 'Invoke-WithStandbyLock','Try-ClaimStandby') {
+                  . ([scriptblock]::Create($ast.Find({ param($a) $a -is [Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq $fn }, $true).Extent.Text))
+                }
+                $script:standbyMutexName = '{{mutexName}}'
                 $sf = '{{stateFile}}'
                 function Read-St { Get-Content -LiteralPath $sf -Raw | ConvertFrom-Json }
                 function Write-St($o) { $o | ConvertTo-Json | Set-Content -LiteralPath $sf -Encoding UTF8 }
@@ -257,12 +261,14 @@ public class CoreFunctions
             File.WriteAllText(imgB, "image-b-v1");
             var corePath = Path.Combine(ScriptsDir, "vmlab-core.ps1");
 
+            var mutexName = "Local\\vmlab-test-" + Guid.NewGuid().ToString("N");
             var code = $$"""
                 $ErrorActionPreference = 'Stop'
                 $ast = [Management.Automation.Language.Parser]::ParseFile('{{corePath}}', [ref]$null, [ref]$null)
-                foreach ($fn in 'Get-ImageFileIdentity','Get-ExpectedStandbyNote','Try-ClaimStandby') {
+                foreach ($fn in 'Invoke-WithStandbyLock','Get-ImageFileIdentity','Get-ExpectedStandbyNote','Try-ClaimStandby') {
                   . ([scriptblock]::Create($ast.Find({ param($a) $a -is [Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq $fn }, $true).Extent.Text))
                 }
+                $script:standbyMutexName = '{{mutexName}}'
                 $images = '{{dir}}'
                 $script:helperHash = 'h123'
                 $imageInfo = @{
@@ -343,7 +349,7 @@ public class CoreFunctions
         Assert.True(cancelIdx > 0);
         var nextVerbIdx = coreText.IndexOf("'cp-in' {", cancelIdx, StringComparison.Ordinal);
         var cancelCode = string.Join("\n", coreText[cancelIdx..nextVerbIdx].Split('\n').Where(l => !l.TrimStart().StartsWith('#')));
-        Assert.Contains("cancel-$jid.flag", cancelCode);
+        Assert.Contains(@"C:\vmlab\cancel\cancel-$jid.flag", cancelCode);
         Assert.Contains(@"C:\vmlab\admin\pid-$jid.txt", cancelCode);
         Assert.Contains(@"Remove-Item -LiteralPath $adminPidFile", cancelCode);
         Assert.DoesNotContain(@"C:\vmlab\outbox\pid-", cancelCode);
@@ -356,7 +362,8 @@ public class CoreFunctions
     public void CancelRemovesStaleAdminPidAndJobFilesForCancelledJobOnly()
     {
         // Executing the exact cancel remote scriptblock (with C:\vmlab redirected to a temp folder) must remove
-        // pid-$jid.txt, cancel-$jid.flag, and $jid.script.ps1 for the cancelled admin job while preserving other jobs.
+        // pid-$jid.txt, cancel-$jid.flag, and $jid.script.ps1 for a cancelled admin job without creating a desktop
+        // flag, and for a desktop job write only under cancel\ without touching admin\ or other jobs (H6 + L4).
         var coreText = File.ReadAllText(Path.Combine(ScriptsDir, "vmlab-core.ps1"));
         var cancelIdx = coreText.IndexOf("'cancel' {", StringComparison.Ordinal);
         var nextVerbIdx = coreText.IndexOf("'cp-in' {", cancelIdx, StringComparison.Ordinal);
@@ -368,7 +375,9 @@ public class CoreFunctions
         try
         {
             var adminDir = Path.Combine(dir, "admin");
+            var cancelDir = Path.Combine(dir, "cancel");
             Directory.CreateDirectory(adminDir);
+            Directory.CreateDirectory(cancelDir);
             File.WriteAllText(Path.Combine(adminDir, "pid-job-1111.txt"), "99999999");
             File.WriteAllText(Path.Combine(adminDir, "job-1111.script.ps1"), "Start-Sleep 60");
             File.WriteAllText(Path.Combine(adminDir, "pid-job-other.txt"), "88888888");
@@ -377,19 +386,25 @@ public class CoreFunctions
             var scriptFile = Path.Combine(dir, "run-cancel.ps1");
             File.WriteAllText(scriptFile, body);
 
+            var stubInit = "function Protect-VmlabTree { }; function Assert-NoReparsePoint([string]$p) { }";
             var code = $$"""
                 $ErrorActionPreference = 'Stop'
                 $global:killed = @()
                 function taskkill { $global:killed += ($args -join ' ') }
                 function Get-CimInstance { @() }
-                & '{{scriptFile}}' 'job-1111'
+                & '{{scriptFile}}' '{{stubInit}}' 'job-1111' 'admin'
                 $gonePid = -not (Test-Path '{{Path.Combine(adminDir, "pid-job-1111.txt")}}')
                 $goneFlag = -not (Test-Path '{{Path.Combine(adminDir, "cancel-job-1111.flag")}}')
                 $goneScript = -not (Test-Path '{{Path.Combine(adminDir, "job-1111.script.ps1")}}')
+                $noDeskOrphan = -not (Test-Path '{{Path.Combine(cancelDir, "cancel-job-1111.flag")}}')
                 $keptOther = Test-Path '{{Path.Combine(adminDir, "pid-job-other.txt")}}'
-                "killed=$($global:killed -join '|');gonePid=$gonePid;goneFlag=$goneFlag;goneScript=$goneScript;keptOther=$keptOther"
+
+                & '{{scriptFile}}' '{{stubInit}}' 'job-2222' 'desktop'
+                $hasDeskFlag = Test-Path '{{Path.Combine(cancelDir, "cancel-job-2222.flag")}}'
+                $noAdminOrphan = -not (Test-Path '{{Path.Combine(adminDir, "cancel-job-2222.flag")}}')
+                "killed=$($global:killed -join '|');gonePid=$gonePid;goneFlag=$goneFlag;goneScript=$goneScript;noDeskOrphan=$noDeskOrphan;keptOther=$keptOther;hasDeskFlag=$hasDeskFlag;noAdminOrphan=$noAdminOrphan"
                 """;
-            Assert.Equal("killed=/PID 99999999 /T /F;gonePid=True;goneFlag=True;goneScript=True;keptOther=True", RunPs(code));
+            Assert.Equal("killed=/PID 99999999 /T /F;gonePid=True;goneFlag=True;goneScript=True;noDeskOrphan=True;keptOther=True;hasDeskFlag=True;noAdminOrphan=True", RunPs(code));
         }
         finally { try { Directory.Delete(dir, true); } catch { } }
     }
@@ -420,6 +435,7 @@ public class CoreFunctions
                   . ([scriptblock]::Create($ast.Find({ param($a) $a -is [Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq $fn }, $true).Extent.Text))
                 }
                 $images = '{{imgDir}}'; $clones = '{{cloneDir}}'
+                $script:standbyMutexName = 'Local\vmlab-test-{{Guid.NewGuid():N}}'
                 $sessions = @{}; $vmSessionMeta = @{}; $vssds = @{}; $uiDeployed = @{}; $gsiEnabled = @{}; $helperReady = @{}; $noWinRe = @{}; $vmGens = @{}
                 $script:helperHash = 'h1'
                 function Read-Images {
@@ -552,14 +568,15 @@ public class CoreFunctions
                   . ([scriptblock]::Create($ast.Find({ param($a) $a -is [Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq $fn }, $true).Extent.Text))
                 }
                 $sessions = @{}; $vmSessionMeta = @{}; $vssds = @{}; $uiDeployed = @{}; $gsiEnabled = @{}; $helperReady = @{}; $noWinRe = @{}; $vmGens = @{}
+                $script:standbyMutexName = 'Local\vmlab-test-{{Guid.NewGuid():N}}'
                 $script:cleanCheckpoint = 'vmlab-clean'
                 $script:vmState = [pscustomobject]@{ Id = [guid]::NewGuid(); Name = 'my-vm'; Notes = 'vmlab;S-1-5-21-1-1001'; State = 'Running'; Uptime = [TimeSpan]::FromMinutes(1) }
                 function Read-Images { $script:cfg = [pscustomobject]@{}; $script:defaultImage = 'default'; $script:imageInfo = @{} }
                 function Progress($m) { }
-                function Get-VM { param([string]$Name, $ErrorAction) if ($Name -eq 'my-vm' -or -not $Name) { $script:vmState } }
+                function Get-VM { param([string]$Name, [guid]$Id, $ErrorAction) if ($Name -eq 'my-vm' -or $Id -eq $script:vmState.Id -or (-not $Name -and -not $Id)) { $script:vmState } }
                 function Get-VMSnapshot { param([string]$VMName, [string]$Name, $ErrorAction) [pscustomobject]@{ Name = $Name } }
                 function Restore-VMSnapshot { param($VMSnapshot, [switch]$Confirm) $script:vmState.Notes = 'vmlab-standby-building;default' }
-                function Set-VM { param([string]$Name, [string]$Notes) $script:vmState.Notes = $Notes }
+                function Set-VM { param($VM, [string]$Name, [string]$Notes) $script:vmState.Notes = $Notes }
                 function Ensure-VmRunning($n) { }
                 function Wait-Desktop([switch]$AllowRetryStart) { }
                 Invoke-Request -Verb 'reset' -Name 'my-vm' -Owner 'S-1-5-21-1-1001' -Admin 'false' -Result '{{resFile}}'
@@ -714,5 +731,417 @@ public class CoreFunctions
           ""a=$a;bIsNull=$($null -eq $b)"""
         ;
         Assert.Equal("a=custom;bIsNull=True", Ps.Run("vmlab-core.ps1", "Image-Of", script));
+    }
+
+    [Fact]
+    public void PullFileTransfersChunksRetriesAndBlocksMaliciousResponses()
+    {
+        // H5: Covers Pull-File multi-chunk raw + adaptive GZip transfer, transient session-reset retry, and host-side
+        // security guards (GZip bomb > 4 MB, forged length mismatch, oversized raw chunk, disk-budget exhaustion).
+        var corePath = Path.Combine(ScriptsDir, "vmlab-core.ps1");
+        var dir = Directory.CreateTempSubdirectory("vmlab-pull-").FullName;
+        try
+        {
+            var code = $$"""
+                $ErrorActionPreference = 'Stop'
+                $ast = [Management.Automation.Language.Parser]::ParseFile('{{corePath}}', [ref]$null, [ref]$null)
+                foreach ($fn in 'Get-HostFileBudget','Pull-File') {
+                  . ([scriptblock]::Create($ast.Find({ param($a) $a -is [Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq $fn }, $true).Extent.Text))
+                }
+                $Name = 'vm1'; $sessions = @{ vm1 = 's1' }; $vmSessionMeta = @{ vm1 = @{} }
+                function Session { $sessions[$Name] = 's-open'; 's-open' }
+                function Remove-PSSession($s) { }
+                $script:budget = 64MB
+                function Get-HostFileBudget($f) { $script:budget }
+
+                # 1) Multi-chunk compressible + transient retry on attempt 1
+                $src1 = '{{Path.Combine(dir, "src1.txt")}}'
+                $dst1 = '{{Path.Combine(dir, "dst1.txt")}}'
+                $payload1 = [Text.Encoding]::UTF8.GetBytes(("hello-vmlab-compress-line-0123456789`n" * 130000))
+                [IO.File]::WriteAllBytes($src1, $payload1)
+                $script:failOnce = $true
+                function Invoke-Command {
+                  param($Session, $ArgumentList, $ErrorAction, $ScriptBlock)
+                  if ($script:failOnce) { $script:failOnce = $false; throw 'transient PSRP error' }
+                  & $ScriptBlock @ArgumentList
+                }
+                Pull-File $src1 $dst1 -TryCompress
+                $h1 = (Get-FileHash $src1 -Algorithm SHA256).Hash -eq (Get-FileHash $dst1 -Algorithm SHA256).Hash
+
+                # 2) Multi-chunk incompressible raw bytes
+                $src2 = '{{Path.Combine(dir, "src2.bin")}}'
+                $dst2 = '{{Path.Combine(dir, "dst2.bin")}}'
+                $b2 = New-Object byte[] (4MB + 12345); (New-Object Random 7).NextBytes($b2)
+                [IO.File]::WriteAllBytes($src2, $b2)
+                Pull-File $src2 $dst2 -TryCompress
+                $h2 = (Get-FileHash $src2 -Algorithm SHA256).Hash -eq (Get-FileHash $dst2 -Algorithm SHA256).Hash
+
+                # 3) Adversarial: GZip bomb expanding past 4 MB chunk cap
+                $msBomb = New-Object IO.MemoryStream
+                $gsBomb = New-Object IO.Compression.GZipStream($msBomb, [IO.Compression.CompressionLevel]::Fastest, $true)
+                $zeros = New-Object byte[] (5MB)
+                $gsBomb.Write($zeros, 0, $zeros.Length); $gsBomb.Dispose()
+                $bombBytes = $msBomb.ToArray(); $msBomb.Dispose()
+                function Invoke-Command { param($Session, $ArgumentList, $ErrorAction, $ScriptBlock) @{ d = $bombBytes; n = 4MB; gz = $true } }
+                $bombBlocked = $false
+                try { Pull-File 'C:\x' '{{Path.Combine(dir, "bomb.bin")}}' -TryCompress } catch { $bombBlocked = ($_.Exception.Message -like '*other than file data*') }
+
+                # 4) Adversarial: Forged n mismatch (raw length != n)
+                function Invoke-Command { param($Session, $ArgumentList, $ErrorAction, $ScriptBlock) @{ d = [byte[]](1,2,3); n = 10; gz = $false } }
+                $mismatchBlocked = $false
+                try { Pull-File 'C:\x' '{{Path.Combine(dir, "mis.bin")}}' } catch { $mismatchBlocked = ($_.Exception.Message -like '*other than file data*') }
+
+                # 5) Adversarial: Oversized raw chunk (> 4 MB)
+                $over = New-Object byte[] (4MB + 1)
+                function Invoke-Command { param($Session, $ArgumentList, $ErrorAction, $ScriptBlock) @{ d = $over; n = $over.Length; gz = $false } }
+                $overBlocked = $false
+                try { Pull-File 'C:\x' '{{Path.Combine(dir, "over.bin")}}' } catch { $overBlocked = ($_.Exception.Message -like '*other than file data*') }
+
+                # 6) Adversarial: Budget exhaustion
+                $script:budget = 100
+                function Invoke-Command { param($Session, $ArgumentList, $ErrorAction, $ScriptBlock) @{ d = (New-Object byte[] 200); n = 200; gz = $false } }
+                $budgetBlocked = $false
+                try { Pull-File 'C:\x' '{{Path.Combine(dir, "bud.bin")}}' } catch { $budgetBlocked = ($_.Exception.Message -like '*not enough free disk space*') }
+
+                "h1=$h1;h2=$h2;bomb=$bombBlocked;mismatch=$mismatchBlocked;over=$overBlocked;budget=$budgetBlocked"
+                """;
+            Assert.Equal("h1=True;h2=True;bomb=True;mismatch=True;over=True;budget=True", RunPs(code));
+        }
+        finally { try { Directory.Delete(dir, true); } catch { } }
+    }
+
+    [Fact]
+    public void ProtectVmlabTreeRejectsReparsePointsAndHasNoBooleanCache()
+    {
+        // H6: Assert-NoReparsePoint must refuse directory junctions/symlinks and GuestClientInit must not cache a boolean.
+        var coreText = File.ReadAllText(Path.Combine(ScriptsDir, "vmlab-core.ps1"));
+        var initMatch = System.Text.RegularExpressions.Regex.Match(coreText, @"\$script:GuestClientInit\s*=\s*@'\r?\n([\s\S]*?)\r?\n'@");
+        Assert.True(initMatch.Success);
+        Assert.DoesNotContain("adminDirSecured", initMatch.Groups[1].Value);
+        Assert.Contains("SetOwner(", initMatch.Groups[1].Value);
+
+        var dir = Directory.CreateTempSubdirectory("vmlab-h6-").FullName;
+        try
+        {
+            var realTarget = Path.Combine(dir, "real");
+            var junction = Path.Combine(dir, "link");
+            Directory.CreateDirectory(realTarget);
+            var snippetFile = Path.Combine(dir, "init.ps1");
+            File.WriteAllText(snippetFile, initMatch.Groups[1].Value);
+
+            var code = $$"""
+                $ErrorActionPreference = 'Stop'
+                . '{{snippetFile}}'
+                $null = New-Item -ItemType Junction -Path '{{junction}}' -Target '{{realTarget}}'
+                $threw = $false
+                try { Assert-NoReparsePoint '{{junction}}' } catch { $threw = ($_.Exception.Message -like '*reparse point*') }
+                $normalOk = $true
+                try { Assert-NoReparsePoint '{{realTarget}}' } catch { $normalOk = $false }
+                "threw=$threw;normalOk=$normalOk"
+                """;
+            Assert.Equal("threw=True;normalOk=True", RunPs(code));
+        }
+        finally { try { Directory.Delete(dir, true); } catch { } }
+    }
+
+    [Fact]
+    public void HeartbeatCheckIsLanguageIndependentAndWaitDesktopFallsThrough()
+    {
+        // H7: Test-VmHeartbeatOk matches by GUID + non-localized PrimaryOperationalStatus='Ok', and Wait-Desktop falls
+        // through to PowerShell Direct after HeartbeatGraceSec when Heartbeat is disabled/unavailable.
+        var corePath = Path.Combine(ScriptsDir, "vmlab-core.ps1");
+        var code = $$"""
+            $ErrorActionPreference = 'Stop'
+            $ast = [Management.Automation.Language.Parser]::ParseFile('{{corePath}}', [ref]$null, [ref]$null)
+            foreach ($fn in 'Test-VmHeartbeatOk','Wait-Desktop') {
+              . ([scriptblock]::Create($ast.Find({ param($a) $a -is [Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq $fn }, $true).Extent.Text))
+            }
+            # 1) Localized Heartbeat service name with standard GUID and enum Ok
+            function Get-VMIntegrationService {
+              param($VMName, $ErrorAction)
+              @([pscustomobject]@{ Id = 'Microsoft:1234\84E2B2A2-4929-4248-A510-B1A808F04F11'; Name = 'Takt'; PrimaryOperationalStatus = @('Ok'); PrimaryStatusDescription = 'In Ordnung' })
+            }
+            $locOk = Test-VmHeartbeatOk 'vm1'
+
+            # 2) Heartbeat disabled -> Wait-Desktop falls through to PS Direct probe
+            function Get-VMIntegrationService { param($VMName, $ErrorAction) @() }
+            $Name = 'vm1'; $sessions = @{}; $vmSessionMeta = @{}; $sw = [Diagnostics.Stopwatch]::StartNew()
+            $script:GuestClientInit = ''
+            $script:helperBytes = $null
+            function Progress($m) { }
+            function Get-VM { param($Name) [pscustomobject]@{ Id = [guid]::NewGuid(); State = 'Running'; Uptime = [TimeSpan]::FromSeconds(10) } }
+            function Cred($n) { $null }
+            $script:psDirectTried = $false
+            function New-PSSession { param($VMName, $Credential, $ErrorAction) $script:psDirectTried = $true; [pscustomobject]@{ State = 'Opened' } }
+            function Invoke-Command { param($Session, $ArgumentList, $ErrorAction, $ScriptBlock) @{ ready = $true; kicked = $false } }
+            function Ensure-NoWinRE { }
+            Wait-Desktop -HeartbeatGraceSec 0
+            "locOk=$locOk;psDirectTried=$script:psDirectTried"
+            """;
+        Assert.Equal("locOk=True;psDirectTried=True", RunPs(code));
+    }
+
+    [Fact]
+    public void ColdNewFailureBeforeVhdCreationDoesNotDeleteExistingDisk()
+    {
+        // H8: If New-VHD fails before creating the new VHDX, cold new must NOT delete any pre-existing disk.
+        var corePath = Path.Combine(ScriptsDir, "vmlab-core.ps1");
+        var dir = Directory.CreateTempSubdirectory("vmlab-h8-").FullName;
+        try
+        {
+            var imgDir = Path.Combine(dir, "images");
+            var cloneDir = Path.Combine(dir, "clones");
+            Directory.CreateDirectory(imgDir);
+            Directory.CreateDirectory(cloneDir);
+            File.WriteAllText(Path.Combine(imgDir, "default.vhdx"), "base");
+            var preExisting = Path.Combine(cloneDir, "myvm.vhdx");
+            File.WriteAllText(preExisting, "existing-user-disk");
+            var resFile = Path.Combine(dir, "res.json");
+
+            var code = $$"""
+                $ErrorActionPreference = 'Stop'
+                $ast = [Management.Automation.Language.Parser]::ParseFile('{{corePath}}', [ref]$null, [ref]$null)
+                foreach ($fn in 'Clear-VmCache','Get-VmCloneFiles','Remove-VmAndDisks','Test-StandbyEnabled','Done','Invoke-Request') {
+                  . ([scriptblock]::Create($ast.Find({ param($a) $a -is [Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq $fn }, $true).Extent.Text))
+                }
+                $images = '{{imgDir}}'; $clones = '{{cloneDir}}'
+                $sessions = @{}; $vmSessionMeta = @{}; $vssds = @{}; $uiDeployed = @{}; $gsiEnabled = @{}; $helperReady = @{}; $noWinRe = @{}; $vmGens = @{}
+                function Read-Images {
+                  $script:cfg = [pscustomobject]@{ standby = $false }
+                  $script:defaultImage = 'default'
+                  $script:imageInfo = @{ default = [pscustomobject]@{ file = 'default.vhdx'; windows = 'Windows 11' } }
+                }
+                function Progress($m) { }
+                function Get-VM { param([string]$Name, $ErrorAction) $null }
+                function Get-CimInstance($ClassName) { [pscustomobject]@{ FreePhysicalMemory = 16MB } }
+                function Get-FreeDiskGB($p) { 50.0 }
+                $script:newVhdPath = ''
+                function New-VHD { param($Path, $ParentPath, [switch]$Differencing) $script:newVhdPath = $Path; throw 'disk creation failed' }
+                Invoke-Request -Verb 'new' -Name 'myvm' -Owner 'S-1-5-21-1' -Admin 'false' -AllowStandby 'false' -Result '{{resFile}}'
+                $kept = Test-Path -LiteralPath '{{preExisting}}'
+                $avoidedCollision = ($script:newVhdPath -ine '{{preExisting}}')
+                "kept=$kept;avoidedCollision=$avoidedCollision"
+                """;
+            Assert.Equal("kept=True;avoidedCollision=True", RunPs(code));
+        }
+        finally { try { Directory.Delete(dir, true); } catch { } }
+    }
+
+    [Fact]
+    public void StandbyPruneNeverDeletesRenamedUserVmEvenWithStandbyNotes()
+    {
+        // H9: Standby prune/removal requires BOTH Notes -like 'vmlab-standby*' AND Name -like 'vmlab-standby-*',
+        // so a user VM can never be pruned even if its Notes transiently reverted during checkpoint restore.
+        var corePath = Path.Combine(ScriptsDir, "vmlab-core.ps1");
+        var mutexName = "Local\\vmlab-test-" + Guid.NewGuid().ToString("N");
+        var code = $$"""
+            $ErrorActionPreference = 'Stop'
+            $ast = [Management.Automation.Language.Parser]::ParseFile('{{corePath}}', [ref]$null, [ref]$null)
+            foreach ($fn in 'Clear-VmCache','Get-VmCloneFiles','Invoke-WithStandbyLock','Remove-StandbyVmById','Remove-StandbyVms') {
+              . ([scriptblock]::Create($ast.Find({ param($a) $a -is [Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq $fn }, $true).Extent.Text))
+            }
+            $script:standbyMutexName = '{{mutexName}}'
+            $clones = 'C:\ProgramData\vmlab\clones'
+            $sessions = @{}; $vmSessionMeta = @{}; $vssds = @{}; $uiDeployed = @{}; $gsiEnabled = @{}; $helperReady = @{}; $noWinRe = @{}
+            $userId = [guid]::NewGuid(); $sbId = [guid]::NewGuid()
+            $script:vms = @{
+              $userId = [pscustomobject]@{ Id = $userId; Name = 'my-user-vm'; Notes = 'vmlab-standby-building;default'; State = 'Off' }
+              $sbId   = [pscustomobject]@{ Id = $sbId; Name = 'vmlab-standby-abc123'; Notes = 'vmlab-standby-building;default'; State = 'Off' }
+            }
+            $script:removed = @()
+            function Get-VM {
+              param([guid]$Id, $ErrorAction)
+              if ($Id) { return $script:vms[$Id] }
+              @($script:vms.Values)
+            }
+            function Get-VMHardDiskDrive { @() }
+            function Get-VMSnapshot { @() }
+            function Remove-VM { param($VM, [switch]$Force, $ErrorAction) $script:removed += $VM.Name; $script:vms.Remove($VM.Id) }
+            Remove-StandbyVms 'default'
+            Remove-StandbyVmById $userId
+            "removed=$($script:removed -join ',');userAlive=$($script:vms.ContainsKey($userId))"
+            """;
+        Assert.Equal("removed=vmlab-standby-abc123;userAlive=True", RunPs(code));
+    }
+
+    [Fact]
+    public void ColdResetRefusesUnexpectedCheckpointsOrMultipleDrives()
+    {
+        // H10: Cold reset must fail cleanly without deleting disks if non-clean checkpoints or >1 drives are attached.
+        var corePath = Path.Combine(ScriptsDir, "vmlab-core.ps1");
+        var dir = Directory.CreateTempSubdirectory("vmlab-h10-").FullName;
+        try
+        {
+            var rSnap = Path.Combine(dir, "rsnap.json");
+            var rDrive = Path.Combine(dir, "rdrive.json");
+            var code = $$"""
+                $ErrorActionPreference = 'Stop'
+                $ast = [Management.Automation.Language.Parser]::ParseFile('{{corePath}}', [ref]$null, [ref]$null)
+                foreach ($fn in 'Clear-VmCache','Test-Owner','Done','Invoke-Request') {
+                  . ([scriptblock]::Create($ast.Find({ param($a) $a -is [Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq $fn }, $true).Extent.Text))
+                }
+                $sessions = @{}; $vmSessionMeta = @{}; $vssds = @{}; $uiDeployed = @{}; $gsiEnabled = @{}; $helperReady = @{}; $noWinRe = @{}; $vmGens = @{}
+                $script:cleanCheckpoint = 'vmlab-clean'
+                $vmObj = [pscustomobject]@{ Id = [guid]::NewGuid(); Name = 'cold1'; Notes = 'vmlab;S-1-5-21-1'; State = 'Off'; Uptime = [TimeSpan]::Zero }
+                function Read-Images { $script:cfg = [pscustomobject]@{}; $script:defaultImage = 'default'; $script:imageInfo = @{} }
+                function Get-VM { param([string]$Name, $ErrorAction) $vmObj }
+                function Stop-VM { throw 'should not stop VM on rejected cold reset' }
+
+                # Case 1: unexpected user checkpoint present
+                function Get-VMSnapshot { param([string]$VMName, [string]$Name, $ErrorAction) if ($Name) { $null } else { @([pscustomobject]@{ Name = 'user-snap' }) } }
+                Invoke-Request -Verb 'reset' -Name 'cold1' -Owner 'S-1-5-21-1' -Admin 'false' -Result '{{rSnap}}'
+
+                # Case 2: multiple hard drives attached
+                function Get-VMSnapshot { param([string]$VMName, [string]$Name, $ErrorAction) @() }
+                function Get-VMHardDiskDrive { param([string]$VMName) @([pscustomobject]@{ Path = 'C:\a.vhdx' }, [pscustomobject]@{ Path = 'C:\b.vhdx' }) }
+                Invoke-Request -Verb 'reset' -Name 'cold1' -Owner 'S-1-5-21-1' -Admin 'false' -Result '{{rDrive}}'
+                """;
+            RunPs(code);
+            var jSnap = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(rSnap))!.AsObject();
+            var jDrive = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(rDrive))!.AsObject();
+            Assert.False(jSnap["ok"]!.GetValue<bool>());
+            Assert.Contains("unexpected checkpoint", jSnap["error"]!.GetValue<string>());
+            Assert.False(jDrive["ok"]!.GetValue<bool>());
+            Assert.Contains("virtual hard drives", jDrive["error"]!.GetValue<string>());
+        }
+        finally { try { Directory.Delete(dir, true); } catch { } }
+    }
+
+    [Fact]
+    public void ColdResetSwapsDiskDeletesOnlyReplacedOldFilesAndCheckpointsCleanState()
+    {
+        // H10 happy path: cold reset swaps drive[0] to a fresh differencing VHDX, deletes only the replaced old clone
+        // files (preserving the new VHDX and any unrelated disk), sets UEFI FirstBootDevice, and takes vmlab-clean.
+        var corePath = Path.Combine(ScriptsDir, "vmlab-core.ps1");
+        var dir = Directory.CreateTempSubdirectory("vmlab-h10-ok-").FullName;
+        try
+        {
+            var imgDir = Path.Combine(dir, "images");
+            var cloneDir = Path.Combine(dir, "clones");
+            Directory.CreateDirectory(imgDir);
+            Directory.CreateDirectory(cloneDir);
+            var baseVhd = Path.Combine(imgDir, "default.vhdx");
+            var oldVhd = Path.Combine(cloneDir, "cold1.vhdx");
+            var otherVhd = Path.Combine(cloneDir, "other.vhdx");
+            File.WriteAllText(baseVhd, "base");
+            File.WriteAllText(oldVhd, "old");
+            File.WriteAllText(otherVhd, "other");
+            var resFile = Path.Combine(dir, "res.json");
+
+            var code = $$"""
+                $ErrorActionPreference = 'Stop'
+                $ast = [Management.Automation.Language.Parser]::ParseFile('{{corePath}}', [ref]$null, [ref]$null)
+                foreach ($fn in 'Clear-VmCache','Test-Owner','Image-Of','Get-VmCloneFiles','Done','Invoke-Request') {
+                  . ([scriptblock]::Create($ast.Find({ param($a) $a -is [Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq $fn }, $true).Extent.Text))
+                }
+                $images = '{{imgDir}}'; $clones = '{{cloneDir}}'
+                $sessions = @{}; $vmSessionMeta = @{}; $vssds = @{}; $uiDeployed = @{}; $gsiEnabled = @{}; $helperReady = @{}; $noWinRe = @{}; $vmGens = @{}
+                $script:cleanCheckpoint = 'vmlab-clean'
+                $script:curPath = '{{oldVhd}}'
+                $script:vmObj = [pscustomobject]@{ Id = [guid]::NewGuid(); Name = 'cold1'; Notes = 'vmlab;S-1-5-21-1'; State = 'Running'; Uptime = [TimeSpan]::FromMinutes(1) }
+                $script:snapped = $false; $script:fwSet = $false
+                function Read-Images {
+                  $script:cfg = [pscustomobject]@{}
+                  $script:defaultImage = 'default'
+                  $script:imageInfo = @{ default = [pscustomobject]@{ file = 'default.vhdx' } }
+                }
+                function Progress($m) { }
+                function Get-VM { param([string]$Name, $ErrorAction) $script:vmObj }
+                function Get-VMSnapshot { param($VM, [string]$VMName, [string]$Name, $ErrorAction) @() }
+                function Get-VMHardDiskDrive { param($VM, [string]$VMName, $ErrorAction) @([pscustomobject]@{ Path = $script:curPath }) }
+                function Get-VHD { param($Path, $ErrorAction) [pscustomobject]@{ ParentPath = '{{baseVhd}}' } }
+                function Stop-VM { param($Name, [switch]$TurnOff, [switch]$Force) $script:vmObj.State = 'Off' }
+                function New-VHD { param($Path, $ParentPath, [switch]$Differencing) Set-Content -LiteralPath $Path -Value 'fresh' }
+                function Set-VMHardDiskDrive { param($VMHardDiskDrive, $Path) $script:curPath = $Path }
+                function Set-VMFirmware { param($VMName, $FirstBootDevice) $script:fwSet = $true }
+                function Set-VM { param($Name, $CheckpointType) }
+                function Start-VM { param($Name) $script:vmObj.State = 'Running' }
+                function Wait-Desktop { param([switch]$AllowRetryStart) }
+                function Invoke-Vm { param([switch]$AllowRetry, $ScriptBlock) }
+                function Checkpoint-VM { param($Name, $SnapshotName) $script:snapped = ($SnapshotName -eq 'vmlab-clean') }
+
+                Invoke-Request -Verb 'reset' -Name 'cold1' -Owner 'S-1-5-21-1' -Admin 'false' -Result '{{resFile}}'
+                $oldGone = -not (Test-Path -LiteralPath '{{oldVhd}}')
+                $newKept = Test-Path -LiteralPath $script:curPath
+                $otherKept = Test-Path -LiteralPath '{{otherVhd}}'
+                "oldGone=$oldGone;newKept=$newKept;otherKept=$otherKept;fwSet=$script:fwSet;snapped=$script:snapped"
+                """;
+            Assert.Equal("oldGone=True;newKept=True;otherKept=True;fwSet=True;snapped=True", RunPs(code));
+            var res = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(resFile))!.AsObject();
+            Assert.True(res["ok"]!.GetValue<bool>());
+        }
+        finally { try { Directory.Delete(dir, true); } catch { } }
+    }
+
+    [Fact]
+    public void ImageRmFailsClosedWhenStandbyRemovalFails()
+    {
+        // H11: image-rm must fail closed and keep the base VHDX intact if removing a dependent standby VM throws.
+        var corePath = Path.Combine(ScriptsDir, "vmlab-core.ps1");
+        var dir = Directory.CreateTempSubdirectory("vmlab-h11-").FullName;
+        try
+        {
+            var imgDir = Path.Combine(dir, "images");
+            Directory.CreateDirectory(imgDir);
+            var baseFile = Path.Combine(imgDir, "custom.vhdx");
+            File.WriteAllText(baseFile, "base-image");
+            var resFile = Path.Combine(dir, "res.json");
+            var mutexName = "Local\\vmlab-test-" + Guid.NewGuid().ToString("N");
+
+            var code = $$"""
+                $ErrorActionPreference = 'Stop'
+                $ast = [Management.Automation.Language.Parser]::ParseFile('{{corePath}}', [ref]$null, [ref]$null)
+                foreach ($fn in 'Clear-VmCache','Get-VmCloneFiles','Invoke-WithStandbyLock','Remove-StandbyVmById','Remove-StandbyVms','Image-Of','Done','Invoke-Request') {
+                  . ([scriptblock]::Create($ast.Find({ param($a) $a -is [Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq $fn }, $true).Extent.Text))
+                }
+                $script:standbyMutexName = '{{mutexName}}'
+                $images = '{{imgDir}}'; $clones = '{{Path.Combine(dir, "clones")}}'
+                $sessions = @{}; $vmSessionMeta = @{}; $vssds = @{}; $uiDeployed = @{}; $gsiEnabled = @{}; $helperReady = @{}; $noWinRe = @{}; $vmGens = @{}
+                $sbId = [guid]::NewGuid()
+                $sbVm = [pscustomobject]@{ Id = $sbId; Name = 'vmlab-standby-999'; Notes = 'vmlab-standby;custom;1-1;172.25.0.1;h1'; State = 'Off' }
+                function Read-Images {
+                  $script:cfg = [pscustomobject]@{}
+                  $script:defaultImage = 'default'
+                  $script:imageInfo = @{ custom = [pscustomobject]@{ file = 'custom.vhdx' } }
+                }
+                function Get-VM { param([guid]$Id, $ErrorAction) if ($Id -eq $sbId) { $sbVm } elseif (-not $Id) { @($sbVm) } }
+                function Get-VMHardDiskDrive { @() }
+                function Get-VMSnapshot { @() }
+                function Remove-VM { param($VM, [switch]$Force, $ErrorAction) throw 'Hyper-V busy' }
+                Invoke-Request -Verb 'image-rm' -Image 'custom' -Owner 'S-1-5-21-1' -Admin 'true' -Result '{{resFile}}'
+                """;
+            RunPs(code);
+            var res = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(resFile))!.AsObject();
+            Assert.False(res["ok"]!.GetValue<bool>());
+            Assert.Contains("Hyper-V busy", res["error"]!.GetValue<string>());
+            Assert.True(File.Exists(baseFile));
+        }
+        finally { try { Directory.Delete(dir, true); } catch { } }
+    }
+
+    [Fact]
+    public void SessionProbesAndReconnectsAfterIdleTimeout()
+    {
+        // M7: Cached sessions idle > 5 min are probed before reuse; if the probe fails (WinRM IdleTimeout), Session
+        // transparently reconnects instead of failing the next user command.
+        var corePath = Path.Combine(ScriptsDir, "vmlab-core.ps1");
+        var code = $$"""
+            $ErrorActionPreference = 'Stop'
+            $ast = [Management.Automation.Language.Parser]::ParseFile('{{corePath}}', [ref]$null, [ref]$null)
+            . ([scriptblock]::Create($ast.Find({ param($a) $a -is [Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq 'Session' }, $true).Extent.Text))
+            $Name = 'vm1'
+            $sOld = [pscustomobject]@{ State = 'Opened'; Tag = 'old' }
+            $sessions = @{ vm1 = $sOld }
+            $vmSessionMeta = @{ vm1 = @{ Id = [guid]::NewGuid(); Boot = (Get-Date); LastUsed = [DateTime]::UtcNow.AddMinutes(-10) } }
+            $script:probed = 0; $script:recreated = 0
+            function Invoke-Command { param($Session, $ScriptBlock, $ErrorAction) $script:probed++; throw 'WinRM IdleTimeout' }
+            function Remove-PSSession($s) { }
+            function Get-VM { param($Name) [pscustomobject]@{ Id = [guid]::NewGuid(); State = 'Running'; Uptime = [TimeSpan]::FromMinutes(15) } }
+            function Cred($n) { $null }
+            function New-PSSession { param($VMName, $Credential) $script:recreated++; [pscustomobject]@{ State = 'Opened'; Tag = 'fresh' } }
+            $got = Session
+            "probed=$script:probed;recreated=$script:recreated;tag=$($got.Tag)"
+            """;
+        Assert.Equal("probed=1;recreated=1;tag=fresh", RunPs(code));
     }
 }

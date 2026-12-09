@@ -57,10 +57,10 @@ flowchart LR
     Core --> Net["Default Switch +<br/>internet-only rules<br/>(or no network: --offline)"]
     Core -- "PowerShell Direct<br/>(no network)" --> VM
     subgraph VM["Windows VM"]
-        Inbox["C:\vmlab\inbox"] --> Helper["Guest helper<br/>(signed-in desktop)"]
+        PipeG["\\.\pipe\vmlab-desktop<br/>(hardened single-instance pipe)"] --> Helper["Guest helper<br/>(signed-in desktop)"]
+        Helper --> Spare["Warm spare powershell.exe<br/>(job-worker.ps1)"]
         Helper --> UiExe["vmlab-ui.exe<br/>(vmlab ui: UI Automation;<br/>vmlab record: MP4 in the background)"]
-        Helper --> Outbox["C:\vmlab\outbox"]
-        Admin["Admin jobs<br/>(elevated, no desktop)"]
+        Admin["Admin jobs<br/>(elevated warm spare in C:\vmlab\admin)"]
     end
 ```
 
@@ -137,25 +137,25 @@ sequenceDiagram
     end
     Svc->>Core: run exec as you (script saved to a staging folder)
     Core->>Core: is vm1 yours? (else: "no VM named vm1")
-    Core->>Helper: is the helper running? (else: error right away)
-    Core->>Helper: write job.script.ps1 + wrapper job.ps1 to the inbox
-    Helper->>Helper: run the job (UTF-8 output, exit code, time limit)
-    Helper-->>Core: job.out, job.err, job.exit in the outbox
+    Core->>Helper: connect to \\.\pipe\vmlab-desktop + verify helper PID
+    Helper->>Helper: run script in a pre-spawned warm spare (job-worker.ps1)
+    Helper-->>Core: JSON response (exit code, stdout, stderr)
     Core-->>Svc: result JSON
     Svc-->>CLI: stdout, stderr, exit code
-    Note over CLI,Svc: Ctrl+C closes the pipe: the service stops Core and kills the job in the VM
+    Note over CLI,Svc: Ctrl+C closes the pipe: the service stops Core and writes a per-job cancel flag in C:\vmlab\cancel
 ```
 
 The CLI sends the request and waits. If another command is already running on that VM, the service says so and
-queues this one. vmlab-core checks that the guest helper is alive, so a broken VM fails at once instead of after the
-time limit. It then drops two files into the VM: your script, and a small wrapper that makes output UTF-8 and the exit
-code that of your script's `exit N` (or else the last program it ran).
+queues this one. vmlab-core verifies ownership and connects over PowerShell Direct to the guest helper's hardened
+local named pipe (`\\.\pipe\vmlab-desktop`), checking the pipe server's PID against admin-only
+`C:\vmlab\admin\helper.pid` so a broken or squatted helper is caught immediately.
 
-The helper runs the job on the desktop, kills it if it runs past the time limit (default 10 minutes, `--timeout`),
-and writes the output and exit code to the outbox. vmlab-core reads them back (at most the last 256 KB of each) and
-deletes the job's files, and the CLI prints them and exits with
-the same code, so a failing test fails your script too. If you press Ctrl+C, the pipe closes. The service notices,
-stops vmlab-core, and kills the job inside the VM, so the next command doesn't have to wait for it.
+The helper dispatches the script to a pre-spawned warm spare `powershell.exe` child (`job-worker.ps1`), which refreshes
+`PATH` from the registry, runs the script with UTF-8 output and full OS-process isolation, and returns its exit code
+plus up to the last 256 KB of stdout and stderr over the pipe. The CLI prints them and exits with the same code, so a
+failing test fails your script too. If you press Ctrl+C, the pipe closes. The service notices, stops vmlab-core, and
+cancels only that job (writing a per-job flag under read-only `C:\vmlab\cancel\` for desktop jobs, or terminating the
+admin PID stored under `C:\vmlab\admin\` for `--admin` jobs) so any active screen recording keeps running untouched.
 
 `exec`, `ui` and `cp` can also return one JSON result (`--json`, and MCP's structuredContent): `outcome` says whether
 the command ran (`ok`, `script_failed` with the script's own `exit`) or vmlab couldn't run it (`timeout`, `vm_error`,

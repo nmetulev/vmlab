@@ -10,8 +10,8 @@
 #   - op='ping':         health/version/PID check
 # Updates C:\vmlab\outbox\alive.txt for liveness detection (does not poll legacy C:\vmlab\inbox jobs).
 $ErrorActionPreference = 'Stop'
-$in = 'C:\vmlab\inbox'; $out = 'C:\vmlab\outbox'
-New-Item -ItemType Directory -Force $in, $out | Out-Null
+$out = 'C:\vmlab\outbox'
+New-Item -ItemType Directory -Force $out -ErrorAction SilentlyContinue | Out-Null
 
 Add-Type -AssemblyName System.Web.Extensions
 Add-Type -TypeDefinition @"
@@ -237,7 +237,7 @@ function Stop-AllSpares {
 
 function Invoke-FastExec([string]$JobId, [string]$Code, [int]$TimeoutSec) {
   if (-not $JobId) { $JobId = 'job-' + [guid]::NewGuid().ToString('N').Substring(0, 8) }
-  $cancelFlag = "C:\vmlab\cancel-$JobId.flag"
+  $cancelFlag = "C:\vmlab\cancel\cancel-$JobId.flag"
   Unlock-DesktopFocus
   $jobScript = "$out\$JobId.script.ps1"
   Set-Content -LiteralPath $jobScript -Value $Code -Encoding UTF8
@@ -257,10 +257,7 @@ function Invoke-FastExec([string]$JobId, [string]$Code, [int]$TimeoutSec) {
     $timedOut = $false; $cancelled = $false
     while (-not $p.WaitForExit(50)) {
       if ($sw.Elapsed.TotalSeconds -ge $TimeoutSec) { $timedOut = $true; break }
-      if ([IO.File]::Exists($cancelFlag)) {
-        try { [IO.File]::Delete($cancelFlag) } catch { }
-        $cancelled = $true; break
-      }
+      if ([IO.File]::Exists($cancelFlag)) { $cancelled = $true; break }
     }
     if ($timedOut -or $cancelled) {
       try { & taskkill /PID $p.Id /T /F 2>$null | Out-Null } catch { }
@@ -276,13 +273,13 @@ function Invoke-FastExec([string]$JobId, [string]$Code, [int]$TimeoutSec) {
     if ($outCap) { $outCap.Dispose() }
     if ($errCap) { $errCap.Dispose() }
     try { $p.Dispose() } catch { }
-    Remove-Item -LiteralPath $jobScript, $cancelFlag -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $jobScript -Force -ErrorAction SilentlyContinue
   }
 }
 
 function Invoke-FastUi([string]$JobId, [string]$Exe, [string]$UiArgs, [int]$TimeoutSec) {
   if (-not $JobId) { $JobId = 'job-' + [guid]::NewGuid().ToString('N').Substring(0, 8) }
-  $cancelFlag = "C:\vmlab\cancel-$JobId.flag"
+  $cancelFlag = "C:\vmlab\cancel\cancel-$JobId.flag"
   Unlock-DesktopFocus
   $psi = New-Object System.Diagnostics.ProcessStartInfo
   $psi.FileName = $Exe
@@ -302,10 +299,7 @@ function Invoke-FastUi([string]$JobId, [string]$Exe, [string]$UiArgs, [int]$Time
     $timedOut = $false; $cancelled = $false
     while (-not $p.WaitForExit(50)) {
       if ($sw.Elapsed.TotalSeconds -ge $TimeoutSec) { $timedOut = $true; break }
-      if ([IO.File]::Exists($cancelFlag)) {
-        try { [IO.File]::Delete($cancelFlag) } catch { }
-        $cancelled = $true; break
-      }
+      if ([IO.File]::Exists($cancelFlag)) { $cancelled = $true; break }
     }
     if ($timedOut -or $cancelled) {
       try { & taskkill /PID $p.Id /T /F 2>$null | Out-Null } catch { }
@@ -321,14 +315,16 @@ function Invoke-FastUi([string]$JobId, [string]$Exe, [string]$UiArgs, [int]$Time
     if ($outCap) { $outCap.Dispose() }
     if ($errCap) { $errCap.Dispose() }
     try { $p.Dispose() } catch { }
-    Remove-Item -LiteralPath $cancelFlag -Force -ErrorAction SilentlyContinue
   }
 }
 
 function Invoke-RecordStart([string]$Exe, [int]$Fps, [int]$MaxEdge, [int]$Cursor, [int]$Duration) {
   $d = 'C:\vmlab\rec'
-  Remove-Item -LiteralPath $d -Recurse -Force -ErrorAction SilentlyContinue
-  New-Item -ItemType Directory -Force $d | Out-Null
+  if (Test-Path -LiteralPath $d) {
+    Get-ChildItem -LiteralPath $d -Force -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+  } else {
+    New-Item -ItemType Directory -Force $d | Out-Null
+  }
   $psi = New-Object System.Diagnostics.ProcessStartInfo
   $psi.FileName = $Exe
   $psi.Arguments = "__record $Fps $MaxEdge $Cursor $Duration"
@@ -347,7 +343,7 @@ function Invoke-RecordStart([string]$Exe, [int]$Fps, [int]$MaxEdge, [int]$Cursor
       try { (Get-Content -LiteralPath "$d\result.json" -Raw | ConvertFrom-Json).error } catch { 'the recorder failed to start' }
     } else { 'the recorder did not start within 20 s' }
     try { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue } catch { }
-    Remove-Item -LiteralPath $d -Recurse -Force -ErrorAction SilentlyContinue
+    Get-ChildItem -LiteralPath $d -Force -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
     return @{ exit = '1'; stdout = ''; stderr = "$err" }
   } finally {
     $p.Dispose()
