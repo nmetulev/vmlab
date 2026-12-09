@@ -73,9 +73,32 @@ function Image-Of($vmName) {
   $null
 }
 
+function New-AdminMutexSecurity {
+  $ms = New-Object System.Security.AccessControl.MutexSecurity
+  foreach ($sid in 'S-1-5-18', 'S-1-5-32-544') {
+    $ms.AddAccessRule((New-Object System.Security.AccessControl.MutexAccessRule(
+      (New-Object System.Security.Principal.SecurityIdentifier $sid),
+      [System.Security.AccessControl.MutexRights]::FullControl,
+      [System.Security.AccessControl.AccessControlType]::Allow)))
+  }
+  $ms
+}
+
+function New-StandbyMutex([string]$mutexName) {
+  if ($mutexName -like 'Global\*') {
+    $ms = New-AdminMutexSecurity
+    $createdNew = $false
+    if ('System.Threading.MutexAcl' -as [type]) {
+      return [System.Threading.MutexAcl]::Create($false, $mutexName, [ref]$createdNew, $ms)
+    }
+    return (New-Object System.Threading.Mutex($false, $mutexName, [ref]$createdNew, $ms))
+  }
+  New-Object System.Threading.Mutex($false, $mutexName)
+}
+
 function Invoke-WithStandbyLock([scriptblock]$Body, [int]$TimeoutMs = 30000) {
   $mName = if ($script:standbyMutexName) { $script:standbyMutexName } else { 'Global\vmlab-standby-claim' }
-  $mtx = New-Object System.Threading.Mutex($false, $mName)
+  $mtx = New-StandbyMutex $mName
   $locked = $false
   try {
     try { $locked = $mtx.WaitOne($TimeoutMs) } catch [System.Threading.AbandonedMutexException] { $locked = $true }
@@ -582,6 +605,26 @@ function Protect-HelperFile([string]$path) {
   $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule((New-Object System.Security.Principal.SecurityIdentifier 'S-1-5-32-545'), [System.Security.AccessControl.FileSystemRights]::ReadAndExecute, [System.Security.AccessControl.AccessControlType]::Allow)))
   Set-Acl -LiteralPath $path -AclObject $acl
 }
+function Protect-AdminFile([string]$path) {
+  Assert-NoReparsePoint $path
+  $adminSid = New-Object System.Security.Principal.SecurityIdentifier 'S-1-5-32-544'
+  $acl = New-Object System.Security.AccessControl.FileSecurity
+  $acl.SetOwner($adminSid)
+  $acl.SetAccessRuleProtection($true, $false)
+  foreach ($sid in 'S-1-5-18', 'S-1-5-32-544') {
+    $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule((New-Object System.Security.Principal.SecurityIdentifier $sid), [System.Security.AccessControl.FileSystemRights]::FullControl, [System.Security.AccessControl.AccessControlType]::Allow)))
+  }
+  Set-Acl -LiteralPath $path -AclObject $acl
+}
+function Test-AliveFileFresh([string]$path, [datetime]$nowUtc, [datetime]$bootUtc = [datetime]::MinValue, [double]$maxAgeSec = 10) {
+  if (-not (Test-Path -LiteralPath $path)) { return $false }
+  $item = Get-Item -LiteralPath $path -ErrorAction SilentlyContinue
+  if (-not $item) { return $false }
+  $lw = $item.LastWriteTimeUtc
+  if ($bootUtc -gt [datetime]::MinValue -and $lw -lt $bootUtc) { return $false }
+  $age = ($nowUtc - $lw).TotalSeconds
+  return ($age -ge 0 -and $age -lt $maxAgeSec)
+}
 function Verify-HelperPid([uint32]$serverPid) {
   if ($serverPid -eq 0) { return $false }
   $pidFile = 'C:\vmlab\admin\helper.pid'
@@ -684,30 +727,7 @@ function Ensure-FastHelper {
     try { Write-VolumeCache -DriveLetter C -ErrorAction SilentlyContinue } catch { }
     Remove-Item -LiteralPath 'C:\vmlab\admin\helper.pid' -Force -ErrorAction SilentlyContinue
 
-    # Detect whether a live v1 helper (no pipe, fresh alive.txt) is currently running on an older base image.
-    $v1Alive = $false
-    if (-not $ping.ok) {
-      $aliveFresh = (Test-Path 'C:\vmlab\outbox\alive.txt') -and (((Get-Date) - (Get-Item 'C:\vmlab\outbox\alive.txt').LastWriteTime).TotalSeconds -lt 5)
-      if ($aliveFresh) {
-        $v1Alive = @(Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -match 'guest-helper\.ps1' }).Count -gt 0
-      }
-    }
-
-    if ($v1Alive) {
-      New-Item -ItemType Directory -Force 'C:\vmlab\inbox' | Out-Null
-      $launch = "Start-Process powershell.exe -WindowStyle Hidden -ArgumentList '-NoProfile','-WindowStyle','Hidden','-ExecutionPolicy','Bypass','-File','C:\vmlab\guest-helper.ps1'"
-      Set-Content 'C:\vmlab\inbox\upgrade-helper.tmp' "# timeout=30`r`n$launch" -Encoding UTF8
-      Move-Item 'C:\vmlab\inbox\upgrade-helper.tmp' 'C:\vmlab\inbox\upgrade-helper.ps1' -Force
-      $t1 = [Diagnostics.Stopwatch]::StartNew()
-      while ($t1.Elapsed.TotalSeconds -lt 20) {
-        Start-Sleep -Milliseconds 200
-        $p2 = Invoke-VerifiedPipe '{"op":"ping"}' 250 2000
-        if ($p2.ok -and $p2.data['ok'] -and $p2.data['ver'] -eq $expectedHash) { return $true }
-      }
-      Remove-Item 'C:\vmlab\inbox\upgrade-helper.ps1' -Force -ErrorAction SilentlyContinue
-    }
-
-    # Dead helper, older v2 helper, or v1 handoff did not finish: restart directly via the interactive logon task.
+    # Dead, older (v1/v2), or missing helper: stop any old process and start v3 directly via the interactive logon task.
     & schtasks.exe /end /tn vmlab-guest 2>$null | Out-Null
     Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" -ErrorAction SilentlyContinue |
       Where-Object { $_.CommandLine -match 'guest-helper\.ps1' } |
@@ -814,7 +834,8 @@ function Wait-Desktop([switch]$AllowRetryStart, [int]$HeartbeatGraceSec = 25) {
         }
         $ping = Invoke-VerifiedPipe '{"op":"ping"}' 150 2000
         if ($ping.ok -and $ping.data['ok']) { return @{ ready = $true; kicked = $false } }
-        if ((Test-Path C:\vmlab\outbox\alive.txt) -and (((Get-Date) - (Get-Item C:\vmlab\outbox\alive.txt).LastWriteTime).TotalSeconds -lt 10)) { return @{ ready = $true; kicked = $false } }
+        $bootUtc = try { (Get-CimInstance Win32_OperatingSystem -ErrorAction Stop).LastBootUpTime.ToUniversalTime() } catch { [datetime]::MinValue }
+        if (Test-AliveFileFresh 'C:\vmlab\outbox\alive.txt' ([DateTime]::UtcNow) $bootUtc 10) { return @{ ready = $true; kicked = $false } }
         $kicked = $false
         if ($kickTask -and @(Get-Process -Name explorer -ErrorAction SilentlyContinue).Count -gt 0) {
           & schtasks.exe /run /tn vmlab-guest 2>$null | Out-Null
@@ -1258,7 +1279,10 @@ try {
         $curW = if (Test-Path -LiteralPath $worker) { try { (Get-FileHash -LiteralPath $worker -Algorithm SHA256).Hash.Substring(0, 16) } catch { '' } } else { '' }
         if ($wBytes -and ($script:adminWorkerVer -ne $wHash -or $curW -ne $wHash)) {
           Write-FileFlushed $worker $wBytes
+          Protect-AdminFile $worker
           $script:adminWorkerVer = $wHash
+        } elseif (Test-Path -LiteralPath $worker) {
+          Protect-AdminFile $worker
         }
         function Start-AdminSpare {
           $psi = New-Object System.Diagnostics.ProcessStartInfo 'powershell.exe'
@@ -1395,13 +1419,6 @@ try {
               }
               Remove-Item -LiteralPath $adminPidFile, $adminFlag, "C:\vmlab\admin\$jid.script.ps1" -Force -ErrorAction SilentlyContinue
             }
-          }
-          # Legacy v1 inbox job fallback strictly scoped to this job ID (never touches vmlab-ui.exe __record).
-          if ($kind -ne 'admin') {
-            $escapedJid = [regex]::Escape($jid)
-            Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" -ErrorAction SilentlyContinue |
-              Where-Object { $_.CommandLine -match "C:\\vmlab\\outbox\\$escapedJid(\.script)?\.ps1" } |
-              ForEach-Object { & taskkill /PID $_.ProcessId /T /F 2>$null | Out-Null }
           }
         }
       }

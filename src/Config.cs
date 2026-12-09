@@ -1,3 +1,5 @@
+using System.Security.AccessControl;
+using System.Security.Principal;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 
@@ -38,6 +40,17 @@ sealed partial class Config
 
     static readonly object Lock = new();
 
+    internal static MutexSecurity AdminMutexSecurity()
+    {
+        var sec = new MutexSecurity();
+        sec.AddAccessRule(new MutexAccessRule(new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null), MutexRights.FullControl, AccessControlType.Allow));
+        sec.AddAccessRule(new MutexAccessRule(new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null), MutexRights.FullControl, AccessControlType.Allow));
+        return sec;
+    }
+
+    internal static Mutex CreateAdminMutex(string name) =>
+        MutexAcl.Create(false, name, out _, AdminMutexSecurity());
+
     static T WithConfigLock<T>(Func<T> action)
     {
         lock (Lock)
@@ -46,7 +59,7 @@ sealed partial class Config
             bool locked = false;
             try
             {
-                m = new Mutex(false, @"Global\vmlab-config");
+                m = CreateAdminMutex(@"Global\vmlab-config");
                 try { locked = m.WaitOne(15_000); }
                 catch (AbandonedMutexException) { locked = true; }
                 if (!locked) throw new TimeoutException("timed out waiting for config lock");

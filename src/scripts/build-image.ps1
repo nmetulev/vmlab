@@ -82,7 +82,7 @@ try {
   if ($arch -ne $hostArch) { throw "This image is $arch Windows, but this PC is $hostArch. Use an image made for $hostArch." }
   $state = "$(Get-Content "${w}:\Windows\Setup\State\State.ini" -ErrorAction SilentlyContinue)"
   if ($state -notmatch 'IMAGE_STATE_GENERALIZE_RESEAL_TO_OOBE|IMAGE_STATE_UNDEPLOYABLE' -and $state) { throw "This VHDX is an already set-up Windows (not generalized). Use a sysprepped VHDX or an ISO." }
-  New-Item -ItemType Directory -Force "${w}:\Windows\Panther", "${w}:\vmlab\inbox", "${w}:\vmlab\outbox" | Out-Null
+  New-Item -ItemType Directory -Force "${w}:\Windows\Panther", "${w}:\vmlab\outbox" | Out-Null
   # Hyper-V gives VMs a clock in this PC's *system* time zone (on Cloud PCs often UTC, even when the user's session
   # shows local time), so the guest must use the same zone or its clock is off by hours.
   $tz = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\TimeZoneInformation').TimeZoneKeyName
@@ -172,6 +172,14 @@ Invoke-Command -VMName $vm -Credential $cred -ScriptBlock {
     Set-Acl -LiteralPath $rwDir -AclObject $wAcl
   }
   Copy-Item -LiteralPath 'C:\vmlab\job-worker.ps1' -Destination 'C:\vmlab\admin\job-worker.ps1' -Force -ErrorAction SilentlyContinue
+  if (Test-Path -LiteralPath 'C:\vmlab\admin\job-worker.ps1') {
+    $afAcl = New-Object System.Security.AccessControl.FileSecurity
+    $afAcl.SetOwner($adminSid)
+    $afAcl.SetAccessRuleProtection($true, $false)
+    $afAcl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($sysSid,   [System.Security.AccessControl.FileSystemRights]::FullControl, $allow)))
+    $afAcl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($adminSid, [System.Security.AccessControl.FileSystemRights]::FullControl, $allow)))
+    Set-Acl -LiteralPath 'C:\vmlab\admin\job-worker.ps1' -AclObject $afAcl
+  }
   foreach ($hf in 'C:\vmlab\guest-helper.ps1', 'C:\vmlab\job-worker.ps1') {
     if (Test-Path -LiteralPath $hf) {
       $fAcl = New-Object System.Security.AccessControl.FileSecurity

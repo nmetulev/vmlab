@@ -319,7 +319,7 @@ static partial class Setup
         return list.ToArray();
     }
 
-    static string RunPsWithEnv(string script, Dictionary<string, string> env)
+    internal static string RunPsWithEnv(string script, Dictionary<string, string> env)
     {
         var psi = new ProcessStartInfo("powershell.exe") { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true };
         psi.ArgumentList.Add("-NoProfile");
@@ -328,7 +328,13 @@ static partial class Setup
         psi.ArgumentList.Add(script);
         foreach (var (k, v) in env) psi.Environment[k] = v;
         using var p = Process.Start(psi)!;
-        var o = p.StandardOutput.ReadToEnd(); p.WaitForExit(); return o;
+        var errTask = p.StandardError.ReadToEndAsync();
+        var o = p.StandardOutput.ReadToEnd();
+        var err = errTask.GetAwaiter().GetResult();
+        p.WaitForExit();
+        if (p.ExitCode != 0)
+            throw new InvalidOperationException($"PowerShell failed (exit {p.ExitCode}): {(err.Trim() is { Length: > 0 } e ? e : o.Trim())}");
+        return o;
     }
 
     // vmlab VMs (of every user); with imageFile, walks parent VHD/AVHDX chains comparing canonical full paths against
@@ -372,7 +378,7 @@ static partial class Setup
             "$id=[guid]$env:VMLAB_VM_ID; $reqSb=$env:VMLAB_REQ_SB -eq '1'; $cl=[IO.Path]::GetFullPath($env:VMLAB_CLONES).TrimEnd('\\') + '\\'; " +
             "$mtx=$null; $locked=$false; " +
             "try { " +
-            "if ($reqSb) { $mtx=New-Object System.Threading.Mutex($false,'Global\\vmlab-standby-claim'); try { $locked=$mtx.WaitOne(30000) } catch [System.Threading.AbandonedMutexException] { $locked=$true }; if (-not $locked) { return } }; " +
+            "if ($reqSb) { $ms=New-Object System.Security.AccessControl.MutexSecurity; $ms.AddAccessRule((New-Object System.Security.AccessControl.MutexAccessRule((New-Object System.Security.Principal.SecurityIdentifier 'S-1-5-18'),[System.Security.AccessControl.MutexRights]::FullControl,[System.Security.AccessControl.AccessControlType]::Allow))); $ms.AddAccessRule((New-Object System.Security.AccessControl.MutexAccessRule((New-Object System.Security.Principal.SecurityIdentifier 'S-1-5-32-544'),[System.Security.AccessControl.MutexRights]::FullControl,[System.Security.AccessControl.AccessControlType]::Allow))); $cn=$false; $mtx=New-Object System.Threading.Mutex($false,'Global\\vmlab-standby-claim',[ref]$cn,$ms); try { $locked=$mtx.WaitOne(30000) } catch [System.Threading.AbandonedMutexException] { $locked=$true }; if (-not $locked) { return } }; " +
             "$v=Get-VM -Id $id -EA SilentlyContinue; if (-not $v) { return }; " +
             "if ($reqSb -and ($v.Notes -notlike 'vmlab-standby*' -or $v.Name -notlike 'vmlab-standby-*')) { return }; " +
             "$files=@(); $seeds=@(@(Get-VMHardDiskDrive -VM $v -EA SilentlyContinue | % Path) + @(Get-VMSnapshot -VM $v -EA SilentlyContinue | % { Get-VMHardDiskDrive -VMSnapshot $_ -EA SilentlyContinue | % Path })); " +

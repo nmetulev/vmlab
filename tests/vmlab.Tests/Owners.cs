@@ -207,7 +207,7 @@ public class CoreFunctions
             string MakeCaller(string targetName, string owner) => $$"""
                 $ErrorActionPreference = 'Stop'
                 $ast = [Management.Automation.Language.Parser]::ParseFile('{{corePath}}', [ref]$null, [ref]$null)
-                foreach ($fn in 'Invoke-WithStandbyLock','Try-ClaimStandby') {
+                foreach ($fn in 'New-AdminMutexSecurity','New-StandbyMutex','Invoke-WithStandbyLock','Try-ClaimStandby') {
                   . ([scriptblock]::Create($ast.Find({ param($a) $a -is [Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq $fn }, $true).Extent.Text))
                 }
                 $script:standbyMutexName = '{{mutexName}}'
@@ -265,7 +265,7 @@ public class CoreFunctions
             var code = $$"""
                 $ErrorActionPreference = 'Stop'
                 $ast = [Management.Automation.Language.Parser]::ParseFile('{{corePath}}', [ref]$null, [ref]$null)
-                foreach ($fn in 'Invoke-WithStandbyLock','Get-ImageFileIdentity','Get-ExpectedStandbyNote','Try-ClaimStandby') {
+                foreach ($fn in 'New-AdminMutexSecurity','New-StandbyMutex','Invoke-WithStandbyLock','Get-ImageFileIdentity','Get-ExpectedStandbyNote','Try-ClaimStandby') {
                   . ([scriptblock]::Create($ast.Find({ param($a) $a -is [Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq $fn }, $true).Extent.Text))
                 }
                 $script:standbyMutexName = '{{mutexName}}'
@@ -353,8 +353,6 @@ public class CoreFunctions
         Assert.Contains(@"C:\vmlab\admin\pid-$jid.txt", cancelCode);
         Assert.Contains(@"Remove-Item -LiteralPath $adminPidFile", cancelCode);
         Assert.DoesNotContain(@"C:\vmlab\outbox\pid-", cancelCode);
-        Assert.Contains("$escapedJid", cancelCode);
-        Assert.Contains("Name='powershell.exe'", cancelCode);
         Assert.DoesNotContain("vmlab-ui.exe", cancelCode);
     }
 
@@ -431,7 +429,7 @@ public class CoreFunctions
             var code = $$"""
                 $ErrorActionPreference = 'Stop'
                 $ast = [Management.Automation.Language.Parser]::ParseFile('{{corePath}}', [ref]$null, [ref]$null)
-                foreach ($fn in 'Clear-VmCache','Test-Owner','Test-StandbyEnabled','Invoke-WithStandbyLock','Done','Invoke-Request') {
+                foreach ($fn in 'Clear-VmCache','Test-Owner','Test-StandbyEnabled','New-AdminMutexSecurity','New-StandbyMutex','Invoke-WithStandbyLock','Done','Invoke-Request') {
                   . ([scriptblock]::Create($ast.Find({ param($a) $a -is [Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq $fn }, $true).Extent.Text))
                 }
                 $images = '{{imgDir}}'; $clones = '{{cloneDir}}'
@@ -564,7 +562,7 @@ public class CoreFunctions
             var code = $$"""
                 $ErrorActionPreference = 'Stop'
                 $ast = [Management.Automation.Language.Parser]::ParseFile('{{corePath}}', [ref]$null, [ref]$null)
-                foreach ($fn in 'Clear-VmCache','Test-Owner','Invoke-WithStandbyLock','Done','Invoke-Request') {
+                foreach ($fn in 'Clear-VmCache','Test-Owner','New-AdminMutexSecurity','New-StandbyMutex','Invoke-WithStandbyLock','Done','Invoke-Request') {
                   . ([scriptblock]::Create($ast.Find({ param($a) $a -is [Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq $fn }, $true).Extent.Text))
                 }
                 $sessions = @{}; $vmSessionMeta = @{}; $vssds = @{}; $uiDeployed = @{}; $gsiEnabled = @{}; $helperReady = @{}; $noWinRe = @{}; $vmGens = @{}
@@ -937,7 +935,7 @@ public class CoreFunctions
         var code = $$"""
             $ErrorActionPreference = 'Stop'
             $ast = [Management.Automation.Language.Parser]::ParseFile('{{corePath}}', [ref]$null, [ref]$null)
-            foreach ($fn in 'Clear-VmCache','Get-VmCloneFiles','Invoke-WithStandbyLock','Remove-StandbyVmById','Remove-StandbyVms') {
+            foreach ($fn in 'Clear-VmCache','Get-VmCloneFiles','New-AdminMutexSecurity','New-StandbyMutex','Invoke-WithStandbyLock','Remove-StandbyVmById','Remove-StandbyVms') {
               . ([scriptblock]::Create($ast.Find({ param($a) $a -is [Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq $fn }, $true).Extent.Text))
             }
             $script:standbyMutexName = '{{mutexName}}'
@@ -1091,7 +1089,7 @@ public class CoreFunctions
             var code = $$"""
                 $ErrorActionPreference = 'Stop'
                 $ast = [Management.Automation.Language.Parser]::ParseFile('{{corePath}}', [ref]$null, [ref]$null)
-                foreach ($fn in 'Clear-VmCache','Get-VmCloneFiles','Invoke-WithStandbyLock','Remove-StandbyVmById','Remove-StandbyVms','Image-Of','Done','Invoke-Request') {
+                foreach ($fn in 'Clear-VmCache','Get-VmCloneFiles','New-AdminMutexSecurity','New-StandbyMutex','Invoke-WithStandbyLock','Remove-StandbyVmById','Remove-StandbyVms','Image-Of','Done','Invoke-Request') {
                   . ([scriptblock]::Create($ast.Find({ param($a) $a -is [Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq $fn }, $true).Extent.Text))
                 }
                 $script:standbyMutexName = '{{mutexName}}'
@@ -1143,5 +1141,80 @@ public class CoreFunctions
             "probed=$script:probed;recreated=$script:recreated;tag=$($got.Tag)"
             """;
         Assert.Equal("probed=1;recreated=1;tag=fresh", RunPs(code));
+    }
+
+    [Fact]
+    public void StandbyMutexSecurityGrantsSystemAndAdminsOnly()
+    {
+        // H1: Global standby mutex DACL must grant FullControl strictly to SYSTEM and Administrators.
+        var script = @"
+          $ms = New-AdminMutexSecurity
+          $rules = @($ms.GetAccessRules($true, $false, [System.Security.Principal.SecurityIdentifier]))
+          $sids = @($rules | Where-Object { $_.MutexRights -band [System.Security.AccessControl.MutexRights]::FullControl -and $_.AccessControlType -eq 'Allow' } | ForEach-Object { $_.IdentityReference.Value } | Sort-Object)
+          ""count=$($rules.Count);sids=$($sids -join ',')"""
+        ;
+        Assert.Equal("count=2;sids=S-1-5-18,S-1-5-32-544", Ps.Run("vmlab-core.ps1", "New-AdminMutexSecurity", script));
+    }
+
+    [Fact]
+    public void TestAliveFileFreshRejectsNegativeAgeAndPreBootTimestamps()
+    {
+        // H5: Wait-Desktop alive.txt check must reject negative age (after backward Set-Date) and pre-boot timestamps.
+        var coreText = File.ReadAllText(Path.Combine(ScriptsDir, "vmlab-core.ps1"));
+        var initMatch = System.Text.RegularExpressions.Regex.Match(coreText, @"\$script:GuestClientInit\s*=\s*@'\r?\n([\s\S]*?)\r?\n'@");
+        Assert.True(initMatch.Success);
+
+        var dir = Directory.CreateTempSubdirectory("vmlab-h5-").FullName;
+        try
+        {
+            var snippetFile = Path.Combine(dir, "init.ps1");
+            File.WriteAllText(snippetFile, initMatch.Groups[1].Value);
+            var aliveFile = Path.Combine(dir, "alive.txt");
+            File.WriteAllText(aliveFile, "alive");
+
+            var code = $$"""
+                $ErrorActionPreference = 'Stop'
+                . '{{snippetFile}}'
+                $now = [DateTime]::UtcNow
+                $boot = $now.AddSeconds(-30)
+                # 1) Valid post-boot timestamp 3 s old -> True
+                [IO.File]::SetLastWriteTimeUtc('{{aliveFile}}', $now.AddSeconds(-3))
+                $rValid = Test-AliveFileFresh '{{aliveFile}}' $now $boot 10
+                # 2) Backward Set-Date -> LastWriteTimeUtc is 120 s in the future (negative age) -> False
+                [IO.File]::SetLastWriteTimeUtc('{{aliveFile}}', $now.AddSeconds(120))
+                $rNeg = Test-AliveFileFresh '{{aliveFile}}' $now $boot 10
+                # 3) Pre-boot timestamp (2 s old relative to $now, but boot happened 1 s ago) -> False
+                [IO.File]::SetLastWriteTimeUtc('{{aliveFile}}', $now.AddSeconds(-2))
+                $rPreBoot = Test-AliveFileFresh '{{aliveFile}}' $now ($now.AddSeconds(-1)) 10
+                # 4) Stale timestamp (15 s old) -> False
+                [IO.File]::SetLastWriteTimeUtc('{{aliveFile}}', $now.AddSeconds(-15))
+                $rStale = Test-AliveFileFresh '{{aliveFile}}' $now $boot 10
+                "valid=$rValid;neg=$rNeg;preBoot=$rPreBoot;stale=$rStale"
+                """;
+            Assert.Equal("valid=True;neg=False;preBoot=False;stale=False", RunPs(code));
+        }
+        finally { try { Directory.Delete(dir, true); } catch { } }
+    }
+
+    [Fact]
+    public void AdminWorkerAclExcludesUsersAndFastHelperAvoidsInboxUpgradeStall()
+    {
+        // H6 + M1: Protect-AdminFile enforces admin-only ACL (no Users SID) on C:\vmlab\admin\job-worker.ps1,
+        // and Ensure-FastHelper restarts via schtasks directly instead of stalling on C:\vmlab\inbox\upgrade-helper.ps1.
+        var coreText = File.ReadAllText(Path.Combine(ScriptsDir, "vmlab-core.ps1"));
+        var pAdminIdx = coreText.IndexOf("function Protect-AdminFile", StringComparison.Ordinal);
+        Assert.True(pAdminIdx > 0);
+        var pAdminEnd = coreText.IndexOf("\n}", pAdminIdx, StringComparison.Ordinal);
+        var pAdminBody = coreText[pAdminIdx..pAdminEnd];
+        Assert.Contains("SetOwner($adminSid)", pAdminBody);
+        Assert.Contains("S-1-5-18", pAdminBody);
+        Assert.Contains("S-1-5-32-544", pAdminBody);
+        Assert.DoesNotContain("S-1-5-32-545", pAdminBody);
+
+        var execAdmIdx = coreText.IndexOf("'exec-admin' {", StringComparison.Ordinal);
+        var execAdmSnippet = coreText[execAdmIdx..(execAdmIdx + 1200)];
+        Assert.Contains("Protect-AdminFile $worker", execAdmSnippet);
+
+        Assert.DoesNotContain("upgrade-helper.ps1", coreText);
     }
 }

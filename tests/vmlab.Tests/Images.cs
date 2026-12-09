@@ -1,3 +1,5 @@
+using System.Security.AccessControl;
+using System.Security.Principal;
 using System.Text.Json.Nodes;
 using Xunit;
 
@@ -61,6 +63,32 @@ public class Images
     {
         var opts = Setup.ParseArgs(args);
         Assert.Equal(expected, opts.Standby);
+    }
+
+    [Fact]
+    public void ConfigAdminMutexSecurityGrantsSystemAndAdminsOnly()
+    {
+        var sec = Config.AdminMutexSecurity();
+        var rules = sec.GetAccessRules(true, false, typeof(SecurityIdentifier))
+            .Cast<MutexAccessRule>()
+            .ToArray();
+        Assert.Equal(2, rules.Length);
+        Assert.Contains(rules, r => r.IdentityReference.Value == "S-1-5-18" && r.MutexRights.HasFlag(MutexRights.FullControl) && r.AccessControlType == AccessControlType.Allow);
+        Assert.Contains(rules, r => r.IdentityReference.Value == "S-1-5-32-544" && r.MutexRights.HasFlag(MutexRights.FullControl) && r.AccessControlType == AccessControlType.Allow);
+    }
+
+    [Fact]
+    public void SetupRunPsWithEnvThrowsOnNonZeroAndDrainsLargeStderr()
+    {
+        // Normal exit-0 script returns stdout with env vars passed cleanly.
+        var ok = Setup.RunPsWithEnv("Write-Output $env:VMLAB_TEST_VAL", new() { ["VMLAB_TEST_VAL"] = "hello-env" });
+        Assert.Equal("hello-env", ok.Trim());
+
+        // Large stderr (> 64 KB) + non-zero exit must drain without pipe deadlock and throw InvalidOperationException.
+        var ex = Assert.Throws<InvalidOperationException>(() =>
+            Setup.RunPsWithEnv("1..2000 | % { [Console]::Error.WriteLine('err-line-012345678901234567890123456789') }; [Console]::Error.WriteLine('FATAL_MARKER'); exit 7", []));
+        Assert.Contains("exit 7", ex.Message);
+        Assert.Contains("FATAL_MARKER", ex.Message);
     }
 }
 
