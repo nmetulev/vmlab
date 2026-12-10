@@ -255,6 +255,17 @@ function Test-UserVmlabVm($vm) {
   return $vm.Name -notlike 'vmlab-standby-*'
 }
 
+# True while Hyper-V is transitioning VM power state or running a snapshot/disk-merge operation in vmms.exe.
+function Test-VmBusy($vm) {
+  if (-not $vm) { return $false }
+  if ($vm.State.ToString() -in 'Stopping', 'Saving', 'Pausing', 'Reset', 'Starting', 'Resuming', 'FastSaving', 'ForceShutdown', 'ForceReboot') { return $true }
+  $ops = @($vm.OperationalStatus | Where-Object { $_ } | ForEach-Object { $_.ToString() })
+  foreach ($op in $ops) {
+    if ($op -in 'ApplyingSnapshot', 'CreatingSnapshot', 'DeletingSnapshot', 'MergingDisks') { return $true }
+  }
+  return $false
+}
+
 # Removes a standby VM strictly by VM Id after confirming both standby Name prefix and standby/stranded-claim state,
 # waiting out transitional Hyper-V states and confirming VM removal before disk deletion.
 function Remove-StandbyVmById([guid]$vmId) {
@@ -263,7 +274,7 @@ function Remove-StandbyVmById([guid]$vmId) {
   Clear-VmCache $v.Name
   $files = Get-VmCloneFiles $v
   $t = [Diagnostics.Stopwatch]::StartNew()
-  while ($t.Elapsed.TotalSeconds -lt 30 -and $v -and $v.State.ToString() -in 'Stopping', 'Saving', 'Pausing', 'Resetting', 'Starting', 'Resuming') {
+  while ($t.Elapsed.TotalSeconds -lt 30 -and $v -and $v.State.ToString() -in 'Stopping', 'Saving', 'Pausing', 'Reset', 'Starting', 'Resuming', 'FastSaving', 'ForceShutdown', 'ForceReboot') {
     Start-Sleep -Milliseconds 200
     $v = Get-VM -Id $vmId -ErrorAction SilentlyContinue
   }
@@ -301,17 +312,20 @@ function Remove-StrandedStandbyClaims([object[]]$Vms = $null) {
 # Defaults to a non-blocking mutex probe (TimeoutMs = 0) so an active reset never stalls unrelated verbs or worker
 # startup: a crashed worker leaves the mutex free or abandoned (acquired immediately), whereas a held mutex proves a
 # live reset is actively running.
-function Repair-InterruptedReset([int]$TimeoutMs = 0) {
+function Repair-InterruptedReset([int]$TimeoutMs = 0, [int]$TransitionWaitSec = 15, [switch]$AlreadyLocked) {
   if (-not $data -or -not (Test-Path -LiteralPath $data)) { return }
   if (@([IO.Directory]::GetFiles($data, 'reset-*.notes')).Count -eq 0) { return }
-  $mName = if ($script:standbyMutexName) { $script:standbyMutexName } else { 'Global\vmlab-standby-claim' }
-  $mtx = New-StandbyMutex $mName
-  $locked = $false
+  $mtx = $null; $locked = $false
   try {
-    try { $locked = $mtx.WaitOne($TimeoutMs) } catch [System.Threading.AbandonedMutexException] { $locked = $true }
-    if (-not $locked) { return }
+    if (-not $AlreadyLocked) {
+      $mName = if ($script:standbyMutexName) { $script:standbyMutexName } else { 'Global\vmlab-standby-claim' }
+      $mtx = New-StandbyMutex $mName
+      try { $locked = $mtx.WaitOne($TimeoutMs) } catch [System.Threading.AbandonedMutexException] { $locked = $true }
+      if (-not $locked) { return }
+    }
     foreach ($f in @([IO.Directory]::GetFiles($data, 'reset-*.notes'))) {
       try {
+        if (([IO.File]::GetAttributes($f) -band [IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
         $leaf = [IO.Path]::GetFileName($f)
         if ($leaf -notmatch '^reset-([0-9a-fA-F-]{36})\.notes$') {
           Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue
@@ -330,16 +344,18 @@ function Repair-InterruptedReset([int]$TimeoutMs = 0) {
           $v = Get-VM -Id $vmId -ErrorAction Stop
           $vmLookupOk = $true
         } catch {
-          if ($_.Exception.Message -match 'unable to find|cannot find|no .*found|does not exist') { $vmLookupOk = $true }
+          if ($_.CategoryInfo.Category -eq 'ObjectNotFound' -or $_.FullyQualifiedErrorId -like 'ObjectNotFound,*' -or $_.Exception.Message -match 'unable to find|cannot find|no .*found|does not exist') {
+            $vmLookupOk = $true
+          }
         }
         if (-not $vmLookupOk) { continue }
         if (-not $v -or $v.Name -like 'vmlab-standby-*') {
           Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue
           continue
         }
-        # Wait out transitional Hyper-V states (e.g., async ApplySnapshot completing in vmms.exe) before inspecting Notes.
+        # Wait out transitional Hyper-V power states AND snapshot operations (e.g., async ApplyingSnapshot in vmms.exe).
         $tw = [Diagnostics.Stopwatch]::StartNew()
-        while ($tw.Elapsed.TotalSeconds -lt 15 -and $v -and $v.State.ToString() -in 'Stopping', 'Saving', 'Pausing', 'Resetting', 'Starting', 'Resuming') {
+        while ($tw.Elapsed.TotalSeconds -lt $TransitionWaitSec -and $v -and (Test-VmBusy $v)) {
           Start-Sleep -Milliseconds 200
           $v = Get-VM -Id $vmId -ErrorAction Stop
         }
@@ -347,7 +363,7 @@ function Repair-InterruptedReset([int]$TimeoutMs = 0) {
           Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue
           continue
         }
-        if ($v.State.ToString() -in 'Stopping', 'Saving', 'Pausing', 'Resetting', 'Starting', 'Resuming') { continue }
+        if (Test-VmBusy $v) { continue }
         if ($v.Notes -eq $savedNotes) {
           Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue
         } elseif ($v.Notes -like 'vmlab-standby*') {
@@ -363,8 +379,8 @@ function Repair-InterruptedReset([int]$TimeoutMs = 0) {
       } catch { }
     }
   } finally {
-    if ($locked) { try { $mtx.ReleaseMutex() } catch { } }
-    $mtx.Dispose()
+    if ($locked -and $mtx) { try { $mtx.ReleaseMutex() } catch { } }
+    if ($mtx) { $mtx.Dispose() }
   }
 }
 
@@ -546,7 +562,7 @@ function Ensure-VmRunning([string]$vmName, [int]$waitSec = 30) {
   $t = [Diagnostics.Stopwatch]::StartNew()
   while ($t.Elapsed.TotalSeconds -lt $waitSec) {
     $st = (Get-VM -Name $vmName).State.ToString()
-    if ($st -notin 'Stopping', 'Saving', 'Pausing', 'Resetting', 'Starting', 'Resuming') { break }
+    if ($st -notin 'Stopping', 'Saving', 'Pausing', 'Reset', 'Starting', 'Resuming', 'FastSaving', 'ForceShutdown', 'ForceReboot') { break }
     Start-Sleep -Milliseconds 200
   }
   $st = (Get-VM -Name $vmName).State.ToString()
@@ -1154,8 +1170,8 @@ function Invoke-Request([string]$Verb, [string]$Name, [string]$Script, [string]$
 $sw = [Diagnostics.Stopwatch]::StartNew()
 try {
   Read-Images
-  if (Get-Command Repair-InterruptedReset -ErrorAction SilentlyContinue) {
-    $repairWait = if ($Verb -eq 'image-rm') { 30000 } elseif ($Verb -in 'list', 'images') { 5000 } else { 0 }
+  if ($Verb -ne 'image-rm' -and (Get-Command Repair-InterruptedReset -ErrorAction SilentlyContinue)) {
+    $repairWait = if ($Verb -in 'list', 'images') { 5000 } else { 0 }
     try { Repair-InterruptedReset $repairWait } catch { }
   }
   if ($Name -and $VmGen -gt 0 -and $vmGens[$Name] -ne $VmGen) {
@@ -1435,19 +1451,29 @@ try {
       }) }
     }
     'image-rm' {
-      # Any user's VM made from it keeps it, since the VM's disk only holds changes on top of the image. Fail closed if unresolved.
+      # Any user's VM made from it keeps it, since the VM's disk only holds changes on top of the image.
+      # Hold the standby lock across reset-journal recovery, dependency scan, standby removal, and VHDX deletion
+      # so a concurrent reset or unresolved journal can never hide a user VM under standby Notes.
       if (-not $imageInfo[$Image]) { throw "no image named '$Image'" }
-      $using = @(); $unknown = @()
-      foreach ($v in @(Get-VM | Where-Object { Test-UserVmlabVm $_ })) {
-        $imgOf = Image-Of $v.Name
-        if ($imgOf -eq $Image) { $using += $v.Name }
-        elseif (-not $imgOf) { $unknown += $v.Name }
+      Invoke-WithStandbyLock {
+        if (Get-Command Repair-InterruptedReset -ErrorAction SilentlyContinue) {
+          Repair-InterruptedReset -AlreadyLocked
+          if ($data -and (Test-Path -LiteralPath $data) -and @([IO.Directory]::GetFiles($data, 'reset-*.notes')).Count -gt 0) {
+            throw "cannot delete image '$Image' while an interrupted VM reset is still pending recovery; try again in a moment"
+          }
+        }
+        $using = @(); $unknown = @()
+        foreach ($v in @(Get-VM | Where-Object { Test-UserVmlabVm $_ })) {
+          $imgOf = Image-Of $v.Name
+          if ($imgOf -eq $Image) { $using += $v.Name }
+          elseif (-not $imgOf) { $unknown += $v.Name }
+        }
+        if ($using) { throw "image '$Image' is used by $($using.Count) VM(s) ($($using -join ', ')). Delete them first: vmlab rm <vm>" }
+        if ($unknown) { throw "can't tell which image $($unknown.Count) VM(s) use ($($unknown -join ', ')); refusing to delete '$Image'" }
+        Remove-StandbyVms $Image -ThrowOnError
+        $p = Join-Path $images $imageInfo[$Image].file
+        if (Test-Path -LiteralPath $p) { Set-ItemProperty -LiteralPath $p IsReadOnly $false; Remove-Item -LiteralPath $p -Force }
       }
-      if ($using) { throw "image '$Image' is used by $($using.Count) VM(s) ($($using -join ', ')). Delete them first: vmlab rm <vm>" }
-      if ($unknown) { throw "can't tell which image $($unknown.Count) VM(s) use ($($unknown -join ', ')); refusing to delete '$Image'" }
-      Remove-StandbyVms $Image -ThrowOnError
-      $p = Join-Path $images $imageInfo[$Image].file
-      if (Test-Path -LiteralPath $p) { Set-ItemProperty -LiteralPath $p IsReadOnly $false; Remove-Item -LiteralPath $p -Force }
       Done @{}
     }
     'image-save' {
@@ -1787,8 +1813,10 @@ try {
     'list' {
       $all = @(Get-VM)
       if ((Get-Command Remove-StrandedStandbyClaims -ErrorAction SilentlyContinue) -and @($all | Where-Object { Test-StrandedStandbyClaim $_ }).Count -gt 0) {
-        Invoke-WithStandbyLock { Remove-StrandedStandbyClaims }
-        $all = @(Get-VM)
+        try {
+          Invoke-WithStandbyLock -TimeoutMs 0 { Remove-StrandedStandbyClaims }
+          $all = @(Get-VM)
+        } catch { }
       }
       $standbyEnabled = Test-StandbyEnabled
       $standbyState = 'off'

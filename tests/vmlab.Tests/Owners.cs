@@ -1252,7 +1252,7 @@ public class CoreFunctions
             var code = $$"""
                 $ErrorActionPreference = 'Stop'
                 $ast = [Management.Automation.Language.Parser]::ParseFile('{{corePath}}', [ref]$null, [ref]$null)
-                foreach ($fn in 'Clear-VmCache','Get-VmCloneFiles','Test-Owner','Test-StandbyEnabled','New-AdminMutexSecurity','New-StandbyMutex','Invoke-WithStandbyLock','Test-StrandedStandbyClaim','Test-StandbyVm','Test-UserVmlabVm','Remove-StandbyVmById','Remove-StandbyVms','Remove-StrandedStandbyClaims','Try-ClaimStandby','Done','Invoke-Request') {
+                foreach ($fn in 'Clear-VmCache','Get-VmMemoryInfo','Get-VmCloneFiles','Test-Owner','Test-StandbyEnabled','New-AdminMutexSecurity','New-StandbyMutex','Invoke-WithStandbyLock','Test-StrandedStandbyClaim','Test-StandbyVm','Test-UserVmlabVm','Remove-StandbyVmById','Remove-StandbyVms','Remove-StrandedStandbyClaims','Try-ClaimStandby','Done','Invoke-Request') {
                   . ([scriptblock]::Create($ast.Find({ param($a) $a -is [Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq $fn }, $true).Extent.Text))
                 }
                 $script:standbyMutexName = '{{mutexName}}'
@@ -1266,18 +1266,20 @@ public class CoreFunctions
                 $stranded3 = [guid]::NewGuid()
                 $stranded4 = [guid]::NewGuid()
                 $userVm    = [guid]::NewGuid()
-                $legacyVm  = [guid]::NewGuid()
+                $legacyOffSnap  = [guid]::NewGuid()
+                $legacySavedNo  = [guid]::NewGuid()
                 $unrelated = [guid]::NewGuid()
                 $healthySb = [guid]::NewGuid()
                 $badVerify = [guid]::NewGuid()
                 $expectedNote = 'vmlab-standby;default;100-1;172.25.0.1;abcd'
-                $script:hasCleanSnap = @{ $stranded1 = $true; $stranded2 = $true; $stranded3 = $true; $stranded4 = $true; $healthySb = $true; $badVerify = $true }
-                $script:vmImageMap = @{ 'vmlab-standby-crash1'='default'; 'vmlab-standby-crash2'='default'; 'vmlab-standby-crash3'='custom'; 'vmlab-standby-crash4'='custom'; 'my-vm'='default'; 'vmlab-standby-legacy'='default'; 'fresh-vm'='default' }
+                $script:hasCleanSnap = @{ $stranded1 = $true; $stranded2 = $true; $stranded3 = $true; $stranded4 = $true; $healthySb = $true; $badVerify = $true; $legacyOffSnap = $true }
+                $script:vmImageMap = @{ 'vmlab-standby-crash1'='default'; 'vmlab-standby-crash2'='default'; 'vmlab-standby-crash3'='custom'; 'vmlab-standby-crash4'='custom'; 'my-vm'='default'; 'vmlab-standby-leg-off'='default'; 'vmlab-standby-leg-saved'='default'; 'fresh-vm'='default' }
                 $script:vms = @{
-                  $stranded1 = [pscustomobject]@{ Id = $stranded1; Name = 'vmlab-standby-crash1'; Notes = "vmlab;$owner"; State = 'Saved';   Uptime = [TimeSpan]::Zero; ProcessorCount = 4; MemoryStartup = 4GB }
-                  $userVm    = [pscustomobject]@{ Id = $userVm;    Name = 'my-vm';                Notes = "vmlab;$owner"; State = 'Running'; Uptime = [TimeSpan]::FromMinutes(5); ProcessorCount = 4; MemoryStartup = 4GB }
-                  $legacyVm  = [pscustomobject]@{ Id = $legacyVm;  Name = 'vmlab-standby-legacy'; Notes = "vmlab;$owner"; State = 'Off';     Uptime = [TimeSpan]::Zero; ProcessorCount = 4; MemoryStartup = 4GB }
-                  $unrelated = [pscustomobject]@{ Id = $unrelated; Name = 'vmlab-standby-other';  Notes = 'not-vmlab';    State = 'Off';     Uptime = [TimeSpan]::Zero; ProcessorCount = 2; MemoryStartup = 2GB }
+                  $stranded1     = [pscustomobject]@{ Id = $stranded1;     Name = 'vmlab-standby-crash1';    Notes = "vmlab;$owner"; State = 'Saved';   Uptime = [TimeSpan]::Zero; ProcessorCount = 4; MemoryStartup = 4GB }
+                  $userVm        = [pscustomobject]@{ Id = $userVm;        Name = 'my-vm';                   Notes = "vmlab;$owner"; State = 'Running'; Uptime = [TimeSpan]::FromMinutes(5); ProcessorCount = 4; MemoryStartup = 4GB }
+                  $legacyOffSnap = [pscustomobject]@{ Id = $legacyOffSnap; Name = 'vmlab-standby-leg-off';   Notes = "vmlab;$owner"; State = 'Off';     Uptime = [TimeSpan]::Zero; ProcessorCount = 4; MemoryStartup = 4GB }
+                  $legacySavedNo = [pscustomobject]@{ Id = $legacySavedNo; Name = 'vmlab-standby-leg-saved'; Notes = "vmlab;$owner"; State = 'Saved';   Uptime = [TimeSpan]::Zero; ProcessorCount = 4; MemoryStartup = 4GB }
+                  $unrelated     = [pscustomobject]@{ Id = $unrelated;     Name = 'vmlab-standby-other';     Notes = 'not-vmlab';    State = 'Off';     Uptime = [TimeSpan]::Zero; ProcessorCount = 2; MemoryStartup = 2GB }
                 }
                 $script:removed = @()
                 $script:skipRenameFor = $null
@@ -1343,10 +1345,10 @@ public class CoreFunctions
                 Invoke-Request -Verb 'image-rm' -Image 'custom' -Owner $owner -Admin 'true' -Result '{{imgRmRes}}'
                 $removedByImgRm = -not $script:vms.ContainsKey($stranded4)
 
-                "afterList=$afterList;claimed=$claimed;freshName=$($script:vms[$healthySb].Name);badClaim=$badClaim;rolledBack=$rolledBack;keptWrong=$keptWrongFilter;remRight=$removedRightFilter;remImgRm=$removedByImgRm;userAlive=$($script:vms.ContainsKey($userVm));legacyAlive=$($script:vms.ContainsKey($legacyVm));unrelatedAlive=$($script:vms.ContainsKey($unrelated))"
+                "afterList=$afterList;claimed=$claimed;freshName=$($script:vms[$healthySb].Name);badClaim=$badClaim;rolledBack=$rolledBack;keptWrong=$keptWrongFilter;remRight=$removedRightFilter;remImgRm=$removedByImgRm;userAlive=$($script:vms.ContainsKey($userVm));legOffAlive=$($script:vms.ContainsKey($legacyOffSnap));legSavedAlive=$($script:vms.ContainsKey($legacySavedNo));unrelatedAlive=$($script:vms.ContainsKey($unrelated))"
                 """;
             var outText = RunPs(code);
-            Assert.Equal("afterList=vmlab-standby-crash1;claimed=True;freshName=fresh-vm;badClaim=False;rolledBack=True;keptWrong=True;remRight=True;remImgRm=True;userAlive=True;legacyAlive=True;unrelatedAlive=True", outText);
+            Assert.Equal("afterList=vmlab-standby-crash1;claimed=True;freshName=fresh-vm;badClaim=False;rolledBack=True;keptWrong=True;remRight=True;remImgRm=True;userAlive=True;legOffAlive=True;legSavedAlive=True;unrelatedAlive=True", outText);
 
             var startJson = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(startRes))!.AsObject();
             Assert.False(startJson["ok"]!.GetValue<bool>());
@@ -1355,12 +1357,12 @@ public class CoreFunctions
             var imagesJson = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(imagesRes))!.AsObject();
             Assert.True(imagesJson["ok"]!.GetValue<bool>());
             var defaultImg = imagesJson["images"]!.AsArray().Single(x => x!["name"]!.GetValue<string>() == "default")!;
-            Assert.Equal(2, defaultImg["vms"]!.GetValue<int>()); // my-vm + vmlab-standby-legacy, NOT vmlab-standby-crash1
+            Assert.Equal(3, defaultImg["vms"]!.GetValue<int>()); // my-vm + 2 half-matching legacy VMs, NOT vmlab-standby-crash1
 
             var listJson = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(listRes))!.AsObject();
             Assert.True(listJson["ok"]!.GetValue<bool>());
             var listedVms = listJson["vms"]!.AsArray().Select(v => v!["name"]!.GetValue<string>()).OrderBy(x => x).ToArray();
-            Assert.Equal(["my-vm", "vmlab-standby-legacy"], listedVms);
+            Assert.Equal(["my-vm", "vmlab-standby-leg-off", "vmlab-standby-leg-saved"], listedVms);
 
             var imgRmJson = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(imgRmRes))!.AsObject();
             Assert.True(imgRmJson["ok"]!.GetValue<bool>());
@@ -1394,7 +1396,7 @@ public class CoreFunctions
             var crashCode = $$"""
                 $ErrorActionPreference = 'Stop'
                 $ast = [Management.Automation.Language.Parser]::ParseFile('{{corePath}}', [ref]$null, [ref]$null)
-                foreach ($fn in 'Clear-VmCache','Test-Owner','New-AdminMutexSecurity','New-StandbyMutex','Invoke-WithStandbyLock','Repair-InterruptedReset','Done','Invoke-Request') {
+                foreach ($fn in 'Clear-VmCache','Test-Owner','New-AdminMutexSecurity','New-StandbyMutex','Invoke-WithStandbyLock','Test-VmBusy','Repair-InterruptedReset','Done','Invoke-Request') {
                   . ([scriptblock]::Create($ast.Find({ param($a) $a -is [Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq $fn }, $true).Extent.Text))
                 }
                 $data = '{{dir}}'
@@ -1437,7 +1439,7 @@ public class CoreFunctions
             var recoverCode = $$"""
                 $ErrorActionPreference = 'Stop'
                 $ast = [Management.Automation.Language.Parser]::ParseFile('{{corePath}}', [ref]$null, [ref]$null)
-                foreach ($fn in 'Clear-VmCache','Test-Owner','Test-StandbyEnabled','New-AdminMutexSecurity','New-StandbyMutex','Invoke-WithStandbyLock','Repair-InterruptedReset','Done','Invoke-Request') {
+                foreach ($fn in 'Clear-VmCache','Get-VmMemoryInfo','Test-Owner','Test-StandbyEnabled','New-AdminMutexSecurity','New-StandbyMutex','Invoke-WithStandbyLock','Test-VmBusy','Repair-InterruptedReset','Done','Invoke-Request') {
                   . ([scriptblock]::Create($ast.Find({ param($a) $a -is [Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq $fn }, $true).Extent.Text))
                 }
                 $data = '{{dir}}'
@@ -1869,7 +1871,7 @@ public class CoreFunctions
             var code = $$"""
                 $ErrorActionPreference = 'Stop'
                 $ast = [Management.Automation.Language.Parser]::ParseFile('{{corePath}}', [ref]$null, [ref]$null)
-                foreach ($fn in 'Clear-VmCache','Get-VmCloneFiles','Remove-VmAndDisks','Test-Owner','New-AdminMutexSecurity','New-StandbyMutex','Invoke-WithStandbyLock','Test-StrandedStandbyClaim','Test-UserVmlabVm','Repair-InterruptedReset','Done','Invoke-Request') {
+                foreach ($fn in 'Clear-VmCache','Get-VmCloneFiles','Remove-VmAndDisks','Test-Owner','New-AdminMutexSecurity','New-StandbyMutex','Invoke-WithStandbyLock','Test-StrandedStandbyClaim','Test-UserVmlabVm','Test-VmBusy','Repair-InterruptedReset','Done','Invoke-Request') {
                   . ([scriptblock]::Create($ast.Find({ param($a) $a -is [Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq $fn }, $true).Extent.Text))
                 }
                 $data = '{{dir}}'
@@ -2011,13 +2013,15 @@ public class CoreFunctions
     [Fact]
     public void RepairInterruptedResetPreservesNonStandbyNotesAndRetainsJournalOnTransientErrors()
     {
-        // H4 + M4 + M10: Verify every defensive branch of Repair-InterruptedReset:
+        // H4 + M3 + L4: Verify every defensive branch of Repair-InterruptedReset:
         //  - Non-standby reassigned Notes are NOT overwritten (journal removed).
         //  - Transient Get-VM WMI error retains journal.
         //  - Transient file I/O lock error retains journal.
         //  - Set-VM failure retains journal.
-        //  - Transitional VM state (still Resetting) retains journal.
-        //  - Confirmed-absent VM ('unable to find'), standby VM, malformed filename, and non-vmlab content clean up journals.
+        //  - OperationalStatus 'ApplyingSnapshot' with State='Off' waits until snapshot finishes and restores reverted Notes.
+        //  - VM stuck in 'ApplyingSnapshot' past TransitionWaitSec retains journal (post-timeout guard).
+        //  - Locale-independent ErrorCategory.ObjectNotFound (non-English message), standby VM, malformed filename,
+        //    and non-vmlab content clean up journals.
         var corePath = Path.Combine(ScriptsDir, "vmlab-core.ps1");
         var dir = Directory.CreateTempSubdirectory("vmlab-h4-edges-").FullName;
         var mutexName = "Local\\vmlab-test-h4-edges-" + Guid.NewGuid().ToString("N");
@@ -2030,6 +2034,7 @@ public class CoreFunctions
             var idAbsent = Guid.NewGuid();
             var idStandby = Guid.NewGuid();
             var idTrans = Guid.NewGuid();
+            var idStuckSnap = Guid.NewGuid();
 
             var fReassigned = Path.Combine(dir, $"reset-{idReassigned:D}.notes");
             var fWmiErr = Path.Combine(dir, $"reset-{idWmiErr:D}.notes");
@@ -2038,6 +2043,7 @@ public class CoreFunctions
             var fAbsent = Path.Combine(dir, $"reset-{idAbsent:D}.notes");
             var fStandby = Path.Combine(dir, $"reset-{idStandby:D}.notes");
             var fTrans = Path.Combine(dir, $"reset-{idTrans:D}.notes");
+            var fStuckSnap = Path.Combine(dir, $"reset-{idStuckSnap:D}.notes");
             var fBadName = Path.Combine(dir, "reset-not-a-guid.notes");
             var fBadBody = Path.Combine(dir, $"reset-{Guid.NewGuid():D}.notes");
 
@@ -2048,6 +2054,7 @@ public class CoreFunctions
             File.WriteAllText(fAbsent, "vmlab;S-1-5-21-1-1001");
             File.WriteAllText(fStandby, "vmlab;S-1-5-21-1-1001");
             File.WriteAllText(fTrans, "vmlab;S-1-5-21-1-1001");
+            File.WriteAllText(fStuckSnap, "vmlab;S-1-5-21-1-1001");
             File.WriteAllText(fBadName, "vmlab;S-1-5-21-1-1001");
             File.WriteAllText(fBadBody, "garbage-content");
 
@@ -2057,27 +2064,33 @@ public class CoreFunctions
             var code = $$"""
                 $ErrorActionPreference = 'Stop'
                 $ast = [Management.Automation.Language.Parser]::ParseFile('{{corePath}}', [ref]$null, [ref]$null)
-                foreach ($fn in 'New-AdminMutexSecurity','New-StandbyMutex','Repair-InterruptedReset') {
+                foreach ($fn in 'New-AdminMutexSecurity','New-StandbyMutex','Test-VmBusy','Repair-InterruptedReset') {
                   . ([scriptblock]::Create($ast.Find({ param($a) $a -is [Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq $fn }, $true).Extent.Text))
                 }
                 $data = '{{dir}}'
                 $script:standbyMutexName = '{{mutexName}}'
                 $script:transPolls = 0
                 $script:vms = @{
-                  ([guid]'{{idReassigned:D}}') = [pscustomobject]@{ Id = [guid]'{{idReassigned:D}}'; Name = 'vm-reassigned'; Notes = 'vmlab;S-1-5-21-2-9999'; State = 'Off' }
-                  ([guid]'{{idSetFail:D}}')    = [pscustomobject]@{ Id = [guid]'{{idSetFail:D}}';    Name = 'vm-setfail';    Notes = 'vmlab-standby-building;default'; State = 'Off' }
-                  ([guid]'{{idStandby:D}}')    = [pscustomobject]@{ Id = [guid]'{{idStandby:D}}';    Name = 'vmlab-standby-1'; Notes = 'vmlab-standby-building;default'; State = 'Saved' }
-                  ([guid]'{{idTrans:D}}')      = [pscustomobject]@{ Id = [guid]'{{idTrans:D}}';      Name = 'vm-trans';      Notes = 'vmlab;S-1-5-21-1-1001'; State = 'Resetting' }
+                  ([guid]'{{idReassigned:D}}') = [pscustomobject]@{ Id = [guid]'{{idReassigned:D}}'; Name = 'vm-reassigned'; Notes = 'vmlab;S-1-5-21-2-9999'; State = 'Off'; OperationalStatus = @('Ok') }
+                  ([guid]'{{idSetFail:D}}')    = [pscustomobject]@{ Id = [guid]'{{idSetFail:D}}';    Name = 'vm-setfail';    Notes = 'vmlab-standby-building;default'; State = 'Off'; OperationalStatus = @('Ok') }
+                  ([guid]'{{idStandby:D}}')    = [pscustomobject]@{ Id = [guid]'{{idStandby:D}}';    Name = 'vmlab-standby-1'; Notes = 'vmlab-standby-building;default'; State = 'Saved'; OperationalStatus = @('Ok') }
+                  ([guid]'{{idTrans:D}}')      = [pscustomobject]@{ Id = [guid]'{{idTrans:D}}';      Name = 'vm-trans';      Notes = 'vmlab;S-1-5-21-1-1001'; State = 'Off'; OperationalStatus = @('Ok', 'ApplyingSnapshot') }
+                  ([guid]'{{idStuckSnap:D}}')  = [pscustomobject]@{ Id = [guid]'{{idStuckSnap:D}}';  Name = 'vm-stuck';      Notes = 'vmlab;S-1-5-21-1-1001'; State = 'Off'; OperationalStatus = @('Ok', 'ApplyingSnapshot') }
                 }
                 function Get-VM {
-                  param([guid]$Id, $ErrorAction)
+                  [CmdletBinding()]
+                  param([guid]$Id)
                   if ($Id -eq [guid]'{{idWmiErr:D}}') { throw 'WMI provider timeout' }
-                  if ($Id -eq [guid]'{{idAbsent:D}}') { throw 'Hyper-V was unable to find a virtual machine with ID' }
+                  if ($Id -eq [guid]'{{idAbsent:D}}') {
+                    # Non-English localized message with ObjectNotFound ErrorCategory (M3).
+                    $er = New-Object System.Management.Automation.ErrorRecord (New-Object Exception 'Virtueller Computer wurde nicht gefunden'), 'ObjectNotFound,Microsoft.HyperV.PowerShell.Commands.GetVM', ([System.Management.Automation.ErrorCategory]::ObjectNotFound), $Id
+                    $PSCmdlet.ThrowTerminatingError($er)
+                  }
                   if ($Id -eq [guid]'{{idTrans:D}}') {
                     $script:transPolls++
                     if ($script:transPolls -eq 2) {
-                      # Simulate async ApplySnapshot committing reverted standby Notes as Resetting finishes.
-                      $script:vms[$Id].State = 'Off'
+                      # Simulate async ApplySnapshot committing reverted standby Notes as ApplyingSnapshot clears.
+                      $script:vms[$Id].OperationalStatus = @('Ok')
                       $script:vms[$Id].Notes = 'vmlab-standby-building;default'
                     }
                   }
@@ -2088,7 +2101,7 @@ public class CoreFunctions
                   if ($VM.Id -eq [guid]'{{idSetFail:D}}') { throw 'transient Set-VM failure' }
                   $VM.Notes = $Notes
                 }
-                Repair-InterruptedReset 5000
+                Repair-InterruptedReset 5000 1
                 "reassignedNotes=$($script:vms[[guid]'{{idReassigned:D}}'].Notes);transNotes=$($script:vms[[guid]'{{idTrans:D}}'].Notes);transPolls=$($script:transPolls)"
                 """;
             Assert.Equal("reassignedNotes=vmlab;S-1-5-21-2-9999;transNotes=vmlab;S-1-5-21-1-1001;transPolls=3", RunPs(code));
@@ -2098,11 +2111,138 @@ public class CoreFunctions
             Assert.True(File.Exists(fWmiErr));
             Assert.True(File.Exists(fIoLocked));
             Assert.True(File.Exists(fSetFail));
-            Assert.False(File.Exists(fAbsent));
+            Assert.False(File.Exists(fAbsent), "localized ObjectNotFound should clean up absent VM journal");
             Assert.False(File.Exists(fStandby));
             Assert.False(File.Exists(fTrans));
+            Assert.True(File.Exists(fStuckSnap), "VM still in ApplyingSnapshot past TransitionWaitSec must retain journal");
             Assert.False(File.Exists(fBadName));
             Assert.False(File.Exists(fBadBody));
+        }
+        finally { Directory.Delete(dir, true); }
+    }
+
+    [Fact]
+    public void InvokeRequestImageRmFailsClosedAndWaitsWhilePerVmFallbackAndListBehaveCorrectly()
+    {
+        // H2 + M4 + L2:
+        //  1. image-rm waits on Global\vmlab-standby-claim, recovers a hidden reset VM under the lock, and refuses to delete its base image.
+        //  2. image-rm fails closed if a reset-*.notes journal remains unresolved (e.g. WMI error), preserving the base VHDX.
+        //  3. Per-VM fallback in Invoke-Request waits on a contended mutex when the target VM has hidden standby Notes + journal, recovers it, and succeeds.
+        //  4. 'list' does not stall or fail when Global\vmlab-standby-claim is held and a stranded standby exists (L2).
+        var corePath = Path.Combine(ScriptsDir, "vmlab-core.ps1");
+        var dir = Directory.CreateTempSubdirectory("vmlab-h2-m4-l2-").FullName;
+        var mutexName = "Local\\vmlab-test-h2-m4-" + Guid.NewGuid().ToString("N");
+        try
+        {
+            var imgDir = Path.Combine(dir, "images");
+            Directory.CreateDirectory(imgDir);
+            var customBase = Path.Combine(imgDir, "custom.vhdx");
+            File.WriteAllText(customBase, "base-must-survive");
+            var rImgWait = Path.Combine(dir, "img-wait.json");
+            var rImgUnres = Path.Combine(dir, "img-unres.json");
+            var rStop = Path.Combine(dir, "stop.json");
+            var rList = Path.Combine(dir, "list.json");
+
+            var code = $$"""
+                $ErrorActionPreference = 'Stop'
+                $ast = [Management.Automation.Language.Parser]::ParseFile('{{corePath}}', [ref]$null, [ref]$null)
+                foreach ($fn in 'Clear-VmCache','Get-VmMemoryInfo','Get-VmCloneFiles','Test-Owner','Test-StandbyEnabled','New-AdminMutexSecurity','New-StandbyMutex','Invoke-WithStandbyLock','Test-StrandedStandbyClaim','Test-StandbyVm','Test-UserVmlabVm','Test-VmBusy','Remove-StandbyVmById','Remove-StandbyVms','Remove-StrandedStandbyClaims','Repair-InterruptedReset','Done','Invoke-Request') {
+                  . ([scriptblock]::Create($ast.Find({ param($a) $a -is [Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq $fn }, $true).Extent.Text))
+                }
+                $data = '{{dir}}'
+                $images = '{{imgDir}}'
+                $clones = '{{Path.Combine(dir, "clones")}}'
+                $script:standbyMutexName = '{{mutexName}}'
+                $script:cleanCheckpoint = 'vmlab-clean'
+                $sessions = @{}; $vmSessionMeta = @{}; $vssds = @{}; $uiDeployed = @{}; $gsiEnabled = @{}; $helperReady = @{}; $noWinRe = @{}; $vmGens = @{}
+                $owner = 'S-1-5-21-1-1001'
+                $vmId = [guid]::NewGuid()
+                $wmiId = [guid]::NewGuid()
+                $strandedId = [guid]::NewGuid()
+                $script:vms = @{
+                  $vmId = [pscustomobject]@{ Id = $vmId; Name = 'hidden-vm'; Notes = 'vmlab-standby-building;custom'; State = 'Off'; OperationalStatus = @('Ok'); Uptime = [TimeSpan]::Zero; ProcessorCount = 4; MemoryStartup = 4GB }
+                }
+                function Read-Images {
+                  $script:cfg = [pscustomobject]@{ allowedSids = @($owner); standby = $false }
+                  $script:defaultImage = 'default'
+                  $script:imageInfo = @{ default = [pscustomobject]@{ file = 'default.vhdx' }; custom = [pscustomobject]@{ file = 'custom.vhdx' } }
+                }
+                function Progress($m) { }
+                function Image-Of($n) { if ($n -eq 'hidden-vm') { 'custom' } else { 'default' } }
+                function Get-VM {
+                  param([string]$Name, [guid]$Id, $ErrorAction)
+                  if ($Id -eq $wmiId) { throw 'WMI transient error' }
+                  if ($Id) { return $script:vms[$Id] }
+                  if ($Name) { return @($script:vms.Values | Where-Object { $_.Name -eq $Name }) | Select-Object -First 1 }
+                  @($script:vms.Values)
+                }
+                function Get-VMHardDiskDrive { @() }
+                function Get-VMSnapshot { param($VM, [string]$Name, $ErrorAction) if ($VM -and $VM.Id -eq $strandedId) { [pscustomobject]@{ Name = 'vmlab-clean' } } else { @() } }
+                function Set-VM { param($VM, [string]$Notes, $ErrorAction) $VM.Notes = $Notes }
+
+                function Hold-MutexBriefly([int]$ms) {
+                  $held = New-Object System.Threading.ManualResetEventSlim($false)
+                  $ps = [powershell]::Create()
+                  $null = $ps.AddScript({
+                    param($mName, $holdMs, $ev)
+                    $m = New-Object System.Threading.Mutex($false, $mName)
+                    $got = $m.WaitOne(5000)
+                    try { $ev.Set(); Start-Sleep -Milliseconds $holdMs }
+                    finally { if ($got) { $m.ReleaseMutex() }; $m.Dispose() }
+                  }).AddArgument('{{mutexName}}').AddArgument($ms).AddArgument($held)
+                  $ar = $ps.BeginInvoke()
+                  $null = $held.Wait(5000)
+                  @{ Ps = $ps; Ar = $ar; Ev = $held }
+                }
+
+                # 1. image-rm waits for contended mutex, recovers hidden-vm under lock, and refuses to delete 'custom'.
+                Set-Content -LiteralPath (Join-Path $data "reset-$($vmId.ToString('D')).notes") -Value "vmlab;$owner" -Encoding UTF8
+                $h1 = Hold-MutexBriefly 300
+                try { Invoke-Request -Verb 'image-rm' -Image 'custom' -Owner $owner -Admin 'true' -Result '{{rImgWait}}' }
+                finally { $null = $h1.Ps.EndInvoke($h1.Ar); $h1.Ps.Dispose(); $h1.Ev.Dispose() }
+                $notesAfterImgRm = $script:vms[$vmId].Notes
+
+                # 2. Per-VM fallback recovers hidden-vm when mutex is briefly held during 'stop'.
+                $script:vms[$vmId].Notes = 'vmlab-standby-building;custom'
+                Set-Content -LiteralPath (Join-Path $data "reset-$($vmId.ToString('D')).notes") -Value "vmlab;$owner" -Encoding UTF8
+                $h2 = Hold-MutexBriefly 300
+                try { Invoke-Request -Verb 'stop' -Name 'hidden-vm' -Owner $owner -Admin 'false' -Result '{{rStop}}' }
+                finally { $null = $h2.Ps.EndInvoke($h2.Ar); $h2.Ps.Dispose(); $h2.Ev.Dispose() }
+                $notesAfterStop = $script:vms[$vmId].Notes
+
+                # 3. image-rm fails closed when an unresolved reset journal remains (WMI error).
+                $script:vms.Remove($vmId) | Out-Null
+                Set-Content -LiteralPath (Join-Path $data "reset-$($wmiId.ToString('D')).notes") -Value "vmlab;$owner" -Encoding UTF8
+                Invoke-Request -Verb 'image-rm' -Image 'custom' -Owner $owner -Admin 'true' -Result '{{rImgUnres}}'
+                Remove-Item -LiteralPath (Join-Path $data "reset-$($wmiId.ToString('D')).notes") -Force
+
+                # 4. L2: 'list' does not block or fail when standby mutex is held and a stranded standby exists.
+                $script:vms[$strandedId] = [pscustomobject]@{ Id = $strandedId; Name = 'vmlab-standby-busy'; Notes = "vmlab;$owner"; State = 'Saved'; OperationalStatus = @('Ok'); Uptime = [TimeSpan]::Zero; ProcessorCount = 4; MemoryStartup = 4GB }
+                $h3 = Hold-MutexBriefly 2000
+                $sw = [Diagnostics.Stopwatch]::StartNew()
+                try {
+                  Invoke-Request -Verb 'list' -Owner $owner -Admin 'false' -Result '{{rList}}'
+                  $listMs = $sw.ElapsedMilliseconds
+                } finally { $null = $h3.Ps.EndInvoke($h3.Ar); $h3.Ps.Dispose(); $h3.Ev.Dispose() }
+
+                "n1=$notesAfterImgRm;n2=$notesAfterStop;baseExists=$(Test-Path -LiteralPath '{{customBase}}');listFast=$($listMs -lt 1500)"
+                """;
+            Assert.Equal("n1=vmlab;S-1-5-21-1-1001;n2=vmlab;S-1-5-21-1-1001;baseExists=True;listFast=True", RunPs(code));
+
+            var jImgWait = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(rImgWait))!.AsObject();
+            Assert.False(jImgWait["ok"]!.GetValue<bool>());
+            Assert.Contains("used by 1 VM(s) (hidden-vm)", jImgWait["error"]!.GetValue<string>());
+
+            var jStop = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(rStop))!.AsObject();
+            Assert.True(jStop["ok"]!.GetValue<bool>());
+
+            var jImgUnres = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(rImgUnres))!.AsObject();
+            Assert.False(jImgUnres["ok"]!.GetValue<bool>());
+            Assert.Contains("still pending recovery", jImgUnres["error"]!.GetValue<string>());
+
+            var jList = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(rList))!.AsObject();
+            Assert.True(jList["ok"]!.GetValue<bool>());
+            Assert.Empty(jList["vms"]!.AsArray());
         }
         finally { Directory.Delete(dir, true); }
     }

@@ -126,7 +126,7 @@ public class Images
             Assert.False(File.Exists(newImg));
             Assert.Empty(removed);
 
-            // Also reject if Convert-VHD already created target on disk before config.json was updated.
+            // M1: Unregistered target file on disk (not in config.json) gets a distinct actionable error naming target.
             var newImg2 = Path.Combine(dir, ".custom.2.tmp.vhdx");
             File.WriteAllText(newImg2, "new-image-bytes-2");
             var cfgWithoutEntry = new Config();
@@ -136,7 +136,8 @@ public class Images
                     force: false, serviceRunning: true, imagesDir: dir,
                     loadConfig: () => cfgWithoutEntry,
                     updateConfig: change => { change(cfgWithoutEntry); return cfgWithoutEntry; }));
-            Assert.Contains("created while setup was running", ex2.Message);
+            Assert.Contains("unregistered file already exists", ex2.Message);
+            Assert.Contains(target, ex2.Message);
             Assert.Equal("saved-by-concurrent-image-save", File.ReadAllText(target));
             Assert.False(cfgWithoutEntry.Images.ContainsKey("custom"));
             Assert.False(File.Exists(newImg2));
@@ -312,10 +313,118 @@ public class Images
     }
 
     [Fact]
-    public void SetupRepairInterruptedResetsReplaysJournalsAndProtectsNonStandbyNotes()
+    public void SwapImageReplacesReadOnlyImageRemovesUserAndStandbyVmsAndDeletesBackup()
     {
-        // H3 + H4: RepairInterruptedResets skips PowerShell when no journals exist, recovers a mid-reset VM
-        // with standby Notes, refuses to overwrite reassigned non-standby Notes, and keeps journal on WMI error.
+        // L3: Exercise the serviceRunning=false happy path: removes user and standby VMs, clears ReadOnly
+        // on the existing base image, swaps the new image into place, updates config, and cleans up .old backup.
+        var dir = Directory.CreateTempSubdirectory("vmlab-l3-swap-").FullName;
+        try
+        {
+            var oldTarget = Path.Combine(dir, "default.vhdx");
+            var newImg = Path.Combine(dir, ".default.abc.tmp.vhdx");
+            File.WriteAllText(oldTarget, "old-readonly-base");
+            File.SetAttributes(oldTarget, FileAttributes.ReadOnly);
+            File.WriteAllText(newImg, "new-base-bytes");
+
+            var cfg = new Config { DefaultImage = "default" };
+            cfg.Images["default"] = new ImageInfo { File = "default.vhdx", Password = "pw-old" };
+            var userVmId = Guid.NewGuid();
+            var standbyVmId = Guid.NewGuid();
+            var removed = new List<(Guid Id, bool Standby)>();
+
+            Setup.SwapImage(
+                "default", newImg, new ImageInfo { File = "default.vhdx", Password = "pw-new" },
+                force: true, serviceRunning: false, imagesDir: dir,
+                loadConfig: () => cfg,
+                updateConfig: change => { change(cfg); return cfg; },
+                getVmlabVms: _ => removed.Any(r => r.Id == userVmId) ? [] : [(userVmId, "vm1")],
+                getStandbyVms: _ => removed.Any(r => r.Id == standbyVmId) ? [] : [(standbyVmId, "vmlab-standby-1")],
+                removeVm: (id, sb) => removed.Add((id, sb)));
+
+            Assert.Equal([(userVmId, false), (standbyVmId, true)], removed);
+            Assert.Equal("new-base-bytes", File.ReadAllText(oldTarget));
+            Assert.False(File.Exists(oldTarget + ".old"));
+            Assert.False(File.Exists(newImg));
+            Assert.Equal("pw-new", cfg.Images["default"].Password);
+        }
+        finally
+        {
+            foreach (var f in Directory.GetFiles(dir, "*", SearchOption.AllDirectories))
+                try { File.SetAttributes(f, FileAttributes.Normal); } catch { }
+            Directory.Delete(dir, true);
+        }
+    }
+
+    [Fact]
+    public async Task SetupAssertDataDirTrustedRejectsReparsePointsAndSweepHonorsSetupMutex()
+    {
+        // H1 + M5: AssertDataDirTrusted rejects a directory junction/reparse point before elevated reads/deletes,
+        // and SweepOrphanImageTemps deletes read-only .*.tmp.vhdx files only when the setup mutex is free.
+        var dir = Directory.CreateTempSubdirectory("vmlab-h1-m5-").FullName;
+        try
+        {
+            var realTarget = Path.Combine(dir, "real");
+            var junction = Path.Combine(dir, "junction");
+            Directory.CreateDirectory(realTarget);
+            using (var p = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("cmd.exe", $"/c mklink /J \"{junction}\" \"{realTarget}\"") { CreateNoWindow = true, UseShellExecute = false })!)
+                p.WaitForExit();
+            var exLink = Assert.Throws<InvalidOperationException>(() => Setup.AssertDataDirTrusted(junction));
+            Assert.Contains("link", exLink.Message);
+
+            // Non-existent dir is trusted (nothing to distrust yet).
+            Setup.AssertDataDirTrusted(Path.Combine(dir, "does-not-exist"));
+
+            // M5: SweepOrphanImageTemps skips while setup mutex is held, then cleans read-only .*.tmp.vhdx when free.
+            var imgDir = Path.Combine(dir, "images");
+            Directory.CreateDirectory(imgDir);
+            var orphan = Path.Combine(imgDir, ".saved.1234.tmp.vhdx");
+            var legit = Path.Combine(imgDir, "default.vhdx");
+            File.WriteAllText(orphan, "orphan-tmp");
+            File.SetAttributes(orphan, FileAttributes.ReadOnly);
+            File.WriteAllText(legit, "legit-base");
+
+            var mutexName = "Local\\vmlab-test-m5-" + Guid.NewGuid().ToString("N");
+            var held = new ManualResetEventSlim(false);
+            var release = new ManualResetEventSlim(false);
+            var holder = Task.Run(() =>
+            {
+                using var m = new Mutex(false, mutexName);
+                bool got = m.WaitOne(5000);
+                try { held.Set(); release.Wait(10_000); }
+                finally { if (got) m.ReleaseMutex(); }
+            });
+            Assert.True(held.Wait(5000));
+            try
+            {
+                Setup.SweepOrphanImageTemps(imgDir, mutexName);
+                Assert.True(File.Exists(orphan), "active setup mutex must prevent sweeping in-flight staging file");
+            }
+            finally
+            {
+                release.Set();
+                await holder.WaitAsync(TimeSpan.FromSeconds(5));
+            }
+
+            Setup.SweepOrphanImageTemps(imgDir, mutexName);
+            Assert.False(File.Exists(orphan));
+            Assert.True(File.Exists(legit));
+        }
+        finally
+        {
+            var junction = Path.Combine(dir, "junction");
+            if (Directory.Exists(junction)) try { Directory.Delete(junction, false); } catch { }
+            foreach (var f in Directory.GetFiles(dir, "*", SearchOption.AllDirectories))
+                try { File.SetAttributes(f, FileAttributes.Normal); } catch { }
+            Directory.Delete(dir, true);
+        }
+    }
+
+    [Fact]
+    public void SetupRepairInterruptedResetsReplaysJournalsFailsClosedAndProtectsNonStandbyNotes()
+    {
+        // H2 + H3 + H4: RepairInterruptedResets skips PowerShell when no journals exist, recovers a mid-reset VM
+        // with standby Notes, refuses to overwrite reassigned non-standby Notes, retains journals on WMI error,
+        // and fails closed (throws) when any reset-*.notes journal remains unresolved.
         var dir = Directory.CreateTempSubdirectory("vmlab-h3-setup-").FullName;
         try
         {
@@ -337,8 +446,8 @@ public class Images
             var mutexName = "Local\\vmlab-test-h3-" + Guid.NewGuid().ToString("N");
             var harness = $$"""
                 $script:vms = @{
-                  ([guid]'{{strandedId:D}}')   = [pscustomobject]@{ Id = [guid]'{{strandedId:D}}'; Name = 'my-vm'; Notes = 'vmlab-standby-building;default'; State = 'Off' }
-                  ([guid]'{{reassignedId:D}}') = [pscustomobject]@{ Id = [guid]'{{reassignedId:D}}'; Name = 'other-vm'; Notes = 'vmlab;S-1-5-21-2-9999'; State = 'Off' }
+                  ([guid]'{{strandedId:D}}')   = [pscustomobject]@{ Id = [guid]'{{strandedId:D}}'; Name = 'my-vm'; Notes = 'vmlab-standby-building;default'; State = 'Off'; OperationalStatus = @('Ok') }
+                  ([guid]'{{reassignedId:D}}') = [pscustomobject]@{ Id = [guid]'{{reassignedId:D}}'; Name = 'other-vm'; Notes = 'vmlab;S-1-5-21-2-9999'; State = 'Off'; OperationalStatus = @('Ok') }
                 }
                 function Get-VM {
                   param([guid]$Id, $ErrorAction)
@@ -355,16 +464,23 @@ public class Images
             Assert.False(File.Exists(jStranded));
             Assert.False(File.Exists(jReassigned));
             Assert.True(File.Exists(jWmiErr));
+
+            // H2: RepairInterruptedResets fails closed when an unresolved journal remains after the script runs.
+            var ex = Assert.Throws<InvalidOperationException>(() =>
+                Setup.RepairInterruptedResets(dir, (_, _) => "", mutexName, failIfUnresolved: true));
+            Assert.Contains("could not finish recovering 1 interrupted VM reset", ex.Message);
+            Assert.Contains(Path.GetFileName(jWmiErr), ex.Message);
         }
         finally { Directory.Delete(dir, true); }
     }
 
     [Fact]
-    public void SetupRemoveVmByIdFailsClosedOnWildcardDiskPathAndUsesLiteralPath()
+    public void SetupRemoveVmByIdFailsClosedUsesLiteralPathAndRespectsStandbyFilters()
     {
-        // M1: A hostile or malformed disk path containing wildcards (e.g. clones\..\images\*) makes GetFullPath throw;
-        // RemoveVmByIdScript must fail closed and delete only canonicalized clone files with -LiteralPath, never images\*.
-        var dir = Directory.CreateTempSubdirectory("vmlab-m1-").FullName;
+        // M1 + M6: Verify RemoveVmByIdScript fails closed on wildcard path (clones\..\images\*), deletes vm[1].vhdx
+        // via -LiteralPath without touching sibling vm1.vhdx, and with VMLAB_REQ_SB=1 preserves legacy vmlab-standby-*
+        // VMs while removing genuine stranded standby VMs. Also verify Setup.UserVmFilter and Setup.StandbyVmFilter.
+        var dir = Directory.CreateTempSubdirectory("vmlab-m1-m6-").FullName;
         try
         {
             var clonesDir = Path.Combine(dir, "clones");
@@ -372,9 +488,11 @@ public class Images
             Directory.CreateDirectory(clonesDir);
             Directory.CreateDirectory(imagesDir);
             var baseImg = Path.Combine(imagesDir, "base.vhdx");
-            var legitClone = Path.Combine(clonesDir, "vm1.vhdx");
+            var bracketClone = Path.Combine(clonesDir, "vm[1].vhdx");
+            var siblingClone = Path.Combine(clonesDir, "vm1.vhdx");
             File.WriteAllText(baseImg, "base-image-must-survive");
-            File.WriteAllText(legitClone, "clone-to-remove");
+            File.WriteAllText(bracketClone, "bracket-clone-to-remove");
+            File.WriteAllText(siblingClone, "sibling-must-survive");
 
             var vmId = Guid.NewGuid();
             var wildcardPath = Path.Combine(clonesDir, @"..\images\*");
@@ -384,7 +502,7 @@ public class Images
                 function Get-VM { param([guid]$Id, $ErrorAction) if ($script:alive -and $Id -eq $script:vm.Id) { $script:vm } }
                 function Get-VMHardDiskDrive {
                   param($VM, $VMSnapshot, $ErrorAction)
-                  if ($VM) { @([pscustomobject]@{ Path = '{{wildcardPath}}' }, [pscustomobject]@{ Path = '{{legitClone}}' }) } else { @() }
+                  if ($VM) { @([pscustomobject]@{ Path = '{{wildcardPath}}' }, [pscustomobject]@{ Path = '{{bracketClone}}' }) } else { @() }
                 }
                 function Get-VMSnapshot { @() }
                 function Get-VHD { param($Path, $ErrorAction) [pscustomobject]@{ ParentPath = '{{baseImg}}' } }
@@ -400,7 +518,48 @@ public class Images
 
             Assert.True(File.Exists(baseImg));
             Assert.Equal("base-image-must-survive", File.ReadAllText(baseImg));
-            Assert.False(File.Exists(legitClone));
+            Assert.False(File.Exists(bracketClone));
+            Assert.True(File.Exists(siblingClone), "-LiteralPath must not expand vm[1].vhdx to delete vm1.vhdx");
+
+            // M6: VMLAB_REQ_SB=1 with parameterized VMLAB_MUTEX + UserVmFilter / StandbyVmFilter checks.
+            var legacyId = Guid.NewGuid();
+            var strandedId = Guid.NewGuid();
+            var mutexName = "Local\\vmlab-test-m6-" + Guid.NewGuid().ToString("N");
+            var sbHarness = $$"""
+                $script:vms = @{
+                  ([guid]'{{legacyId:D}}')   = [pscustomobject]@{ Id = [guid]'{{legacyId:D}}';   Name = 'vmlab-standby-legacy'; Notes = 'vmlab;S-1-5-21-1'; State = 'Off' }
+                  ([guid]'{{strandedId:D}}') = [pscustomobject]@{ Id = [guid]'{{strandedId:D}}'; Name = 'vmlab-standby-crash';  Notes = 'vmlab;S-1-5-21-1'; State = 'Saved' }
+                }
+                function Get-VM { param([guid]$Id, $ErrorAction) if ($Id) { $script:vms[$Id] } else { @($script:vms.Values) } }
+                function Get-VMHardDiskDrive { @() }
+                function Get-VMSnapshot {
+                  param($VM, [string]$Name, $ErrorAction)
+                  if ($VM -and $VM.Id -eq [guid]'{{strandedId:D}}') { [pscustomobject]@{ Name = 'vmlab-clean' } } else { @() }
+                }
+                function Stop-VM { param($VM, [switch]$TurnOff, [switch]$Force, $ErrorAction) $VM.State = 'Off' }
+                function Remove-VM { param($VM, [switch]$Force, $ErrorAction) $script:vms.Remove($VM.Id) }
+
+                $users = @(Get-VM | ? { {{Setup.UserVmFilter}} } | % Name) -join ','
+                $sbs   = @(Get-VM | ? { {{Setup.StandbyVmFilter}} } | % Name) -join ','
+
+                $env:VMLAB_VM_ID = '{{legacyId:D}}'
+                & ([scriptblock]::Create($env:VMLAB_RM_SCRIPT))
+                $legacyKept = $script:vms.ContainsKey([guid]'{{legacyId:D}}')
+
+                $env:VMLAB_VM_ID = '{{strandedId:D}}'
+                & ([scriptblock]::Create($env:VMLAB_RM_SCRIPT))
+                $strandedGone = -not $script:vms.ContainsKey([guid]'{{strandedId:D}}')
+
+                "users=$users;sbs=$sbs;legacyKept=$legacyKept;strandedGone=$strandedGone"
+                """;
+            var sbOut = Setup.RunPsWithEnv(sbHarness, new()
+            {
+                ["VMLAB_REQ_SB"] = "1",
+                ["VMLAB_CLONES"] = clonesDir,
+                ["VMLAB_MUTEX"] = mutexName,
+                ["VMLAB_RM_SCRIPT"] = Setup.RemoveVmByIdScript,
+            }).Trim();
+            Assert.Equal("users=vmlab-standby-legacy;sbs=vmlab-standby-crash;legacyKept=True;strandedGone=True", sbOut);
         }
         finally { Directory.Delete(dir, true); }
     }
