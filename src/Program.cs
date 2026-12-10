@@ -4,7 +4,7 @@ namespace Vmlab;
 
 static class Program
 {
-    public const string Version = "0.5.0-rc2";
+    public const string Version = "0.5.0";
 
     static async Task<int> Main(string[] args)
     {
