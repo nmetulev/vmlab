@@ -96,7 +96,7 @@ try {
   Copy-Item (Join-Path $here 'job-worker.ps1') "${w}:\vmlab\job-worker.ps1" -Force
   & reg load HKLM\VMLAB_IMG "${w}:\Windows\System32\config\SOFTWARE" | Out-Null
   try {
-    & reg add 'HKLM\VMLAB_IMG\Microsoft\Windows\CurrentVersion\Run' /v vmlab-guest /t REG_SZ /d 'powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File C:\vmlab\guest-helper.ps1' /f | Out-Null
+    & reg add 'HKLM\VMLAB_IMG\Microsoft\Windows\CurrentVersion\Run' /v vmlab-guest /t REG_SZ /d 'C:\Windows\System32\conhost.exe --headless powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\vmlab\guest-helper.ps1' /f | Out-Null
     & reg add 'HKLM\VMLAB_IMG\Microsoft\Windows\CurrentVersion\AppModelUnlock' /v AllowDevelopmentWithoutDevLicense /t REG_DWORD /d 1 /f | Out-Null
   } finally { for ($i = 0; $i -lt 10; $i++) { [gc]::Collect(); Start-Sleep 1; & reg unload HKLM\VMLAB_IMG 2>$null | Out-Null; if (-not $LASTEXITCODE) { break } } }
 } finally { Dismount-VHD -Path $Out }
@@ -127,9 +127,10 @@ if (-not $ok) { throw 'The image did not reach a signed-in desktop within 40 min
 Say ("Desktop ready after {0:N0} s; letting first sign-in finish" -f $sw.Elapsed.TotalSeconds)
 Start-Sleep 60
 # From now on start the guest helper with a logon task: Windows holds back Run-key programs for about a minute on a
-# new VM's first sign-in, and 'vmlab new' waits for the helper.
+# new VM's first sign-in, and 'vmlab new' waits for the helper. Run it via 'conhost.exe --headless' so Windows 11
+# doesn't attach its console to Windows Terminal (otherwise killing WindowsTerminal kills the helper too).
 Invoke-Command -VMName $vm -Credential $cred -ScriptBlock {
-  $a = New-ScheduledTaskAction -Execute powershell.exe -Argument '-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File C:\vmlab\guest-helper.ps1'
+  $a = New-ScheduledTaskAction -Execute 'C:\Windows\System32\conhost.exe' -Argument '--headless powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\vmlab\guest-helper.ps1'
   $t = New-ScheduledTaskTrigger -AtLogOn -User vmlab
   $p = New-ScheduledTaskPrincipal -UserId vmlab -LogonType Interactive -RunLevel Limited
   $s = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -Priority 4

@@ -20,6 +20,8 @@ $script:standbyMutexName = 'Global\vmlab-standby-claim'
 
 $script:helperPath = Join-Path $PSScriptRoot 'guest-helper.ps1'
 $script:workerPath = Join-Path $PSScriptRoot 'job-worker.ps1'
+$script:helperExe  = 'C:\Windows\System32\conhost.exe'
+$script:helperArgs = '--headless powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\vmlab\guest-helper.ps1'
 $script:helperBytes = if (Test-Path -LiteralPath $script:helperPath) { [IO.File]::ReadAllBytes($script:helperPath) } else { $null }
 $script:workerBytes = if (Test-Path -LiteralPath $script:workerPath) { [IO.File]::ReadAllBytes($script:workerPath) } else { $null }
 $script:helperHash = if ($script:helperBytes) { (Get-FileHash -LiteralPath $script:helperPath -Algorithm SHA256).Hash.Substring(0, 16) } else { '' }
@@ -668,11 +670,76 @@ function Verify-HelperPid([uint32]$serverPid) {
   Set-Content -LiteralPath $pidFile -Value "$serverPid;$ticks" -Encoding ASCII
   return $true
 }
+function Test-HelperHeadlessHost([int]$helperPid) {
+  if ($helperPid -le 0) { return $false }
+  $p = Get-CimInstance Win32_Process -Filter "ProcessId=$helperPid" -ErrorAction SilentlyContinue
+  if (-not $p) { return $false }
+  $par = Get-CimInstance Win32_Process -Filter "ProcessId=$($p.ParentProcessId)" -ErrorAction SilentlyContinue
+  return ($null -ne $par) -and ($par.Name -ieq 'conhost.exe') -and ($par.CommandLine -match '--headless')
+}
+function Sync-GuestHelperTask([string]$helperExe, [string]$helperArgs) {
+  $task = Get-ScheduledTask -TaskName 'vmlab-guest' -ErrorAction SilentlyContinue
+  if (-not $task) {
+    # v0.1.0 images used a Run-key entry instead of a logon task; migrate in place.
+    # Use -ErrorAction Stop so a failed registration never deletes the legacy Run key (remote ErrorActionPreference is Continue).
+    try {
+      $a  = New-ScheduledTaskAction -Execute $helperExe -Argument $helperArgs -ErrorAction Stop
+      $t  = New-ScheduledTaskTrigger -AtLogOn -User vmlab -ErrorAction Stop
+      $pr = New-ScheduledTaskPrincipal -UserId vmlab -LogonType Interactive -RunLevel Limited -ErrorAction Stop
+      $st = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -Priority 4 -ErrorAction Stop
+      $task = Register-ScheduledTask -TaskName 'vmlab-guest' -Action $a -Trigger $t -Principal $pr -Settings $st -Force -ErrorAction Stop
+      if ($task) {
+        Remove-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run' -Name 'vmlab-guest' -ErrorAction SilentlyContinue
+        return @{ state = "$($task.State)"; changed = $true }
+      }
+    } catch {
+      return @{ state = 'Missing'; changed = $false }
+    }
+    return @{ state = 'Missing'; changed = $false }
+  }
+  $acts = @($task.Actions)
+  $changed = $false
+  if ($acts.Count -ne 1 -or $acts[0].Execute -ne $helperExe -or $acts[0].Arguments -ne $helperArgs) {
+    try {
+      $a = New-ScheduledTaskAction -Execute $helperExe -Argument $helperArgs -ErrorAction Stop
+      Set-ScheduledTask -TaskName 'vmlab-guest' -Action $a -ErrorAction Stop | Out-Null
+      $changed = $true
+    } catch { }
+  }
+  @{ state = "$($task.State)"; changed = $changed }
+}
+function Test-SavedHelperDead([string]$pidFile = 'C:\vmlab\admin\helper.pid') {
+  if (-not (Test-Path -LiteralPath $pidFile)) { return $false }
+  $raw = Get-Content -LiteralPath $pidFile -Raw -ErrorAction SilentlyContinue
+  if (-not $raw) { return $false }
+  $parts = $raw.Trim().Split(';')
+  $savedPid = 0; $savedTicks = 0L
+  if ($parts[0] -match '^\d+$') { $savedPid = [int]$parts[0] }
+  if ($parts.Length -ge 2 -and $parts[1] -match '^\d+$') { $savedTicks = [long]$parts[1] }
+  if ($savedPid -le 0) { return $false }
+  $dp = try { [System.Diagnostics.Process]::GetProcessById($savedPid) } catch { $null }
+  if (-not $dp) { return $true }
+  try {
+    if ($dp.HasExited) { return $true }
+    if ($savedTicks -gt 0L -and $dp.StartTime.ToUniversalTime().Ticks -ne $savedTicks) { return $true }
+    return $false
+  } catch { return $true }
+  finally { $dp.Dispose() }
+}
 function Invoke-VerifiedPipe([string]$payloadJson, [int]$connectMs = 5000, [int]$readTimeoutMs = 600000) {
   $p = New-Object System.IO.Pipes.NamedPipeClientStream('.', 'vmlab-desktop', [System.IO.Pipes.PipeDirection]::InOut, [System.IO.Pipes.PipeOptions]::Asynchronous, [System.Security.Principal.TokenImpersonationLevel]::Identification)
   $sent = $false
   try {
-    try { $p.Connect($connectMs) } catch { return @{ connectFailed = $true; dead = $true; err = $_.Exception.Message } }
+    try {
+      if ($connectMs -gt 250) {
+        try { $p.Connect(250) } catch {
+          if (Test-SavedHelperDead) { return @{ connectFailed = $true; dead = $true; err = 'desktop helper process exited' } }
+          $p.Connect($connectMs - 250)
+        }
+      } else {
+        $p.Connect($connectMs)
+      }
+    } catch { return @{ connectFailed = $true; dead = $true; err = $_.Exception.Message } }
     [uint32]$spid = 0
     if (-not [VmlabAdminNet]::GetNamedPipeServerProcessId($p.SafePipeHandle, [ref]$spid) -or -not (Verify-HelperPid $spid)) {
       if ($spid -gt 0) { try { Stop-Process -Id $spid -Force -ErrorAction SilentlyContinue } catch { } }
@@ -693,13 +760,14 @@ function Invoke-VerifiedPipe([string]$payloadJson, [int]$connectMs = 5000, [int]
 }
 '@
 
-# Ensures the hardened Named Pipe guest helper (\\.\pipe\vmlab-desktop) and job-worker.ps1 are running inside the VM.
-# Auto-upgrades already-built base images, enforces read-only helper ACLs, and recovers a dead helper via schtasks.
-function Ensure-FastHelper {
+# Ensures the hardened Named Pipe guest helper (\\.\pipe\vmlab-desktop) and job-worker.ps1 are running under
+# 'conhost.exe --headless' inside the VM. Auto-upgrades already-built base images, migrates the vmlab-guest logon task,
+# enforces read-only helper ACLs, and recovers a dead helper via schtasks (failing fast if unrecoverable).
+function Ensure-FastHelper([int]$WaitSec = 30) {
   if (-not $script:helperBytes -or -not $script:workerBytes) { return $false }
   if ($helperReady[$Name] -eq $script:helperHash) { return $true }
-  $ok = Invoke-Vm -AllowRetry -ArgumentList @($script:GuestClientInit, $script:helperBytes, $script:workerBytes, $script:helperHash, $script:workerHash) -ScriptBlock {
-    param([string]$init, [byte[]]$hBytes, [byte[]]$wBytes, [string]$expectedHash, [string]$expectedWorkerHash)
+  $ok = Invoke-Vm -AllowRetry -ArgumentList @($script:GuestClientInit, $script:helperBytes, $script:workerBytes, $script:helperHash, $script:workerHash, $script:helperExe, $script:helperArgs, $WaitSec) -ScriptBlock {
+    param([string]$init, [byte[]]$hBytes, [byte[]]$wBytes, [string]$expectedHash, [string]$expectedWorkerHash, [string]$helperExe, [string]$helperArgs, [int]$waitSec)
     . ([scriptblock]::Create($init))
     Protect-VmlabTree
     # Clean up old desktop cancel flags (> 30 s) inside read-only-for-Users C:\vmlab\cancel.
@@ -717,40 +785,51 @@ function Ensure-FastHelper {
     } elseif (Test-Path -LiteralPath $workerPath) {
       Protect-HelperFile $workerPath
     }
+    $taskInfo = Sync-GuestHelperTask $helperExe $helperArgs
     $ping = Invoke-VerifiedPipe '{"op":"ping"}' 250 2000
     if ($ping.ok -and $ping.data['ok'] -and $ping.data['ver'] -eq $expectedHash) {
       if (Test-Path -LiteralPath 'C:\vmlab\guest-helper.ps1') { Protect-HelperFile 'C:\vmlab\guest-helper.ps1' }
-      return $true
+      if (Test-HelperHeadlessHost ([int]$ping.data['pid'])) { return $true }
+      # If the logon task is disabled or missing, don't tear down an already-working helper.
+      if ($taskInfo.state -in 'Disabled', 'Missing') { return $true }
     }
-    Write-FileFlushed 'C:\vmlab\guest-helper.ps1' $hBytes
-    Protect-HelperFile 'C:\vmlab\guest-helper.ps1'
-    try { Write-VolumeCache -DriveLetter C -ErrorAction SilentlyContinue } catch { }
+    # Dead, older (v1/v2), or non-headless helper: fail fast if the logon task cannot start it.
+    if ($taskInfo.state -in 'Disabled', 'Missing') { return $false }
+    $helperPath = 'C:\vmlab\guest-helper.ps1'
+    $curHelperHash = if (Test-Path -LiteralPath $helperPath) { try { (Get-FileHash -LiteralPath $helperPath -Algorithm SHA256).Hash.Substring(0, 16) } catch { '' } } else { '' }
+    if ($curHelperHash -ne $expectedHash) {
+      Write-FileFlushed $helperPath $hBytes
+      Protect-HelperFile $helperPath
+      try { Write-VolumeCache -DriveLetter C -ErrorAction SilentlyContinue } catch { }
+    } elseif (Test-Path -LiteralPath $helperPath) {
+      Protect-HelperFile $helperPath
+    }
     Remove-Item -LiteralPath 'C:\vmlab\admin\helper.pid' -Force -ErrorAction SilentlyContinue
 
-    # Dead, older (v1/v2), or missing helper: stop any old process and start v3 directly via the interactive logon task.
+    # Stop any old/non-headless helper process (anchored to -File C:\vmlab\guest-helper.ps1) and restart via logon task.
+    $helperRx = '(?i)(?:^|\s)-File\s+"?C:\\vmlab\\guest-helper\.ps1"?(?:\s|$)'
     & schtasks.exe /end /tn vmlab-guest 2>$null | Out-Null
     Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" -ErrorAction SilentlyContinue |
-      Where-Object { $_.CommandLine -match 'guest-helper\.ps1' } |
+      Where-Object { $_.CommandLine -match $helperRx } |
       ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
-    Start-Sleep -Milliseconds 300
-    & schtasks.exe /query /tn vmlab-guest 2>$null | Out-Null
-    if ($LASTEXITCODE -ne 0) {
-      $a = New-ScheduledTaskAction -Execute powershell.exe -Argument '-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File C:\vmlab\guest-helper.ps1'
-      $t = New-ScheduledTaskTrigger -AtLogOn -User vmlab
-      $pr = New-ScheduledTaskPrincipal -UserId vmlab -LogonType Interactive -RunLevel Limited
-      $st = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -Priority 4
-      Register-ScheduledTask vmlab-guest -Action $a -Trigger $t -Principal $pr -Settings $st -Force | Out-Null
+    $stopSw = [Diagnostics.Stopwatch]::StartNew()
+    while ($stopSw.ElapsedMilliseconds -lt 2000) {
+      $stNow = (Get-ScheduledTask -TaskName 'vmlab-guest' -ErrorAction SilentlyContinue).State
+      $upNow = @(Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -match $helperRx }).Count
+      if ($stNow -ne 'Running' -and $upNow -eq 0) { break }
+      Start-Sleep -Milliseconds 50
     }
     & schtasks.exe /run /tn vmlab-guest 2>$null | Out-Null
+    if ($LASTEXITCODE -ne 0) { return $false }
     $t0 = [Diagnostics.Stopwatch]::StartNew()
     $retriedRun = $false
-    while ($t0.Elapsed.TotalSeconds -lt 30) {
+    while ($t0.Elapsed.TotalSeconds -lt $waitSec) {
       Start-Sleep -Milliseconds 200
       $p3 = Invoke-VerifiedPipe '{"op":"ping"}' 250 2000
       if ($p3.ok -and $p3.data['ok'] -and $p3.data['ver'] -eq $expectedHash) { return $true }
-      if (-not $retriedRun -and $t0.Elapsed.TotalSeconds -ge 15) {
+      if (-not $retriedRun -and $waitSec -ge 20 -and $t0.Elapsed.TotalSeconds -ge 15) {
         $retriedRun = $true
-        $aliveCount = @(Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -match 'guest-helper\.ps1' }).Count
+        $aliveCount = @(Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -match $helperRx }).Count
         if ($aliveCount -eq 0) { & schtasks.exe /run /tn vmlab-guest 2>$null | Out-Null }
       }
     }
@@ -1207,7 +1286,7 @@ try {
         if ($recState -eq 'done') { throw "a finished recording of $Name hasn't been saved yet: vmlab record $Name --stop <file.mp4>" }
       }
       Ensure-NoWinRE
-      if (-not (Ensure-FastHelper)) {
+      if (-not (Ensure-FastHelper -WaitSec 15)) {
         throw "$Name's desktop helper isn't running. Restart the VM (vmlab stop $Name && vmlab start $Name) or reset it (vmlab reset $Name)"
       }
       $reqPayload = switch ($Verb) {
@@ -1232,7 +1311,7 @@ try {
         # Only recover and retry if we failed BEFORE sending the payload (e.g. helper died between commands); never replay!
         if ($r.dead -and $r.connectFailed -and $pipeAttempt -eq 0) {
           $helperReady.Remove($Name)
-          if (Ensure-FastHelper) { continue }
+          if (Ensure-FastHelper -WaitSec 15) { continue }
         }
         break
       }

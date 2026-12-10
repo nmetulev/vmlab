@@ -97,7 +97,8 @@ second:
   staging file the service names. The service then unpacks them as you, after checking that every file name stays inside
   the folder you copy to. So a VM never decides which file on your PC gets written.
 
-Inside the VM, the **guest helper** starts when the `vmlab` account signs in, so it runs on the real desktop where
+Inside the VM, the **guest helper** starts when the `vmlab` account signs in (launched under `conhost.exe --headless`
+so Windows 11 doesn't attach its console to Windows Terminal), so it runs on the real desktop where
 UI apps and UI automation work. It listens on a single hardened local named pipe (`\\.\pipe\vmlab-desktop`,
 `FILE_FLAG_FIRST_PIPE_INSTANCE`, max 1 instance, ReadWrite-only user ACL, client-side `TokenImpersonationLevel.Identification`
 + `GetNamedPipeServerProcessId` verified against admin-only `C:\vmlab\admin\helper.pid`). Desktop `exec` and elevated
@@ -105,8 +106,9 @@ UI apps and UI automation work. It listens on a single hardened local named pipe
 full OS-process isolation (`Add-Type`, `[Console]::WriteLine`, `[Environment]::Exit(N)`, default CWD `C:\Windows\System32`)
 without paying PowerShell startup on the hot path. `vmlab ui` and `vmlab record --start` launch `vmlab-ui.exe` directly
 over the pipe, and Ctrl+C uses per-job cancel flags/PIDs so cancelling an `exec` never interrupts a running recording.
-On already-built base images, vmlab auto-upgrades the helper on first connect and recovers a dead helper via
-`schtasks /run /tn vmlab-guest`.
+On already-built base images, vmlab auto-upgrades the helper and migrates its `vmlab-guest` logon task to
+`conhost.exe --headless` on first connect, recovering a dead helper via `schtasks /run /tn vmlab-guest` and failing
+fast if it cannot be recovered.
 
 `vmlab ui` is a desktop job too. vmlab.exe carries a small `vmlab-ui.exe` (built on the UI Automation engine behind
 `winapp ui`), which setup installs next to the scripts. The first `vmlab ui` call on a VM copies it in with
@@ -137,7 +139,7 @@ sequenceDiagram
     end
     Svc->>Core: run exec as you (script saved to a staging folder)
     Core->>Core: is vm1 yours? (else: "no VM named vm1")
-    Core->>Helper: connect to \\.\pipe\vmlab-desktop + verify helper PID
+    Core->>Helper: connect to \\.\pipe\vmlab-desktop + verify helper PID (restart via logon task if dead, else fail fast)
     Helper->>Helper: run script in a pre-spawned warm spare (job-worker.ps1)
     Helper-->>Core: JSON response (exit code, stdout, stderr)
     Core-->>Svc: result JSON

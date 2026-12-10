@@ -6,12 +6,18 @@ namespace Vmlab.Tests;
 // Runs functions straight out of the shipped PowerShell scripts, in Windows PowerShell like the service does.
 static class Ps
 {
-    static readonly string Scripts = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "..", "src", "scripts"));
+    internal static readonly string Scripts = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "..", "src", "scripts"));
 
     public static string Run(string script, string function, string call)
     {
-        var code = $"$ErrorActionPreference = 'Stop'; $ast = [Management.Automation.Language.Parser]::ParseFile('{Path.Combine(Scripts, script)}', [ref]$null, [ref]$null); " +
+        var path = Path.Combine(Scripts, script).Replace("'", "''");
+        var code = $"$ErrorActionPreference = 'Stop'; $ast = [Management.Automation.Language.Parser]::ParseFile('{path}', [ref]$null, [ref]$null); " +
                    $". ([scriptblock]::Create($ast.Find({{ param($a) $a -is [Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq '{function}' }}, $true).Extent.Text)); {call}";
+        return RunCode(code);
+    }
+
+    public static string RunCode(string code)
+    {
         var psi = new ProcessStartInfo("powershell.exe") { RedirectStandardOutput = true, RedirectStandardError = true };
         foreach (var x in new[] { "-NoProfile", "-NonInteractive", "-Command", code }) psi.ArgumentList.Add(x);
         psi.Environment.Remove("PSModulePath");
