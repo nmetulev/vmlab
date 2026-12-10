@@ -88,8 +88,9 @@ second:
   on the default image's name, file identity, current gateway, helper version, and memory mode, replenished only after
   60 s of real idleness). Default `vmlab new` claims it atomically in a few seconds; `--offline`, `--static-memory`,
   custom `--cpu`/`--memory`, or non-default `--image` boot cold without checkpoint overhead. `vmlab reset` restores a
-  VM's `vmlab-clean` Hyper-V Standard Checkpoint in seconds (or recreates a cold VM's differencing disk and snapshots it
-  lazily for future resets). Startup gates PowerShell Direct on Hyper-V `Heartbeat == OK`, caches the opened session,
+  VM's `vmlab-clean` Hyper-V Standard Checkpoint in seconds (journaling VM ownership in `C:\ProgramData\vmlab` before
+  restore so an interrupted reset recovers automatically, or recreating a cold VM's differencing disk and snapshotting
+  it lazily for future resets). Startup gates PowerShell Direct on Hyper-V `Heartbeat == OK`, caches the opened session,
   and disables WinRE Automatic Repair so repeated hard power-offs never strand `vmlab start`.
 - The VM is on Hyper-V's Default Switch with **internet-only rules** enforced by Hyper-V in both directions: private
   IPv4 ranges (so your PC and other VMs too), multicast, broadcast and all IPv6 are blocked; only DNS and DHCP with the
