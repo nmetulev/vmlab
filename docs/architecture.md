@@ -93,7 +93,9 @@ second:
   service keeps at most one **saved-state standby VM** (0 GB idle RAM, hidden from `vmlab list` and `list --json`, keyed
   on the default image's name, file identity, current gateway, helper version, and memory mode, replenished only after
   60 s of real idleness; on hosts with `<= 16 GB` total physical RAM, replenishment also skips while any user VM is
-  running/active to avoid doubling peak RAM, and resumes after VMs are slept, stopped, or removed). Default `vmlab new` claims it atomically in a few seconds; `--offline`, `--static-memory`,
+  running/active, and any in-flight standby build is cancelled and pruned before a foreground `new`/`start`/`reset`
+  starts so both never hold RAM together, resuming once VMs are slept, stopped, or removed). Default `vmlab new` claims
+  it atomically in a few seconds; `--offline`, `--static-memory`,
   custom `--cpu`/`--memory`, or non-default `--image` boot cold without checkpoint overhead. `vmlab reset` restores a
   VM's `vmlab-clean` Hyper-V Standard Checkpoint in seconds (journaling VM ownership in `C:\ProgramData\vmlab` before
   restore so an interrupted reset recovers automatically, or recreating a cold VM's differencing disk and snapshotting
@@ -135,9 +137,10 @@ the VM's lock, and `exec` and `ui` commands keep running while it records. `--st
 watches; it finishes the MP4, and vmlab copies it out the same way as `cp` (as plain bytes, saved as you). Only one
 recording per VM runs at a time.
 
-Three more ways to manage a VM: `vmlab sleep` saves a running VM's memory to disk (`Save-VM`, 0 MB RAM / 0% CPU) and
-evicts cached host sessions/CIM handles so idle VMs keep their full desktop state and wake in ~8–10 s via `vmlab start`
-(commands like `exec`/`ui`/`cp`/`screenshot` fail fast on a sleeping VM with a wake hint). `vmlab stop` shuts Windows
+Three more ways to manage a VM: `vmlab sleep` checks free host disk space (requiring VM memory + 5 GB reserve), saves a
+running VM's memory to disk (`Save-VM`, 0 MB RAM / 0% CPU), and evicts cached host sessions/CIM handles so idle VMs keep
+their full desktop state and wake in ~8–10 s via `vmlab start` (commands like `exec`/`ui`/`cp`/`screenshot` fail fast on
+a sleeping VM with a wake hint). `vmlab stop` shuts Windows
 down cleanly and keeps the disk, so `vmlab start` brings it back with everything copied into it. `vmlab open` starts
 Hyper-V's Virtual Machine Connection on your desktop (that needs Hyper-V rights); vmlab first turns Remote Desktop off
 in the VM, so the window shows the signed-in desktop instead of asking for a password.

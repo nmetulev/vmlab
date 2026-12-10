@@ -1,13 +1,14 @@
 using System.Collections.Concurrent;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
 
 namespace Vmlab;
 
 // vmlab mcp [--root <dir>]: a stdio MCP server so agents can create, use and delete VMs. Code runs only inside VMs.
 // Files on this PC can only be copied from or to the root folder (default: the folder it was started in), so text
 // from a VM that talks an agent into copying "~\.ssh" or into "Startup" gets an error instead.
-static class Mcp
+static partial class Mcp
 {
     static string _root = Environment.CurrentDirectory;
     // Every tool call returns within ~45 s so MCP clients don't time out; longer work keeps running as a job for vm_wait.
@@ -159,10 +160,16 @@ static class Mcp
         catch (Exception e) { return ($"Error: {e.Message}", true, result); }
     }
 
+    [GeneratedRegex(@"\bvmlab (start|stop|reset|rm)\b")]
+    private static partial Regex CliVerbRx();
+
+    internal static string FormatError(string error) =>
+        CliVerbRx().Replace(error, m => "vm_" + m.Groups[1].Value);
+
     // Plain text for the model to read; isError carries the machine-readable outcome.
     internal static (string, bool) Format(string tool, JsonObject a, JsonObject r)
     {
-        if (r["ok"]?.GetValue<bool>() != true) return ($"Error: {r["error"]?.GetValue<string>() ?? "request failed"}", true);
+        if (r["ok"]?.GetValue<bool>() != true) return ($"Error: {FormatError(r["error"]?.GetValue<string>() ?? "request failed")}", true);
         string A(string k) => a[k]?.GetValue<string>() ?? "";
         switch (tool)
         {

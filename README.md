@@ -83,7 +83,7 @@ since October 2024. This is a practical guide, not legal advice; your license te
 | `vmlab rm <vm>...` | Delete VMs. `vmlab rm --all` deletes all of your VMs. |
 | `vmlab list [--json]` | List your VMs, with their cores, assigned/max memory, image and Windows build (`--json` outputs the JSON array including `memGB`, `memAssignedMB`, and `dynamicMemory`). |
 | `vmlab sleep <vm>` | Save a running VM's memory to disk (0 MB RAM, 0% CPU) while keeping its full desktop state. Wake it in ~8–10 s with `vmlab start <vm>`. |
-| `vmlab stop <vm>` / `vmlab start <vm>` | Shut a VM down cleanly, keeping its disk (files you copied in stay) / start an off VM or wake a sleeping VM back to its signed-in desktop. VMs also turn off when your PC restarts. |
+| `vmlab stop <vm>` / `vmlab start <vm>` | Shut a VM down cleanly, keeping its disk (files you copied in stay) / start an off VM or wake a sleeping VM back to its signed-in desktop. Running VMs turn off when your PC restarts (sleeping VMs stay saved). |
 | `vmlab open <vm>` | Open the VM's window (Hyper-V's Virtual Machine Connection), already signed in. See [Open a VM's window](#open-a-vms-window). |
 | `vmlab images` | List base images: Windows edition and build, size, VMs using each, the default (`*`), evaluation expiry. See [Images](#images). |
 | `vmlab status` | Check that vmlab is running, how many VMs are active, and standby pool state (`vmlab setup --standby on\|off`). |

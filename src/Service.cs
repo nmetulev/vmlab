@@ -32,13 +32,24 @@ static class ServiceHost
 sealed partial class PipeServer : BackgroundService
 {
     internal static readonly HashSet<string> Verbs = ["new", "start", "sleep", "reset", "exec", "exec-admin", "ui", "record-start", "record-stop", "cp-in", "cp-out", "screenshot", "rm", "list", "ping", "images", "image-rm", "image-default", "image-save", "stop", "console", "standby-reconcile"];
+    internal const long LowRamThresholdBytes = 16L << 30;
+    internal static bool IsLowRamHost(long totalMemoryBytes) => totalMemoryBytes > 0 && totalMemoryBytes <= LowRamThresholdBytes;
+    internal static bool ShouldCancelStandbyForVerb(string verb, long totalMemoryBytes) =>
+        IsLowRamHost(totalMemoryBytes) && verb is "new" or "start" or "reset";
     internal static bool ShouldBumpVmGen(string verb) => verb is "new" or "start" or "sleep" or "reset" or "stop" or "rm";
     internal static bool ShouldScheduleStandbyReplenish(string verb) => verb is "new" or "rm" or "stop" or "sleep" or "image-rm";
     internal static bool ShouldDropWorkerAffinity(string verb) => verb is "sleep" or "stop" or "rm";
+    internal static void UpdateWorkerAffinity(HashSet<string> knownVms, string? vmName, bool dropAffinity)
+    {
+        if (vmName is null || vmName.StartsWith("vmlab-standby-", StringComparison.OrdinalIgnoreCase)) return;
+        if (dropAffinity) knownVms.Remove(vmName);
+        else knownVms.Add(vmName);
+    }
     readonly ConcurrentDictionary<string, SemaphoreSlim> _vmLocks = new(StringComparer.OrdinalIgnoreCase);
     readonly ConcurrentDictionary<string, int> _vmGen = new(StringComparer.OrdinalIgnoreCase);
     readonly SemaphoreSlim _standbyGate = new(1, 1);
     readonly SemaphoreSlim _standbyClaimLock = new(1, 1);
+    readonly StandbyPrepareTracker _standbyPrep = new();
     int _activeRequests;
     long _lastActivityTicks = Environment.TickCount64;
     readonly string _tmp = Path.Combine(Paths.Data, "tmp");
@@ -204,6 +215,9 @@ sealed partial class PipeServer : BackgroundService
         }
         try
         {
+            // On <= 16 GB hosts, cancel and prune any in-flight standby build before activating a user VM so both never hold RAM together.
+            if (ShouldCancelStandbyForVerb(verb, GC.GetGCMemoryInfo().TotalAvailableMemoryBytes))
+                await _standbyPrep.CancelAndWaitAsync(gone);
             switch (verb)
             {
                 case "new":
@@ -361,13 +375,28 @@ sealed partial class PipeServer : BackgroundService
                         return;
                     }
                     if (cfg.Images.Count == 0) return;
-                    var r = await RunCoreAsync(["-Verb", "standby-prepare"], 600, null, stop);
-                    if (r["created"]?.GetValue<bool>() == true)
-                        Log($"standby ready: {r["name"]} ({r["sec"]}s)");
-                    else if (r["skipped"]?.GetValue<string>() is { } sk)
-                        Log($"standby skipped: {sk}");
-                    else if (r["ok"]?.GetValue<bool>() != true)
-                        Log($"standby failed: {r["error"]}");
+                    var prepCts = _standbyPrep.TryBegin(stop, () => Volatile.Read(ref _activeRequests) > 0);
+                    if (prepCts is null) return;
+                    try
+                    {
+                        var r = await RunCoreAsync(["-Verb", "standby-prepare"], 600, null, prepCts.Token);
+                        if (r["created"]?.GetValue<bool>() == true)
+                            Log($"standby ready: {r["name"]} ({r["sec"]}s)");
+                        else if (r["skipped"]?.GetValue<string>() is { } sk)
+                            Log($"standby skipped: {sk}");
+                        else if (r["ok"]?.GetValue<bool>() != true && !prepCts.IsCancellationRequested)
+                            Log($"standby failed: {r["error"]}");
+                    }
+                    finally
+                    {
+                        if (prepCts.IsCancellationRequested && !stop.IsCancellationRequested)
+                        {
+                            Log("standby prepare cancelled for foreground VM; pruning in-progress standby");
+                            try { await RunCoreAsync(["-Verb", "standby-prune", "-BuildingOnly", "true"], 120, null, stop); }
+                            catch (Exception e) { Log($"standby prune after cancel failed: {e.Message}"); }
+                        }
+                        _standbyPrep.Complete(prepCts);
+                    }
                 }
                 finally { _standbyGate.Release(); }
             }
@@ -457,10 +486,9 @@ sealed partial class PipeServer : BackgroundService
         }
     }
 
-    void ReturnWorker(Worker w, string? vmName, string? dropVm = null)
+    void ReturnWorker(Worker w, string? vmName, bool dropAffinity = false)
     {
-        if (dropVm is not null) w.KnownVms.Remove(dropVm);
-        if (vmName is not null) w.KnownVms.Add(vmName);
+        UpdateWorkerAffinity(w.KnownVms, vmName, dropAffinity);
         lock (_idleLock)
         {
             if (!w.P.HasExited && _idle.Count < 4) { _idle.Add(w); return; }
@@ -515,12 +543,58 @@ sealed partial class PipeServer : BackgroundService
             if (File.Exists(result)) parsed = JsonNode.Parse(File.ReadAllText(result).TrimStart('\uFEFF'))!.AsObject();
         }
         finally { try { File.Delete(result); } catch { } }
-        var affinityVm = dropAffinity ? null : (vmName ?? parsed?["name"]?.GetValue<string>());
-        if (affinityVm is not null && affinityVm.StartsWith("vmlab-standby-", StringComparison.OrdinalIgnoreCase))
-            affinityVm = null;
-        if (done && w is not null) ReturnWorker(w, affinityVm, dropAffinity ? vmName : null); else w?.Stop();
+        var affinityVm = vmName ?? parsed?["name"]?.GetValue<string>();
+        if (done && w is not null) ReturnWorker(w, affinityVm, dropAffinity); else w?.Stop();
         if (parsed is not null) return parsed;
         return new JsonObject { ["ok"] = false, ["error"] = "vmlab-core failed: " + (w?.Errors() ?? "worker exited") };
+    }
+
+    internal sealed class StandbyPrepareTracker
+    {
+        readonly Lock _lock = new();
+        CancellationTokenSource? _cts;
+        TaskCompletionSource? _done;
+
+        public CancellationTokenSource? TryBegin(CancellationToken stop, Func<bool> hasActiveRequests)
+        {
+            lock (_lock)
+            {
+                if (stop.IsCancellationRequested || hasActiveRequests()) return null;
+                _cts = CancellationTokenSource.CreateLinkedTokenSource(stop);
+                _done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                return _cts;
+            }
+        }
+
+        public void Complete(CancellationTokenSource cts)
+        {
+            TaskCompletionSource? done = null;
+            lock (_lock)
+            {
+                if (ReferenceEquals(_cts, cts))
+                {
+                    done = _done;
+                    _cts = null;
+                    _done = null;
+                }
+            }
+            try { cts.Dispose(); } catch { }
+            done?.TrySetResult();
+        }
+
+        public async Task CancelAndWaitAsync(CancellationToken callerCancel)
+        {
+            CancellationTokenSource? cts;
+            Task? done;
+            lock (_lock)
+            {
+                cts = _cts;
+                done = _done?.Task;
+            }
+            if (cts is null || done is null) return;
+            try { cts.Cancel(); } catch (ObjectDisposedException) { }
+            await done.WaitAsync(callerCancel);
+        }
     }
 
     internal sealed class Worker

@@ -194,22 +194,10 @@ static class Cli
                     if (a.Length != 1) throw new ArgumentException("usage: vmlab status");
                     var r = Client.Check(await Client.Call(new JsonObject { ["verb"] = "ping" }, 10));
                     var list = Client.Check(await Client.Call(new JsonObject { ["verb"] = "list" }));
-                    var allVms = list["vms"]!.AsArray();
-                    var vms = allVms.Where(v => v!["state"]?.GetValue<string>() == "Running").ToList();
-                    var sleeping = allVms.Count(v => v!["state"]?.GetValue<string>() == "Saved");
-                    var sleepNote = sleeping == 0 ? "" : $" ({sleeping} sleeping)";
-                    var load = vms.Count == 0
-                        ? $"No VMs running{sleepNote}."
-                        : $"{vms.Count} VM{(vms.Count == 1 ? "" : "s")} running ({vms.Sum(v => v!["cpu"]?.GetValue<int>() ?? 0)} cores, {RunningMemSummary(vms)}){sleepNote}.";
+                    var load = StatusLoad(list["vms"]!.AsArray());
                     var images = r["images"]?.AsArray() ?? [];
                     var sbState = list["standby"]?.GetValue<string>() ?? (r["standbyEnabled"]?.GetValue<bool>() == true ? "idle" : "off");
-                    var sbText = sbState switch
-                    {
-                        "ready" => $" Standby: ready ({r["defaultImage"]}).",
-                        "preparing" => $" Standby: preparing ({r["defaultImage"]}).",
-                        "idle" => $" Standby: on (prepares when idle).",
-                        _ => " Standby: off.",
-                    };
+                    var sbText = FormatStandbyStatus(sbState, r["defaultImage"]?.GetValue<string>());
                     Console.WriteLine($"vmlab service {r["version"]} is running. {load}{sbText} {images.Count} image{(images.Count == 1 ? "" : "s")} (default: {r["defaultImage"]}; see vmlab images).");
                     foreach (var i in images)
                         if (DateTime.TryParse(i!["evalExpires"]?.GetValue<string>(), out var expires))
@@ -306,6 +294,25 @@ static class Cli
         r["alreadySaved"]?.GetValue<bool>() == true
             ? $"{vm} is already sleeping (0 MB RAM). Wake it with: vmlab start {vm}"
             : $"{vm} is sleeping (0 MB RAM; desktop state kept). Wake it with: vmlab start {vm}";
+
+    internal static string StatusLoad(JsonArray allVms)
+    {
+        var vms = allVms.Where(v => v!["state"]?.GetValue<string>() == "Running").ToList();
+        var sleeping = allVms.Count(v => v!["state"]?.GetValue<string>() == "Saved");
+        var sleepNote = sleeping == 0 ? "" : $" ({sleeping} sleeping)";
+        return vms.Count == 0
+            ? $"No VMs running{sleepNote}."
+            : $"{vms.Count} VM{(vms.Count == 1 ? "" : "s")} running ({vms.Sum(v => v!["cpu"]?.GetValue<int>() ?? 0)} cores, {vms.Sum(v => v!["memGB"]?.GetValue<int>() ?? 0)} GB){sleepNote}.";
+    }
+
+    internal static string FormatStandbyStatus(string sbState, string? defaultImage) => sbState switch
+    {
+        "ready" => $" Standby: ready ({defaultImage}).",
+        "preparing" => $" Standby: preparing ({defaultImage}).",
+        "paused-low-ram" => " Standby: paused (<=16 GB RAM; resumes when no VMs are running).",
+        "idle" => " Standby: on (prepares when idle).",
+        _ => " Standby: off.",
+    };
 
     internal static string RecordSummary(JsonObject r, string file) =>
         $"Saved {file}: {r["seconds"]} s, {r["frames"]} frames ({r["fps"]} fps), {r["width"]}x{r["height"]}, {(r["bytes"]?.GetValue<long>() ?? 0) / 1024.0 / 1024:F1} MB" +

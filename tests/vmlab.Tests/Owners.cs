@@ -2261,16 +2261,22 @@ public class CoreFunctions
         try
         {
             var rRun = Path.Combine(dir, "run.json");
+            var rPaused = Path.Combine(dir, "paused.json");
+            var rSaving = Path.Combine(dir, "saving.json");
             var rAlready = Path.Combine(dir, "already.json");
             var rOff = Path.Combine(dir, "off.json");
+            var rCrit = Path.Combine(dir, "crit.json");
             var rOther = Path.Combine(dir, "other.json");
+            var rStandby = Path.Combine(dir, "standby.json");
+            var rLowDisk = Path.Combine(dir, "lowdisk.json");
 
             var code = $$"""
                 $ErrorActionPreference = 'Stop'
                 $ast = [Management.Automation.Language.Parser]::ParseFile('{{corePath}}', [ref]$null, [ref]$null)
-                foreach ($fn in 'Clear-VmCache','Test-Owner','Done','Invoke-Request') {
+                foreach ($fn in 'Clear-VmCache','Wait-VmSettled','Test-Owner','Done','Invoke-Request') {
                   . ([scriptblock]::Create($ast.Find({ param($a) $a -is [Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq $fn }, $true).Extent.Text))
                 }
+                $clones = 'C:\ProgramData\vmlab\clones'
                 $sessions = @{ vm1 = [pscustomobject]@{ State = 'Opened' } }
                 $vmSessionMeta = @{ vm1 = @{ Id = [guid]::Empty; Boot = Get-Date; LastUsed = [DateTime]::UtcNow } }
                 $vssds = @{ vm1 = 'cached-vssd' }
@@ -2281,8 +2287,13 @@ public class CoreFunctions
                 $vmGens = @{}
                 $script:removedSessions = 0
                 $script:savedVms = @()
+                $script:fakeFreeDiskGB = 20.0
+                $script:diskCheckedPaths = @()
+                $script:fakeMemBytes = 4GB
+                $script:fakeVmPath = 'D:\HyperV'
                 function Read-Images { $script:cfg = [pscustomobject]@{}; $script:defaultImage = 'default'; $script:imageInfo = @{} }
                 function Progress($m) { }
+                function Get-FreeDiskGB([string]$p) { $script:diskCheckedPaths += $p; $script:fakeFreeDiskGB }
                 function Remove-PSSession($s) { $script:removedSessions++ }
                 function Save-VM([string]$Name) {
                   $script:savedVms += $Name
@@ -2291,40 +2302,73 @@ public class CoreFunctions
                   }
                 }
 
-                # 1) Transitional Starting -> Running calls Save-VM after evicting caches.
+                # 1) Transitional Starting -> Running calls Save-VM after evicting caches and checking $vm.Path disk space.
                 $script:seq = @('Running', 'Starting', 'Running', 'Running')
                 $script:seqIdx = 0
                 function Get-VM {
                   param([string]$Name, $ErrorAction)
-                  if (-not $Name) { return @([pscustomobject]@{ Name = 'vm1'; Notes = 'vmlab;S-1-5-21-1'; State = 'Running'; Id = [guid]::Empty; Uptime = [TimeSpan]::FromMinutes(1) }) }
-                  if ($Name -eq 'other') { return [pscustomobject]@{ Name = 'other'; Notes = 'vmlab;S-1-5-21-9'; State = 'Running'; Id = [guid]::Empty; Uptime = [TimeSpan]::Zero } }
-                  if ($Name -eq 'vmlab-standby-abc123') { return [pscustomobject]@{ Name = $Name; Notes = 'vmlab-standby;default;1-1;172.25.0.1;h1'; State = 'Saved'; Id = [guid]::Empty; Uptime = [TimeSpan]::Zero } }
+                  if (-not $Name) { return @([pscustomobject]@{ Name = 'vm1'; Notes = 'vmlab;S-1-5-21-1'; State = 'Running'; Id = [guid]::Empty; Uptime = [TimeSpan]::FromMinutes(1); MemoryStartup = $script:fakeMemBytes; Path = $script:fakeVmPath }) }
+                  if ($Name -eq 'other') { return [pscustomobject]@{ Name = 'other'; Notes = 'vmlab;S-1-5-21-9'; State = 'Running'; Id = [guid]::Empty; Uptime = [TimeSpan]::Zero; MemoryStartup = 4GB; Path = 'C:\hv' } }
+                  if ($Name -eq 'vmlab-standby-abc123') { return [pscustomobject]@{ Name = $Name; Notes = 'vmlab-standby;default;1-1;172.25.0.1;h1'; State = 'Saved'; Id = [guid]::Empty; Uptime = [TimeSpan]::Zero; MemoryStartup = 4GB; Path = 'C:\hv' } }
                   $st = $script:seq[[Math]::Min($script:seqIdx, $script:seq.Length - 1)]
                   $script:seqIdx++
-                  [pscustomobject]@{ Name = $Name; Notes = 'vmlab;S-1-5-21-1'; State = $st; Id = [guid]::Empty; Uptime = [TimeSpan]::FromMinutes(1) }
+                  [pscustomobject]@{ Name = $Name; Notes = 'vmlab;S-1-5-21-1'; State = $st; Id = [guid]::Empty; Uptime = [TimeSpan]::FromMinutes(1); MemoryStartup = $script:fakeMemBytes; Path = $script:fakeVmPath }
                 }
                 Invoke-Request -Verb 'sleep' -Name 'vm1' -Owner 'S-1-5-21-1' -Admin 'false' -Result '{{rRun}}'
 
-                # 2) Already Saved is a clean no-op without calling Save-VM again.
+                # 2) Paused VM with missing Path falls back to $clones for disk check and calls Save-VM.
+                $script:fakeVmPath = ''
+                $script:seq = @('Paused', 'Paused', 'Paused')
+                $script:seqIdx = 0
+                Invoke-Request -Verb 'sleep' -Name 'vm1' -Owner 'S-1-5-21-1' -Admin 'false' -Result '{{rPaused}}'
+
+                # 3) Saving -> Saved settles cleanly to alreadySaved=true without calling Save-VM again.
+                $script:seq = @('Saving', 'Saving', 'Saved')
+                $script:seqIdx = 0
+                Invoke-Request -Verb 'sleep' -Name 'vm1' -Owner 'S-1-5-21-1' -Admin 'false' -Result '{{rSaving}}'
+
+                # 4) Already Saved is a clean no-op without calling Save-VM again.
                 $script:seq = @('Saved', 'Saved', 'Saved')
                 $script:seqIdx = 0
                 Invoke-Request -Verb 'sleep' -Name 'vm1' -Owner 'S-1-5-21-1' -Admin 'false' -Result '{{rAlready}}'
 
-                # 3) Off VM fails with a clear message pointing to vmlab start.
+                # 5) Off VM fails with a clear message pointing to vmlab start.
                 $script:seq = @('Off', 'Off', 'Off')
                 $script:seqIdx = 0
                 Invoke-Request -Verb 'sleep' -Name 'vm1' -Owner 'S-1-5-21-1' -Admin 'false' -Result '{{rOff}}'
 
-                # 4) Non-owner VM is rejected by Test-Owner.
-                Invoke-Request -Verb 'sleep' -Name 'other' -Owner 'S-1-5-21-1' -Admin 'false' -Result '{{rOther}}'
+                # 6) Unsupported steady state (OffCritical) fails clearly without Save-VM.
+                $script:seq = @('OffCritical', 'OffCritical', 'OffCritical')
+                $script:seqIdx = 0
+                Invoke-Request -Verb 'sleep' -Name 'vm1' -Owner 'S-1-5-21-1' -Admin 'false' -Result '{{rCrit}}'
 
-                "removed=$($script:removedSessions);saved=$($script:savedVms -join ',')"
+                # 7) Non-owner VM and internal standby VM are rejected by Test-Owner.
+                Invoke-Request -Verb 'sleep' -Name 'other' -Owner 'S-1-5-21-1' -Admin 'false' -Result '{{rOther}}'
+                Invoke-Request -Verb 'sleep' -Name 'vmlab-standby-abc123' -Owner 'S-1-5-21-1' -Admin 'true' -Result '{{rStandby}}'
+
+                # 8) H1: 16 GB VM on drive with 18 GB free (< 16 + 5 = 21 GB) must refuse Save-VM.
+                $script:fakeVmPath = 'D:\HyperV'
+                $script:fakeMemBytes = 16GB
+                $script:fakeFreeDiskGB = 18.0
+                $script:seq = @('Running', 'Running', 'Running')
+                $script:seqIdx = 0
+                Invoke-Request -Verb 'sleep' -Name 'vm1' -Owner 'S-1-5-21-1' -Admin 'false' -Result '{{rLowDisk}}'
+
+                "removed=$($script:removedSessions);saved=$($script:savedVms -join ',');paths=$($script:diskCheckedPaths -join '|')"
                 """;
-            Assert.Equal("removed=1;saved=vm1", RunPs(code));
+            Assert.Equal(@"removed=1;saved=vm1,vm1;paths=D:\HyperV|C:\ProgramData\vmlab\clones|D:\HyperV", RunPs(code));
 
             var run = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(rRun))!.AsObject();
             Assert.True(run["ok"]!.GetValue<bool>());
             Assert.False(run["alreadySaved"]!.GetValue<bool>());
+
+            var paused = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(rPaused))!.AsObject();
+            Assert.True(paused["ok"]!.GetValue<bool>());
+            Assert.False(paused["alreadySaved"]!.GetValue<bool>());
+
+            var saving = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(rSaving))!.AsObject();
+            Assert.True(saving["ok"]!.GetValue<bool>());
+            Assert.True(saving["alreadySaved"]!.GetValue<bool>());
 
             var already = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(rAlready))!.AsObject();
             Assert.True(already["ok"]!.GetValue<bool>());
@@ -2335,9 +2379,22 @@ public class CoreFunctions
             Assert.Contains("is off", off["error"]!.GetValue<string>());
             Assert.Contains("vmlab start vm1", off["error"]!.GetValue<string>());
 
+            var crit = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(rCrit))!.AsObject();
+            Assert.False(crit["ok"]!.GetValue<bool>());
+            Assert.Contains("OffCritical", crit["error"]!.GetValue<string>());
+
             var other = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(rOther))!.AsObject();
             Assert.False(other["ok"]!.GetValue<bool>());
             Assert.Contains("no VM named 'other'", other["error"]!.GetValue<string>());
+
+            var standby = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(rStandby))!.AsObject();
+            Assert.False(standby["ok"]!.GetValue<bool>());
+            Assert.Contains("no VM named 'vmlab-standby-abc123'", standby["error"]!.GetValue<string>());
+
+            var lowDisk = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(rLowDisk))!.AsObject();
+            Assert.False(lowDisk["ok"]!.GetValue<bool>());
+            Assert.Contains("21 GB needed", lowDisk["error"]!.GetValue<string>());
+            Assert.Contains("vmlab stop vm1", lowDisk["error"]!.GetValue<string>());
         }
         finally { try { Directory.Delete(dir, true); } catch { } }
     }
@@ -2351,8 +2408,14 @@ public class CoreFunctions
         {
             var rStart = Path.Combine(dir, "start.json");
             var rExec = Path.Combine(dir, "exec.json");
+            var rExecAdmin = Path.Combine(dir, "execadmin.json");
+            var rUi = Path.Combine(dir, "ui.json");
             var rCpIn = Path.Combine(dir, "cpin.json");
+            var rCpOut = Path.Combine(dir, "cpout.json");
+            var rRecStart = Path.Combine(dir, "recstart.json");
+            var rRecStop = Path.Combine(dir, "recstop.json");
             var rShot = Path.Combine(dir, "shot.json");
+            var rConsole = Path.Combine(dir, "console.json");
             var rStop = Path.Combine(dir, "stop.json");
             var rSaveImg = Path.Combine(dir, "saveimg.json");
             var dummyScript = Path.Combine(dir, "s.ps1");
@@ -2361,7 +2424,7 @@ public class CoreFunctions
             var code = $$"""
                 $ErrorActionPreference = 'Stop'
                 $ast = [Management.Automation.Language.Parser]::ParseFile('{{corePath}}', [ref]$null, [ref]$null)
-                foreach ($fn in 'Clear-VmCache','Assert-VmRunning','Session','Invoke-Vm','Ensure-VmRunning','Test-Owner','Done','Invoke-Request') {
+                foreach ($fn in 'Clear-VmCache','Wait-VmSettled','Assert-VmRunning','Session','Invoke-Vm','Ensure-VmRunning','Test-Owner','Done','Invoke-Request') {
                   . ([scriptblock]::Create($ast.Find({ param($a) $a -is [Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq $fn }, $true).Extent.Text))
                 }
                 $images = '{{dir}}'
@@ -2382,33 +2445,44 @@ public class CoreFunctions
 
                 Invoke-Request -Verb 'start' -Name 'vm1' -Owner 'S-1-5-21-1' -Admin 'false' -Result '{{rStart}}'
                 Invoke-Request -Verb 'exec' -Name 'vm1' -Script '{{dummyScript}}' -Owner 'S-1-5-21-1' -Admin 'false' -Result '{{rExec}}'
+                Invoke-Request -Verb 'exec-admin' -Name 'vm1' -Script '{{dummyScript}}' -Owner 'S-1-5-21-1' -Admin 'false' -Result '{{rExecAdmin}}'
+                Invoke-Request -Verb 'ui' -Name 'vm1' -UiArgs '["list-windows"]' -Owner 'S-1-5-21-1' -Admin 'false' -Result '{{rUi}}'
                 Invoke-Request -Verb 'cp-in' -Name 'vm1' -Src '{{dummyScript}}' -Dst 'C:\a.ps1' -Owner 'S-1-5-21-1' -Admin 'false' -Result '{{rCpIn}}'
+                Invoke-Request -Verb 'cp-out' -Name 'vm1' -Src 'C:\a.ps1' -Dst '{{Path.Combine(dir, "out.ps1")}}' -Owner 'S-1-5-21-1' -Admin 'false' -Result '{{rCpOut}}'
+                Invoke-Request -Verb 'record-start' -Name 'vm1' -Owner 'S-1-5-21-1' -Admin 'false' -Result '{{rRecStart}}'
+                Invoke-Request -Verb 'record-stop' -Name 'vm1' -Dst '{{Path.Combine(dir, "rec.mp4")}}' -Owner 'S-1-5-21-1' -Admin 'false' -Result '{{rRecStop}}'
                 Invoke-Request -Verb 'screenshot' -Name 'vm1' -Dst '{{Path.Combine(dir, "s.png")}}' -Owner 'S-1-5-21-1' -Admin 'false' -Result '{{rShot}}'
+                Invoke-Request -Verb 'console' -Name 'vm1' -Owner 'S-1-5-21-1' -Admin 'false' -Result '{{rConsole}}'
                 Invoke-Request -Verb 'stop' -Name 'vm1' -Owner 'S-1-5-21-1' -Admin 'false' -Result '{{rStop}}'
                 Invoke-Request -Verb 'image-save' -Name 'vm1' -NewImage 'img2' -Owner 'S-1-5-21-1' -Admin 'false' -Result '{{rSaveImg}}'
 
-                "started=$($script:started);retry=$($script:waitRetry);resuming=$($script:waitResuming)"
+                $offMsg = try { $null = Assert-VmRunning 'vm1' ([pscustomobject]@{ State = 'Off' }); 'ok' } catch { $_.Exception.Message }
+                $pausedMsg = try { $null = Assert-VmRunning 'vm1' ([pscustomobject]@{ State = 'Paused' }); 'ok' } catch { $_.Exception.Message }
+                "started=$($script:started);retry=$($script:waitRetry);resuming=$($script:waitResuming);offOk=$($offMsg -like '*is off*');pausedOk=$($pausedMsg -like '*state: Paused*')"
                 """;
-            Assert.Equal("started=1;retry=True;resuming=True", RunPs(code));
+            Assert.Equal("started=1;retry=True;resuming=True;offOk=True;pausedOk=True", RunPs(code));
 
             var start = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(rStart))!.AsObject();
             Assert.True(start["ok"]!.GetValue<bool>());
             Assert.True(start["resumed"]!.GetValue<bool>());
 
-            foreach (var p in new[] { rExec, rCpIn, rShot })
+            foreach (var p in new[] { rExec, rExecAdmin, rUi, rCpIn, rCpOut, rRecStart, rRecStop, rShot, rConsole })
             {
                 var r = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(p))!.AsObject();
                 Assert.False(r["ok"]!.GetValue<bool>());
                 Assert.Equal("VM 'vm1' is sleeping; run 'vmlab start vm1' to wake it", r["error"]!.GetValue<string>());
             }
 
+            // M2: Shell-neutral hint (no PowerShell 5.1 incompatible '&&').
             var stop = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(rStop))!.AsObject();
             Assert.False(stop["ok"]!.GetValue<bool>());
-            Assert.Contains("vmlab start vm1 && vmlab stop vm1", stop["error"]!.GetValue<string>());
+            Assert.DoesNotContain("&&", stop["error"]!.GetValue<string>());
+            Assert.Contains("run 'vmlab start vm1', then 'vmlab stop vm1'", stop["error"]!.GetValue<string>());
 
             var saveImg = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(rSaveImg))!.AsObject();
             Assert.False(saveImg["ok"]!.GetValue<bool>());
-            Assert.Contains("vmlab start vm1 && vmlab stop vm1", saveImg["error"]!.GetValue<string>());
+            Assert.DoesNotContain("&&", saveImg["error"]!.GetValue<string>());
+            Assert.Contains("run 'vmlab start vm1', then 'vmlab stop vm1'", saveImg["error"]!.GetValue<string>());
         }
         finally { try { Directory.Delete(dir, true); } catch { } }
     }
@@ -2429,70 +2503,111 @@ public class CoreFunctions
             var r16Saved = Path.Combine(dir, "r16saved.json");
             var r32Run = Path.Combine(dir, "r32run.json");
             var r16Ready = Path.Combine(dir, "r16ready.json");
+            var rListPaused = Path.Combine(dir, "listpaused.json");
+            var rListSaved = Path.Combine(dir, "listsaved.json");
+            var rPruneBuild = Path.Combine(dir, "prunebuild.json");
 
             var code = $$"""
                 $ErrorActionPreference = 'Stop'
                 $ast = [Management.Automation.Language.Parser]::ParseFile('{{corePath}}', [ref]$null, [ref]$null)
-                foreach ($fn in 'Clear-VmCache','Test-Owner','Test-StandbyEnabled','Get-HostTotalMemoryGB','Test-StandbyBlockedByLowRam','New-AdminMutexSecurity','New-StandbyMutex','Invoke-WithStandbyLock','Done','Invoke-Request') {
+                foreach ($fn in 'Clear-VmCache','Test-Owner','Test-StandbyEnabled','Get-HostTotalMemoryGB','Test-StandbyBlockedByLowRam','New-AdminMutexSecurity','New-StandbyMutex','Invoke-WithStandbyLock','Remove-StandbyVms','Try-ClaimStandby','Done','Invoke-Request') {
                   . ([scriptblock]::Create($ast.Find({ param($a) $a -is [Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq $fn }, $true).Extent.Text))
                 }
                 $images = '{{imgDir}}'; $clones = '{{cloneDir}}'
                 $script:standbyMutexName = 'Local\vmlab-test-{{Guid.NewGuid():N}}'
                 $sessions = @{}; $vmSessionMeta = @{}; $vssds = @{}; $uiDeployed = @{}; $gsiEnabled = @{}; $helperReady = @{}; $noWinRe = @{}; $vmGens = @{}
                 $script:helperHash = 'h1'
+                $script:getVmCount = 0
+                $script:prunedIds = @()
                 function Read-Images {
                   $script:cfg = [pscustomobject]@{ standby = $true; allowedSids = @('S-1-5-21-1') }
                   $script:defaultImage = 'default'
                   $script:imageInfo = @{ default = [pscustomobject]@{ file = 'master.vhdx'; windows = 'Windows 11' } }
                 }
                 function Progress($m) { }
+                function Image-Of($n) { 'default' }
                 function Get-DefaultSwitchGateway { '172.25.0.1' }
                 function Get-ExpectedStandbyNote($i, $g) { "vmlab-standby;$i;1-1;$g;h1" }
                 function Get-FreeDiskGB($p) { 20.0 } # below 28 GB so unblocked calls stop cleanly at low-resources without touching Hyper-V
+                function Remove-StandbyVmById([guid]$vmId) { $script:prunedIds += "$vmId" }
 
                 # 1) 16 GB host with a Running user VM -> skipped due to low-ram-vm-running.
                 $script:totalKb = 16 * 1024 * 1024
-                $script:vms = @([pscustomobject]@{ Name = 'vm1'; Notes = 'vmlab;S-1-5-21-1'; State = 'Running'; Id = [guid]::NewGuid() })
+                $script:vms = @([pscustomobject]@{ Name = 'vm1'; Notes = 'vmlab;S-1-5-21-1'; State = 'Running'; Id = [guid]::NewGuid(); Uptime = [TimeSpan]::FromMinutes(2); ProcessorCount = 4; MemoryStartup = 4GB })
                 function Get-CimInstance($ClassName) { [pscustomobject]@{ FreePhysicalMemory = 10MB; TotalVisibleMemorySize = $script:totalKb } }
-                function Get-VM { param([string]$Name, $ErrorAction) $script:vms }
+                function Get-VM { param([string]$Name, $ErrorAction) $script:getVmCount++; if ($Name) { $script:vms | Where-Object Name -eq $Name } else { $script:vms } }
                 Invoke-Request -Verb 'standby-prepare' -Result '{{r16Run}}'
+                # M3: list reports standby='paused-low-ram' on <=16 GB host when a user VM is running.
+                Invoke-Request -Verb 'list' -Owner 'S-1-5-21-1' -Admin 'false' -Result '{{rListPaused}}'
 
-                # 2) 16 GB host where user VMs are only Saved (sleeping) or Off -> NOT blocked by low-RAM guard (proceeds to resource check).
+                # 2) 16 GB host where user VMs are only Saved (sleeping) or Off -> NOT blocked by low-RAM guard; list reports standby='idle' (user Saved VM never counts as standby='ready'); Try-ClaimStandby skips user Saved VM.
                 $script:vms = @(
-                  [pscustomobject]@{ Name = 'vm1'; Notes = 'vmlab;S-1-5-21-1'; State = 'Saved'; Id = [guid]::NewGuid() },
-                  [pscustomobject]@{ Name = 'vm2'; Notes = 'vmlab;S-1-5-21-1'; State = 'Off'; Id = [guid]::NewGuid() }
+                  [pscustomobject]@{ Name = 'vm1'; Notes = 'vmlab;S-1-5-21-1'; State = 'Saved'; Id = [guid]::NewGuid(); Uptime = [TimeSpan]::Zero; ProcessorCount = 4; MemoryStartup = 4GB },
+                  [pscustomobject]@{ Name = 'vm2'; Notes = 'vmlab;S-1-5-21-1'; State = 'Off'; Id = [guid]::NewGuid(); Uptime = [TimeSpan]::Zero; ProcessorCount = 4; MemoryStartup = 4GB }
                 )
                 Invoke-Request -Verb 'standby-prepare' -Result '{{r16Saved}}'
+                Invoke-Request -Verb 'list' -Owner 'S-1-5-21-1' -Admin 'false' -Result '{{rListSaved}}'
+                $claimUserSaved = Try-ClaimStandby 'newvm' 'vmlab-standby;default;1-1;172.25.0.1;h1' 'S-1-5-21-1'
 
-                # 3) 32 GB host with a Running user VM -> NOT blocked by low-RAM guard.
+                # 3) 32 GB host with a Running user VM -> NOT blocked by low-RAM guard, and L2 avoids extra Get-VM call.
                 $script:totalKb = 32 * 1024 * 1024
-                $script:vms = @([pscustomobject]@{ Name = 'vm1'; Notes = 'vmlab;S-1-5-21-1'; State = 'Running'; Id = [guid]::NewGuid() })
+                $script:vms = @([pscustomobject]@{ Name = 'vm1'; Notes = 'vmlab;S-1-5-21-1'; State = 'Running'; Id = [guid]::NewGuid(); Uptime = [TimeSpan]::FromMinutes(2); ProcessorCount = 4; MemoryStartup = 4GB })
+                $before32 = $script:getVmCount
+                $b32Lazy = Test-StandbyBlockedByLowRam 32.0
+                $lazyCalls = $script:getVmCount - $before32
                 Invoke-Request -Verb 'standby-prepare' -Result '{{r32Run}}'
 
                 # 4) 16 GB host with a Running user VM AND an already-ready Saved standby -> reports ready=true without rebuilding.
                 $script:totalKb = 16 * 1024 * 1024
+                $readyId = [guid]::NewGuid()
+                $buildId = [guid]::NewGuid()
                 $script:vms = @(
-                  [pscustomobject]@{ Name = 'vm1'; Notes = 'vmlab;S-1-5-21-1'; State = 'Running'; Id = [guid]::NewGuid() },
-                  [pscustomobject]@{ Name = 'vmlab-standby-112233'; Notes = 'vmlab-standby;default;1-1;172.25.0.1;h1'; State = 'Saved'; Id = [guid]::NewGuid() }
+                  [pscustomobject]@{ Name = 'vm1'; Notes = 'vmlab;S-1-5-21-1'; State = 'Running'; Id = [guid]::NewGuid(); Uptime = [TimeSpan]::FromMinutes(2); ProcessorCount = 4; MemoryStartup = 4GB },
+                  [pscustomobject]@{ Name = 'vmlab-standby-112233'; Notes = 'vmlab-standby;default;1-1;172.25.0.1;h1'; State = 'Saved'; Id = $readyId; Uptime = [TimeSpan]::Zero; ProcessorCount = 4; MemoryStartup = 4GB }
                 )
                 Invoke-Request -Verb 'standby-prepare' -Result '{{r16Ready}}'
 
-                # Direct unit checks for boundary conditions (15.6 GB, 16.0 GB, 16.5 GB, paused user VM, non-vmlab VM).
+                # 5) H2: standby-prune -BuildingOnly true removes only vmlab-standby-building* and preserves ready Saved standby.
+                $script:vms = @(
+                  [pscustomobject]@{ Name = 'vmlab-standby-112233'; Notes = 'vmlab-standby;default;1-1;172.25.0.1;h1'; State = 'Saved'; Id = $readyId },
+                  [pscustomobject]@{ Name = 'vmlab-standby-998877'; Notes = 'vmlab-standby-building;default'; State = 'Running'; Id = $buildId }
+                )
+                Invoke-Request -Verb 'standby-prune' -BuildingOnly 'true' -Result '{{rPruneBuild}}'
+                $prunedOnlyBuild = ($script:prunedIds.Count -eq 1 -and $script:prunedIds[0] -eq "$buildId")
+
+                # 6) Direct unit checks for boundary conditions and L3 Get-HostTotalMemoryGB fallback paths.
                 $b156 = Test-StandbyBlockedByLowRam 15.6 @([pscustomobject]@{ Notes = 'vmlab;S-1-5-21-1'; State = 'Paused' })
                 $b160 = Test-StandbyBlockedByLowRam 16.0 @([pscustomobject]@{ Notes = 'vmlab'; State = 'Running' })
                 $bNon = Test-StandbyBlockedByLowRam 16.0 @([pscustomobject]@{ Notes = 'other-vm'; State = 'Running' })
                 $b165 = Test-StandbyBlockedByLowRam 16.5 @([pscustomobject]@{ Notes = 'vmlab;S-1-5-21-1'; State = 'Running' })
-                "b156=$b156;b160=$b160;bNon=$bNon;b165=$b165"
+
+                function Get-CimInstance($ClassName) {
+                  if ($ClassName -eq 'Win32_ComputerSystem') { [pscustomobject]@{ TotalPhysicalMemory = [int64](16GB) } }
+                  else { [pscustomobject]@{ FreePhysicalMemory = 8MB } }
+                }
+                $memFallback = Get-HostTotalMemoryGB ([pscustomobject]@{ FreePhysicalMemory = 8MB })
+                function Get-CimInstance($ClassName) { [pscustomobject]@{} }
+                $memZero = Get-HostTotalMemoryGB ([pscustomobject]@{})
+
+                "b156=$b156;b160=$b160;bNon=$bNon;b165=$b165;claimUser=$claimUserSaved;lazyCalls=$lazyCalls;b32=$b32Lazy;prunedOnlyBuild=$prunedOnlyBuild;memFallback=$memFallback;memZero=$memZero"
                 """;
-            Assert.Equal("b156=True;b160=True;bNon=False;b165=False", RunPs(code));
+            Assert.Equal("b156=True;b160=True;bNon=False;b165=False;claimUser=False;lazyCalls=0;b32=False;prunedOnlyBuild=True;memFallback=16;memZero=0", RunPs(code));
 
             var j16Run = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(r16Run))!.AsObject();
             Assert.True(j16Run["ok"]!.GetValue<bool>());
             Assert.Equal("low-ram-vm-running", j16Run["skipped"]!.GetValue<string>());
 
+            var jListPaused = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(rListPaused))!.AsObject();
+            Assert.True(jListPaused["ok"]!.GetValue<bool>());
+            Assert.Equal("paused-low-ram", jListPaused["standby"]!.GetValue<string>());
+
             var j16Saved = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(r16Saved))!.AsObject();
             Assert.True(j16Saved["ok"]!.GetValue<bool>());
             Assert.Equal("low-resources", j16Saved["skipped"]!.GetValue<string>());
+
+            var jListSaved = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(rListSaved))!.AsObject();
+            Assert.True(jListSaved["ok"]!.GetValue<bool>());
+            Assert.Equal("idle", jListSaved["standby"]!.GetValue<string>());
 
             var j32Run = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(r32Run))!.AsObject();
             Assert.True(j32Run["ok"]!.GetValue<bool>());
@@ -2502,6 +2617,9 @@ public class CoreFunctions
             Assert.True(j16Ready["ok"]!.GetValue<bool>());
             Assert.True(j16Ready["ready"]!.GetValue<bool>());
             Assert.False(j16Ready["created"]!.GetValue<bool>());
+
+            var jPruneBuild = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(rPruneBuild))!.AsObject();
+            Assert.True(jPruneBuild["ok"]!.GetValue<bool>());
         }
         finally { try { Directory.Delete(dir, true); } catch { } }
     }
