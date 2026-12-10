@@ -426,7 +426,7 @@ function Ensure-NoWinRE {
 }
 
 # Guest-side helper snippet injected into the PS Direct session to verify pipe server PID (anti-squatting),
-# enforce bounded pipe I/O, and run isolated warm-spare child processes for exec --admin.
+# enforce bounded pipe I/O, and run isolated on-demand child processes for exec --admin.
 $script:GuestClientInit = @'
 if (-not ('VmlabAdminNet' -as [type])) {
   Add-Type -AssemblyName System.Web.Extensions
@@ -1346,8 +1346,9 @@ try {
       Done @{ frames = $rec.frames; fps = $rec.fps; width = $rec.width; height = $rec.height; seconds = $rec.seconds; bytes = $rec.bytes; stopReason = $rec.stopReason }
     }
     'exec-admin' {
-      # Run elevated inside a pre-spawned warm spare powershell.exe child (full OS-process isolation: Add-Type,
-      # [Console]::WriteLine, [Environment]::Exit(N), CWD C:\Windows\System32; never kills wsmprovhost or replays).
+      # Run elevated inside an on-demand isolated powershell.exe child (full OS-process isolation: Add-Type,
+      # [Console]::WriteLine, [Environment]::Exit(N), CWD C:\Windows\System32; never kills wsmprovhost or replays;
+      # keeps 0 idle admin spares to avoid ~125 MB of unused elevated PowerShell processes per VM).
       if (-not $JobId) { $JobId = 'job-' + [guid]::NewGuid().ToString('N').Substring(0, 8) }
       Ensure-NoWinRE
       $r = Invoke-Vm -ArgumentList @($script:GuestClientInit, $JobId, [IO.File]::ReadAllText($Script), $Timeout, $script:workerBytes, $script:workerHash) -ScriptBlock {
@@ -1363,7 +1364,17 @@ try {
         } elseif (Test-Path -LiteralPath $worker) {
           Protect-AdminFile $worker
         }
-        function Start-AdminSpare {
+        $dir = 'C:\vmlab\admin'
+        $jobScript = "$dir\$id.script.ps1"
+        $pidFile = "$dir\pid-$id.txt"
+        $cancelFlag = "$dir\cancel-$id.flag"
+        $p = $null; $outCap = $null; $errCap = $null
+        try {
+          if ([IO.File]::Exists($cancelFlag)) {
+            try { [IO.File]::Delete($cancelFlag) } catch { }
+            return @{ exit = 'cancelled'; stdout = ''; stderr = '' }
+          }
+          Set-Content -LiteralPath $jobScript -Value $code -Encoding UTF8
           $psi = New-Object System.Diagnostics.ProcessStartInfo 'powershell.exe'
           $psi.Arguments = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + $worker + '"'
           $psi.WorkingDirectory = 'C:\Windows\System32'
@@ -1374,34 +1385,24 @@ try {
           $psi.RedirectStandardError = $true
           $psi.StandardOutputEncoding = [Text.Encoding]::UTF8
           $psi.StandardErrorEncoding = [Text.Encoding]::UTF8
-          $pr = [System.Diagnostics.Process]::Start($psi)
-          @{ P = $pr; ReadyTask = $pr.StandardOutput.ReadLineAsync() }
-        }
-        if (-not $script:adminSpares) { $script:adminSpares = New-Object System.Collections.Generic.Queue[hashtable] }
-        $sp = $null
-        while ($script:adminSpares.Count -gt 0) {
-          $cand = $script:adminSpares.Dequeue()
-          if (-not $cand.P.HasExited) { $sp = $cand; break }
-          try { $cand.P.Dispose() } catch { }
-        }
-        if (-not $sp) { $sp = Start-AdminSpare }
-        # Refill 2 spares immediately so back-to-back exec --admin calls hit an already-warm child process.
-        while ($script:adminSpares.Count -lt 2) {
-          try { $script:adminSpares.Enqueue((Start-AdminSpare)) } catch { break }
-        }
-        $p = $sp.P
-        $dir = 'C:\vmlab\admin'
-        $jobScript = "$dir\$id.script.ps1"
-        $pidFile = "$dir\pid-$id.txt"
-        $cancelFlag = "$dir\cancel-$id.flag"
-        Set-Content -LiteralPath $jobScript -Value $code -Encoding UTF8
-        $outCap = $null; $errCap = $null
-        try {
-          if (-not $sp.ReadyTask.Wait(15000) -or $sp.ReadyTask.Result -ne '@ready') {
-            try { & taskkill /PID $p.Id /T /F 2>$null | Out-Null } catch { }
-            throw 'warm admin PowerShell worker did not become ready'
-          }
+          $p = [System.Diagnostics.Process]::Start($psi)
           Set-Content -LiteralPath $pidFile -Value "$($p.Id)" -Encoding ASCII
+          $readyTask = $p.StandardOutput.ReadLineAsync()
+          if (-not $readyTask.Wait(15000) -or $readyTask.Result -ne '@ready') {
+            try { & taskkill /PID $p.Id /T /F 2>$null | Out-Null } catch { }
+            try { $p.Kill() } catch { }
+            if ([IO.File]::Exists($cancelFlag)) {
+              try { [IO.File]::Delete($cancelFlag) } catch { }
+              return @{ exit = 'cancelled'; stdout = ''; stderr = '' }
+            }
+            throw 'admin PowerShell worker did not become ready'
+          }
+          if ([IO.File]::Exists($cancelFlag)) {
+            try { [IO.File]::Delete($cancelFlag) } catch { }
+            try { & taskkill /PID $p.Id /T /F 2>$null | Out-Null } catch { }
+            try { $p.Kill() } catch { }
+            return @{ exit = 'cancelled'; stdout = ''; stderr = '' }
+          }
           $outCap = New-Object VmlabAdminNet+TailCapture ($p.StandardOutput, 262144)
           $errCap = New-Object VmlabAdminNet+TailCapture ($p.StandardError, 262144)
           $p.StandardInput.WriteLine($jobScript)
@@ -1428,7 +1429,7 @@ try {
         } finally {
           if ($outCap) { $outCap.Dispose() }
           if ($errCap) { $errCap.Dispose() }
-          try { $p.Dispose() } catch { }
+          if ($p) { try { $p.Dispose() } catch { } }
           Remove-Item -LiteralPath $jobScript, $pidFile, $cancelFlag -Force -ErrorAction SilentlyContinue
         }
       }

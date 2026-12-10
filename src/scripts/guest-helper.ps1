@@ -202,7 +202,7 @@ function Start-SpareWorker {
   $p = [System.Diagnostics.Process]::Start($psi)
   @{ P = $p; ReadyTask = $p.StandardOutput.ReadLineAsync() }
 }
-function Ensure-Spares([int]$count = 2) {
+function Ensure-Spares([int]$count = 1) {
   if (-not (Test-Path -LiteralPath $script:workerPath)) { return }
   # Drop any dead spares before topping up.
   $alive = New-Object System.Collections.Generic.Queue[hashtable]
@@ -223,8 +223,8 @@ function Take-SpareWorker {
     try { $sp.P.Dispose() } catch { }
   }
   if ($null -eq $picked) { $picked = Start-SpareWorker }
-  # Top up spares immediately in parallel while this job executes so back-to-back calls hit a warm spare.
-  Ensure-Spares 2
+  # Top up 1 spare immediately in parallel while this job executes so back-to-back calls hit a warm spare.
+  Ensure-Spares 1
   $picked
 }
 function Stop-AllSpares {
@@ -398,7 +398,7 @@ try {
 }
 if ($null -eq $pipe) { exit 1 }
 
-Ensure-Spares 2
+Ensure-Spares 1
 try {
   while ($true) {
     $connected = $false
@@ -430,7 +430,7 @@ try {
     } finally {
       try { $pipe.Disconnect() } catch { }
     }
-    Ensure-Spares 2
+    Ensure-Spares 1
   }
 } finally {
   Stop-AllSpares

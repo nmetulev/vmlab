@@ -190,4 +190,171 @@ public class GuestHelper
             "Verify-HelperPid 7777");
         Assert.Equal("True", res);
     }
+
+    [Fact]
+    public void DesktopSparePoolMaintainsExactlyOneIdleSpareAndRefills()
+    {
+        var helperPath = Path.Combine(Ps.Scripts, "guest-helper.ps1").Replace("'", "''");
+        var workerPath = Path.Combine(Ps.Scripts, "job-worker.ps1").Replace("'", "''");
+        var dir = Directory.CreateTempSubdirectory("vmlab-spare-").FullName;
+        try
+        {
+            var jobScript = Path.Combine(dir, "job.ps1").Replace("'", "''");
+            File.WriteAllText(Path.Combine(dir, "job.ps1"), "[Console]::WriteLine('from-warm-spare'); exit 0");
+
+            var json = Ps.RunCode($$"""
+                $ErrorActionPreference = 'Stop'
+                $ast = [Management.Automation.Language.Parser]::ParseFile('{{helperPath}}', [ref]$null, [ref]$null)
+                $ensureCalls = @($ast.FindAll({ param($a) $a -is [Management.Automation.Language.CommandAst] -and $a.GetCommandName() -eq 'Ensure-Spares' }, $true))
+                $callCounts = @($ensureCalls | ForEach-Object { if ($_.CommandElements.Count -gt 1) { [int]$_.CommandElements[1].Extent.Text } else { -1 } })
+
+                foreach ($fn in 'Start-SpareWorker', 'Ensure-Spares', 'Take-SpareWorker', 'Stop-AllSpares') {
+                  $def = $ast.Find({ param($a) $a -is [Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq $fn }, $true)
+                  . ([scriptblock]::Create($def.Extent.Text))
+                }
+
+                $script:workerPath = '{{workerPath}}'
+                $script:spares = New-Object System.Collections.Generic.Queue[hashtable]
+                $picked = $null
+                try {
+                  Ensure-Spares
+                  $afterInit = $script:spares.Count
+                  $firstPid = $script:spares.Peek().P.Id
+
+                  # Second Ensure-Spares (main loop tick) must keep the same single idle spare.
+                  Ensure-Spares
+                  $afterTick = $script:spares.Count
+                  $tickPid = $script:spares.Peek().P.Id
+
+                  # Taking the spare must return it and asynchronously refill exactly 1 new spare.
+                  $picked = Take-SpareWorker
+                  $afterTake = $script:spares.Count
+                  $refillPid = $script:spares.Peek().P.Id
+
+                  $ready = $picked.ReadyTask.Wait(15000) -and $picked.ReadyTask.Result -eq '@ready'
+                  $picked.P.StandardInput.WriteLine('{{jobScript}}')
+                  $picked.P.StandardInput.Close()
+                  $out = $picked.P.StandardOutput.ReadToEnd().Trim()
+                  $null = $picked.P.WaitForExit(15000)
+                  $exitCode = $picked.P.ExitCode
+
+                  Stop-AllSpares
+                  $afterStop = $script:spares.Count
+
+                  @{
+                    callCounts = $callCounts
+                    afterInit = $afterInit
+                    afterTick = $afterTick
+                    samePid = ($firstPid -eq $tickPid)
+                    pickedPid = $picked.P.Id
+                    firstPid = $firstPid
+                    afterTake = $afterTake
+                    refillDistinct = ($refillPid -ne $firstPid)
+                    ready = $ready
+                    out = $out
+                    exitCode = $exitCode
+                    afterStop = $afterStop
+                  } | ConvertTo-Json -Compress
+                } finally {
+                  Stop-AllSpares
+                  if ($picked) {
+                    try { if (-not $picked.P.HasExited) { $picked.P.Kill() } } catch { }
+                    try { $picked.P.Dispose() } catch { }
+                  }
+                }
+                """);
+
+            var res = JsonNode.Parse(json)!.AsObject();
+            var callCounts = res["callCounts"]!.AsArray().Select(n => n!.GetValue<int>()).ToArray();
+            Assert.NotEmpty(callCounts);
+            Assert.All(callCounts, c => Assert.Equal(1, c));
+            Assert.Equal(1, res["afterInit"]!.GetValue<int>());
+            Assert.Equal(1, res["afterTick"]!.GetValue<int>());
+            Assert.True(res["samePid"]!.GetValue<bool>());
+            Assert.Equal(res["firstPid"]!.GetValue<int>(), res["pickedPid"]!.GetValue<int>());
+            Assert.Equal(1, res["afterTake"]!.GetValue<int>());
+            Assert.True(res["refillDistinct"]!.GetValue<bool>());
+            Assert.True(res["ready"]!.GetValue<bool>());
+            Assert.Equal("from-warm-spare", res["out"]!.GetValue<string>());
+            Assert.Equal(0, res["exitCode"]!.GetValue<int>());
+            Assert.Equal(0, res["afterStop"]!.GetValue<int>());
+        }
+        finally
+        {
+            try { Directory.Delete(dir, true); } catch { }
+        }
+    }
+
+    [Fact]
+    public void ExecAdminRunsOnDemandWithoutIdleSparesAndPreservesIsolation()
+    {
+        var corePath = Path.Combine(Ps.Scripts, "vmlab-core.ps1").Replace("'", "''");
+        var workerPath = Path.Combine(Ps.Scripts, "job-worker.ps1").Replace("'", "''");
+        var dir = Directory.CreateTempSubdirectory("vmlab-admin-").FullName;
+        try
+        {
+            var dirEsc = dir.Replace("'", "''");
+            var json = Ps.RunCode($$"""
+                $ErrorActionPreference = 'Stop'
+                $coreAst = [Management.Automation.Language.Parser]::ParseFile('{{corePath}}', [ref]$null, [ref]$null)
+                $initAssign = $coreAst.Find({ param($a) $a -is [Management.Automation.Language.AssignmentStatementAst] -and $a.Left.Extent.Text -eq '$script:GuestClientInit' }, $true)
+                $testInit = $initAssign.Right.Expression.Value + "`nfunction Protect-VmlabTree { }`nfunction Protect-AdminFile { param([string]`$path) }`n"
+
+                $swAst = $coreAst.Find({ param($a) $a -is [Management.Automation.Language.SwitchStatementAst] -and ($a.Clauses | Where-Object { $_.Item1.Extent.Text -eq "'exec-admin'" }) }, $true)
+                $clause = ($swAst.Clauses | Where-Object { $_.Item1.Extent.Text -eq "'exec-admin'" } | Select-Object -First 1).Item2
+                $sbAst = $clause.Find({ param($a) $a -is [Management.Automation.Language.ScriptBlockExpressionAst] -and $null -ne $a.ScriptBlock.ParamBlock }, $true)
+                $rawText = $sbAst.ScriptBlock.Extent.Text
+                $hasAdminSpares = ($rawText -match 'adminSpares|Start-AdminSpare')
+
+                $body = $rawText.Substring(1, $rawText.Length - 2).Replace('C:\vmlab\admin', '{{dirEsc}}')
+                $execAdminSb = [scriptblock]::Create($body)
+                $wBytes = [IO.File]::ReadAllBytes('{{workerPath}}')
+                $wHash = (Get-FileHash -LiteralPath '{{workerPath}}' -Algorithm SHA256).Hash.Substring(0, 16)
+
+                # Job 1: Add-Type + [Console]::WriteLine + default CWD + [Environment]::Exit(7)
+                $r1 = & $execAdminSb $testInit 'job-iso1' "Add-Type -TypeDefinition 'public static class VmlabAdminIso { public static int V = 42; }'; [Console]::WriteLine((Get-Location).Path + '|' + [VmlabAdminIso]::V); [Environment]::Exit(7)" 30 $wBytes $wHash
+
+                # Job 2: Same Add-Type name with a different value proves full OS-process isolation (no state leak from Job 1)
+                $r2 = & $execAdminSb $testInit 'job-iso2' "Add-Type -TypeDefinition 'public static class VmlabAdminIso { public static int V = 99; }'; [Console]::WriteLine([VmlabAdminIso]::V); exit 0" 30 $wBytes $wHash
+
+                # Job 3: Timeout kills the worker cleanly
+                $r3 = & $execAdminSb $testInit 'job-tmo' 'Start-Sleep -Seconds 30' 1 $wBytes $wHash
+
+                # Job 4: Pre-set cancel flag short-circuits and cleans up
+                Set-Content -LiteralPath '{{dirEsc}}\cancel-job-can.flag' -Value '1' -Encoding ASCII
+                $r4 = & $execAdminSb $testInit 'job-can' 'Write-Output should-not-run' 30 $wBytes $wHash
+
+                $leftoverWorkers = @(Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" -ErrorAction SilentlyContinue |
+                  Where-Object { $_.ProcessId -ne $PID -and $_.CommandLine -and $_.CommandLine.IndexOf('{{dirEsc}}', [StringComparison]::OrdinalIgnoreCase) -ge 0 }).Count
+                $leftoverJobFiles = @(Get-ChildItem -LiteralPath '{{dirEsc}}' -ErrorAction SilentlyContinue |
+                  Where-Object { $_.Name -ne 'job-worker.ps1' }).Count
+
+                @{
+                  hasAdminSpares = $hasAdminSpares
+                  r1Exit = $r1.exit; r1Out = $r1.stdout.Trim()
+                  r2Exit = $r2.exit; r2Out = $r2.stdout.Trim()
+                  r3Exit = $r3.exit
+                  r4Exit = $r4.exit; r4Out = $r4.stdout.Trim()
+                  leftoverWorkers = $leftoverWorkers
+                  leftoverJobFiles = $leftoverJobFiles
+                } | ConvertTo-Json -Compress
+                """);
+
+            var res = JsonNode.Parse(json)!.AsObject();
+            Assert.False(res["hasAdminSpares"]!.GetValue<bool>());
+            Assert.Equal("7", res["r1Exit"]!.GetValue<string>());
+            Assert.Equal(@"C:\Windows\System32|42", res["r1Out"]!.GetValue<string>());
+            Assert.Equal("0", res["r2Exit"]!.GetValue<string>());
+            Assert.Equal("99", res["r2Out"]!.GetValue<string>());
+            Assert.Equal("timeout", res["r3Exit"]!.GetValue<string>());
+            Assert.Equal("cancelled", res["r4Exit"]!.GetValue<string>());
+            Assert.Equal("", res["r4Out"]!.GetValue<string>());
+            Assert.Equal(0, res["leftoverWorkers"]!.GetValue<int>());
+            Assert.Equal(0, res["leftoverJobFiles"]!.GetValue<int>());
+        }
+        finally
+        {
+            try { Directory.Delete(dir, true); } catch { }
+        }
+    }
 }

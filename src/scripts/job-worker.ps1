@@ -1,7 +1,7 @@
-# Pre-spawned single-use PowerShell worker child process (used by guest-helper.ps1 for desktop exec and by
-# vmlab-core.ps1 for exec --admin). Starts idle in the background so PowerShell startup (~600-960 ms) is paid
-# off the critical path, while giving every job full OS-process isolation: Add-Type never leaks, [Console]::WriteLine
-# is captured, [Environment]::Exit(N) exits only this child process, and default CWD is C:\Windows\System32.
+# Single-use PowerShell worker child process (pre-spawned warm spare in guest-helper.ps1 for desktop exec;
+# launched on demand by vmlab-core.ps1 for exec --admin). Keeps PowerShell startup (~600-960 ms) off the desktop
+# hot path while giving every job full OS-process isolation: Add-Type never leaks, [Console]::WriteLine is captured,
+# [Environment]::Exit(N) exits only this child process, and default CWD is C:\Windows\System32.
 $ErrorActionPreference = 'Continue'
 [Console]::OutputEncoding = New-Object Text.UTF8Encoding $false
 [Console]::Out.WriteLine('@ready')
