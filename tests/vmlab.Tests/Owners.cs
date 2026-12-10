@@ -1223,4 +1223,549 @@ public class CoreFunctions
 
         Assert.DoesNotContain("upgrade-helper.ps1", coreText);
     }
+
+    [Fact]
+    public void MidClaimCrashStrandedStandbyIsHiddenAndCleanedUpAcrossOperations()
+    {
+        // H4 (mid-claim): If a worker is killed between Set-VM -Notes and Rename-VM in Try-ClaimStandby,
+        // the VM is left with reserved Name 'vmlab-standby-*' and user Notes 'vmlab;<owner>'.
+        // Verify list never exposes it and cleans it up, Try-ClaimStandby cleans it up before claiming,
+        // Remove-StandbyVms cleans it up (respecting imageFilter), and neither real user VMs nor unrelated
+        // non-vmlab Hyper-V VMs are touched.
+        var corePath = Path.Combine(ScriptsDir, "vmlab-core.ps1");
+        var mutexName = "Local\\vmlab-test-h4-claim-" + Guid.NewGuid().ToString("N");
+        var listRes = Path.Combine(Path.GetTempPath(), $"vmlab-h4-list-{Guid.NewGuid():N}.json");
+        try
+        {
+            var code = $$"""
+                $ErrorActionPreference = 'Stop'
+                $ast = [Management.Automation.Language.Parser]::ParseFile('{{corePath}}', [ref]$null, [ref]$null)
+                foreach ($fn in 'Clear-VmCache','Get-VmCloneFiles','Test-Owner','Test-StandbyEnabled','New-AdminMutexSecurity','New-StandbyMutex','Invoke-WithStandbyLock','Remove-StandbyVmById','Remove-StandbyVms','Remove-StrandedStandbyClaims','Try-ClaimStandby','Done','Invoke-Request') {
+                  . ([scriptblock]::Create($ast.Find({ param($a) $a -is [Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq $fn }, $true).Extent.Text))
+                }
+                $script:standbyMutexName = '{{mutexName}}'
+                $clones = 'C:\ProgramData\vmlab\clones'
+                $sessions = @{}; $vmSessionMeta = @{}; $vssds = @{}; $uiDeployed = @{}; $gsiEnabled = @{}; $helperReady = @{}; $noWinRe = @{}; $vmGens = @{}
+                $owner = 'S-1-5-21-1-1001'
+                $stranded1 = [guid]::NewGuid()
+                $stranded2 = [guid]::NewGuid()
+                $userVm    = [guid]::NewGuid()
+                $unrelated = [guid]::NewGuid()
+                $healthySb = [guid]::NewGuid()
+                $expectedNote = 'vmlab-standby;default;100-1;172.25.0.1;abcd'
+                $script:vms = @{
+                  $stranded1 = [pscustomobject]@{ Id = $stranded1; Name = 'vmlab-standby-crash1'; Notes = "vmlab;$owner"; State = 'Saved'; Uptime = [TimeSpan]::Zero; ProcessorCount = 4; MemoryStartup = 4GB }
+                  $userVm    = [pscustomobject]@{ Id = $userVm;    Name = 'my-vm';               Notes = "vmlab;$owner"; State = 'Running'; Uptime = [TimeSpan]::FromMinutes(5); ProcessorCount = 4; MemoryStartup = 4GB }
+                  $unrelated = [pscustomobject]@{ Id = $unrelated; Name = 'vmlab-standby-other'; Notes = 'not-vmlab';    State = 'Off'; Uptime = [TimeSpan]::Zero; ProcessorCount = 2; MemoryStartup = 2GB }
+                }
+                $script:removed = @()
+                function Read-Images { $script:cfg = [pscustomobject]@{ allowedSids = @($owner); standby = $true }; $script:defaultImage = 'default'; $script:imageInfo = @{ default = [pscustomobject]@{ file = 'default.vhdx' } } }
+                function Get-DefaultSwitchGateway { '172.25.0.1' }
+                function Get-ExpectedStandbyNote($i, $g) { $expectedNote }
+                function Image-Of($n) { 'default' }
+                function Get-VM {
+                  param([string]$Name, [guid]$Id, $ErrorAction)
+                  if ($Id) { return $script:vms[$Id] }
+                  if ($Name) { return @($script:vms.Values | Where-Object { $_.Name -eq $Name }) | Select-Object -First 1 }
+                  @($script:vms.Values)
+                }
+                function Get-VMHardDiskDrive { @() }
+                function Get-VMSnapshot { @() }
+                function Stop-VM { param($VM, [switch]$TurnOff, [switch]$Force, $ErrorAction) $VM.State = 'Off' }
+                function Remove-VM { param($VM, [switch]$Force, $ErrorAction) $script:removed += $VM.Name; $script:vms.Remove($VM.Id) }
+                function Set-VM { param($VM, [string]$Notes, $ErrorAction) $VM.Notes = $Notes }
+                function Rename-VM { param($VM, [string]$NewName, $ErrorAction) $VM.Name = $NewName }
+
+                # 1. 'list' hides and removes stranded mid-claim standby while preserving real user VM and unrelated VM.
+                Invoke-Request -Verb 'list' -Owner $owner -Admin 'false' -Result '{{listRes}}'
+                $afterList = ($script:removed -join ',')
+
+                # 2. Try-ClaimStandby cleans up another stranded mid-claim VM and claims a healthy standby VM.
+                $script:vms[$stranded2] = [pscustomobject]@{ Id = $stranded2; Name = 'vmlab-standby-crash2'; Notes = "vmlab;$owner"; State = 'Saved'; Uptime = [TimeSpan]::Zero; ProcessorCount = 4; MemoryStartup = 4GB }
+                $script:vms[$healthySb] = [pscustomobject]@{ Id = $healthySb; Name = 'vmlab-standby-good';   Notes = $expectedNote;  State = 'Saved'; Uptime = [TimeSpan]::Zero; ProcessorCount = 4; MemoryStartup = 4GB }
+                $claimed = Try-ClaimStandby 'fresh-vm' $expectedNote $owner
+
+                "afterList=$afterList;claimed=$claimed;freshName=$($script:vms[$healthySb].Name);removed=$($script:removed -join ',');userAlive=$($script:vms.ContainsKey($userVm));unrelatedAlive=$($script:vms.ContainsKey($unrelated))"
+                """;
+            var outText = RunPs(code);
+            Assert.Equal("afterList=vmlab-standby-crash1;claimed=True;freshName=fresh-vm;removed=vmlab-standby-crash1,vmlab-standby-crash2;userAlive=True;unrelatedAlive=True", outText);
+
+            var listJson = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(listRes))!.AsObject();
+            Assert.True(listJson["ok"]!.GetValue<bool>());
+            var listedVms = listJson["vms"]!.AsArray().Select(v => v!["name"]!.GetValue<string>()).ToArray();
+            Assert.Equal(["my-vm"], listedVms);
+        }
+        finally { try { File.Delete(listRes); } catch { } }
+    }
+
+    [Fact]
+    public void MidResetCrashRecoversOwnerNotesFromDurableJournalOnNextRequest()
+    {
+        // H4 (mid-reset): Reset writes a flushed reset-<vmId>.notes journal before Restore-VMSnapshot.
+        // Simulate an abrupt worker kill (via a child process killed immediately after Restore-VMSnapshot reverts Notes
+        // to vmlab-standby-building;default, before finally runs), then verify the next Invoke-Request transparently
+        // recovers the VM's owner Notes, deletes the journal, and serves the user's command normally.
+        var corePath = Path.Combine(ScriptsDir, "vmlab-core.ps1");
+        var dir = Directory.CreateTempSubdirectory("vmlab-h4-reset-").FullName;
+        var mutexName = "Local\\vmlab-test-h4-reset-" + Guid.NewGuid().ToString("N");
+        try
+        {
+            var vmId = Guid.NewGuid();
+            var owner = "S-1-5-21-1-1001";
+            var vmStateFile = Path.Combine(dir, "vm.json");
+            var journalFile = Path.Combine(dir, $"reset-{vmId:D}.notes");
+            var resetRes = Path.Combine(dir, "reset-res.json");
+            var listRes = Path.Combine(dir, "list-res.json");
+            var cleanRes = Path.Combine(dir, "clean-res.json");
+            File.WriteAllText(vmStateFile, $$"""{"Id":"{{vmId:D}}","Name":"my-vm","Notes":"vmlab;{{owner}}","State":"Running"}""");
+
+            // Step 1: Run 'reset' in a separate powershell.exe that hard-exits inside Restore-VMSnapshot
+            // (bypassing PowerShell finally blocks, just like a worker kill or host crash).
+            var crashCode = $$"""
+                $ErrorActionPreference = 'Stop'
+                $ast = [Management.Automation.Language.Parser]::ParseFile('{{corePath}}', [ref]$null, [ref]$null)
+                foreach ($fn in 'Clear-VmCache','Test-Owner','New-AdminMutexSecurity','New-StandbyMutex','Invoke-WithStandbyLock','Repair-InterruptedReset','Done','Invoke-Request') {
+                  . ([scriptblock]::Create($ast.Find({ param($a) $a -is [Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq $fn }, $true).Extent.Text))
+                }
+                $data = '{{dir}}'
+                $script:standbyMutexName = '{{mutexName}}'
+                $script:cleanCheckpoint = 'vmlab-clean'
+                $sessions = @{}; $vmSessionMeta = @{}; $vssds = @{}; $uiDeployed = @{}; $gsiEnabled = @{}; $helperReady = @{}; $noWinRe = @{}; $vmGens = @{}
+                function Read-Images { $script:cfg = [pscustomobject]@{}; $script:defaultImage = 'default'; $script:imageInfo = @{} }
+                function Progress($m) { }
+                function Read-Vm { $o = Get-Content -LiteralPath '{{vmStateFile}}' -Raw | ConvertFrom-Json; [pscustomobject]@{ Id = [guid]$o.Id; Name = $o.Name; Notes = $o.Notes; State = $o.State; Uptime = [TimeSpan]::FromMinutes(1); ProcessorCount = 4; MemoryStartup = 4GB } }
+                function Get-VM { param([string]$Name, [guid]$Id, $ErrorAction) $v = Read-Vm; if ($Name -and $v.Name -ne $Name) { return $null }; if ($Id -and $v.Id -ne $Id) { return $null }; $v }
+                function Get-VMSnapshot { param([string]$VMName, [string]$Name, $ErrorAction) [pscustomobject]@{ Name = $Name } }
+                function Restore-VMSnapshot {
+                  param($VMSnapshot, [switch]$Confirm)
+                  $o = Get-Content -LiteralPath '{{vmStateFile}}' -Raw | ConvertFrom-Json
+                  $o.Notes = 'vmlab-standby-building;default'
+                  $o | ConvertTo-Json | Set-Content -LiteralPath '{{vmStateFile}}' -Encoding UTF8
+                  # Hard-exit without running finally or releasing the mutex (simulating Stop-Process -Force / crash).
+                  [Environment]::Exit(99)
+                }
+                Invoke-Request -Verb 'reset' -Name 'my-vm' -Owner '{{owner}}' -Admin 'false' -Result '{{resetRes}}'
+                """;
+            var psi = new ProcessStartInfo("powershell.exe") { RedirectStandardOutput = true, RedirectStandardError = true };
+            foreach (var x in new[] { "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", crashCode }) psi.ArgumentList.Add(x);
+            psi.Environment.Remove("PSModulePath");
+            using (var p = Process.Start(psi)!)
+            {
+                p.WaitForExit();
+                Assert.Equal(99, p.ExitCode);
+            }
+
+            // Confirm the VM really was stranded with hidden standby Notes and the journal exists on disk.
+            var midState = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(vmStateFile))!.AsObject();
+            Assert.Equal("vmlab-standby-building;default", midState["Notes"]!.GetValue<string>());
+            Assert.True(File.Exists(journalFile));
+            Assert.Equal($"vmlab;{owner}", File.ReadAllText(journalFile).Trim());
+
+            // Step 2: Run the very next request ('list') — Repair-InterruptedReset must acquire the abandoned mutex,
+            // restore owner Notes, remove the journal, and list 'my-vm' as owned by the user.
+            // Also verify a subsequent normal reset cleans up its journal cleanly when done.
+            var recoverCode = $$"""
+                $ErrorActionPreference = 'Stop'
+                $ast = [Management.Automation.Language.Parser]::ParseFile('{{corePath}}', [ref]$null, [ref]$null)
+                foreach ($fn in 'Clear-VmCache','Test-Owner','Test-StandbyEnabled','New-AdminMutexSecurity','New-StandbyMutex','Invoke-WithStandbyLock','Repair-InterruptedReset','Done','Invoke-Request') {
+                  . ([scriptblock]::Create($ast.Find({ param($a) $a -is [Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq $fn }, $true).Extent.Text))
+                }
+                $data = '{{dir}}'
+                $script:standbyMutexName = '{{mutexName}}'
+                $script:cleanCheckpoint = 'vmlab-clean'
+                $sessions = @{}; $vmSessionMeta = @{}; $vssds = @{}; $uiDeployed = @{}; $gsiEnabled = @{}; $helperReady = @{}; $noWinRe = @{}; $vmGens = @{}
+                function Read-Images { $script:cfg = [pscustomobject]@{ allowedSids = @('{{owner}}'); standby = $false }; $script:defaultImage = 'default'; $script:imageInfo = @{ default = [pscustomobject]@{ file = 'default.vhdx' } } }
+                function Progress($m) { }
+                function Image-Of($n) { 'default' }
+                function Read-Vm { $o = Get-Content -LiteralPath '{{vmStateFile}}' -Raw | ConvertFrom-Json; [pscustomobject]@{ Id = [guid]$o.Id; Name = $o.Name; Notes = $o.Notes; State = $o.State; Uptime = [TimeSpan]::FromMinutes(1); ProcessorCount = 4; MemoryStartup = 4GB } }
+                function Get-VM { param([string]$Name, [guid]$Id, $ErrorAction) $v = Read-Vm; if ($Name -and $v.Name -ne $Name) { return $null }; if ($Id -and $v.Id -ne $Id) { return $null }; $v }
+                function Set-VM {
+                  param($VM, [string]$Notes, $ErrorAction)
+                  $o = Get-Content -LiteralPath '{{vmStateFile}}' -Raw | ConvertFrom-Json
+                  $o.Notes = $Notes
+                  $o | ConvertTo-Json | Set-Content -LiteralPath '{{vmStateFile}}' -Encoding UTF8
+                }
+                function Get-VMSnapshot { param([string]$VMName, [string]$Name, $ErrorAction) [pscustomobject]@{ Name = $Name } }
+                function Restore-VMSnapshot { param($VMSnapshot, [switch]$Confirm) Set-VM -VM $null -Notes 'vmlab-standby-building;default' }
+                function Ensure-VmRunning($n) { }
+                function Wait-Desktop([switch]$AllowRetryStart) { }
+
+                Invoke-Request -Verb 'list' -Owner '{{owner}}' -Admin 'false' -Result '{{listRes}}'
+                $afterRecoverNotes = (Read-Vm).Notes
+                $journalAfterRecover = Test-Path -LiteralPath '{{journalFile}}'
+
+                # Normal reset also cleans up its journal upon completion.
+                Invoke-Request -Verb 'reset' -Name 'my-vm' -Owner '{{owner}}' -Admin 'false' -Result '{{cleanRes}}'
+                $afterCleanResetNotes = (Read-Vm).Notes
+                $journalAfterCleanReset = Test-Path -LiteralPath '{{journalFile}}'
+
+                "recovered=$afterRecoverNotes;j1=$journalAfterRecover;clean=$afterCleanResetNotes;j2=$journalAfterCleanReset"
+                """;
+            var outText = RunPs(recoverCode);
+            Assert.Equal($"recovered=vmlab;{owner};j1=False;clean=vmlab;{owner};j2=False", outText);
+
+            var listJson = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(listRes))!.AsObject();
+            Assert.True(listJson["ok"]!.GetValue<bool>());
+            Assert.Equal(["my-vm"], listJson["vms"]!.AsArray().Select(v => v!["name"]!.GetValue<string>()).ToArray());
+        }
+        finally { Directory.Delete(dir, true); }
+    }
+
+    [Fact]
+    public void InvokeVerifiedPipeRejectsSquatterAndNeverSendsPayload()
+    {
+        // H7: When an untrusted process squats on the guest pipe name, Invoke-VerifiedPipe must detect the
+        // mismatch via GetNamedPipeServerProcessId + Verify-HelperPid, terminate the squatter, return
+        // squatted=True / connectFailed=True / dead=True, and never write the payload to the squatter.
+        var coreText = File.ReadAllText(Path.Combine(ScriptsDir, "vmlab-core.ps1"));
+        var initMatch = System.Text.RegularExpressions.Regex.Match(coreText, @"\$script:GuestClientInit\s*=\s*@'\r?\n([\s\S]*?)\r?\n'@");
+        Assert.True(initMatch.Success);
+        var dir = Directory.CreateTempSubdirectory("vmlab-h7-squat-").FullName;
+        var pipeName = "vmlab-test-h7-squat-" + Guid.NewGuid().ToString("N")[..12];
+        var readyFile = Path.Combine(dir, "ready.txt");
+        var gotPayloadFile = Path.Combine(dir, "got-payload.txt");
+        var pidFile = Path.Combine(dir, "helper.pid");
+        var snippetFile = Path.Combine(dir, "init.ps1");
+        File.WriteAllText(snippetFile, initMatch.Groups[1].Value.Replace(@"C:\vmlab\admin\helper.pid", pidFile));
+
+        // Spawn a real untrusted squatter process listening on $pipeName.
+        var squatterCode = $$"""
+            $srv = New-Object System.IO.Pipes.NamedPipeServerStream('{{pipeName}}', [System.IO.Pipes.PipeDirection]::InOut, 1)
+            try {
+              Set-Content -LiteralPath '{{readyFile}}' -Value "$PID" -Encoding ASCII
+              $srv.WaitForConnection()
+              $buf = New-Object byte[] 1024
+              $n = $srv.Read($buf, 0, $buf.Length)
+              if ($n -gt 0) { Set-Content -LiteralPath '{{gotPayloadFile}}' -Value 'LEAKED' -Encoding ASCII }
+              Start-Sleep -Seconds 30
+            } finally { $srv.Dispose() }
+            """;
+        var sqPsi = new ProcessStartInfo("powershell.exe") { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true };
+        foreach (var x in new[] { "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", squatterCode }) sqPsi.ArgumentList.Add(x);
+        sqPsi.Environment.Remove("PSModulePath");
+        using var sqProc = Process.Start(sqPsi)!;
+        try
+        {
+            var sw = Stopwatch.StartNew();
+            while (!File.Exists(readyFile) && !sqProc.HasExited && sw.Elapsed.TotalSeconds < 10) Thread.Sleep(50);
+            Assert.True(File.Exists(readyFile), "squatter pipe server did not start");
+
+            var clientCode = $$"""
+                $ErrorActionPreference = 'Stop'
+                . '{{snippetFile}}'
+                function Protect-VmlabAdminDir { }
+                $r = Invoke-VerifiedPipe '{"op":"exec","code":"secret-payload"}' 3000 3000 '{{pipeName}}'
+                "ok=$([bool]$r.ok);dead=$([bool]$r.dead);connectFailed=$([bool]$r.connectFailed);squatted=$([bool]$r.squatted);err=$($r.err)"
+                """;
+            var outText = RunPs(clientCode);
+            Assert.Contains("ok=False;dead=True;connectFailed=True;squatted=True;", outText);
+            Assert.Contains($"untrusted process {sqProc.Id} on guest pipe", outText);
+            Assert.True(sqProc.WaitForExit(5000), "Invoke-VerifiedPipe should terminate the squatter process");
+            Assert.False(File.Exists(gotPayloadFile), "payload must never be written to an untrusted squatter");
+        }
+        finally
+        {
+            try { if (!sqProc.HasExited) sqProc.Kill(); } catch { }
+            try { Directory.Delete(dir, true); } catch { }
+        }
+    }
+
+    [Fact]
+    public void InvokeVerifiedPipeDoesNotReplayAfterSendAndRetriesOnlyPreConnectFailure()
+    {
+        // H7: Once Invoke-VerifiedPipe passes PID verification and begins writing the payload, any subsequent
+        // disconnect or read timeout must return connectFailed=False so the exec retry loop never replays the job.
+        // Pre-connect failures (connectFailed=True) still recover and retry once.
+        var corePath = Path.Combine(ScriptsDir, "vmlab-core.ps1");
+        var coreText = File.ReadAllText(corePath);
+        var initMatch = System.Text.RegularExpressions.Regex.Match(coreText, @"\$script:GuestClientInit\s*=\s*@'\r?\n([\s\S]*?)\r?\n'@");
+        Assert.True(initMatch.Success);
+        var dir = Directory.CreateTempSubdirectory("vmlab-h7-noreplay-").FullName;
+        var pipeDrop = "vmlab-test-h7-drop-" + Guid.NewGuid().ToString("N")[..10];
+        var pipeHang = "vmlab-test-h7-hang-" + Guid.NewGuid().ToString("N")[..10];
+        var pidFile = Path.Combine(dir, "helper.pid");
+        var snippetFile = Path.Combine(dir, "init.ps1");
+        File.WriteAllText(snippetFile, initMatch.Groups[1].Value.Replace(@"C:\vmlab\admin\helper.pid", pidFile));
+
+        try
+        {
+            // Part 1: Direct behavioral tests of Invoke-VerifiedPipe on post-send drop and post-send read timeout.
+            var pipeCode = $$"""
+                $ErrorActionPreference = 'Stop'
+                . '{{snippetFile}}'
+                function Protect-VmlabAdminDir { }
+                # Trust this test process's PID via helper.pid (exact production fast-path).
+                $me = [System.Diagnostics.Process]::GetCurrentProcess()
+                Set-Content -LiteralPath '{{pidFile}}' -Value "$($me.Id);$($me.StartTime.ToUniversalTime().Ticks)" -Encoding ASCII
+
+                # Scenario A: Server reads payload then drops connection without replying.
+                $srvDrop = New-Object System.IO.Pipes.NamedPipeServerStream('{{pipeDrop}}', [System.IO.Pipes.PipeDirection]::InOut, 1, [System.IO.Pipes.PipeTransmissionMode]::Byte, [System.IO.Pipes.PipeOptions]::Asynchronous)
+                $psDrop = [powershell]::Create()
+                $null = $psDrop.AddScript({
+                  param($s)
+                  $s.WaitForConnection()
+                  $sr = New-Object System.IO.StreamReader($s, [Text.Encoding]::UTF8, $false, 1024, $true)
+                  $line = $sr.ReadLine()
+                  $s.Disconnect()
+                  $line
+                }).AddArgument($srvDrop)
+                $arDrop = $psDrop.BeginInvoke()
+                $rDrop = Invoke-VerifiedPipe '{"op":"exec","code":"once"}' 3000 3000 '{{pipeDrop}}'
+                $seenDrop = ($psDrop.EndInvoke($arDrop) | Select-Object -First 1)
+                $psDrop.Dispose(); $srvDrop.Dispose()
+
+                # Scenario B: Server reads payload then stalls past readTimeoutMs.
+                $srvHang = New-Object System.IO.Pipes.NamedPipeServerStream('{{pipeHang}}', [System.IO.Pipes.PipeDirection]::InOut, 1, [System.IO.Pipes.PipeTransmissionMode]::Byte, [System.IO.Pipes.PipeOptions]::Asynchronous)
+                $psHang = [powershell]::Create()
+                $null = $psHang.AddScript({
+                  param($s)
+                  $s.WaitForConnection()
+                  $sr = New-Object System.IO.StreamReader($s, [Text.Encoding]::UTF8, $false, 1024, $true)
+                  $line = $sr.ReadLine()
+                  Start-Sleep -Milliseconds 1200
+                  $line
+                }).AddArgument($srvHang)
+                $arHang = $psHang.BeginInvoke()
+                $sw = [Diagnostics.Stopwatch]::StartNew()
+                $rHang = Invoke-VerifiedPipe '{"op":"exec","code":"slow"}' 3000 250 '{{pipeHang}}'
+                $hangMs = $sw.ElapsedMilliseconds
+                $seenHang = ($psHang.EndInvoke($arHang) | Select-Object -First 1)
+                $psHang.Dispose(); $srvHang.Dispose()
+
+                "dropDead=$($rDrop.dead);dropCF=$($rDrop.connectFailed);dropSeen=$($seenDrop -eq '{"op":"exec","code":"once"}');hangDead=$($rHang.dead);hangCF=$($rHang.connectFailed);hangTimedOut=$($rHang.err -like '*pipe read timed out*');hangFast=$($hangMs -lt 2000);hangSeen=$($seenHang -eq '{"op":"exec","code":"slow"}')"
+                """;
+            var outPipe = RunPs(pipeCode);
+            Assert.Equal("dropDead=True;dropCF=False;dropSeen=True;hangDead=True;hangCF=False;hangTimedOut=True;hangFast=True;hangSeen=True", outPipe);
+
+            // Part 2: Verify Invoke-Request 'exec' retry loop never replays when connectFailed=False,
+            // and retries exactly once when connectFailed=True.
+            var scriptFile = Path.Combine(dir, "job.ps1");
+            File.WriteAllText(scriptFile, "Write-Output 'hi'");
+            var resNoReplay = Path.Combine(dir, "noreplay.json");
+            var resRetry = Path.Combine(dir, "retry.json");
+            var loopCode = $$"""
+                $ErrorActionPreference = 'Stop'
+                $ast = [Management.Automation.Language.Parser]::ParseFile('{{corePath}}', [ref]$null, [ref]$null)
+                foreach ($fn in 'Clear-VmCache','Test-Owner','Done','Invoke-Request') {
+                  . ([scriptblock]::Create($ast.Find({ param($a) $a -is [Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq $fn }, $true).Extent.Text))
+                }
+                $sessions = @{}; $vmSessionMeta = @{}; $vssds = @{}; $uiDeployed = @{}; $gsiEnabled = @{}; $helperReady = @{}; $noWinRe = @{}; $vmGens = @{}
+                $script:GuestClientInit = ''
+                function Read-Images { $script:cfg = [pscustomobject]@{}; $script:defaultImage = 'default'; $script:imageInfo = @{} }
+                function Get-VM { param([string]$Name, $ErrorAction) [pscustomobject]@{ Id = [guid]::NewGuid(); Name = $Name; Notes = 'vmlab;S-1-5-21-1'; State = 'Running'; Uptime = [TimeSpan]::FromMinutes(1) } }
+                function Ensure-NoWinRE { }
+                $script:helperCalls = 0
+                function Ensure-FastHelper { $script:helperCalls++; $true }
+                $script:mode = 'post-send'
+                $script:pipeCalls = 0
+                function Invoke-Vm {
+                  param([scriptblock]$ScriptBlock, [object[]]$ArgumentList, [switch]$AllowRetry)
+                  $script:pipeCalls++
+                  if ($script:mode -eq 'post-send') { return @{ dead = $true; connectFailed = $false; err = 'empty response' } }
+                  if ($script:pipeCalls -eq 1) { return @{ dead = $true; connectFailed = $true; err = 'pipe connect failed' } }
+                  return @{ exit = '0'; stdout = 'recovered-ok'; stderr = '' }
+                }
+
+                Invoke-Request -Verb 'exec' -Name 'vm1' -Script '{{scriptFile}}' -Owner 'S-1-5-21-1' -Admin 'false' -Result '{{resNoReplay}}'
+                $postSendPipeCalls = $script:pipeCalls
+                $postSendHelperCalls = $script:helperCalls
+
+                $script:mode = 'pre-connect'
+                $script:pipeCalls = 0; $script:helperCalls = 0
+                Invoke-Request -Verb 'exec' -Name 'vm1' -Script '{{scriptFile}}' -Owner 'S-1-5-21-1' -Admin 'false' -Result '{{resRetry}}'
+                $preConnPipeCalls = $script:pipeCalls
+                $preConnHelperCalls = $script:helperCalls
+
+                "postPipe=$postSendPipeCalls;postHelper=$postSendHelperCalls;prePipe=$preConnPipeCalls;preHelper=$preConnHelperCalls"
+                """;
+            Assert.Equal("postPipe=1;postHelper=1;prePipe=2;preHelper=2", RunPs(loopCode));
+
+            var noReplayJson = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(resNoReplay))!.AsObject();
+            Assert.False(noReplayJson["ok"]!.GetValue<bool>());
+            Assert.Contains("empty response", noReplayJson["error"]!.GetValue<string>());
+
+            var retryJson = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(resRetry))!.AsObject();
+            Assert.True(retryJson["ok"]!.GetValue<bool>());
+            Assert.Equal("recovered-ok", retryJson["stdout"]!.GetValue<string>());
+        }
+        finally { Directory.Delete(dir, true); }
+    }
+
+    [Fact]
+    public void VmlabGuestNetEnforcesSingleInstanceAndBoundedReads()
+    {
+        // H7: Directly test VmlabGuestNet from guest-helper.ps1 for:
+        //  1. CreateHardenedServer single-instance refusal (both a 2nd CreateHardenedServer and a squatter
+        //     NamedPipeServerStream fail; CreateHardenedServer also refuses to share a pre-existing pipe).
+        //  2. ReadLineBounded exact-at-cap, CRLF stripping, multi-chunk (>4096B) reads, size-cap rejection
+        //     (single-chunk and multi-chunk), and timeout-cap rejection (silent client and partial line).
+        var helperText = File.ReadAllText(Path.Combine(ScriptsDir, "guest-helper.ps1"));
+        var typeMatch = System.Text.RegularExpressions.Regex.Match(helperText, @"Add-Type -TypeDefinition @""([\s\S]*?)""@");
+        Assert.True(typeMatch.Success);
+        var dir = Directory.CreateTempSubdirectory("vmlab-h7-guestnet-").FullName;
+        var csFile = Path.Combine(dir, "guestnet.cs");
+        File.WriteAllText(csFile, typeMatch.Groups[1].Value);
+        var pipe1 = "vmlab-test-h7-s1-" + Guid.NewGuid().ToString("N")[..10];
+        var pipe2 = "vmlab-test-h7-s2-" + Guid.NewGuid().ToString("N")[..10];
+        var pipe3 = "vmlab-test-h7-rd-" + Guid.NewGuid().ToString("N")[..10];
+        try
+        {
+            var code = $$"""
+                $ErrorActionPreference = 'Stop'
+                Add-Type -TypeDefinition (Get-Content -LiteralPath '{{csFile}}' -Raw)
+                $sec = New-Object System.IO.Pipes.PipeSecurity
+                $sec.AddAccessRule((New-Object System.IO.Pipes.PipeAccessRule(([Security.Principal.WindowsIdentity]::GetCurrent().User), [System.IO.Pipes.PipeAccessRights]::FullControl, [System.Security.AccessControl.AccessControlType]::Allow)))
+
+                # 1a. Second CreateHardenedServer AND second plain NamedPipeServerStream must both fail while server 1 is open.
+                $srv1 = [VmlabGuestNet]::CreateHardenedServer('{{pipe1}}', $sec)
+                $dupHardenedRefused = $false; $dupPlainRefused = $false
+                try {
+                  try { $s = [VmlabGuestNet]::CreateHardenedServer('{{pipe1}}', $sec); $s.Dispose() } catch [System.ComponentModel.Win32Exception] { $dupHardenedRefused = $true }
+                  try { $s = New-Object System.IO.Pipes.NamedPipeServerStream('{{pipe1}}', [System.IO.Pipes.PipeDirection]::InOut, 2); $s.Dispose() } catch { $dupPlainRefused = $true }
+                } finally { $srv1.Dispose() }
+
+                # 1b. CreateHardenedServer refuses to join an already-existing squatter pipe (FILE_FLAG_FIRST_PIPE_INSTANCE).
+                $preSquat = New-Object System.IO.Pipes.NamedPipeServerStream('{{pipe2}}', [System.IO.Pipes.PipeDirection]::InOut, 2)
+                $preExistRefused = $false
+                try {
+                  try { $s = [VmlabGuestNet]::CreateHardenedServer('{{pipe2}}', $sec); $s.Dispose() } catch [System.ComponentModel.Win32Exception] { $preExistRefused = $true }
+                } finally { $preSquat.Dispose() }
+
+                # 2. ReadLineBounded size & timeout caps over a real hardened server pipe.
+                $srv = [VmlabGuestNet]::CreateHardenedServer('{{pipe3}}', $sec)
+                function Connect-Pair {
+                  $ar = $srv.BeginWaitForConnection($null, $null)
+                  $c = New-Object System.IO.Pipes.NamedPipeClientStream('.', '{{pipe3}}', [System.IO.Pipes.PipeDirection]::InOut, [System.IO.Pipes.PipeOptions]::Asynchronous)
+                  $c.Connect(2000)
+                  $srv.EndWaitForConnection($ar)
+                  $c
+                }
+                try {
+                  # Exact cap (64 bytes + \n) succeeds.
+                  $c = Connect-Pair
+                  $exactStr = 'a' * 64
+                  $b = [Text.Encoding]::UTF8.GetBytes($exactStr + "`n"); $c.Write($b, 0, $b.Length); $c.Flush()
+                  $rExact = [VmlabGuestNet]::ReadLineBounded($srv, 64, 2000)
+                  $c.Dispose(); try { $srv.Disconnect() } catch { }
+
+                  # CRLF trimming works within cap.
+                  $c = Connect-Pair
+                  $b = [Text.Encoding]::UTF8.GetBytes("hello-crlf`r`n"); $c.Write($b, 0, $b.Length); $c.Flush()
+                  $rCrlf = [VmlabGuestNet]::ReadLineBounded($srv, 64, 2000)
+                  $c.Dispose(); try { $srv.Disconnect() } catch { }
+
+                  # Multi-chunk (>4096 bytes) read succeeds within cap.
+                  $c = Connect-Pair
+                  $bigStr = 'x' * 6000
+                  $b = [Text.Encoding]::UTF8.GetBytes($bigStr + "`n"); $c.Write($b, 0, $b.Length); $c.Flush()
+                  $rBig = [VmlabGuestNet]::ReadLineBounded($srv, 8192, 2000)
+                  $c.Dispose(); try { $srv.Disconnect() } catch { }
+
+                  # Single-chunk over size cap (65 bytes > 64) throws InvalidDataException.
+                  $c = Connect-Pair
+                  $b = [Text.Encoding]::UTF8.GetBytes(('b' * 65) + "`n"); $c.Write($b, 0, $b.Length); $c.Flush()
+                  $overSingle = $false
+                  try { $null = [VmlabGuestNet]::ReadLineBounded($srv, 64, 2000) } catch [System.IO.InvalidDataException] { $overSingle = $_.Exception.Message -like '*too large*' }
+                  $c.Dispose(); try { $srv.Disconnect() } catch { }
+
+                  # Multi-chunk over size cap (5000 bytes, no newline, cap 4500) throws InvalidDataException.
+                  $c = Connect-Pair
+                  $b = [Text.Encoding]::UTF8.GetBytes('z' * 5000); $c.Write($b, 0, $b.Length); $c.Flush()
+                  $overMulti = $false
+                  try { $null = [VmlabGuestNet]::ReadLineBounded($srv, 4500, 2000) } catch [System.IO.InvalidDataException] { $overMulti = $_.Exception.Message -like '*too large*' }
+                  $c.Dispose(); try { $srv.Disconnect() } catch { }
+
+                  # Silent client hits timeout cap promptly.
+                  $c = Connect-Pair
+                  $sw1 = [Diagnostics.Stopwatch]::StartNew()
+                  $silentTimedOut = $false
+                  try { $null = [VmlabGuestNet]::ReadLineBounded($srv, 4096, 250) } catch [System.TimeoutException] { $silentTimedOut = $true }
+                  $t1 = $sw1.ElapsedMilliseconds
+                  $c.Dispose(); try { $srv.Disconnect() } catch { }
+
+                  # Partial line with no newline hits timeout cap promptly.
+                  $c = Connect-Pair
+                  $b = [Text.Encoding]::UTF8.GetBytes('partial-without-newline'); $c.Write($b, 0, $b.Length); $c.Flush()
+                  $sw2 = [Diagnostics.Stopwatch]::StartNew()
+                  $partialTimedOut = $false
+                  try { $null = [VmlabGuestNet]::ReadLineBounded($srv, 4096, 250) } catch [System.TimeoutException] { $partialTimedOut = $true }
+                  $t2 = $sw2.ElapsedMilliseconds
+                  $c.Dispose(); try { $srv.Disconnect() } catch { }
+
+                  "dupH=$dupHardenedRefused;dupP=$dupPlainRefused;pre=$preExistRefused;exact=$($rExact -eq $exactStr);crlf=$($rCrlf -eq 'hello-crlf');big=$($rBig.Length -eq 6000);over1=$overSingle;overM=$overMulti;to1=$silentTimedOut;to1Fast=$($t1 -lt 2000);to2=$partialTimedOut;to2Fast=$($t2 -lt 2000)"
+                } finally { $srv.Dispose() }
+                """;
+            Assert.Equal("dupH=True;dupP=True;pre=True;exact=True;crlf=True;big=True;over1=True;overM=True;to1=True;to1Fast=True;to2=True;to2Fast=True", RunPs(code));
+        }
+        finally { Directory.Delete(dir, true); }
+    }
+
+    [Fact]
+    public void GetVmCloneFilesWalksMultiLevelSnapshotChainsAndStopsAtImagesBoundary()
+    {
+        // H8: Directly test Get-VmCloneFiles on multi-level .avhdx/snapshot chains (including sidecars .mrt/.rct),
+        // GetFullPath canonicalization (mixed slashes, '..' traversal into images\, sibling clones-other\ prefix),
+        // deduplication across snapshot branches, and cyclic parent termination.
+        var script = @"
+          $clones = 'C:\ProgramData\vmlab\clones'
+          $vmObj = [pscustomobject]@{ Name = 'demo' }
+          $snapClean = [pscustomobject]@{ Name = 'vmlab-clean' }
+          $snapBranch = [pscustomobject]@{ Name = 'branch-snap' }
+          $script:parents = @{
+            'C:\ProgramData\vmlab\clones\demo_lvl2.avhdx'       = 'C:\ProgramData\vmlab\clones\demo_lvl1.avhdx'
+            'C:\ProgramData\vmlab\clones\demo_lvl1.avhdx'       = 'C:\ProgramData\vmlab\clones\vmlab-standby-abc.vhdx'
+            'C:\ProgramData\vmlab\clones\vmlab-standby-abc.vhdx'= 'C:\ProgramData\vmlab\clones\..\images\default.vhdx'
+            'C:\ProgramData\vmlab\clones\branch_alt.avhdx'      = 'C:\ProgramData\vmlab\clones\vmlab-standby-abc.vhdx'
+            'C:\ProgramData\vmlab\clones\escape_test.avhdx'     = 'C:\ProgramData\vmlab\clones-other\outside.vhdx'
+            'C:\ProgramData\vmlab\clones\cycleA.avhdx'          = 'C:\ProgramData\vmlab\clones\cycleB.avhdx'
+            'C:\ProgramData\vmlab\clones\cycleB.avhdx'          = 'C:\ProgramData\vmlab\clones\cycleA.avhdx'
+          }
+          function Get-VM { param([string]$Name, $ErrorAction) if ($Name -eq 'demo') { $vmObj } else { $null } }
+          function Get-VMSnapshot { param($VM, $ErrorAction) if ($VM.Name -eq 'demo') { @($snapClean, $snapBranch) } else { @() } }
+          function Get-VMHardDiskDrive {
+            param($VM, $VMSnapshot, $ErrorAction)
+            if ($VMSnapshot -and $VMSnapshot.Name -eq 'vmlab-clean') {
+              return @([pscustomobject]@{ Path = 'C:/ProgramData/vmlab/clones/sub/../demo_lvl1.avhdx' })
+            }
+            if ($VMSnapshot -and $VMSnapshot.Name -eq 'branch-snap') {
+              return @(
+                [pscustomobject]@{ Path = 'C:\ProgramData\vmlab\clones\branch_alt.avhdx' },
+                [pscustomobject]@{ Path = 'C:\ProgramData\vmlab\clones\escape_test.avhdx' }
+              )
+            }
+            if ($VM -and $VM.Name -eq 'demo') {
+              return @([pscustomobject]@{ Path = 'C:\ProgramData\vmlab\clones\demo_lvl2.avhdx' })
+            }
+            if ($VM -and $VM.Name -eq 'cyclic') {
+              return @([pscustomobject]@{ Path = 'C:\ProgramData\vmlab\clones\cycleA.avhdx' })
+            }
+            @()
+          }
+          function Get-VHD {
+            param([string]$Path, $ErrorAction)
+            [pscustomobject]@{ ParentPath = $script:parents[$Path] }
+          }
+
+          $files = @(Get-VmCloneFiles 'demo')
+          $hasLvl2 = $files -contains 'C:\ProgramData\vmlab\clones\demo_lvl2.avhdx'
+          $hasLvl2Mrt = $files -contains 'C:\ProgramData\vmlab\clones\demo_lvl2.mrt'
+          $hasLvl2Rct = $files -contains 'C:\ProgramData\vmlab\clones\demo_lvl2.rct'
+          $hasLvl1 = $files -contains 'C:\ProgramData\vmlab\clones\demo_lvl1.avhdx'
+          $hasSbBase = $files -contains 'C:\ProgramData\vmlab\clones\vmlab-standby-abc.vhdx'
+          $hasBranch = $files -contains 'C:\ProgramData\vmlab\clones\branch_alt.avhdx'
+          $hasEscapeClone = $files -contains 'C:\ProgramData\vmlab\clones\escape_test.avhdx'
+          $leakedImage = @($files | Where-Object { $_ -like '*\images\*' -or $_ -like '*default.*' }).Count -gt 0
+          $leakedSibling = @($files | Where-Object { $_ -like '*clones-other*' -or $_ -like '*outside.*' }).Count -gt 0
+          $countUnique = $files.Count
+          $missingEmpty = (@(Get-VmCloneFiles 'no-such-vm').Count -eq 0)
+          $cyclicFiles = @(Get-VmCloneFiles ([pscustomobject]@{ Name = 'cyclic' }))
+          $cyclicCount = $cyclicFiles.Count
+
+          ""lvl2=$hasLvl2;mrt=$hasLvl2Mrt;rct=$hasLvl2Rct;lvl1=$hasLvl1;sb=$hasSbBase;br=$hasBranch;esc=$hasEscapeClone;imgLeak=$leakedImage;sibLeak=$leakedSibling;cnt=$countUnique;miss=$missingEmpty;cyc=$cyclicCount""
+        ";
+        // 5 unique clone disks (demo_lvl2, demo_lvl1, vmlab-standby-abc, branch_alt, escape_test) * 3 (disk + .mrt + .rct) = 15
+        // Cyclic chain (cycleA, cycleB) * 3 = 6
+        Assert.Equal("lvl2=True;mrt=True;rct=True;lvl1=True;sb=True;br=True;esc=True;imgLeak=False;sibLeak=False;cnt=15;miss=True;cyc=6",
+            Ps.Run("vmlab-core.ps1", "Get-VmCloneFiles", script));
+    }
 }

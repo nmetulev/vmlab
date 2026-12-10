@@ -90,6 +90,156 @@ public class Images
         Assert.Contains("exit 7", ex.Message);
         Assert.Contains("FATAL_MARKER", ex.Message);
     }
+
+    [Fact]
+    public void SwapImageRefusesConcurrentImageSaveWhenServiceIsRunning()
+    {
+        // H2: When setup skipped stopping the service because the image name didn't exist before the build,
+        // a concurrent 'vmlab image save' creating that name in config (or writing its VHDX file) must be
+        // rejected inside Config.Update without touching the existing image or calling RemoveVm.
+        var dir = Directory.CreateTempSubdirectory("vmlab-h2-").FullName;
+        try
+        {
+            var newImg = Path.Combine(dir, "custom-new.vhdx");
+            var target = Path.Combine(dir, "custom.vhdx");
+            File.WriteAllText(newImg, "new-image-bytes");
+            File.WriteAllText(target, "saved-by-concurrent-image-save");
+
+            var cfg = new Config();
+            cfg.Images["custom"] = new ImageInfo { File = "custom.vhdx", Password = "old-pw" };
+            var removed = new List<Guid>();
+
+            var ex = Assert.Throws<InvalidOperationException>(() =>
+                Setup.SwapImageCore(
+                    "custom", newImg, new ImageInfo { File = "custom.vhdx", Password = "new-pw" }, target,
+                    force: true, serviceRunning: true,
+                    loadConfig: () => cfg,
+                    updateConfig: change => { change(cfg); return cfg; },
+                    getVmlabVms: _ => [],
+                    getStandbyVms: _ => [],
+                    removeVm: (id, _) => removed.Add(id),
+                    pathOf: i => Path.Combine(dir, i.File)));
+
+            Assert.Contains("created while setup was running", ex.Message);
+            Assert.Equal("saved-by-concurrent-image-save", File.ReadAllText(target));
+            Assert.Equal("old-pw", cfg.Images["custom"].Password);
+            Assert.False(File.Exists(newImg));
+            Assert.Empty(removed);
+
+            // Also reject if Convert-VHD already created target on disk before config.json was updated.
+            var newImg2 = Path.Combine(dir, "custom-new2.vhdx");
+            File.WriteAllText(newImg2, "new-image-bytes-2");
+            var cfgWithoutEntry = new Config();
+            var ex2 = Assert.Throws<InvalidOperationException>(() =>
+                Setup.SwapImageCore(
+                    "custom", newImg2, new ImageInfo { File = "custom.vhdx", Password = "new-pw" }, target,
+                    force: false, serviceRunning: true,
+                    loadConfig: () => cfgWithoutEntry,
+                    updateConfig: change => { change(cfgWithoutEntry); return cfgWithoutEntry; },
+                    getVmlabVms: _ => [],
+                    getStandbyVms: _ => [],
+                    removeVm: (id, _) => removed.Add(id),
+                    pathOf: i => Path.Combine(dir, i.File)));
+            Assert.Contains("created while setup was running", ex2.Message);
+            Assert.Equal("saved-by-concurrent-image-save", File.ReadAllText(target));
+            Assert.False(cfgWithoutEntry.Images.ContainsKey("custom"));
+            Assert.False(File.Exists(newImg2));
+        }
+        finally { Directory.Delete(dir, true); }
+    }
+
+    [Fact]
+    public void SwapImageEnforcesForceWhenImageAppearsBeforeServiceStopAndRollsBackOnConcurrentChange()
+    {
+        // H2: Even when the service is stopped (e.g. --image with a new exe), if an image of that name appeared
+        // concurrently with live VMs, SwapImage must enforce --force and refuse to delete VMs without it.
+        var dir = Directory.CreateTempSubdirectory("vmlab-h2-stop-").FullName;
+        try
+        {
+            var newImg = Path.Combine(dir, "custom-new.vhdx");
+            var target = Path.Combine(dir, "custom.vhdx");
+            File.WriteAllText(newImg, "new-image");
+            File.WriteAllText(target, "existing-image");
+
+            var cfg = new Config();
+            cfg.Images["custom"] = new ImageInfo { File = "custom.vhdx", Password = "old-pw" };
+            var vmId = Guid.NewGuid();
+            var removed = new List<Guid>();
+
+            var ex = Assert.Throws<InvalidOperationException>(() =>
+                Setup.SwapImageCore(
+                    "custom", newImg, new ImageInfo { File = "custom.vhdx", Password = "new-pw" }, target,
+                    force: false, serviceRunning: false,
+                    loadConfig: () => cfg,
+                    updateConfig: change => { change(cfg); return cfg; },
+                    getVmlabVms: _ => [(vmId, "user-vm")],
+                    getStandbyVms: _ => [],
+                    removeVm: (id, _) => removed.Add(id),
+                    pathOf: i => Path.Combine(dir, i.File)));
+
+            Assert.Contains("--force", ex.Message);
+            Assert.Contains("user-vm", ex.Message);
+            Assert.Empty(removed);
+            Assert.Equal("existing-image", File.ReadAllText(target));
+            Assert.False(File.Exists(newImg));
+
+            // If config changes between loadConfig and updateConfig, SwapImage rolls back the target file.
+            var newImg2 = Path.Combine(dir, "fresh-new.vhdx");
+            var target2 = Path.Combine(dir, "fresh.vhdx");
+            File.WriteAllText(newImg2, "fresh-bytes");
+            var emptyCfg = new Config();
+            var racedCfg = new Config();
+            racedCfg.Images["fresh"] = new ImageInfo { File = "fresh.vhdx", Password = "raced-pw" };
+
+            var ex2 = Assert.Throws<InvalidOperationException>(() =>
+                Setup.SwapImageCore(
+                    "fresh", newImg2, new ImageInfo { File = "fresh.vhdx", Password = "new-pw" }, target2,
+                    force: false, serviceRunning: false,
+                    loadConfig: () => emptyCfg,
+                    updateConfig: change => { change(racedCfg); return racedCfg; },
+                    getVmlabVms: _ => [],
+                    getStandbyVms: _ => [],
+                    removeVm: (_, _) => { },
+                    pathOf: i => Path.Combine(dir, i.File)));
+
+            Assert.Contains("changed while setup was running", ex2.Message);
+            Assert.False(File.Exists(target2));
+            Assert.False(File.Exists(newImg2));
+            Assert.Equal("raced-pw", racedCfg.Images["fresh"].Password);
+        }
+        finally { Directory.Delete(dir, true); }
+    }
+
+    [Fact]
+    public void SwapImageSucceedsCleanlyForNewImageWhileServiceIsRunning()
+    {
+        var dir = Directory.CreateTempSubdirectory("vmlab-h2-ok-").FullName;
+        try
+        {
+            var newImg = Path.Combine(dir, "win10-new.vhdx");
+            var target = Path.Combine(dir, "win10.vhdx");
+            File.WriteAllText(newImg, "win10-bytes");
+            var cfg = new Config();
+            cfg.Images["default"] = new ImageInfo { File = "default.vhdx", Password = "pw0" };
+
+            Setup.SwapImageCore(
+                "win10", newImg, new ImageInfo { File = "win10.vhdx", Password = "pw1" }, target,
+                force: false, serviceRunning: true,
+                loadConfig: () => cfg,
+                updateConfig: change => { change(cfg); return cfg; },
+                getVmlabVms: _ => [],
+                getStandbyVms: _ => [],
+                removeVm: (_, _) => { },
+                pathOf: i => Path.Combine(dir, i.File));
+
+            Assert.True(File.Exists(target));
+            Assert.Equal("win10-bytes", File.ReadAllText(target));
+            Assert.False(File.Exists(newImg));
+            Assert.Equal("pw1", cfg.Images["win10"].Password);
+            Assert.Equal("default", cfg.DefaultImage);
+        }
+        finally { Directory.Delete(dir, true); }
+    }
 }
 
 public class Outcomes

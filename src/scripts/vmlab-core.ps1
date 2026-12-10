@@ -174,7 +174,7 @@ function Get-VmMemoryInfo($vm) {
 # Collects every VHDX/AVHDX/MRT/RCT file under $clones proven to belong to a VM object (including checkpoints and
 # renamed standby disks), stopping strictly before $images so base images are never touched.
 function Get-VmCloneFiles($vmOrName) {
-  $clonesPrefix = $clones.TrimEnd('\') + '\'
+  $clonesPrefix = [IO.Path]::GetFullPath($clones).TrimEnd('\') + '\'
   $paths = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
   $seeds = New-Object System.Collections.Generic.List[string]
   $vmObj = if ($vmOrName -is [string]) { Get-VM -Name $vmOrName -ErrorAction SilentlyContinue } else { $vmOrName }
@@ -188,11 +188,12 @@ function Get-VmCloneFiles($vmOrName) {
   foreach ($seed in $seeds) {
     $cur = $seed
     for ($depth = 0; $depth -lt 64 -and $cur; $depth++) {
-      if (-not $cur.StartsWith($clonesPrefix, [StringComparison]::OrdinalIgnoreCase)) { break }
-      $null = $paths.Add($cur)
-      $null = $paths.Add([IO.Path]::ChangeExtension($cur, '.mrt'))
-      $null = $paths.Add([IO.Path]::ChangeExtension($cur, '.rct'))
-      $cur = try { (Get-VHD -Path $cur -ErrorAction SilentlyContinue).ParentPath } catch { $null }
+      $curFull = try { [IO.Path]::GetFullPath($cur) } catch { $null }
+      if (-not $curFull -or -not $curFull.StartsWith($clonesPrefix, [StringComparison]::OrdinalIgnoreCase)) { break }
+      $null = $paths.Add($curFull)
+      $null = $paths.Add([IO.Path]::ChangeExtension($curFull, '.mrt'))
+      $null = $paths.Add([IO.Path]::ChangeExtension($curFull, '.rct'))
+      $cur = try { (Get-VHD -Path $curFull -ErrorAction SilentlyContinue).ParentPath } catch { $null }
     }
   }
   @($paths)
@@ -218,11 +219,12 @@ function Remove-VmAndDisks([string]$vmName, [string]$FallbackVhd = '', [switch]$
   }
 }
 
-# Removes a standby VM strictly by VM Id after confirming both standby Notes and standby Name prefix, waiting out
-# transitional Hyper-V states, and confirming VM removal before disk deletion.
+# Removes a standby VM strictly by VM Id after confirming both standby Name prefix and vmlab/standby Notes
+# (covers normal standby VMs and standby VMs stranded mid-claim between Set-VM -Notes and Rename-VM),
+# waiting out transitional Hyper-V states and confirming VM removal before disk deletion.
 function Remove-StandbyVmById([guid]$vmId) {
   $v = Get-VM -Id $vmId -ErrorAction SilentlyContinue
-  if (-not $v -or $v.Notes -notlike 'vmlab-standby*' -or $v.Name -notlike 'vmlab-standby-*') { return }
+  if (-not $v -or $v.Name -notlike 'vmlab-standby-*' -or ($v.Notes -notlike 'vmlab-standby*' -and $v.Notes -notmatch '^vmlab(;|$)')) { return }
   Clear-VmCache $v.Name
   $files = Get-VmCloneFiles $v
   $t = [Diagnostics.Stopwatch]::StartNew()
@@ -230,7 +232,7 @@ function Remove-StandbyVmById([guid]$vmId) {
     Start-Sleep -Milliseconds 200
     $v = Get-VM -Id $vmId -ErrorAction SilentlyContinue
   }
-  if (-not $v -or $v.Notes -notlike 'vmlab-standby*' -or $v.Name -notlike 'vmlab-standby-*') { return }
+  if (-not $v -or $v.Name -notlike 'vmlab-standby-*' -or ($v.Notes -notlike 'vmlab-standby*' -and $v.Notes -notmatch '^vmlab(;|$)')) { return }
   if ($v.State -ne 'Off') { Stop-VM -VM $v -TurnOff -Force -ErrorAction Stop }
   Remove-VM -VM $v -Force -ErrorAction Stop
   if (Get-VM -Id $vmId -ErrorAction SilentlyContinue) { throw "failed to remove standby VM '$($v.Name)'" }
@@ -239,14 +241,58 @@ function Remove-StandbyVmById([guid]$vmId) {
 
 function Remove-StandbyVms([string]$imageFilter = '', [switch]$ThrowOnError) {
   Invoke-WithStandbyLock {
-    foreach ($cand in @(Get-VM | Where-Object { $_.Notes -like 'vmlab-standby*' -and $_.Name -like 'vmlab-standby-*' })) {
-      $match = if (-not $imageFilter) { $true } else {
-        $cand.Notes -like "vmlab-standby;$imageFilter;*" -or $cand.Notes -eq "vmlab-standby-building;$imageFilter"
-      }
+    foreach ($cand in @(Get-VM | Where-Object { $_.Name -like 'vmlab-standby-*' -and ($_.Notes -like 'vmlab-standby*' -or $_.Notes -match '^vmlab(;|$)') })) {
+      $match = if (-not $imageFilter) { $true }
+               elseif ($cand.Notes -like 'vmlab-standby*') { $cand.Notes -like "vmlab-standby;$imageFilter;*" -or $cand.Notes -eq "vmlab-standby-building;$imageFilter" }
+               else { (Image-Of $cand.Name) -eq $imageFilter }
       if ($match) {
         if ($ThrowOnError) { Remove-StandbyVmById $cand.Id }
         else { try { Remove-StandbyVmById $cand.Id } catch { } }
       }
+    }
+  }
+}
+
+# Removes standby VMs left stranded mid-claim (reserved vmlab-standby-* name with user Notes after an abrupt
+# disconnect or worker kill between Set-VM -Notes and Rename-VM). Must be called inside Invoke-WithStandbyLock.
+function Remove-StrandedStandbyClaims {
+  if (-not (Get-Command Remove-StandbyVmById -ErrorAction SilentlyContinue)) { return }
+  foreach ($cand in @(Get-VM | Where-Object { $_.Name -like 'vmlab-standby-*' -and $_.Notes -match '^vmlab(;|$)' })) {
+    try { Remove-StandbyVmById $cand.Id } catch { }
+  }
+}
+
+# Recovers any user VM left with hidden standby Notes after an abrupt worker kill mid-Restore-VMSnapshot during reset.
+function Repair-InterruptedReset {
+  if (-not $data -or -not (Test-Path -LiteralPath $data)) { return }
+  if (@([IO.Directory]::GetFiles($data, 'reset-*.notes')).Count -eq 0) { return }
+  Invoke-WithStandbyLock {
+    foreach ($f in @([IO.Directory]::GetFiles($data, 'reset-*.notes'))) {
+      try {
+        $leaf = [IO.Path]::GetFileName($f)
+        if ($leaf -notmatch '^reset-([0-9a-fA-F-]{36})\.notes$') {
+          Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue
+          continue
+        }
+        $vmId = [guid]$Matches[1]
+        $savedNotes = try { (Get-Content -LiteralPath $f -Raw -ErrorAction Stop).Trim() } catch { '' }
+        if ($savedNotes -notmatch '^vmlab(;|$)') {
+          Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue
+          continue
+        }
+        $v = Get-VM -Id $vmId -ErrorAction SilentlyContinue
+        if (-not $v -or $v.Name -like 'vmlab-standby-*') {
+          Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue
+          continue
+        }
+        if ($v.Notes -ne $savedNotes) {
+          Set-VM -VM $v -Notes $savedNotes -ErrorAction Stop
+        }
+        $vNow = Get-VM -Id $vmId -ErrorAction SilentlyContinue
+        if ($vNow -and $vNow.Notes -eq $savedNotes) {
+          Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue
+        }
+      } catch { }
     }
   }
 }
@@ -770,8 +816,8 @@ function Test-SavedHelperDead([string]$pidFile = 'C:\vmlab\admin\helper.pid') {
   } catch { return $true }
   finally { $dp.Dispose() }
 }
-function Invoke-VerifiedPipe([string]$payloadJson, [int]$connectMs = 5000, [int]$readTimeoutMs = 600000) {
-  $p = New-Object System.IO.Pipes.NamedPipeClientStream('.', 'vmlab-desktop', [System.IO.Pipes.PipeDirection]::InOut, [System.IO.Pipes.PipeOptions]::Asynchronous, [System.Security.Principal.TokenImpersonationLevel]::Identification)
+function Invoke-VerifiedPipe([string]$payloadJson, [int]$connectMs = 5000, [int]$readTimeoutMs = 600000, [string]$pipeName = 'vmlab-desktop') {
+  $p = New-Object System.IO.Pipes.NamedPipeClientStream('.', $pipeName, [System.IO.Pipes.PipeDirection]::InOut, [System.IO.Pipes.PipeOptions]::Asynchronous, [System.Security.Principal.TokenImpersonationLevel]::Identification)
   $sent = $false
   try {
     try {
@@ -1001,7 +1047,13 @@ function Test-Owner([string]$notes, [string]$owner, [string]$admin, [switch]$All
 function Try-ClaimStandby([string]$targetName, [string]$expectedNote, [string]$owner) {
   Invoke-WithStandbyLock {
     if (Get-VM -Name $targetName -ErrorAction SilentlyContinue) { throw "a VM named '$targetName' already exists" }
-    $sb = Get-VM | Where-Object { $_.Notes -eq $expectedNote -and $_.Name -like 'vmlab-standby-*' -and $_.State -eq 'Saved' } | Select-Object -First 1
+    $allVms = @(Get-VM)
+    if (Get-Command Remove-StandbyVmById -ErrorAction SilentlyContinue) {
+      foreach ($stranded in @($allVms | Where-Object { $_.Name -like 'vmlab-standby-*' -and $_.Notes -match '^vmlab(;|$)' })) {
+        try { Remove-StandbyVmById $stranded.Id } catch { }
+      }
+    }
+    $sb = $allVms | Where-Object { $_.Notes -eq $expectedNote -and $_.Name -like 'vmlab-standby-*' -and $_.State -eq 'Saved' } | Select-Object -First 1
     if (-not $sb) { return $false }
     $sbId = $sb.Id
     try {
@@ -1014,6 +1066,9 @@ function Try-ClaimStandby([string]$targetName, [string]$expectedNote, [string]$o
       }
       $verify = Get-VM -Id $sbId -ErrorAction Stop
       if ($verify.Name -ne $targetName -or $verify.Notes -ne "vmlab;$owner") {
+        if ($verify.Name -like 'vmlab-standby-*') {
+          try { Set-VM -VM $verify -Notes $expectedNote -ErrorAction SilentlyContinue } catch { }
+        }
         return $false
       }
       return $true
@@ -1030,6 +1085,7 @@ function Invoke-Request([string]$Verb, [string]$Name, [string]$Script, [string]$
 $sw = [Diagnostics.Stopwatch]::StartNew()
 try {
   Read-Images
+  if (Get-Command Repair-InterruptedReset -ErrorAction SilentlyContinue) { Repair-InterruptedReset }
   if ($Name -and $VmGen -gt 0 -and $vmGens[$Name] -ne $VmGen) {
     Clear-VmCache $Name
     $vmGens[$Name] = $VmGen
@@ -1037,8 +1093,8 @@ try {
   # Only the caller's own vmlab VMs can be touched; other VMs (and internal standby VMs) are off limits.
   if ($Verb -notin 'new', 'list', 'images', 'image-rm', 'standby-prepare', 'standby-prune') {
     $vm = Get-VM -Name $Name -ErrorAction SilentlyContinue
-    if (-not $vm -or -not (Test-Owner $vm.Notes $Owner $Admin -AllowAdmin)) {
-      $mine = @(Get-VM | Where-Object { Test-Owner $_.Notes $Owner $Admin } | ForEach-Object Name)
+    if (-not $vm -or $vm.Name -like 'vmlab-standby-*' -or -not (Test-Owner $vm.Notes $Owner $Admin -AllowAdmin)) {
+      $mine = @(Get-VM | Where-Object { $_.Name -notlike 'vmlab-standby-*' -and (Test-Owner $_.Notes $Owner $Admin) } | ForEach-Object Name)
       throw $(if ($mine) { "no VM named '$Name'. Your VMs: $($mine -join ', ')" } else { "no VM named '$Name'. You have no VMs yet." })
     }
     # If this VM was restarted or replaced externally outside vmlab, drop stale cached session/handles before invoking.
@@ -1140,7 +1196,7 @@ try {
       if (-not $expectedNote) { Done @{ ready = $false; skipped = 'no-gateway' }; return }
       $existingStandby = Invoke-WithStandbyLock {
         $valid = @()
-        foreach ($cand in @(Get-VM | Where-Object { $_.Notes -like 'vmlab-standby*' -and $_.Name -like 'vmlab-standby-*' })) {
+        foreach ($cand in @(Get-VM | Where-Object { $_.Name -like 'vmlab-standby-*' -and ($_.Notes -like 'vmlab-standby*' -or $_.Notes -match '^vmlab(;|$)') })) {
           if ($cand.Notes -eq $expectedNote -and $cand.State -eq 'Saved' -and $valid.Count -eq 0) {
             $valid += $cand
           } else {
@@ -1210,14 +1266,31 @@ try {
       if ($snap) {
         $vmId = $vm.Id
         $savedNotes = $vm.Notes
+        $journal = if ($data -and (Test-Path -LiteralPath $data)) { Join-Path $data "reset-$($vmId.ToString('D')).notes" } else { $null }
         Progress "Resetting $Name"
         Invoke-WithStandbyLock {
+          if ($journal -and $savedNotes -match '^vmlab(;|$)') {
+            $fs = New-Object System.IO.FileStream($journal, [System.IO.FileMode]::Create, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+            try {
+              $bytes = [Text.Encoding]::UTF8.GetBytes($savedNotes)
+              $fs.Write($bytes, 0, $bytes.Length)
+              $fs.Flush($true)
+            } finally { $fs.Dispose() }
+          }
           try {
             Restore-VMSnapshot -VMSnapshot $snap -Confirm:$false
           } finally {
             if ($savedNotes) {
               $vAfter = Get-VM -Id $vmId -ErrorAction SilentlyContinue
-              if ($vAfter) { Set-VM -VM $vAfter -Notes $savedNotes }
+              if ($vAfter) {
+                Set-VM -VM $vAfter -Notes $savedNotes
+                $vCheck = Get-VM -Id $vmId -ErrorAction SilentlyContinue
+                if ($journal -and $vCheck -and $vCheck.Notes -eq $savedNotes) {
+                  Remove-Item -LiteralPath $journal -Force -ErrorAction SilentlyContinue
+                }
+              } elseif ($journal) {
+                Remove-Item -LiteralPath $journal -Force -ErrorAction SilentlyContinue
+              }
             }
           }
         }
@@ -1242,11 +1315,11 @@ try {
         $drive = $drives[0]
         $oldFiles = @()
         if ($drive -and $drive.Path) {
-          $clonesPrefix = $clones.TrimEnd('\') + '\'
+          $clonesPrefix = [IO.Path]::GetFullPath($clones).TrimEnd('\') + '\'
           $cur = $drive.Path
           for ($depth = 0; $depth -lt 64 -and $cur; $depth++) {
-            $curFull = try { [IO.Path]::GetFullPath($cur) } catch { $cur }
-            if (-not $curFull.StartsWith($clonesPrefix, [StringComparison]::OrdinalIgnoreCase)) { break }
+            $curFull = try { [IO.Path]::GetFullPath($cur) } catch { $null }
+            if (-not $curFull -or -not $curFull.StartsWith($clonesPrefix, [StringComparison]::OrdinalIgnoreCase)) { break }
             $oldFiles += $curFull
             $oldFiles += [IO.Path]::ChangeExtension($curFull, '.mrt')
             $oldFiles += [IO.Path]::ChangeExtension($curFull, '.rct')
@@ -1287,7 +1360,7 @@ try {
       Done @{}
     }
     'images' {
-      $use = @{}; foreach ($v in Get-VM | Where-Object Notes -match '^vmlab(;|$)') { $i = Image-Of $v.Name; if ($i) { $use[$i]++ } }
+      $use = @{}; foreach ($v in Get-VM | Where-Object { $_.Notes -match '^vmlab(;|$)' -and $_.Name -notlike 'vmlab-standby-*' }) { $i = Image-Of $v.Name; if ($i) { $use[$i]++ } }
       Done @{ images = @($imageInfo.Keys | Sort-Object | ForEach-Object {
         $p = Join-Path $images $imageInfo[$_].file
         @{ name = $_; sizeGB = [math]::Round($(if (Test-Path -LiteralPath $p) { (Get-Item -LiteralPath $p).Length } else { 0 }) / 1GB, 1); vms = [int]$use[$_]; exists = (Test-Path -LiteralPath $p) }
@@ -1297,7 +1370,7 @@ try {
       # Any user's VM made from it keeps it, since the VM's disk only holds changes on top of the image. Fail closed if unresolved.
       if (-not $imageInfo[$Image]) { throw "no image named '$Image'" }
       $using = @(); $unknown = @()
-      foreach ($v in @(Get-VM | Where-Object Notes -match '^vmlab(;|$)')) {
+      foreach ($v in @(Get-VM | Where-Object { $_.Notes -match '^vmlab(;|$)' -and $_.Name -notlike 'vmlab-standby-*' })) {
         $imgOf = Image-Of $v.Name
         if ($imgOf -eq $Image) { $using += $v.Name }
         elseif (-not $imgOf) { $unknown += $v.Name }
@@ -1630,6 +1703,10 @@ try {
     }
     'list' {
       $all = @(Get-VM)
+      if ((Get-Command Remove-StrandedStandbyClaims -ErrorAction SilentlyContinue) -and @($all | Where-Object { $_.Name -like 'vmlab-standby-*' -and $_.Notes -match '^vmlab(;|$)' }).Count -gt 0) {
+        Invoke-WithStandbyLock { Remove-StrandedStandbyClaims }
+        $all = @(Get-VM)
+      }
       $standbyEnabled = Test-StandbyEnabled
       $standbyState = 'off'
       if ($standbyEnabled) {
@@ -1644,7 +1721,7 @@ try {
         }
       }
       Done @{
-        vms = @($all | Where-Object { Test-Owner $_.Notes $Owner $Admin } | ForEach-Object {
+        vms = @($all | Where-Object { $_.Name -notlike 'vmlab-standby-*' -and (Test-Owner $_.Notes $Owner $Admin) } | ForEach-Object {
           $m = Get-VmMemoryInfo $_
           @{ name = $_.Name; state = "$($_.State)"; uptime = [int]$_.Uptime.TotalMinutes; cpu = $_.ProcessorCount; memGB = $m.memGB; memAssignedMB = $m.memAssignedMB; dynamicMemory = $m.dynamicMemory; image = "$(Image-Of $_.Name)" }
         })
@@ -1661,6 +1738,7 @@ try {
 # Load the Hyper-V module, System.Drawing and zip support now, so the first request is fast too.
 $null = Get-VM -Name 'vmlab-warmup' -ErrorAction SilentlyContinue
 Add-Type -AssemblyName System.Drawing, System.IO.Compression.FileSystem
+try { Repair-InterruptedReset } catch { }
 [Console]::Out.WriteLine('@ready')
 while ($null -ne ($line = [Console]::In.ReadLine())) {
   $r = $line | ConvertFrom-Json
