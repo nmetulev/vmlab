@@ -691,7 +691,9 @@ using Microsoft.Win32.SafeHandles;
 public static class VmlabAdminNet {
     const uint FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000u;
     const uint FILE_ATTRIBUTE_REPARSE_POINT = 0x00000400u;
+    const int ERROR_ACCESS_DENIED = 5;
     const int ERROR_ALREADY_EXISTS = 183;
+    const int FileDispositionInfo = 4;
 
     [DllImport("kernel32.dll", SetLastError = true)]
     public static extern bool GetNamedPipeServerProcessId(SafePipeHandle h, out uint pid);
@@ -710,15 +712,24 @@ public static class VmlabAdminNet {
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     static extern uint GetLongPathNameW(string lpszShortPath, StringBuilder lpszLongPath, uint cchBuffer);
 
-    [StructLayout(LayoutKind.Sequential)]
+    [StructLayout(LayoutKind.Sequential, Pack = 4)]
     struct BY_HANDLE_FILE_INFORMATION {
         public uint dwFileAttributes;
         public long ftCreationTime, ftLastAccessTime, ftLastWriteTime;
         public uint dwVolumeSerialNumber, nFileSizeHigh, nFileSizeLow, nNumberOfLinks, nFileIndexHigh, nFileIndexLow;
     }
 
+    [StructLayout(LayoutKind.Sequential)]
+    struct FILE_DISPOSITION_INFO {
+        [MarshalAs(UnmanagedType.Bool)]
+        public bool DeleteFile;
+    }
+
     [DllImport("kernel32.dll", SetLastError = true)]
     static extern bool GetFileInformationByHandle(SafeFileHandle hFile, out BY_HANDLE_FILE_INFORMATION lpFileInformation);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool SetFileInformationByHandle(SafeFileHandle hFile, int FileInformationClass, ref FILE_DISPOSITION_INFO lpFileInformation, uint dwBufferSize);
 
     static string NormalizePath(string p, bool expandShort) {
         string full = Path.GetFullPath(p);
@@ -758,11 +769,17 @@ public static class VmlabAdminNet {
     public static FileStream OpenFileNoReparse(string path, bool write) {
         // Open with FILE_FLAG_OPEN_REPARSE_POINT + OPEN_ALWAYS (never truncating before verification), then verify
         // both the opened handle's attributes (not a symlink) and its final resolved path (no ancestor junction/symlink).
-        uint access = write ? 0x40000000u : 0x80000000u;
+        // Request DELETE on write opens so a newly created mismatched file is deleted by handle (no post-close path race).
+        uint access = write ? 0x40010000u : 0x80000000u;
         uint share  = write ? 0u : 0x1u;
         uint disp   = write ? 4u : 3u;
         SafeFileHandle h = CreateFileW(path, access, share, IntPtr.Zero, disp, FILE_FLAG_OPEN_REPARSE_POINT, IntPtr.Zero);
         int openErr = Marshal.GetLastWin32Error();
+        if (h.IsInvalid && write && openErr == ERROR_ACCESS_DENIED) {
+            h = CreateFileW(path, 0x40000000u, share, IntPtr.Zero, 3u, FILE_FLAG_OPEN_REPARSE_POINT, IntPtr.Zero);
+            openErr = Marshal.GetLastWin32Error();
+            if (!h.IsInvalid) openErr = ERROR_ALREADY_EXISTS;
+        }
         if (h.IsInvalid) throw new System.ComponentModel.Win32Exception(openErr);
         bool createdNew = write && openErr != ERROR_ALREADY_EXISTS;
         try {
@@ -771,14 +788,11 @@ public static class VmlabAdminNet {
             if (write) fs.SetLength(0);
             return fs;
         } catch {
-            string createdActual = null;
             if (createdNew) {
-                var sb = new StringBuilder(1024);
-                uint len = GetFinalPathNameByHandleW(h, sb, (uint)sb.Capacity, 0);
-                if (len > 0 && len < sb.Capacity) createdActual = NormalizePath(sb.ToString(), false);
+                var dispInfo = new FILE_DISPOSITION_INFO { DeleteFile = true };
+                SetFileInformationByHandle(h, FileDispositionInfo, ref dispInfo, (uint)Marshal.SizeOf(typeof(FILE_DISPOSITION_INFO)));
             }
             h.Dispose();
-            if (createdActual != null) { try { File.Delete(createdActual); } catch { } }
             throw;
         }
     }
@@ -917,6 +931,13 @@ function Assert-NoReparsePointInPath([string]$path) {
     if (-not $parent -or $parent -eq $cur) { break }
     $cur = $parent.TrimEnd('\', '/')
   }
+}
+function Ensure-GuestDir([string]$path) {
+  # Uses [IO.Directory]::CreateDirectory (not New-Item -ItemType Directory, which throws on drive roots like 'C:\' in PS 5.1).
+  if (-not $path) { return }
+  Assert-NoReparsePointInPath $path
+  $null = [IO.Directory]::CreateDirectory($path)
+  Assert-NoReparsePointInPath $path
 }
 function Clear-RecordingFiles([string]$dir = 'C:\vmlab\rec') {
   # Remove only known flat non-reparse-point recording files (never elevated recursive delete on Users:Modify).
@@ -2007,17 +2028,13 @@ try {
           Add-Type -AssemblyName System.IO.Compression.FileSystem
           $a = $null
           try {
-            Assert-NoReparsePointInPath $d
-            New-Item -ItemType Directory -Force $d | Out-Null
-            Assert-NoReparsePointInPath $d
+            Ensure-GuestDir $d
             $a = [IO.Compression.ZipFile]::OpenRead($z)
             foreach ($e in $a.Entries) {
               $t = Join-Path $d $e.FullName
               Assert-NoReparsePointInPath $t
-              if (-not $e.Name) { New-Item -ItemType Directory -Force $t | Out-Null; Assert-NoReparsePointInPath $t; continue }
-              $tp = [IO.Path]::GetDirectoryName($t)
-              Assert-NoReparsePointInPath $tp
-              New-Item -ItemType Directory -Force $tp | Out-Null
+              if (-not $e.Name) { Ensure-GuestDir $t; continue }
+              Ensure-GuestDir ([IO.Path]::GetDirectoryName($t))
               $es = $e.Open()
               try {
                 $fs = [VmlabAdminNet]::OpenFileNoReparse($t, $true)
@@ -2041,8 +2058,7 @@ try {
             Assert-NoReparsePointInPath $d
             $t = if (Test-Path -LiteralPath $d -PathType Container) { Join-Path $d $leaf } else { $d }
             Assert-NoReparsePointInPath $t
-            $tp = [IO.Path]::GetDirectoryName($t)
-            if ($tp) { Assert-NoReparsePointInPath $tp; New-Item -ItemType Directory -Force $tp | Out-Null }
+            Ensure-GuestDir ([IO.Path]::GetDirectoryName($t))
             $inFs = [IO.File]::OpenRead($srcTmp)
             try {
               $outFs = [VmlabAdminNet]::OpenFileNoReparse($t, $true)

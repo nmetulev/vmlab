@@ -191,10 +191,23 @@ public class GuestAccounts
                 $childBlocked = $false; try { Assert-NoReparsePointInPath '{{Path.Combine(link, "secret.txt").Replace("'", "''")}}' } catch { $childBlocked = $_.Exception.Message -like '*reparse point*' }
                 $missingLeafBlocked = $false; try { Assert-NoReparsePointInPath '{{Path.Combine(link, "nested", "new.txt").Replace("'", "''")}}' } catch { $missingLeafBlocked = $_.Exception.Message -like '*reparse point*' }
 
-                # Handle-verified OpenFileNoReparse & ReadTextBoundedNoReparse
+                # Drive-root and nested directory creation (H1: Ensure-GuestDir must succeed on drive roots like 'C:\' in PS 5.1)
+                $driveRoot = [IO.Path]::GetPathRoot('{{plainPath.Replace("'", "''")}}')
+                $driveRootOk = $true; try { Ensure-GuestDir $driveRoot } catch { $driveRootOk = $false }
+                $nestedNewDir = '{{Path.Combine(dir, "a", "b").Replace("'", "''")}}'
+                Ensure-GuestDir $nestedNewDir
+                $nestedCreated = Test-Path -LiteralPath $nestedNewDir -PathType Container
+                $dirJuncBlocked = $false; try { Ensure-GuestDir '{{Path.Combine(link, "sub").Replace("'", "''")}}' } catch { $dirJuncBlocked = $_.Exception.Message -like '*reparse point*' }
+
+                # Handle-verified OpenFileNoReparse (create, shorter overwrite truncation, BOM strip, junction rejection, BY_HANDLE_FILE_INFORMATION size)
                 $fsW = [VmlabAdminNet]::OpenFileNoReparse('{{writePlainPath.Replace("'", "''")}}', $true)
-                try { $b = [Text.Encoding]::UTF8.GetBytes('hello-safe'); $fsW.Write($b, 0, $b.Length) } finally { $fsW.Dispose() }
+                try { $b = [Text.Encoding]::UTF8.GetBytes('hello-safe-longer-text'); $fsW.Write($b, 0, $b.Length) } finally { $fsW.Dispose() }
+                $fsW2 = [VmlabAdminNet]::OpenFileNoReparse('{{writePlainPath.Replace("'", "''")}}', $true)
+                try { $b = [byte[]]@(0xEF, 0xBB, 0xBF) + [Text.Encoding]::UTF8.GetBytes('short'); $fsW2.Write($b, 0, $b.Length) } finally { $fsW2.Dispose() }
                 $readBack = [VmlabAdminNet]::ReadTextBoundedNoReparse('{{writePlainPath.Replace("'", "''")}}', 64)
+                $readJuncBlocked = $false; try { $null = [VmlabAdminNet]::ReadTextBoundedNoReparse('{{Path.Combine(link, "secret.txt").Replace("'", "''")}}', 64) } catch { $readJuncBlocked = $_.Exception.Message -like '*reparse point*' }
+                $bhfiType = [VmlabAdminNet].GetNestedType('BY_HANDLE_FILE_INFORMATION', [Reflection.BindingFlags]'NonPublic')
+                $bhfiSize = [Runtime.InteropServices.Marshal]::SizeOf([Activator]::CreateInstance($bhfiType))
                 $bigBlocked = $false; try { $null = [VmlabAdminNet]::ReadTextBoundedNoReparse('{{bigPath.Replace("'", "''")}}', 64) } catch { $bigBlocked = $_.Exception.Message -like '*size limit*' }
                 $writeExistingBlocked = $false; try { $null = [VmlabAdminNet]::OpenFileNoReparse('{{Path.Combine(link, "secret.txt").Replace("'", "''")}}', $true) } catch { $writeExistingBlocked = $_.Exception.Message -like '*reparse point*' }
                 $writeNewBlocked = $false; try { $null = [VmlabAdminNet]::OpenFileNoReparse('{{Path.Combine(link, "brandnew.txt").Replace("'", "''")}}', $true) } catch { $writeNewBlocked = $_.Exception.Message -like '*reparse point*' }
@@ -206,9 +219,9 @@ public class GuestAccounts
                 $pulledText = Get-Content -LiteralPath '{{dstOk.Replace("'", "''")}}' -Raw
                 $script:invokes = 0; $script:removals = 0
                 $pullBlocked = $false; try { Pull-File '{{Path.Combine(link, "secret.txt").Replace("'", "''")}}' '{{dstBlocked.Replace("'", "''")}}' -NoReparsePoint } catch { $pullBlocked = $_.Exception.Message -like '*reparse point*' }
-                "plain=$plainOk;direct=$directBlocked;child=$childBlocked;missingLeaf=$missingLeafBlocked;readBack=$readBack;big=$bigBlocked;wExist=$writeExistingBlocked;wNew=$writeNewBlocked;secret=$secretIntact;noStray=$noStrayNew;pulled=$pulledText;pullBlk=$pullBlocked;inv=$script:invokes;rem=$script:removals;dstLen=$((Get-Item -LiteralPath '{{dstBlocked.Replace("'", "''")}}').Length)"
+                "plain=$plainOk;direct=$directBlocked;child=$childBlocked;missingLeaf=$missingLeafBlocked;driveRoot=$driveRootOk;nested=$nestedCreated;dirJunc=$dirJuncBlocked;readBack=$readBack;readJunc=$readJuncBlocked;bhfi=$bhfiSize;big=$bigBlocked;wExist=$writeExistingBlocked;wNew=$writeNewBlocked;secret=$secretIntact;noStray=$noStrayNew;pulled=$pulledText;pullBlk=$pullBlocked;inv=$script:invokes;rem=$script:removals;dstLen=$((Get-Item -LiteralPath '{{dstBlocked.Replace("'", "''")}}').Length)"
                 """);
-            Assert.Equal("plain=True;direct=True;child=True;missingLeaf=True;readBack=hello-safe;big=True;wExist=True;wNew=True;secret=True;noStray=True;pulled=ok-plain;pullBlk=True;inv=1;rem=0;dstLen=0", check);
+            Assert.Equal("plain=True;direct=True;child=True;missingLeaf=True;driveRoot=True;nested=True;dirJunc=True;readBack=short;readJunc=True;bhfi=52;big=True;wExist=True;wNew=True;secret=True;noStray=True;pulled=ok-plain;pullBlk=True;inv=1;rem=0;dstLen=0", check);
         }
         finally
         {
@@ -224,7 +237,9 @@ public class GuestAccounts
         var dir = Directory.CreateTempSubdirectory("vmlab-clearrec-").FullName;
         var outside = Directory.CreateTempSubdirectory("vmlab-clearrec-out-").FullName;
         var rec = Path.Combine(dir, "rec");
+        var recAllowlisted = Path.Combine(dir, "rec-allowlisted");
         var juncInRec = Path.Combine(rec, "junc");
+        var juncStop = Path.Combine(recAllowlisted, "stop");
         var juncRec = Path.Combine(dir, "rec-junc");
         try
         {
@@ -235,7 +250,12 @@ public class GuestAccounts
             File.WriteAllText(Path.Combine(rec, "sub", "keep.txt"), "keep");
             File.WriteAllText(Path.Combine(outside, "started"), "canary");
 
+            // Allowlisted filenames that are a junction ('stop') or directory ('result.json') must not be deleted.
+            Directory.CreateDirectory(recAllowlisted);
+            Directory.CreateDirectory(Path.Combine(recAllowlisted, "result.json"));
+            File.WriteAllText(Path.Combine(recAllowlisted, "result.json", "inside.txt"), "stay");
             using (var p = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("cmd.exe", $"/c mklink /J \"{juncInRec}\" \"{outside}\"") { CreateNoWindow = true, UseShellExecute = false })!) p.WaitForExit();
+            using (var p = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("cmd.exe", $"/c mklink /J \"{juncStop}\" \"{outside}\"") { CreateNoWindow = true, UseShellExecute = false })!) p.WaitForExit();
             using (var p = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("cmd.exe", $"/c mklink /J \"{juncRec}\" \"{outside}\"") { CreateNoWindow = true, UseShellExecute = false })!) p.WaitForExit();
 
             var initFile = Path.Combine(dir, "init.ps1");
@@ -244,6 +264,7 @@ public class GuestAccounts
             Ps.RunCode($$"""
                 . '{{initFile.Replace("'", "''")}}'
                 Clear-RecordingFiles '{{rec.Replace("'", "''")}}'
+                Clear-RecordingFiles '{{recAllowlisted.Replace("'", "''")}}'
                 Clear-RecordingFiles '{{juncRec.Replace("'", "''")}}'
                 """);
 
@@ -251,11 +272,14 @@ public class GuestAccounts
                 Assert.False(File.Exists(Path.Combine(rec, f)));
             Assert.True(File.Exists(Path.Combine(rec, "other.txt")));
             Assert.True(File.Exists(Path.Combine(rec, "sub", "keep.txt")));
+            Assert.True(Directory.Exists(juncStop));
+            Assert.True(File.Exists(Path.Combine(recAllowlisted, "result.json", "inside.txt")));
             Assert.Equal("canary", File.ReadAllText(Path.Combine(outside, "started")));
         }
         finally
         {
             if (Directory.Exists(juncInRec)) try { Directory.Delete(juncInRec, false); } catch { }
+            if (Directory.Exists(juncStop)) try { Directory.Delete(juncStop, false); } catch { }
             if (Directory.Exists(juncRec)) try { Directory.Delete(juncRec, false); } catch { }
             try { Directory.Delete(dir, true); } catch { }
             try { Directory.Delete(outside, true); } catch { }

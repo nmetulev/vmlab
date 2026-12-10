@@ -23,7 +23,7 @@ public class BuildImage
             "$stopVm = if ($finalInvoke) { $cmds | Where-Object { $_.GetCommandName() -eq 'Stop-VM' -and $_.Extent.StartOffset -gt $finalInvoke.Extent.EndOffset } | Select-Object -First 1 }; " +
             "$cmdNames = @($cmds | ForEach-Object { $_.GetCommandName() } | Where-Object { $_ }); " +
             "$paramNames = @($params | ForEach-Object { $_.ParameterName }); " +
-            "$devMode = [bool]($cmds | Where-Object { $_.GetCommandName() -eq 'reg' -and $_.Extent.Text -match 'AllowDevelopmentWithoutDevLicense' } | Select-Object -First 1); " +
+            "$devMode = [bool]($cmds | Where-Object { $_.GetCommandName() -in 'reg','reg.exe','Invoke-NativeChecked' -and $_.Extent.Text -match 'AllowDevelopmentWithoutDevLicense' } | Select-Object -First 1); " +
             "@{ " +
             "  parseErrors = $errs.Count; " +
             "  offlinePoliciesBeforeVm = ($null -ne $policyCall -and $null -ne $newVm -and $policyCall.Extent.StartOffset -lt $newVm.Extent.StartOffset); " +
