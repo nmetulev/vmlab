@@ -435,7 +435,7 @@ public class CoreFunctions
             var code = $$"""
                 $ErrorActionPreference = 'Stop'
                 $ast = [Management.Automation.Language.Parser]::ParseFile('{{corePath}}', [ref]$null, [ref]$null)
-                foreach ($fn in 'Clear-VmCache','Test-Owner','Test-StandbyEnabled','New-AdminMutexSecurity','New-StandbyMutex','Invoke-WithStandbyLock','Done','Invoke-Request') {
+                foreach ($fn in 'Clear-VmCache','Test-Owner','Test-StandbyEnabled','Get-VmMemoryConfig','Set-VmMemoryMode','New-AdminMutexSecurity','New-StandbyMutex','Invoke-WithStandbyLock','Done','Invoke-Request') {
                   . ([scriptblock]::Create($ast.Find({ param($a) $a -is [Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq $fn }, $true).Extent.Text))
                 }
                 $images = '{{imgDir}}'; $clones = '{{cloneDir}}'
@@ -905,7 +905,7 @@ public class CoreFunctions
             var code = $$"""
                 $ErrorActionPreference = 'Stop'
                 $ast = [Management.Automation.Language.Parser]::ParseFile('{{corePath}}', [ref]$null, [ref]$null)
-                foreach ($fn in 'Clear-VmCache','Get-VmCloneFiles','Remove-VmAndDisks','Test-StandbyEnabled','Done','Invoke-Request') {
+                foreach ($fn in 'Clear-VmCache','Get-VmCloneFiles','Remove-VmAndDisks','Test-StandbyEnabled','Get-VmMemoryConfig','Set-VmMemoryMode','Done','Invoke-Request') {
                   . ([scriptblock]::Create($ast.Find({ param($a) $a -is [Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq $fn }, $true).Extent.Text))
                 }
                 $images = '{{imgDir}}'; $clones = '{{cloneDir}}'

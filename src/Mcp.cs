@@ -30,7 +30,8 @@ static class Mcp
 
     internal static JsonArray Tools() => new(
         Tool("vm_new", "Create a fresh throwaway Windows VM (signed in, unlocked desktop, internet only) from a base image (see vm_images; default: the default image). Takes about a minute; delete it with vm_rm when done. Returns its name, image and Windows build.",
-            new() { ["name"] = S("optional name"), ["image"] = S("base image name (default: the default image)"), ["cpu"] = N("virtual processors, 1-16 (default 4)"), ["memory_gb"] = N("memory in GB, 2-32 (default 4)"),
+            new() { ["name"] = S("optional name"), ["image"] = S("base image name (default: the default image)"), ["cpu"] = N("virtual processors, 1-16 (default 4)"), ["memory_gb"] = N("maximum memory in GB, 2-32 (default 4; Hyper-V Dynamic Memory by default)"),
+                ["static_memory"] = new JsonObject { ["type"] = "boolean", ["description"] = "pin full memory_gb up front instead of Hyper-V Dynamic Memory (default false)" },
                 ["offline"] = new JsonObject { ["type"] = "boolean", ["description"] = "no network at all (default false: internet only)" } }),
         Tool("vm_images", "List the base images: name, Windows edition and build, size, how many VMs use each, which is the default, and when an evaluation image expires.", new()),
         Tool("vm_stop", "Shut the VM down cleanly and keep its disk; vm_start boots it back to its signed-in desktop with everything copied into it still there.", new() { ["vm"] = S("VM name") }, "vm"),
@@ -52,17 +53,21 @@ static class Mcp
         Tool("vm_wait", "Keep waiting for a call that returned a job id (up to ~45 s per call), then return its result.", new() { ["job"] = S("job id") }, "job")
     );
 
+    internal static JsonObject BuildNewRequest(JsonObject a) => new()
+    {
+        ["verb"] = "new", ["name"] = a["name"]?.GetValue<string>(), ["image"] = a["image"]?.GetValue<string>(),
+        ["offline"] = a["offline"]?.GetValue<bool>() == true,
+        ["staticMemory"] = a["static_memory"]?.GetValue<bool>() == true,
+        ["cpu"] = (int)(a["cpu"]?.GetValue<double>() ?? 4), ["memGB"] = (int)(a["memory_gb"]?.GetValue<double>() ?? 4),
+    };
+
     static Task<JsonObject> Start(string tool, JsonObject a)
     {
         string Arg(string k) => a[k]?.GetValue<string>() ?? throw new ArgumentException($"missing {k}");
         int Timeout() => (int)(a["timeout_sec"]?.GetValue<double>() ?? 600) is >= 10 and <= 3600 and var t ? t : throw new ArgumentException("timeout_sec must be 10 to 3600");
         return tool switch
         {
-            "vm_new" => Client.Call(new()
-            {
-                ["verb"] = "new", ["name"] = a["name"]?.GetValue<string>(), ["image"] = a["image"]?.GetValue<string>(), ["offline"] = a["offline"]?.GetValue<bool>() == true,
-                ["cpu"] = (int)(a["cpu"]?.GetValue<double>() ?? 4), ["memGB"] = (int)(a["memory_gb"]?.GetValue<double>() ?? 4),
-            }),
+            "vm_new" => Client.Call(BuildNewRequest(a)),
             "vm_images" => Client.Call(new() { ["verb"] = "images" }),
             "vm_stop" => Client.Call(new() { ["verb"] = "stop", ["name"] = Arg("vm") }),
             "vm_exec" => Client.Call(new() { ["verb"] = "exec", ["name"] = Arg("vm"), ["script"] = Arg("script"), ["timeout"] = Timeout() }, Timeout() + 180),
@@ -167,7 +172,7 @@ static class Mcp
                 if (r["stdout"]?.GetValue<string>() is { Length: > 0 } o) text += "\n" + o.TrimEnd();
                 if (r["stderr"]?.GetValue<string>() is { Length: > 0 } e) text += "\n--- stderr ---\n" + e.TrimEnd();
                 return (text, exit != "0");
-            case "vm_new": return ($"Created VM {r["name"]} in {r["sec"]} s from image '{r["image"]}' ({r["windows"]}), {Cli.Cores(r["cpu"])}, {r["memGB"]} GB.", false);
+            case "vm_new": return ($"Created VM {r["name"]} in {r["sec"]} s from image '{r["image"]}' ({r["windows"]}), {Cli.Cores(r["cpu"])}, {r["memGB"]} GB{(r["dynamicMemory"]?.GetValue<bool>() == false ? " (static)" : "")}.", false);
             case "vm_stop": return ($"{A("vm")} is off; its disk is kept. vm_start boots it again.", false);
             case "vm_images":
                 var images = r["images"]!.AsArray();
@@ -180,10 +185,12 @@ static class Mcp
             case "vm_start": return ($"{A("vm")} is running and signed in ({r["sec"]} s).", false);
             case "vm_reset": return ($"Reset VM {A("vm")} to clean desktop ({r["sec"]} s).", false);
             default:
-                var vms = r["vms"]!.AsArray();
-                return (vms.Count == 0 ? "No VMs." : string.Join("\n", vms.Select(v => $"{v!["name"]}: {v["state"]}, up {v["uptime"]} min, {Cli.Cores(v["cpu"])}, {v["memGB"]} GB, image '{v["image"]}'{(v["windows"] is { } w ? $" ({w})" : "")}")), false);
+                return (FormatList(r["vms"]!.AsArray()), false);
         }
     }
+
+    internal static string FormatList(JsonArray vms) =>
+        vms.Count == 0 ? "No VMs." : string.Join("\n", vms.Select(v => $"{v!["name"]}: {v["state"]}, up {v["uptime"]} min, {Cli.Cores(v["cpu"])}, {Cli.Memory(v.AsObject())}, image '{v["image"]}'{(v["windows"] is { } w ? $" ({w})" : "")}"));
     // Why a JSON-RPC message can't be handled, or null if it can. Bad messages get an error reply; the server goes on.
     internal static string? Invalid(JsonObject m)
     {
