@@ -93,8 +93,19 @@ static partial class Setup
         if (host.StartsWith("False")) throw new InvalidOperationException("Hyper-V is installed but not running. Restart the PC; if that doesn't help, turn on virtualization in the PC's BIOS/UEFI settings.");
         if (host.EndsWith("False")) throw new InvalidOperationException("Hyper-V's 'Default Switch' is missing. vmlab needs it for the VMs' internet; Windows 10/11 creates it (Windows Server doesn't).");
 
+        // Validate C:\ProgramData\vmlab ownership and absence of links before reading config or replaying reset journals.
+        AssertDataDirTrusted();
+        // Recover any VM left with hidden standby Notes by an interrupted reset before inspecting VMs.
+        RepairInterruptedResets();
         // Rebuilding an image deletes the VMs made from it, which may be someone's running work: only when asked to.
         var oldFile = Config.Load().Images.TryGetValue(imageName, out var existing) ? existing.File : null;
+        bool hadImageBeforeBuild = oldFile is not null;
+        if (rebuild && oldFile is null)
+        {
+            var targetPath = Path.Combine(Paths.Images, $"{imageName}.vhdx");
+            if (File.Exists(targetPath))
+                throw new InvalidOperationException($"unregistered file already exists at {targetPath}. Delete or move it first, then run setup again.");
+        }
         var vms = rebuild && oldFile is not null ? VmlabVms(oldFile) : [];
         if (vms.Length > 0 && !force)
             throw new InvalidOperationException($"rebuilding image '{imageName}' deletes the {vms.Length} VMs made from it ({string.Join(", ", vms.Select(v => v.Name))}). Delete them first (vmlab rm), or run setup again with --force.");
@@ -114,7 +125,8 @@ static partial class Setup
             Say("Building the base image from " + image);
             var work = Path.Combine(Paths.Data, "tmp", "setup-" + Guid.NewGuid().ToString("N"));
             ExtractScripts(work);
-            newImage = Path.Combine(Paths.Images, $"{imageName}-new.vhdx");
+            // Leading '.' is disallowed by Config.ValidName, so this staging file can never collide with a registered image.
+            newImage = Path.Combine(Paths.Images, $".{imageName}.{Guid.NewGuid():N}.tmp.vhdx");
             password = "Vm!" + Convert.ToHexString(RandomNumberGenerator.GetBytes(12));
             // The password goes in a file only SYSTEM and Administrators can read, not on a command line.
             var pwFile = Path.Combine(work, "password.txt");
@@ -124,11 +136,23 @@ static partial class Setup
             try { Directory.Delete(work, true); } catch { }
             if (download is not null) try { Directory.Delete(download, true); } catch { }
             if (code != 0) { TryDelete(newImage); throw new InvalidOperationException("building the base image failed (see above). Nothing was changed."); }
-            // Someone may have created VMs during the build.
-            if (!force && oldFile is not null && VmlabVms(oldFile) is { Length: > 0 } made)
+            // Re-check config after the build: a concurrent 'vmlab image save' may have created this image name
+            // (or someone may have created VMs from it) while the image was being built.
+            oldFile = Config.Load().Images.TryGetValue(imageName, out var existingAfterBuild) ? existingAfterBuild.File : null;
+            if (!hadImageBeforeBuild && oldFile is not null)
             {
                 TryDelete(newImage);
-                throw new InvalidOperationException($"VMs were created while the image was being built ({string.Join(", ", made.Select(v => v.Name))}). Nothing was changed; delete them or use --force.");
+                throw new InvalidOperationException($"image '{imageName}' was created while setup was running. Nothing was changed; run setup again to replace it (with --force if it has VMs).");
+            }
+            if (!force && oldFile is not null)
+            {
+                try
+                {
+                    RepairInterruptedResets();
+                    if (VmlabVms(oldFile) is { Length: > 0 } made)
+                        throw new InvalidOperationException($"VMs were created while the image was being built ({string.Join(", ", made.Select(v => v.Name))}). Nothing was changed; delete them or use --force.");
+                }
+                catch { TryDelete(newImage); throw; }
             }
         }
 
@@ -141,7 +165,11 @@ static partial class Setup
         {
             Say("Stopping the vmlab service");
             Run("sc.exe", "stop vmlab", check: false);
-            if (!WaitFor("STOPPED")) throw new InvalidOperationException("the vmlab service didn't stop, so nothing was changed. Try again in a minute.");
+            if (!WaitFor("STOPPED"))
+            {
+                if (newImage is not null) TryDelete(newImage);
+                throw new InvalidOperationException("the vmlab service didn't stop, so nothing was changed. Try again in a minute.");
+            }
             stoppedService = true;
             serviceWasRunning = false;
         }
@@ -149,6 +177,9 @@ static partial class Setup
         Config cfg;
         try
         {
+            // Stopping the service may have interrupted an active 'vmlab reset' worker; recover inside try/finally
+            // so any failure still restarts the service and cleans up newImage.
+            if (stoppedService) RepairInterruptedResets();
             Directory.CreateDirectory(Paths.Program);
             if (newExe)
             {
@@ -161,7 +192,7 @@ static partial class Setup
             }
             ExtractScripts(Paths.Scripts);
             if (newImage is not null)
-                SwapImage(imageName, newImage, new ImageInfo { File = $"{imageName}.vhdx", Password = password!, EvalExpires = eval ? DateTime.Today.AddDays(Eval.Days).ToString("yyyy-MM-dd") : null, Owner = sid });
+                SwapImage(imageName, newImage, new ImageInfo { File = $"{imageName}.vhdx", Password = password!, EvalExpires = eval ? DateTime.Today.AddDays(Eval.Days).ToString("yyyy-MM-dd") : null, Owner = sid }, force, serviceWasRunning, allowReplace: hadImageBeforeBuild);
             // Reload and merge delta under cross-process config lock so concurrent live-service image changes are never clobbered.
             cfg = Config.Update(c =>
             {
@@ -171,6 +202,11 @@ static partial class Setup
             // Only remove standby VMs directly when the service is stopped/not running; otherwise reconcile via the live service.
             if (!serviceWasRunning && (newExe || newImage is not null || !cfg.EffectiveStandby))
                 RemoveStandbyVms();
+        }
+        catch
+        {
+            if (newImage is not null) TryDelete(newImage);
+            throw;
         }
         finally
         {
@@ -209,25 +245,101 @@ static partial class Setup
 
     // Deletes the VMs made from the image being replaced (and their disks), then puts the new image in place. The old
     // image is kept until the new one and its password are both saved, and put back if anything fails.
-    static void SwapImage(string name, string newImage, ImageInfo info)
+    internal static void SwapImage(
+        string name,
+        string newImage,
+        ImageInfo info,
+        bool force,
+        bool serviceRunning,
+        bool allowReplace = true,
+        string? imagesDir = null,
+        Func<Config>? loadConfig = null,
+        Func<Action<Config>, Config>? updateConfig = null,
+        Func<string, (Guid Id, string Name)[]>? getVmlabVms = null,
+        Func<string, (Guid Id, string Name)[]>? getStandbyVms = null,
+        Action<Guid, bool>? removeVm = null)
     {
-        Config.Load().Images.TryGetValue(name, out var before);
+        loadConfig ??= Config.Load;
+        updateConfig ??= Config.Update;
+        getVmlabVms ??= VmlabVms;
+        getStandbyVms ??= StandbyVms;
+        removeVm ??= RemoveVmById;
+        string PathOf(ImageInfo i) => imagesDir is not null ? Path.Combine(imagesDir, i.File) : i.Path;
+        var target = PathOf(info);
+
+        if (serviceRunning)
+        {
+            // Service stayed running because this image name did not exist before the swap. Re-check inside Config.Update
+            // under the cross-process config lock before moving the file so a concurrent 'vmlab image save' cannot bypass
+            // --force or service-stop checks.
+            bool moved = false;
+            try
+            {
+                updateConfig(c =>
+                {
+                    if (c.Images.ContainsKey(name))
+                        throw new InvalidOperationException($"image '{name}' was created while setup was running. Nothing was changed; run setup again to replace it (with --force if it has VMs).");
+                    if (File.Exists(target))
+                        throw new InvalidOperationException($"unregistered file already exists at {target}. Delete or move it first, then run setup again.");
+                    File.Move(newImage, target);
+                    moved = true;
+                    c.Images[name] = info;
+                    if (!c.Images.ContainsKey(c.DefaultImage)) c.DefaultImage = name;
+                });
+            }
+            catch
+            {
+                if (moved) TryDelete(target);
+                TryDelete(newImage);
+                throw;
+            }
+            return;
+        }
+
+        // Service is stopped (or not installed); re-check config and enforce --force / allowReplace before deleting any VMs.
+        loadConfig().Images.TryGetValue(name, out var before);
+        if (!allowReplace && before is not null)
+        {
+            TryDelete(newImage);
+            throw new InvalidOperationException($"image '{name}' was created while setup was running. Nothing was changed; run setup again to replace it (with --force if it has VMs).");
+        }
+        if (!allowReplace && File.Exists(target))
+        {
+            TryDelete(newImage);
+            throw new InvalidOperationException($"unregistered file already exists at {target}. Delete or move it first, then run setup again.");
+        }
         if (before is not null)
         {
-            foreach (var vm in VmlabVms(before.File)) RemoveVmById(vm.Id, requireStandby: false);
-            foreach (var vm in StandbyVms(before.File)) RemoveVmById(vm.Id, requireStandby: true);
-            var left = VmlabVms(before.File).Concat(StandbyVms(before.File)).Select(v => v.Name).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
-            if (left.Length > 0) throw new InvalidOperationException($"couldn't delete {string.Join(", ", left)}; the old image is still in place.");
+            var vms = getVmlabVms(before.File);
+            if (vms.Length > 0 && !force)
+            {
+                TryDelete(newImage);
+                throw new InvalidOperationException($"rebuilding image '{name}' deletes the {vms.Length} VMs made from it ({string.Join(", ", vms.Select(v => v.Name))}). Delete them first (vmlab rm), or run setup again with --force.");
+            }
+            foreach (var vm in vms) removeVm(vm.Id, false);
+            foreach (var vm in getStandbyVms(before.File)) removeVm(vm.Id, true);
+            var left = getVmlabVms(before.File).Concat(getStandbyVms(before.File)).Select(v => v.Name).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+            if (left.Length > 0)
+            {
+                TryDelete(newImage);
+                throw new InvalidOperationException($"couldn't delete {string.Join(", ", left)}; the old image is still in place.");
+            }
         }
-        var target = info.Path; var oldPath = before?.Path; var backup = target + ".old";
+        var oldPath = before is not null ? PathOf(before) : null;
+        var backup = target + ".old";
         TryDelete(backup);
         if (oldPath is not null && File.Exists(oldPath)) { File.SetAttributes(oldPath, FileAttributes.Normal); File.Move(oldPath, backup); }
         string? defaultBefore = null;
+        bool movedStopped = false;
         try
         {
             File.Move(newImage, target);
-            Config.Update(c =>
+            movedStopped = true;
+            updateConfig(c =>
             {
+                c.Images.TryGetValue(name, out var nowBefore);
+                if (!string.Equals(nowBefore?.File, before?.File, StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidOperationException($"image '{name}' changed while setup was running. Nothing was changed; run setup again.");
                 defaultBefore = c.DefaultImage;
                 c.Images[name] = info;
                 // The first image becomes the default.
@@ -236,32 +348,55 @@ static partial class Setup
         }
         catch
         {
-            if (File.Exists(backup)) { TryDelete(target); File.Move(backup, oldPath!); }
+            if (movedStopped) TryDelete(target);
+            if (File.Exists(backup)) File.Move(backup, oldPath!);
             if (defaultBefore is not null)
             {
-                Config.Update(c =>
+                updateConfig(c =>
                 {
                     if (before is not null) c.Images[name] = before; else c.Images.Remove(name);
                     c.DefaultImage = defaultBefore;
                 });
             }
+            TryDelete(newImage);
             throw;
         }
         TryDelete(backup);
     }
+
     public static int Uninstall(string[] a)
     {
         if (!IsAdmin()) return Elevate(["uninstall", .. a]);
         using var one = OneAtATime();
+        bool force = a.Contains("--force");
+        AssertDataDirTrusted();
+        RepairInterruptedResets();
         var vms = VmlabVms();
-        if (vms.Length > 0 && !a.Contains("--force"))
+        if (vms.Length > 0 && !force)
             throw new InvalidOperationException($"uninstalling deletes all {vms.Length} vmlab VMs on this PC ({string.Join(", ", vms.Select(v => v.Name))}). Delete them first (vmlab rm), or run again with --force.");
-        if (ServiceExists("vmlab")) { Run("sc.exe", "stop vmlab", check: false); WaitFor("STOPPED"); Run("sc.exe", "delete vmlab", check: false); }
+        bool hadService = ServiceExists("vmlab");
+        if (hadService) { Run("sc.exe", "stop vmlab", check: false); WaitFor("STOPPED"); }
+        // Stopping the service may have interrupted an active reset worker; recover any journaled Notes and re-check VMs
+        // inside try/catch so any failure restarts the service rather than leaving it stopped.
+        try
+        {
+            RepairInterruptedResets();
+            vms = VmlabVms();
+            if (vms.Length > 0 && !force)
+                throw new InvalidOperationException($"uninstalling deletes all {vms.Length} vmlab VMs on this PC ({string.Join(", ", vms.Select(v => v.Name))}). Delete them first (vmlab rm), or run again with --force.");
+        }
+        catch
+        {
+            if (hadService) Run("sc.exe", "start vmlab", check: false);
+            throw;
+        }
+        if (hadService) Run("sc.exe", "delete vmlab", check: false);
         foreach (var vm in vms) RemoveVmById(vm.Id, requireStandby: false);
         foreach (var vm in StandbyVms()) RemoveVmById(vm.Id, requireStandby: true);
         RemoveFromPath();
         var clonesDir = Path.Combine(Paths.Data, "clones");
         foreach (var f in Directory.Exists(clonesDir) ? Directory.GetFiles(clonesDir) : []) TryDelete(f);
+        SweepOrphanImageTemps(setupMutexName: "");
         if (a.Contains("--purge") && Directory.Exists(Paths.Data))
         {
             foreach (var f in Directory.GetFiles(Paths.Data, "*", SearchOption.AllDirectories)) File.SetAttributes(f, FileAttributes.Normal);
@@ -273,18 +408,54 @@ static partial class Setup
         return 0;
     }
 
+    // Verifies C:\ProgramData\vmlab is owned by SYSTEM/Administrators/TrustedInstaller and contains no junctions/symlinks
+    // before elevated setup/uninstall reads or deletes anything inside it.
+    internal static void AssertDataDirTrusted(string? dataDir = null)
+    {
+        var dir = dataDir ?? Paths.Data;
+        if (!Directory.Exists(dir)) return;
+        var di = new DirectoryInfo(dir);
+        if (di.Attributes.HasFlag(FileAttributes.ReparsePoint))
+            throw new InvalidOperationException($"{dir} is a link (junction or symlink), which vmlab never makes. Delete it, then run setup again.");
+        var owner = di.GetAccessControl(AccessControlSections.Owner).GetOwner(typeof(SecurityIdentifier))?.Value;
+        if (owner is not ("S-1-5-18" or "S-1-5-32-544" or "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464"))
+            throw new InvalidOperationException($"{dir} wasn't created by an administrator (its owner is {owner}), so vmlab can't trust it. Delete it, then run setup again.");
+        if (FindLink(dir) is { } link)
+            throw new InvalidOperationException($"{link} is a link (junction or symlink), which vmlab never makes. Delete it, then run setup again.");
+    }
+
+    // Removes orphaned .*.tmp.vhdx staging files left by a cancelled image-save or aborted setup.
+    // Skips cleanly if setupMutexName is currently held by a live setup process.
+    internal static void SweepOrphanImageTemps(string? imagesDir = null, string setupMutexName = @"Global\vmlab-setup")
+    {
+        var dir = imagesDir ?? Paths.Images;
+        if (!Directory.Exists(dir)) return;
+        Mutex? mtx = null;
+        bool locked = false;
+        try
+        {
+            if (setupMutexName.Length > 0)
+            {
+                mtx = new Mutex(false, setupMutexName);
+                try { locked = mtx.WaitOne(0); } catch (AbandonedMutexException) { locked = true; }
+                if (!locked) return;
+            }
+            foreach (var f in Directory.GetFiles(dir, ".*.tmp.vhdx")) TryDelete(f);
+        }
+        catch { }
+        finally
+        {
+            if (locked && mtx is not null) { try { mtx.ReleaseMutex(); } catch { } }
+            mtx?.Dispose();
+        }
+    }
+
     // C:\ProgramData\vmlab holds the config (allowed users, VM password) and the scripts' inputs, so only SYSTEM and
     // Administrators may change it. Any user can create folders in ProgramData, so a folder someone else made first, or
     // one with links in it, is refused rather than adopted.
     static void SecureData(string sid)
     {
-        if (Directory.Exists(Paths.Data))
-        {
-            var owner = new DirectoryInfo(Paths.Data).GetAccessControl(AccessControlSections.Owner).GetOwner(typeof(SecurityIdentifier))?.Value;
-            if (owner is not ("S-1-5-18" or "S-1-5-32-544" or "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464"))
-                throw new InvalidOperationException($"{Paths.Data} wasn't created by an administrator (its owner is {owner}), so vmlab can't trust it. Delete it, then run setup again.");
-            if (FindLink(Paths.Data) is { } link) throw new InvalidOperationException($"{link} is a link (junction or symlink), which vmlab never makes. Delete it, then run setup again.");
-        }
+        AssertDataDirTrusted();
         Directory.CreateDirectory(Paths.Data);
         // A new access list replaces whatever was there: SYSTEM and Administrators only, inherited by everything inside.
         var acl = new DirectorySecurity();
@@ -337,15 +508,68 @@ static partial class Setup
         return o;
     }
 
+    internal const string StrandedClaimPred = "$_.Name -like 'vmlab-standby-*' -and $_.Notes -match '^vmlab(;|$)' -and $_.State -eq 'Saved' -and [bool](Get-VMSnapshot -VM $_ -Name 'vmlab-clean' -EA SilentlyContinue)";
+    internal const string UserVmFilter = "$_.Notes -match '^vmlab(;|$)' -and -not (" + StrandedClaimPred + ")";
+    internal const string StandbyVmFilter = "$_.Name -like 'vmlab-standby-*' -and ($_.Notes -like 'vmlab-standby*' -or (" + StrandedClaimPred + "))";
+
+    internal const string RepairResetScript =
+        "$data=$env:VMLAB_DATA; $mName=$env:VMLAB_MUTEX; $mtx=$null; $locked=$false; " +
+        "function Test-Busy($vm) { if (-not $vm) { return $false }; if ($vm.State.ToString() -in 'Stopping','Saving','Pausing','Reset','Starting','Resuming','FastSaving','ForceShutdown','ForceReboot') { return $true }; foreach ($op in @($vm.OperationalStatus | ? { $_ } | % { $_.ToString() })) { if ($op -in 'ApplyingSnapshot','CreatingSnapshot','DeletingSnapshot','MergingDisks') { return $true } }; $false }; " +
+        "try { " +
+        "if ($mName -like 'Global\\*') { " +
+        "$ms=New-Object System.Security.AccessControl.MutexSecurity; " +
+        "$ms.AddAccessRule((New-Object System.Security.AccessControl.MutexAccessRule((New-Object System.Security.Principal.SecurityIdentifier 'S-1-5-18'),[System.Security.AccessControl.MutexRights]::FullControl,[System.Security.AccessControl.AccessControlType]::Allow))); " +
+        "$ms.AddAccessRule((New-Object System.Security.AccessControl.MutexAccessRule((New-Object System.Security.Principal.SecurityIdentifier 'S-1-5-32-544'),[System.Security.AccessControl.MutexRights]::FullControl,[System.Security.AccessControl.AccessControlType]::Allow))); " +
+        "$cn=$false; $mtx=New-Object System.Threading.Mutex($false,$mName,[ref]$cn,$ms) " +
+        "} else { $mtx=New-Object System.Threading.Mutex($false,$mName) }; " +
+        "try { $locked=$mtx.WaitOne(30000) } catch [System.Threading.AbandonedMutexException] { $locked=$true }; " +
+        "if (-not $locked) { return }; " +
+        "foreach ($f in @([IO.Directory]::GetFiles($data,'reset-*.notes'))) { try { " +
+        "if (([IO.File]::GetAttributes($f) -band [IO.FileAttributes]::ReparsePoint) -ne 0) { continue }; " +
+        "$leaf=[IO.Path]::GetFileName($f); if ($leaf -notmatch '^reset-([0-9a-fA-F-]{36})\\.notes$') { Remove-Item -LiteralPath $f -Force -EA SilentlyContinue; continue }; " +
+        "$id=[guid]$Matches[1]; $raw=Get-Content -LiteralPath $f -Raw -EA Stop; $notes=if($null -ne $raw){$raw.Trim()}else{''}; " +
+        "if ($notes -notmatch '^vmlab(;|$)') { Remove-Item -LiteralPath $f -Force -EA SilentlyContinue; continue }; " +
+        "$v=$null; $ok=$false; try { $v=Get-VM -Id $id -EA Stop; $ok=$true } catch { if ($_.CategoryInfo.Category -eq 'ObjectNotFound' -or $_.FullyQualifiedErrorId -like 'ObjectNotFound,*' -or $_.Exception.Message -match 'unable to find|cannot find|no .*found|does not exist') { $ok=$true } }; " +
+        "if (-not $ok) { continue }; " +
+        "if (-not $v -or $v.Name -like 'vmlab-standby-*') { Remove-Item -LiteralPath $f -Force -EA SilentlyContinue; continue }; " +
+        "$tw=[Diagnostics.Stopwatch]::StartNew(); while ($tw.Elapsed.TotalSeconds -lt 15 -and $v -and (Test-Busy $v)) { Start-Sleep -Milliseconds 200; $v=Get-VM -Id $id -EA Stop }; " +
+        "if (-not $v) { Remove-Item -LiteralPath $f -Force -EA SilentlyContinue; continue }; " +
+        "if (Test-Busy $v) { continue }; " +
+        "if ($v.Notes -eq $notes) { Remove-Item -LiteralPath $f -Force -EA SilentlyContinue } " +
+        "elseif ($v.Notes -like 'vmlab-standby*') { Set-VM -VM $v -Notes $notes -EA Stop; $vn=Get-VM -Id $id -EA Stop; if ($vn -and $vn.Notes -eq $notes) { Remove-Item -LiteralPath $f -Force -EA SilentlyContinue } } " +
+        "else { Remove-Item -LiteralPath $f -Force -EA SilentlyContinue } " +
+        "} catch { } } " +
+        "} finally { if ($locked -and $mtx) { try { $mtx.ReleaseMutex() } catch { } }; if ($mtx) { $mtx.Dispose() } }";
+
+    // Replays any pending C:\ProgramData\vmlab\reset-*.notes journals left by a killed reset worker so VmlabVms sees
+    // the VM's restored owner Notes before setup/uninstall enforces --force or deletes disks. Fails closed if any
+    // journal remains unresolved so destructive actions never proceed while a VM may still be hidden under standby Notes.
+    internal static void RepairInterruptedResets(
+        string? dataDir = null,
+        Func<string, Dictionary<string, string>, string>? runPs = null,
+        string mutexName = @"Global\vmlab-standby-claim",
+        bool failIfUnresolved = true)
+    {
+        var dir = dataDir ?? Paths.Data;
+        if (!Directory.Exists(dir) || Directory.GetFiles(dir, "reset-*.notes").Length == 0) return;
+        (runPs ?? RunPsWithEnv)(RepairResetScript, new() { ["VMLAB_DATA"] = dir, ["VMLAB_MUTEX"] = mutexName });
+        if (failIfUnresolved)
+        {
+            var remaining = Directory.GetFiles(dir, "reset-*.notes");
+            if (remaining.Length > 0)
+                throw new InvalidOperationException($"could not finish recovering {remaining.Length} interrupted VM reset(s) ({string.Join(", ", remaining.Select(Path.GetFileName))}); wait a moment and try again.");
+        }
+    }
+
     // vmlab VMs (of every user); with imageFile, walks parent VHD/AVHDX chains comparing canonical full paths against
     // images\<imageFile>, failing closed if any VM's disk chain cannot be resolved to a base image.
     static (Guid Id, string Name)[] VmlabVms(string? imageFile = null)
     {
         if (imageFile is null)
-            return ParseVmLines(RunPsWithEnv("Get-VM | ? Notes -match '^vmlab(;|$)' | % { \"$($_.Id)|$($_.Name)\" }", [])
+            return ParseVmLines(RunPsWithEnv($"Get-VM | ? {{ {UserVmFilter} }} | % {{ \"$($_.Id)|$($_.Name)\" }}", [])
                 .Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries));
         var lines = RunPsWithEnv(
-            "$t=$env:VMLAB_TARGET; $imgDir=$env:VMLAB_IMGDIR; Get-VM | ? Notes -match '^vmlab(;|$)' | % { $c=(@(Get-VMHardDiskDrive -VM $_)[0]).Path; $m=$false; $r=$false; for ($i=0; $i -lt 64 -and $c; $i++) { $p=(Get-VHD -Path $c -EA SilentlyContinue).ParentPath; if (-not $p) { break }; $pf=[IO.Path]::GetFullPath($p); if ($pf -ieq $t) { $m=$true; $r=$true; break }; if ($pf.StartsWith($imgDir,'OrdinalIgnoreCase')) { $r=$true; break }; $c=$p }; if ($m) { \"M:$($_.Id)|$($_.Name)\" } elseif (-not $r) { \"U:$($_.Name)\" } }",
+            $"$t=$env:VMLAB_TARGET; $imgDir=$env:VMLAB_IMGDIR; Get-VM | ? {{ {UserVmFilter} }} | % {{ $c=(@(Get-VMHardDiskDrive -VM $_)[0]).Path; $m=$false; $r=$false; for ($i=0; $i -lt 64 -and $c; $i++) {{ $p=(Get-VHD -Path $c -EA SilentlyContinue).ParentPath; if (-not $p) {{ break }}; $pf=[IO.Path]::GetFullPath($p); if ($pf -ieq $t) {{ $m=$true; $r=$true; break }}; if ($pf.StartsWith($imgDir,'OrdinalIgnoreCase')) {{ $r=$true; break }}; $c=$p }}; if ($m) {{ \"M:$($_.Id)|$($_.Name)\" }} elseif (-not $r) {{ \"U:$($_.Name)\" }} }}",
             new() { ["VMLAB_TARGET"] = Path.GetFullPath(Path.Combine(Paths.Images, imageFile)), ["VMLAB_IMGDIR"] = Path.GetFullPath(Paths.Images).TrimEnd('\\') + "\\" })
             .Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
         var unknown = lines.Where(l => l.StartsWith("U:")).Select(l => l[2..]).ToArray();
@@ -357,10 +581,10 @@ static partial class Setup
     static (Guid Id, string Name)[] StandbyVms(string? imageFile = null)
     {
         if (imageFile is null)
-            return ParseVmLines(RunPsWithEnv("Get-VM | ? { $_.Notes -like 'vmlab-standby*' -and $_.Name -like 'vmlab-standby-*' } | % { \"$($_.Id)|$($_.Name)\" }", [])
+            return ParseVmLines(RunPsWithEnv($"Get-VM | ? {{ {StandbyVmFilter} }} | % {{ \"$($_.Id)|$($_.Name)\" }}", [])
                 .Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries));
         return ParseVmLines(RunPsWithEnv(
-            "$t=$env:VMLAB_TARGET; Get-VM | ? { $_.Notes -like 'vmlab-standby*' -and $_.Name -like 'vmlab-standby-*' } | ? { $c=(@(Get-VMHardDiskDrive -VM $_)[0]).Path; $ok=$false; for ($i=0; $i -lt 64 -and $c; $i++) { $p=(Get-VHD -Path $c -EA SilentlyContinue).ParentPath; if (-not $p) { break }; if ([IO.Path]::GetFullPath($p) -ieq $t) { $ok=$true; break }; $c=$p }; $ok } | % { \"$($_.Id)|$($_.Name)\" }",
+            $"$t=$env:VMLAB_TARGET; Get-VM | ? {{ {StandbyVmFilter} }} | ? {{ $c=(@(Get-VMHardDiskDrive -VM $_)[0]).Path; $ok=$false; for ($i=0; $i -lt 64 -and $c; $i++) {{ $p=(Get-VHD -Path $c -EA SilentlyContinue).ParentPath; if (-not $p) {{ break }}; if ([IO.Path]::GetFullPath($p) -ieq $t) {{ $ok=$true; break }}; $c=$p }}; $ok }} | % {{ \"$($_.Id)|$($_.Name)\" }}",
             new() { ["VMLAB_TARGET"] = Path.GetFullPath(Path.Combine(Paths.Images, imageFile)) })
             .Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries));
     }
@@ -370,25 +594,27 @@ static partial class Setup
         foreach (var vm in StandbyVms()) RemoveVmById(vm.Id, requireStandby: true);
     }
 
+    internal const string RemoveVmByIdScript =
+        "$id=[guid]$env:VMLAB_VM_ID; $reqSb=$env:VMLAB_REQ_SB -eq '1'; $cl=[IO.Path]::GetFullPath($env:VMLAB_CLONES).TrimEnd('\\') + '\\'; " +
+        "$mName=if($env:VMLAB_MUTEX){$env:VMLAB_MUTEX}else{'Global\\vmlab-standby-claim'}; $mtx=$null; $locked=$false; " +
+        "try { " +
+        "if ($reqSb) { if ($mName -like 'Global\\*') { $ms=New-Object System.Security.AccessControl.MutexSecurity; $ms.AddAccessRule((New-Object System.Security.AccessControl.MutexAccessRule((New-Object System.Security.Principal.SecurityIdentifier 'S-1-5-18'),[System.Security.AccessControl.MutexRights]::FullControl,[System.Security.AccessControl.AccessControlType]::Allow))); $ms.AddAccessRule((New-Object System.Security.AccessControl.MutexAccessRule((New-Object System.Security.Principal.SecurityIdentifier 'S-1-5-32-544'),[System.Security.AccessControl.MutexRights]::FullControl,[System.Security.AccessControl.AccessControlType]::Allow))); $cn=$false; $mtx=New-Object System.Threading.Mutex($false,$mName,[ref]$cn,$ms) } else { $mtx=New-Object System.Threading.Mutex($false,$mName) }; try { $locked=$mtx.WaitOne(30000) } catch [System.Threading.AbandonedMutexException] { $locked=$true }; if (-not $locked) { return } }; " +
+        "$v=Get-VM -Id $id -EA SilentlyContinue; if (-not $v) { return }; " +
+        "$isSb=$v.Name -like 'vmlab-standby-*' -and ($v.Notes -like 'vmlab-standby*' -or ($v.Notes -match '^vmlab(;|$)' -and $v.State -eq 'Saved' -and [bool](Get-VMSnapshot -VM $v -Name 'vmlab-clean' -EA SilentlyContinue))); " +
+        "if ($reqSb -and -not $isSb) { return }; " +
+        "$files=@(); $seeds=@(@(Get-VMHardDiskDrive -VM $v -EA SilentlyContinue | % Path) + @(Get-VMSnapshot -VM $v -EA SilentlyContinue | % { Get-VMHardDiskDrive -VMSnapshot $_ -EA SilentlyContinue | % Path })); " +
+        "foreach ($c in $seeds) { for ($i=0; $i -lt 64 -and $c; $i++) { $cf=try{[IO.Path]::GetFullPath($c)}catch{$null}; if (-not $cf -or -not $cf.StartsWith($cl,'OrdinalIgnoreCase')) { break }; $files += $cf; $files += [IO.Path]::ChangeExtension($cf,'.mrt'); $files += [IO.Path]::ChangeExtension($cf,'.rct'); $c=(Get-VHD -Path $cf -EA SilentlyContinue).ParentPath } }; " +
+        "$t=[Diagnostics.Stopwatch]::StartNew(); while ($t.Elapsed.TotalSeconds -lt 30 -and $v.State.ToString() -in 'Stopping','Saving','Pausing','Reset','Starting','Resuming','FastSaving','ForceShutdown','ForceReboot') { Start-Sleep -Milliseconds 200; $v=Get-VM -Id $id -EA SilentlyContinue; if (-not $v) { break } }; " +
+        "if ($v -and $v.State -ne 'Off') { Stop-VM -VM $v -TurnOff -Force -EA Stop }; " +
+        "if ($v) { Remove-VM -VM $v -Force -EA Stop }; " +
+        "if (-not (Get-VM -Id $id -EA SilentlyContinue)) { foreach ($f in ($files | Select-Object -Unique)) { if (Test-Path -LiteralPath $f) { Remove-Item -LiteralPath $f -Force -EA SilentlyContinue } } } " +
+        "} finally { if ($locked -and $mtx) { try { $mtx.ReleaseMutex() } catch { } }; if ($mtx) { $mtx.Dispose() } }";
+
     // Removes a VM strictly by Hyper-V VM Id (passed via environment, never interpolated into PowerShell),
     // confirming removal before deleting canonicalized clone disks.
     static void RemoveVmById(Guid vmId, bool requireStandby)
     {
-        const string script =
-            "$id=[guid]$env:VMLAB_VM_ID; $reqSb=$env:VMLAB_REQ_SB -eq '1'; $cl=[IO.Path]::GetFullPath($env:VMLAB_CLONES).TrimEnd('\\') + '\\'; " +
-            "$mtx=$null; $locked=$false; " +
-            "try { " +
-            "if ($reqSb) { $ms=New-Object System.Security.AccessControl.MutexSecurity; $ms.AddAccessRule((New-Object System.Security.AccessControl.MutexAccessRule((New-Object System.Security.Principal.SecurityIdentifier 'S-1-5-18'),[System.Security.AccessControl.MutexRights]::FullControl,[System.Security.AccessControl.AccessControlType]::Allow))); $ms.AddAccessRule((New-Object System.Security.AccessControl.MutexAccessRule((New-Object System.Security.Principal.SecurityIdentifier 'S-1-5-32-544'),[System.Security.AccessControl.MutexRights]::FullControl,[System.Security.AccessControl.AccessControlType]::Allow))); $cn=$false; $mtx=New-Object System.Threading.Mutex($false,'Global\\vmlab-standby-claim',[ref]$cn,$ms); try { $locked=$mtx.WaitOne(30000) } catch [System.Threading.AbandonedMutexException] { $locked=$true }; if (-not $locked) { return } }; " +
-            "$v=Get-VM -Id $id -EA SilentlyContinue; if (-not $v) { return }; " +
-            "if ($reqSb -and ($v.Notes -notlike 'vmlab-standby*' -or $v.Name -notlike 'vmlab-standby-*')) { return }; " +
-            "$files=@(); $seeds=@(@(Get-VMHardDiskDrive -VM $v -EA SilentlyContinue | % Path) + @(Get-VMSnapshot -VM $v -EA SilentlyContinue | % { Get-VMHardDiskDrive -VMSnapshot $_ -EA SilentlyContinue | % Path })); " +
-            "foreach ($c in $seeds) { for ($i=0; $i -lt 64 -and $c; $i++) { $cf=try{[IO.Path]::GetFullPath($c)}catch{$c}; if (-not $cf.StartsWith($cl,'OrdinalIgnoreCase')) { break }; $files += $cf; $files += [IO.Path]::ChangeExtension($cf,'.mrt'); $files += [IO.Path]::ChangeExtension($cf,'.rct'); $c=(Get-VHD -Path $cf -EA SilentlyContinue).ParentPath } }; " +
-            "$t=[Diagnostics.Stopwatch]::StartNew(); while ($t.Elapsed.TotalSeconds -lt 30 -and $v.State.ToString() -in 'Stopping','Saving','Pausing','Resetting','Starting','Resuming') { Start-Sleep -Milliseconds 200; $v=Get-VM -Id $id -EA SilentlyContinue; if (-not $v) { break } }; " +
-            "if ($v -and $v.State -ne 'Off') { Stop-VM -VM $v -TurnOff -Force -EA Stop }; " +
-            "if ($v) { Remove-VM -VM $v -Force -EA Stop }; " +
-            "if (-not (Get-VM -Id $id -EA SilentlyContinue)) { $files | Select-Object -Unique | Remove-Item -Force -EA SilentlyContinue } " +
-            "} finally { if ($locked -and $mtx) { try { $mtx.ReleaseMutex() } catch { } }; if ($mtx) { $mtx.Dispose() } }";
-        RunPsWithEnv(script, new()
+        RunPsWithEnv(RemoveVmByIdScript, new()
         {
             ["VMLAB_VM_ID"] = vmId.ToString("D"),
             ["VMLAB_REQ_SB"] = requireStandby ? "1" : "0",

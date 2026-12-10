@@ -52,6 +52,8 @@ sealed partial class PipeServer : BackgroundService
         // Staging left over from a crash (setup's own folders belong to a setup that may be running).
         foreach (var d in Directory.GetDirectories(_tmp).Where(d => !Path.GetFileName(d).StartsWith("setup-"))) try { Directory.Delete(d, true); } catch { }
         foreach (var f in Directory.GetFiles(_tmp)) try { File.Delete(f); } catch { }
+        // Clean up orphaned .*.tmp.vhdx staging files left by cancelled image-save or aborted setup (skips if setup is active).
+        Setup.SweepOrphanImageTemps();
         Log($"vmlab {Program.Version} started (shell: {Worker.ResolveShell(_preferPwsh)})");
         Interlocked.Exchange(ref _lastActivityTicks, Environment.TickCount64);
         _ = Task.Run(async () =>
