@@ -35,6 +35,7 @@ static class Mcp
                 ["offline"] = new JsonObject { ["type"] = "boolean", ["description"] = "no network at all (default false: internet only)" } }),
         Tool("vm_images", "List the base images: name, Windows edition and build, size, how many VMs use each, which is the default, and when an evaluation image expires.", new()),
         Tool("vm_stop", "Shut the VM down cleanly and keep its disk; vm_start boots it back to its signed-in desktop with everything copied into it still there.", new() { ["vm"] = S("VM name") }, "vm"),
+        Tool("vm_sleep", "Save the VM's memory to disk (0 MB RAM, 0% CPU) while keeping its full desktop state; vm_start wakes it cleanly in ~8-10 s.", new() { ["vm"] = S("VM name") }, "vm"),
         Tool("vm_exec", "Run a PowerShell script in the VM's signed-in desktop session (not elevated; UI automation and screen recording work). Returns the exit code (the script's 'exit N', else the last program's), stdout and stderr.", new() { ["vm"] = S("VM name"), ["script"] = S("PowerShell script"), ["timeout_sec"] = N("10-3600, default 600") }, "vm", "script"),
         Tool("vm_exec_admin", "Run a PowerShell script as Administrator inside the VM (no desktop/UI). Use for installs, certificates, MSIX. Returns the same as vm_exec.", new() { ["vm"] = S("VM name"), ["script"] = S("PowerShell script"), ["timeout_sec"] = N("10-3600, default 600") }, "vm", "script"),
         Tool("vm_ui", "Drive app UI in the VM's desktop, like 'winapp ui'. args is the command line as a list, e.g. [\"inspect\",\"-a\",\"MyApp\",\"-i\"], [\"set-value\",\"NameBox\",\"Ada\",\"-a\",\"MyApp\"], [\"invoke\",\"Greet\",\"-a\",\"MyApp\"], [\"wait-for\",\"Result\",\"--value\",\"Hello, Ada!\",\"-a\",\"MyApp\"]. Commands: list-windows, inspect [-d depth] [-i], search, invoke, set-value, get-value, click (or --at x,y) [--no-activate], send-keys [--via send-input] [--no-activate], wait-for [--value v] [--contains] [--gone] [-t ms]. --no-activate skips window activation (for popups/overlays; -a/-w optional with click --at or send-keys --via send-input). Selectors: a visible label, an AutomationId, or a slug from inspect/search; narrow with --type, --root. Use vm_screenshot to see the screen.",
@@ -46,7 +47,7 @@ static class Mcp
         Tool("vm_copy_in", "Copy a file or folder from this PC into the VM. A folder's contents go into vm_path (created if needed), replacing files with the same name.", new() { ["vm"] = S("VM name"), ["host_path"] = S("path on this PC, inside the folder vmlab mcp was started in"), ["vm_path"] = S("full path in the VM, e.g. C:\\app") }, "vm", "host_path", "vm_path"),
         Tool("vm_copy_out", "Copy a file or folder from the VM to this PC. A folder's contents go into host_path; a file copied onto a folder goes inside it. Existing files are overwritten.", new() { ["vm"] = S("VM name"), ["vm_path"] = S("full path in the VM"), ["host_path"] = S("path on this PC, inside the folder vmlab mcp was started in") }, "vm", "vm_path", "host_path"),
         Tool("vm_screenshot", "Save a 1920x1080 PNG of the VM's screen to this PC.", new() { ["vm"] = S("VM name"), ["host_path"] = S("path of the .png on this PC, inside the folder vmlab mcp was started in") }, "vm", "host_path"),
-        Tool("vm_start", "Start a VM that is off (VMs turn off when this PC restarts) and wait for its desktop.", new() { ["vm"] = S("VM name") }, "vm"),
+        Tool("vm_start", "Start an off VM or wake a sleeping VM and wait for its desktop.", new() { ["vm"] = S("VM name") }, "vm"),
         Tool("vm_reset", "Reset a VM back to a clean post-boot desktop state (wipes all files and changes made since creation, much faster than vm_rm + vm_new).", new() { ["vm"] = S("VM name") }, "vm"),
         Tool("vm_rm", "Delete the VM and everything in it.", new() { ["vm"] = S("VM name") }, "vm"),
         Tool("vm_list", "List your VMs with their state, uptime, size and image (with its Windows build).", new()),
@@ -70,6 +71,7 @@ static class Mcp
             "vm_new" => Client.Call(BuildNewRequest(a)),
             "vm_images" => Client.Call(new() { ["verb"] = "images" }),
             "vm_stop" => Client.Call(new() { ["verb"] = "stop", ["name"] = Arg("vm") }),
+            "vm_sleep" => Client.Call(new() { ["verb"] = "sleep", ["name"] = Arg("vm") }),
             "vm_exec" => Client.Call(new() { ["verb"] = "exec", ["name"] = Arg("vm"), ["script"] = Arg("script"), ["timeout"] = Timeout() }, Timeout() + 180),
             "vm_exec_admin" => Client.Call(new() { ["verb"] = "exec-admin", ["name"] = Arg("vm"), ["script"] = Arg("script"), ["timeout"] = Timeout() }, Timeout() + 180),
             "vm_start" => Client.Call(new() { ["verb"] = "start", ["name"] = Arg("vm") }),
@@ -158,7 +160,7 @@ static class Mcp
     }
 
     // Plain text for the model to read; isError carries the machine-readable outcome.
-    static (string, bool) Format(string tool, JsonObject a, JsonObject r)
+    internal static (string, bool) Format(string tool, JsonObject a, JsonObject r)
     {
         if (r["ok"]?.GetValue<bool>() != true) return ($"Error: {r["error"]?.GetValue<string>() ?? "request failed"}", true);
         string A(string k) => a[k]?.GetValue<string>() ?? "";
@@ -174,6 +176,9 @@ static class Mcp
                 return (text, exit != "0");
             case "vm_new": return ($"Created VM {r["name"]} in {r["sec"]} s from image '{r["image"]}' ({r["windows"]}), {Cli.Cores(r["cpu"])}, {r["memGB"]} GB{(r["dynamicMemory"]?.GetValue<bool>() == false ? " (static)" : "")}.", false);
             case "vm_stop": return ($"{A("vm")} is off; its disk is kept. vm_start boots it again.", false);
+            case "vm_sleep": return (r["alreadySaved"]?.GetValue<bool>() == true
+                ? $"{A("vm")} is already sleeping (0 MB RAM). vm_start wakes it."
+                : $"{A("vm")} is sleeping (0 MB RAM; desktop state kept). vm_start wakes it.", false);
             case "vm_images":
                 var images = r["images"]!.AsArray();
                 return (images.Count == 0 ? "No images." : string.Join("\n", images.Select(i => Cli.ImageLine(i!.AsObject()))) + "\n(* = the default image)", false);

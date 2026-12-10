@@ -26,6 +26,34 @@ public class McpMessages
         Assert.Equal(false, reset["annotations"]?["readOnlyHint"]?.GetValue<bool>());
         Assert.Contains("vm", reset["inputSchema"]?["required"]?.AsArray().Select(x => x!.GetValue<string>()) ?? []);
     }
+
+    [Fact]
+    public void ToolsIncludeVmSleepAndServiceSupportsSleepLifecycle()
+    {
+        var sleep = Mcp.Tools().Select(t => t!.AsObject()).FirstOrDefault(t => t["name"]?.GetValue<string>() == "vm_sleep");
+        Assert.NotNull(sleep);
+        Assert.Equal(false, sleep!["annotations"]?["destructiveHint"]?.GetValue<bool>());
+        Assert.Equal(false, sleep["annotations"]?["readOnlyHint"]?.GetValue<bool>());
+        Assert.Contains("vm", sleep["inputSchema"]?["required"]?.AsArray().Select(x => x!.GetValue<string>()) ?? []);
+
+        var (savedText, savedErr) = Mcp.Format("vm_sleep", new JsonObject { ["vm"] = "demo" }, new JsonObject { ["ok"] = true, ["alreadySaved"] = false });
+        Assert.False(savedErr);
+        Assert.Contains("0 MB RAM", savedText);
+        Assert.Contains("vm_start", savedText);
+
+        var (alreadyText, alreadyErr) = Mcp.Format("vm_sleep", new JsonObject { ["vm"] = "demo" }, new JsonObject { ["ok"] = true, ["alreadySaved"] = true });
+        Assert.False(alreadyErr);
+        Assert.Contains("already sleeping", alreadyText);
+
+        Assert.Contains("0 MB RAM", Cli.SleepMessage("demo", new JsonObject { ["alreadySaved"] = false }));
+        Assert.Contains("already sleeping", Cli.SleepMessage("demo", new JsonObject { ["alreadySaved"] = true }));
+
+        Assert.Contains("sleep", PipeServer.Verbs);
+        Assert.True(PipeServer.ShouldBumpVmGen("sleep"));
+        Assert.True(PipeServer.ShouldDropWorkerAffinity("sleep"));
+        Assert.True(PipeServer.ShouldScheduleStandbyReplenish("sleep"));
+        Assert.True(PipeServer.ShouldScheduleStandbyReplenish("stop"));
+    }
 }
 
 public class McpHostPaths : IDisposable

@@ -82,7 +82,8 @@ since October 2024. This is a practical guide, not legal advice; your license te
 | `vmlab record <vm> --start` / `--stop out.mp4` | Record the VM's whole screen to MP4 while you keep running commands. `--fps <n>` (default 15), `--max-edge <px>`, `--cursor`, `--duration-sec <n>`. |
 | `vmlab rm <vm>...` | Delete VMs. `vmlab rm --all` deletes all of your VMs. |
 | `vmlab list [--json]` | List your VMs, with their cores, assigned/max memory, image and Windows build (`--json` outputs the JSON array including `memGB`, `memAssignedMB`, and `dynamicMemory`). |
-| `vmlab stop <vm>` / `vmlab start <vm>` | Shut a VM down cleanly, keeping its disk (files you copied in stay) / start it again to its signed-in desktop. VMs also turn off when your PC restarts. |
+| `vmlab sleep <vm>` | Save a running VM's memory to disk (0 MB RAM, 0% CPU) while keeping its full desktop state. Wake it in ~8–10 s with `vmlab start <vm>`. |
+| `vmlab stop <vm>` / `vmlab start <vm>` | Shut a VM down cleanly, keeping its disk (files you copied in stay) / start an off VM or wake a sleeping VM back to its signed-in desktop. VMs also turn off when your PC restarts. |
 | `vmlab open <vm>` | Open the VM's window (Hyper-V's Virtual Machine Connection), already signed in. See [Open a VM's window](#open-a-vms-window). |
 | `vmlab images` | List base images: Windows edition and build, size, VMs using each, the default (`*`), evaluation expiry. See [Images](#images). |
 | `vmlab status` | Check that vmlab is running, how many VMs are active, and standby pool state (`vmlab setup --standby on\|off`). |
@@ -160,7 +161,7 @@ vmlab rm vm1
 { "mcpServers": { "vmlab": { "type": "local", "command": "vmlab", "args": ["mcp"], "tools": ["*"] } } }
 ```
 Restart your agent app after setup, so it sees `vmlab` on your PATH.
-The agent gets `vm_new` (with `image`, `cpu`, `memory_gb`, `static_memory`), `vm_images`, `vm_start`, `vm_stop`, `vm_reset`, `vm_exec`,
+The agent gets `vm_new` (with `image`, `cpu`, `memory_gb`, `static_memory`), `vm_images`, `vm_start`, `vm_sleep`, `vm_stop`, `vm_reset`, `vm_exec`,
 `vm_exec_admin`, `vm_ui`, `vm_copy_in`, `vm_copy_out`, `vm_screenshot`, `vm_record`, `vm_list` and `vm_rm`, so it can test untrusted code inside a VM instead of on your PC. Calls that take longer than 45 seconds
 return a job id for `vm_wait`, so agents don't time out.
 
@@ -218,7 +219,9 @@ remove the old one first (`Get-AppxPackage <Name> | Remove-AppxPackage`) or star
 - **Your VMs are yours.** Other users of this PC can't see or use them (administrators can, from an elevated terminal).
 - **VMs use your PC's resources.** Each VM defaults to 4 cores and 4 GB max memory with Hyper-V Dynamic Memory
   (starts at 2 GB, scales between 1 GB and `--memory` with a 20% buffer so idle VMs use less RAM; pass `--static-memory`
-  for workloads that need pinned RAM). `new` refuses when memory or disk runs low.
+  for workloads that need pinned RAM). `new` refuses when memory or disk runs low. Use `vmlab sleep <vm>` to freeze idle
+  VMs to 0 MB RAM and 0% CPU while keeping open apps intact. On PCs with 16 GB or less total RAM, background standby
+  replenishment waits until no user VMs are running so it doesn't spike RAM usage.
 - **Screenshots** use 16-bit color (what Hyper-V's screenshot API returns), so gradients can show bands.
 - **New Windows image:** run `vmlab setup --image <file>` (or `--eval`) again, with `--name` for an image other than
   `default`. This deletes the VMs made from that image, so if there are any, setup asks you to delete them first or to

@@ -26,6 +26,11 @@ static class Cli
                 Client.Check(await Client.Call(new JsonObject { ["verb"] = "stop", ["name"] = a[1] }, progress: m => Console.Error.WriteLine(m + "...")));
                 Console.WriteLine($"{a[1]} is off; its disk is kept. Start it again with: vmlab start {a[1]}");
                 return 0;
+            case "sleep":
+                if (a.Length != 2) throw new ArgumentException("usage: vmlab sleep <vm>");
+                var sleepRes = Client.Check(await Client.Call(new JsonObject { ["verb"] = "sleep", ["name"] = a[1] }, progress: m => Console.Error.WriteLine(m + "...")));
+                Console.WriteLine(SleepMessage(a[1], sleepRes));
+                return 0;
             case "images":
                 {
                     if (a.Length != 1) throw new ArgumentException("usage: vmlab images");
@@ -189,8 +194,13 @@ static class Cli
                     if (a.Length != 1) throw new ArgumentException("usage: vmlab status");
                     var r = Client.Check(await Client.Call(new JsonObject { ["verb"] = "ping" }, 10));
                     var list = Client.Check(await Client.Call(new JsonObject { ["verb"] = "list" }));
-                    var vms = list["vms"]!.AsArray().Where(v => v!["state"]?.GetValue<string>() == "Running").ToList();
-                    var load = vms.Count == 0 ? "No VMs running." : $"{vms.Count} VM{(vms.Count == 1 ? "" : "s")} running ({vms.Sum(v => v!["cpu"]?.GetValue<int>() ?? 0)} cores, {RunningMemSummary(vms)}).";
+                    var allVms = list["vms"]!.AsArray();
+                    var vms = allVms.Where(v => v!["state"]?.GetValue<string>() == "Running").ToList();
+                    var sleeping = allVms.Count(v => v!["state"]?.GetValue<string>() == "Saved");
+                    var sleepNote = sleeping == 0 ? "" : $" ({sleeping} sleeping)";
+                    var load = vms.Count == 0
+                        ? $"No VMs running{sleepNote}."
+                        : $"{vms.Count} VM{(vms.Count == 1 ? "" : "s")} running ({vms.Sum(v => v!["cpu"]?.GetValue<int>() ?? 0)} cores, {RunningMemSummary(vms)}){sleepNote}.";
                     var images = r["images"]?.AsArray() ?? [];
                     var sbState = list["standby"]?.GetValue<string>() ?? (r["standbyEnabled"]?.GetValue<bool>() == true ? "idle" : "off");
                     var sbText = sbState switch
@@ -291,6 +301,11 @@ static class Cli
     }
 
     internal static string Cores(JsonNode? n) => n?.GetValue<int>() == 1 ? "1 core" : $"{n} cores";
+
+    internal static string SleepMessage(string vm, JsonObject r) =>
+        r["alreadySaved"]?.GetValue<bool>() == true
+            ? $"{vm} is already sleeping (0 MB RAM). Wake it with: vmlab start {vm}"
+            : $"{vm} is sleeping (0 MB RAM; desktop state kept). Wake it with: vmlab start {vm}";
 
     internal static string RecordSummary(JsonObject r, string file) =>
         $"Saved {file}: {r["seconds"]} s, {r["frames"]} frames ({r["fps"]} fps), {r["width"]}x{r["height"]}, {(r["bytes"]?.GetValue<long>() ?? 0) / 1024.0 / 1024:F1} MB" +

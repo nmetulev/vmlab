@@ -31,7 +31,10 @@ static class ServiceHost
 
 sealed partial class PipeServer : BackgroundService
 {
-    static readonly HashSet<string> Verbs = ["new", "start", "reset", "exec", "exec-admin", "ui", "record-start", "record-stop", "cp-in", "cp-out", "screenshot", "rm", "list", "ping", "images", "image-rm", "image-default", "image-save", "stop", "console", "standby-reconcile"];
+    internal static readonly HashSet<string> Verbs = ["new", "start", "sleep", "reset", "exec", "exec-admin", "ui", "record-start", "record-stop", "cp-in", "cp-out", "screenshot", "rm", "list", "ping", "images", "image-rm", "image-default", "image-save", "stop", "console", "standby-reconcile"];
+    internal static bool ShouldBumpVmGen(string verb) => verb is "new" or "start" or "sleep" or "reset" or "stop" or "rm";
+    internal static bool ShouldScheduleStandbyReplenish(string verb) => verb is "new" or "rm" or "stop" or "sleep" or "image-rm";
+    internal static bool ShouldDropWorkerAffinity(string verb) => verb is "sleep" or "stop" or "rm";
     readonly ConcurrentDictionary<string, SemaphoreSlim> _vmLocks = new(StringComparer.OrdinalIgnoreCase);
     readonly ConcurrentDictionary<string, int> _vmGen = new(StringComparer.OrdinalIgnoreCase);
     readonly SemaphoreSlim _standbyGate = new(1, 1);
@@ -286,12 +289,12 @@ sealed partial class PipeServer : BackgroundService
                 }
                 if (name is not null)
                 {
-                    int gen = verb is "new" or "start" or "reset" or "stop" or "rm" ? _vmGen.AddOrUpdate(name, 1, (_, v) => v + 1) : _vmGen.GetOrAdd(name, 1);
+                    int gen = ShouldBumpVmGen(verb) ? _vmGen.AddOrUpdate(name, 1, (_, v) => v + 1) : _vmGen.GetOrAdd(name, 1);
                     args.AddRange(["-VmGen", gen.ToString()]);
                 }
                 // Do not kill the worker on caller disconnect during 'reset' so Restore-VMSnapshot + Notes re-apply cannot be torn.
                 var runCancel = verb == "reset" ? stop : gone;
-                r = await RunCoreAsync(args, timeout + 300, progress, runCancel, name);
+                r = await RunCoreAsync(args, timeout + 300, progress, runCancel, name, dropAffinity: ShouldDropWorkerAffinity(verb));
                 // The caller left before the command finished: stop ONLY this job in the VM so recordings keep running.
                 if (gone.IsCancellationRequested && !stop.IsCancellationRequested && verb is "exec" or "exec-admin" or "ui")
                 {
@@ -310,7 +313,7 @@ sealed partial class PipeServer : BackgroundService
                 if (verb == "new" && r["name"]?.GetValue<string>() is { Length: > 0 } createdName)
                     _vmGen.TryAdd(createdName, 1);
                 UpdateImages(verb, req, r, image, owner);
-                if (verb is "new" or "rm" or "image-rm")
+                if (ShouldScheduleStandbyReplenish(verb))
                     ScheduleStandbyReplenish(stop, startupDelayMs: 60_000, idleDelayMs: 60_000);
             }
             if (r["ok"]?.GetValue<bool>() == true && exportFrom is not null)
@@ -454,8 +457,9 @@ sealed partial class PipeServer : BackgroundService
         }
     }
 
-    void ReturnWorker(Worker w, string? vmName)
+    void ReturnWorker(Worker w, string? vmName, string? dropVm = null)
     {
+        if (dropVm is not null) w.KnownVms.Remove(dropVm);
         if (vmName is not null) w.KnownVms.Add(vmName);
         lock (_idleLock)
         {
@@ -466,7 +470,7 @@ sealed partial class PipeServer : BackgroundService
 
     // Runs one request on a warm vmlab-core.ps1 worker and passes its '@progress ' lines to the caller. Ends early if the
     // caller leaves or the time is up; that worker is then stopped, since it may still be busy.
-    async Task<JsonObject> RunCoreAsync(List<string> args, int timeoutSec, Func<string, Task>? progress, CancellationToken cancel, string? vmName = null)
+    async Task<JsonObject> RunCoreAsync(List<string> args, int timeoutSec, Func<string, Task>? progress, CancellationToken cancel, string? vmName = null, bool dropAffinity = false)
     {
         var result = Path.Combine(_tmp, $"result-{Guid.NewGuid():N}.json");
         var req = new JsonObject { ["Result"] = result };
@@ -511,10 +515,10 @@ sealed partial class PipeServer : BackgroundService
             if (File.Exists(result)) parsed = JsonNode.Parse(File.ReadAllText(result).TrimStart('\uFEFF'))!.AsObject();
         }
         finally { try { File.Delete(result); } catch { } }
-        var affinityVm = vmName ?? parsed?["name"]?.GetValue<string>();
+        var affinityVm = dropAffinity ? null : (vmName ?? parsed?["name"]?.GetValue<string>());
         if (affinityVm is not null && affinityVm.StartsWith("vmlab-standby-", StringComparison.OrdinalIgnoreCase))
             affinityVm = null;
-        if (done && w is not null) ReturnWorker(w, affinityVm); else w?.Stop();
+        if (done && w is not null) ReturnWorker(w, affinityVm, dropAffinity ? vmName : null); else w?.Stop();
         if (parsed is not null) return parsed;
         return new JsonObject { ["ok"] = false, ["error"] = "vmlab-core failed: " + (w?.Errors() ?? "worker exited") };
     }

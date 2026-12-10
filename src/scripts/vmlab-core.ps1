@@ -401,6 +401,37 @@ function Get-HostFileBudget([string]$hostFile) {
   (New-Object IO.DriveInfo ([IO.Path]::GetPathRoot($hostFile))).AvailableFreeSpace - 5GB
 }
 
+function Get-HostTotalMemoryGB($osInfo = $null) {
+  $os = if ($osInfo) { $osInfo } else { Get-CimInstance Win32_OperatingSystem }
+  if ($os -and $os.PSObject.Properties['TotalVisibleMemorySize'] -and $os.TotalVisibleMemorySize -gt 0) {
+    return [double]($os.TotalVisibleMemorySize / 1MB)
+  }
+  $cs = try { Get-CimInstance Win32_ComputerSystem } catch { $null }
+  if ($cs -and $cs.PSObject.Properties['TotalPhysicalMemory'] -and $cs.TotalPhysicalMemory -gt 0) {
+    return [double]($cs.TotalPhysicalMemory / 1GB)
+  }
+  0.0
+}
+
+# On hosts with <= 16 GB total physical RAM, skip background standby replenishment while any user VM holds RAM
+# (anything other than Off or Saved) to avoid doubling peak RAM during standby creation.
+function Test-StandbyBlockedByLowRam([double]$totalRamGB, $allVms) {
+  if ($totalRamGB -le 0 -or $totalRamGB -gt 16) { return $false }
+  return @($allVms | Where-Object {
+    ($_.Notes -eq 'vmlab' -or $_.Notes -like 'vmlab;*') -and
+    $_.State.ToString() -notin 'Off', 'Saved'
+  }).Count -gt 0
+}
+
+function Assert-VmRunning([string]$vmName, $vmObj = $null) {
+  $v = if ($vmObj) { $vmObj } else { Get-VM -Name $vmName }
+  $st = $v.State.ToString()
+  if ($st -eq 'Running') { return $v }
+  if ($st -eq 'Saved') { throw "VM '$vmName' is sleeping; run 'vmlab start $vmName' to wake it" }
+  if ($st -eq 'Off') { throw "$vmName is off (VMs don't start again after this PC restarts). Start it: vmlab start $vmName" }
+  throw "VM '$vmName' is not running (state: $st). Start it: vmlab start $vmName"
+}
+
 # One PowerShell Direct session per VM, reused while it stays open. Probes idle sessions (>5 min) so WinRM IdleTimeout
 # reconnects transparently before running user commands.
 function Session {
@@ -416,8 +447,7 @@ function Session {
     } catch { }
   }
   if ($s) { Remove-PSSession $s -ErrorAction SilentlyContinue; $sessions.Remove($Name) }
-  $v = Get-VM -Name $Name
-  if ($v.State -ne 'Running') { throw "$Name is off (VMs don't start again after this PC restarts). Start it: vmlab start $Name" }
+  $v = Assert-VmRunning $Name
   $s = New-PSSession -VMName $Name -Credential (Cred $Name)
   $sessions[$Name] = $s
   $vmSessionMeta[$Name] = @{ Id = $v.Id; Boot = (Get-Date) - $v.Uptime; LastUsed = [DateTime]::UtcNow }
@@ -1030,8 +1060,8 @@ function Test-VmHeartbeatOk([string]$vmName) {
 # Waits until the VM's desktop is signed in and its guest helper is running. Uses Heartbeat as a fast-path signal
 # (up to 25 s grace so disabled/localized Heartbeat falls through to PowerShell Direct), caches the opened PSSession
 # in $sessions[$Name], disables WinRE Automatic Repair on existing images, and kick-starts the guest helper if needed.
-function Wait-Desktop([switch]$AllowRetryStart, [int]$HeartbeatGraceSec = 25) {
-  Progress 'Starting Windows'
+function Wait-Desktop([switch]$AllowRetryStart, [int]$HeartbeatGraceSec = 25, [switch]$Resuming) {
+  Progress $(if ($Resuming) { 'Waking Windows' } else { 'Starting Windows' })
   $hbOk = $false; $waitedForBoot = $false; $retriedStart = $false
   $hbSw = [Diagnostics.Stopwatch]::StartNew()
   while (-not $hbOk -and $sw.Elapsed.TotalSeconds -lt 300 -and $hbSw.Elapsed.TotalSeconds -lt $HeartbeatGraceSec) {
@@ -1051,7 +1081,7 @@ function Wait-Desktop([switch]$AllowRetryStart, [int]$HeartbeatGraceSec = 25) {
     $waitedForBoot = $true
     Start-Sleep -Milliseconds 300
   }
-  Progress 'Signing in'
+  Progress $(if ($Resuming) { 'Connecting to desktop' } else { 'Signing in' })
   if ($waitedForBoot -and $hbOk) { Start-Sleep -Milliseconds 1500 }
   $ready = $false; $s = $null; $cred = Cred $Name; $psConnectedAt = $null; $lastKickAt = $null
   while (-not $ready -and $sw.Elapsed.TotalSeconds -lt 300) {
@@ -1234,7 +1264,7 @@ try {
           try {
             Progress "Starting $Name from image '$Image' (standby)"
             Start-VM -Name $Name
-            Wait-Desktop
+            Wait-Desktop -Resuming
           } catch {
             try { Remove-VmAndDisks $Name -IgnoreMissing } catch { }
             throw
@@ -1304,8 +1334,13 @@ try {
         if ($valid.Count -gt 0) { $valid[0].Name } else { $null }
       }
       if ($existingStandby) { Done @{ ready = $true; created = $false; name = $existingStandby }; return }
+      $osMem = Get-CimInstance Win32_OperatingSystem
+      $totalRamGB = Get-HostTotalMemoryGB $osMem
+      if (Test-StandbyBlockedByLowRam $totalRamGB @(Get-VM)) {
+        Done @{ ready = $false; skipped = 'low-ram-vm-running' }; return
+      }
       $memCfg = Get-VmMemoryConfig 4 $false
-      $freeGB = (Get-CimInstance Win32_OperatingSystem).FreePhysicalMemory / 1MB
+      $freeGB = $osMem.FreePhysicalMemory / 1MB
       New-Item -ItemType Directory -Force $clones | Out-Null
       $diskGB = Get-FreeDiskGB $clones
       # Building a standby allocates ~5.4 GB (VHDX/AVHDX + saved state); require >= 28 GB so C: stays well above new's 20 GB floor.
@@ -1484,7 +1519,9 @@ try {
       $dst = Join-Path $images "$NewImage.vhdx"
       if (Test-Path -LiteralPath $dst) { throw "$dst already exists" }
       Clear-VmCache $Name
-      if ((Get-VM -Name $Name).State -ne 'Off') { throw "$Name is running. Shut it down cleanly first, so Windows has written everything to its disk: vmlab stop $Name" }
+      $saveSt = (Get-VM -Name $Name).State.ToString()
+      if ($saveSt -eq 'Saved') { throw "VM '$Name' is sleeping (saved state). Wake and shut it down cleanly first so Windows writes everything to disk: vmlab start $Name && vmlab stop $Name" }
+      if ($saveSt -ne 'Off') { throw "$Name is running. Shut it down cleanly first, so Windows has written everything to its disk: vmlab stop $Name" }
       Progress "Saving $Name as image '$NewImage' (a few minutes)"
       # Write to a unique hidden-prefix temp VHDX and atomically commit under Global\vmlab-config so a failed or
       # racing image-save can never delete a base VHDX committed concurrently by 'vmlab setup'.
@@ -1666,6 +1703,25 @@ try {
       }
       Done @{ exit = $r.exit; stdout = "$($r.stdout)"; stderr = "$($r.stderr)" }
     }
+    'sleep' {
+      Clear-VmCache $Name
+      $t = [Diagnostics.Stopwatch]::StartNew()
+      while ($t.Elapsed.TotalSeconds -lt 30) {
+        $st = (Get-VM -Name $Name).State.ToString()
+        if ($st -notin 'Stopping', 'Saving', 'Pausing', 'Resetting', 'Starting', 'Resuming') { break }
+        Start-Sleep -Milliseconds 200
+      }
+      $st = (Get-VM -Name $Name).State.ToString()
+      if ($st -in 'Stopping', 'Saving', 'Pausing', 'Resetting', 'Starting', 'Resuming') {
+        throw "VM '$Name' is still in state '$st' after 30 s; try again shortly"
+      }
+      if ($st -eq 'Saved') { Done @{ alreadySaved = $true }; return }
+      if ($st -eq 'Off') { throw "VM '$Name' is off (already uses 0 MB RAM). Start it with: vmlab start $Name" }
+      if ($st -notin 'Running', 'Paused') { throw "can't sleep VM '$Name' while it is in state '$st'" }
+      Progress "Saving $Name to disk"
+      Save-VM -Name $Name -ErrorAction Stop
+      Done @{ alreadySaved = $false }
+    }
     'stop' {
       Clear-VmCache $Name
       $t = [Diagnostics.Stopwatch]::StartNew()
@@ -1675,6 +1731,7 @@ try {
         Start-Sleep -Milliseconds 200
       }
       $st = (Get-VM -Name $Name).State.ToString()
+      if ($st -eq 'Saved') { throw "VM '$Name' is sleeping (saved state). Wake it first to shut down cleanly: vmlab start $Name && vmlab stop $Name" }
       if ($st -ne 'Off') { Progress "Shutting down $Name"; Stop-VM -Name $Name -Force }
       Done @{}
     }
@@ -1685,8 +1742,7 @@ try {
         $t = [Diagnostics.Stopwatch]::StartNew()
         while ($t.Elapsed.TotalSeconds -lt 15 -and (Get-VM -Name $Name).State.ToString() -eq 'Stopping') { Start-Sleep -Milliseconds 200 }
       }
-      $stNow = (Get-VM -Name $Name).State.ToString()
-      if ($stNow -ne 'Running') { throw "$Name is off (state: $stNow). Start it: vmlab start $Name" }
+      $null = Assert-VmRunning $Name
       Invoke-Vm -AllowRetry -ScriptBlock {
         foreach ($svc in 'TermService', 'vmicrdv') {
           if ((Get-Service $svc -ErrorAction SilentlyContinue).StartType -ne 'Disabled') { Set-Service $svc -StartupType Disabled; Stop-Service $svc -Force -ErrorAction SilentlyContinue }
@@ -1696,9 +1752,10 @@ try {
     }
     'start' {
       Clear-VmCache $Name
+      $wasSaved = $vm.State.ToString() -in 'Saved', 'Saving'
       Ensure-VmRunning $Name
-      Wait-Desktop -AllowRetryStart
-      Done @{}
+      Wait-Desktop -AllowRetryStart -Resuming:$wasSaved
+      Done @{ resumed = $wasSaved }
     }
     'cancel' {
       # The caller went away (Ctrl+C): cancel ONLY this specific job's process tree, never touching recordings or other jobs.
@@ -1736,6 +1793,7 @@ try {
       Done @{}
     }
     'cp-in' {
+      $null = Assert-VmRunning $Name $vm
       Enable-Gsi
       if (Test-Path -LiteralPath $Src -PathType Container) {
         $zip = "$Src.zip"; $vmZip = "C:\vmlab\in\$([guid]::NewGuid().ToString('N')).zip"
@@ -1782,6 +1840,7 @@ try {
       Done @{ dir = [bool]$item.dir }
     }
     'screenshot' {
+      $null = Assert-VmRunning $Name $vm
       Add-Type -AssemblyName System.Drawing
       $W = 1920; $H = 1080
       $bytes = $null
