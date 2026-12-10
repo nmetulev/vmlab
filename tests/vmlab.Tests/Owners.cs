@@ -8,11 +8,15 @@ static class Ps
 {
     internal static readonly string Scripts = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "..", "src", "scripts"));
 
-    public static string Run(string script, string function, string call)
+    public static string Run(string script, string function, string call) =>
+        Run(script, new[] { function }, call);
+
+    public static string Run(string script, string[] functions, string call)
     {
         var path = Path.Combine(Scripts, script).Replace("'", "''");
-        var code = $"$ErrorActionPreference = 'Stop'; $ast = [Management.Automation.Language.Parser]::ParseFile('{path}', [ref]$null, [ref]$null); " +
-                   $". ([scriptblock]::Create($ast.Find({{ param($a) $a -is [Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq '{function}' }}, $true).Extent.Text)); {call}";
+        var defs = string.Join(" ", functions.Select(f =>
+            $". ([scriptblock]::Create($ast.Find({{ param($a) $a -is [Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq '{f}' }}, $true).Extent.Text));"));
+        var code = $"$ErrorActionPreference = 'Stop'; $ast = [Management.Automation.Language.Parser]::ParseFile('{path}', [ref]$null, [ref]$null); {defs} {call}";
         return RunCode(code);
     }
 
