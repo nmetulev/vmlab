@@ -58,9 +58,9 @@ flowchart LR
     Core -- "PowerShell Direct<br/>(no network)" --> VM
     subgraph VM["Windows VM"]
         PipeG["\\.\pipe\vmlab-desktop<br/>(hardened single-instance pipe)"] --> Helper["Guest helper<br/>(signed-in desktop)"]
-        Helper --> Spare["Warm spare powershell.exe<br/>(job-worker.ps1)"]
+        Helper --> Spare["Warm spare powershell.exe<br/>(1 idle job-worker.ps1)"]
         Helper --> UiExe["vmlab-ui.exe<br/>(vmlab ui: UI Automation;<br/>vmlab record: MP4 in the background)"]
-        Admin["Admin jobs<br/>(elevated warm spare in C:\vmlab\admin)"]
+        Admin["Admin jobs<br/>(on-demand elevated job-worker.ps1 in C:\vmlab\admin)"]
     end
 ```
 
@@ -101,10 +101,11 @@ Inside the VM, the **guest helper** starts when the `vmlab` account signs in (la
 so Windows 11 doesn't attach its console to Windows Terminal), so it runs on the real desktop where
 UI apps and UI automation work. It listens on a single hardened local named pipe (`\\.\pipe\vmlab-desktop`,
 `FILE_FLAG_FIRST_PIPE_INSTANCE`, max 1 instance, ReadWrite-only user ACL, client-side `TokenImpersonationLevel.Identification`
-+ `GetNamedPipeServerProcessId` verified against admin-only `C:\vmlab\admin\helper.pid`). Desktop `exec` and elevated
-`exec --admin` run each job in a **pre-spawned warm spare `powershell.exe` child process** (`job-worker.ps1`), preserving
-full OS-process isolation (`Add-Type`, `[Console]::WriteLine`, `[Environment]::Exit(N)`, default CWD `C:\Windows\System32`)
-without paying PowerShell startup on the hot path. `vmlab ui` and `vmlab record --start` launch `vmlab-ui.exe` directly
++ `GetNamedPipeServerProcessId` verified against admin-only `C:\vmlab\admin\helper.pid`). Desktop `exec` runs each job
+in a **pre-spawned warm spare `powershell.exe` child process** (1 idle spare of `job-worker.ps1`, refilled
+asynchronously while a job runs) so desktop commands avoid PowerShell startup on the hot path while keeping idle RAM
+low. Elevated `exec --admin` launches `C:\vmlab\admin\job-worker.ps1` on demand (0 idle admin spares). Both preserve
+full OS-process isolation (`Add-Type`, `[Console]::WriteLine`, `[Environment]::Exit(N)`, default CWD `C:\Windows\System32`). `vmlab ui` and `vmlab record --start` launch `vmlab-ui.exe` directly
 over the pipe, and Ctrl+C uses per-job cancel flags/PIDs so cancelling an `exec` never interrupts a running recording.
 On already-built base images, vmlab auto-upgrades the helper and migrates its `vmlab-guest` logon task to
 `conhost.exe --headless` on first connect, recovering a dead helper via `schtasks /run /tn vmlab-guest` and failing
