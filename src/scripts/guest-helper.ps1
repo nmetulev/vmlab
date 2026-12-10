@@ -381,7 +381,7 @@ try {
   # Replace any older or wedged guest-helper instance before creating the single hardened pipe server.
   try {
     Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" -ErrorAction SilentlyContinue |
-      Where-Object { $_.ProcessId -ne $PID -and $_.CommandLine -match 'guest-helper\.ps1' } |
+      Where-Object { $_.ProcessId -ne $PID -and $_.CommandLine -match '(?i)(?:^|\s)-File\s+"?C:\\vmlab\\guest-helper\.ps1"?(?:\s|$)' } |
       ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
   } catch { }
 
