@@ -18,7 +18,7 @@ public class GuestHelper
     [Fact]
     public void ScriptsParseCleanlyAndUseHeadlessConhost()
     {
-        foreach (var name in new[] { "build-image.ps1", "guest-helper.ps1", "vmlab-core.ps1" })
+        foreach (var name in new[] { "build-image.ps1", "guest-helper.ps1", "job-worker.ps1", "vmlab-core.ps1" })
         {
             var path = Path.Combine(Ps.Scripts, name).Replace("'", "''");
             Assert.Equal("0", Ps.RunCode($"$errs = $null; $null = [Management.Automation.Language.Parser]::ParseFile('{path}', [ref]$null, [ref]$errs); $errs.Count"));

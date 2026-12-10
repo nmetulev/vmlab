@@ -14,6 +14,9 @@ static class Recorder
     public const string Dir = @"C:\vmlab\rec";
     public const string StopFile = @"C:\vmlab\cancel\record.stop";
 
+    internal static bool ShouldStop(string stopFile, string dir) =>
+        File.Exists(stopFile) || File.Exists(Path.Combine(dir, "stop"));
+
     public static async Task<int> RunAsync(string[] argv)
     {
         var result = Path.Combine(Dir, "result.json");
@@ -25,7 +28,7 @@ static class Recorder
             using var stop = new CancellationTokenSource();
             _ = Task.Run(async () =>
             {
-                while (!stop.IsCancellationRequested && !File.Exists(StopFile) && !File.Exists(Path.Combine(Dir, "stop"))) await Task.Delay(200);
+                while (!stop.IsCancellationRequested && !ShouldStop(StopFile, Dir)) await Task.Delay(200);
                 stop.Cancel();
             });
             var rec = await services.GetRequiredService<IUiRecordingService>().RecordDesktopAsync(o, stop.Token, _ => File.WriteAllText(Path.Combine(Dir, "started"), ""));

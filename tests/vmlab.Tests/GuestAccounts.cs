@@ -5,13 +5,20 @@ namespace Vmlab.Tests;
 
 public class GuestAccounts
 {
-    static readonly string Scripts = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "..", "src", "scripts"));
     static readonly XNamespace UnattendNs = "urn:schemas-microsoft-com:unattend";
+
+    static string GuestInitText()
+    {
+        var coreText = File.ReadAllText(Path.Combine(Ps.Scripts, "vmlab-core.ps1"));
+        var initMatch = System.Text.RegularExpressions.Regex.Match(coreText, @"\$script:GuestClientInit\s*=\s*@'\r?\n([\s\S]*?)\r?\n'@");
+        Assert.True(initMatch.Success);
+        return initMatch.Groups[1].Value;
+    }
 
     [Fact]
     public void UnattendCreatesStandardUserDesktopAndSeparateAdminAccount()
     {
-        var templatePath = Path.Combine(Scripts, "unattend.xml").Replace("'", "''");
+        var templatePath = Path.Combine(Ps.Scripts, "unattend.xml").Replace("'", "''");
         var xml = Ps.Run("build-image.ps1", "New-Unattend",
             $"New-Unattend (Get-Content -LiteralPath '{templatePath}' -Raw) 'Adm&<1>' 'Usr&<2>' 'amd64' 'Pacific Standard Time' 'en-US'");
 
@@ -94,17 +101,39 @@ public class GuestAccounts
     public void CoreResolvesAdminUserWithBackwardsCompatibleDefault(string infoExpr, string expected) =>
         Assert.Equal(expected, Ps.Run("vmlab-core.ps1", "Admin-User", $"Admin-User {infoExpr}"));
 
-    [Theory]
-    [InlineData("build-image.ps1")]
-    [InlineData("vmlab-core.ps1")]
-    [InlineData("guest-helper.ps1")]
-    [InlineData("job-worker.ps1")]
-    public void ShippedPowerShellScriptsParseCleanly(string script)
+    [Fact]
+    public void BuildImageNativeHelpersSurviveStderrUnderStopAndRetryHiveUnload()
     {
-        var path = Path.Combine(Scripts, script).Replace("'", "''");
-        var errors = Ps.Run("vmlab-core.ps1", "Admin-User",
-            $"$e = $null; $null = [Management.Automation.Language.Parser]::ParseFile('{path}', [ref]$null, [ref]$e); $e.Count");
-        Assert.Equal("0", errors);
+        var buildPath = Path.Combine(Ps.Scripts, "build-image.ps1").Replace("'", "''");
+        var code = $$"""
+            $ErrorActionPreference = 'Stop'
+            $ast = [Management.Automation.Language.Parser]::ParseFile('{{buildPath}}', [ref]$null, [ref]$null)
+            foreach ($fn in 'Invoke-NativeChecked', 'Dismount-RegHive') {
+              . ([scriptblock]::Create($ast.Find({ param($a) $a -is [Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq $fn }, $true).Extent.Text))
+            }
+            # 1) Exit 0 with stderr must NOT throw under ErrorActionPreference=Stop
+            Invoke-NativeChecked 'cmd.exe' @('/c', 'echo nonfatal-warn 1>&2 & exit 0')
+            $okWarn = $true
+            # 2) Non-zero exit throws with exit code and stderr
+            $failMsg = ''
+            try { Invoke-NativeChecked 'cmd.exe' @('/c', 'echo fatal-err 1>&2 & exit 5') } catch { $failMsg = $_.Exception.Message }
+            # 3) Dismount-RegHive retries past transient native stderr errors under ErrorActionPreference=Stop
+            $script:calls = 0
+            function reg.exe {
+              param([Parameter(ValueFromRemainingArguments)]$a)
+              $script:calls++
+              if ($script:calls -lt 3) { & cmd.exe /c 'echo Access is denied. 1>&2 & exit 1' }
+              else { & cmd.exe /c 'exit 0' }
+            }
+            Dismount-RegHive 'HKU\TEST_HIVE' 5 0
+            $retried = $script:calls
+            # 4) Dismount-RegHive throws when all attempts fail
+            function reg.exe { param([Parameter(ValueFromRemainingArguments)]$a) & cmd.exe /c 'echo busy 1>&2 & exit 1' }
+            $exhausted = ''
+            try { Dismount-RegHive 'HKU\TEST_HIVE' 2 0 } catch { $exhausted = $_.Exception.Message }
+            "okWarn=$okWarn;failCode=$($failMsg -like '*failed (5)*fatal-err*');retried=$retried;exhausted=$($exhausted -like '*failed after 2 attempts*')"
+            """;
+        Assert.Equal("okWarn=True;failCode=True;retried=3;exhausted=True", Ps.RunCode(code));
     }
 
     [Fact]
@@ -124,40 +153,62 @@ public class GuestAccounts
     }
 
     [Fact]
-    public void ReparsePointGuardsBlockJunctionsInPathsAndPullFile()
+    public void ReparsePointGuardsAndHandleVerifiedIoBlockJunctionsAndOversize()
     {
-        var corePath = Path.Combine(Scripts, "vmlab-core.ps1");
-        var coreText = File.ReadAllText(corePath);
-        var initMatch = System.Text.RegularExpressions.Regex.Match(coreText, @"\$script:GuestClientInit\s*=\s*@'\r?\n([\s\S]*?)\r?\n'@");
-        Assert.True(initMatch.Success);
-
         var dir = Directory.CreateTempSubdirectory("vmlab-reparse-").FullName;
         var target = Directory.CreateTempSubdirectory("vmlab-reparse-target-").FullName;
         var link = Path.Combine(dir, "rec-link");
         try
         {
-            File.WriteAllText(Path.Combine(target, "secret.txt"), "top-secret");
-            File.WriteAllText(Path.Combine(dir, "plain.txt"), "ok");
+            var secretPath = Path.Combine(target, "secret.txt");
+            var plainPath = Path.Combine(dir, "plain.txt");
+            var writePlainPath = Path.Combine(dir, "written.txt");
+            var bigPath = Path.Combine(dir, "big.txt");
+            File.WriteAllText(secretPath, "top-secret");
+            File.WriteAllText(plainPath, "ok-plain");
+            File.WriteAllText(bigPath, new string('x', 128));
             using (var p = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("cmd.exe", $"/c mklink /J \"{link}\" \"{target}\"") { CreateNoWindow = true, UseShellExecute = false })!) p.WaitForExit();
             Assert.True(Directory.Exists(link));
 
             var initFile = Path.Combine(dir, "init.ps1");
-            File.WriteAllText(initFile, initMatch.Groups[1].Value);
-            var dst = Path.Combine(dir, "pulled.txt");
+            File.WriteAllText(initFile, GuestInitText());
+            var dstOk = Path.Combine(dir, "pulled-ok.txt");
+            var dstBlocked = Path.Combine(dir, "pulled-blocked.txt");
 
             var check = Ps.Run("vmlab-core.ps1", "Pull-File", $$"""
-                . '{{initFile.Replace("'", "''")}}'
+                $script:GuestClientInit = Get-Content -LiteralPath '{{initFile.Replace("'", "''")}}' -Raw
+                . ([scriptblock]::Create($script:GuestClientInit))
                 $Name = 'vm1'; $sessions = @{ vm1 = 's1' }; $vmSessionMeta = @{ vm1 = @{} }
+                $script:invokes = 0; $script:removals = 0
                 function Session { 's1' }
-                function Remove-PSSession($s) { }
+                function Remove-PSSession($s) { $script:removals++ }
                 function Get-HostFileBudget($f) { 64MB }
-                function Invoke-Command { param($Session, $ArgumentList, $ErrorAction, $ScriptBlock) & $ScriptBlock @ArgumentList }
-                $plainOk = $true; try { Assert-NoReparsePointInPath '{{Path.Combine(dir, "plain.txt").Replace("'", "''")}}' } catch { $plainOk = $false }
-                $linkBlocked = $false; try { Assert-NoReparsePointInPath '{{Path.Combine(link, "secret.txt").Replace("'", "''")}}' } catch { $linkBlocked = $_.Exception.Message -like '*reparse point*' }
-                $pullBlocked = $false; try { Pull-File '{{Path.Combine(link, "secret.txt").Replace("'", "''")}}' '{{dst.Replace("'", "''")}}' -NoReparsePoint } catch { $pullBlocked = $_.Exception.Message -like '*reparse point*' }
-                "plain=$plainOk;link=$linkBlocked;pull=$pullBlocked;dstLen=$((Get-Item -LiteralPath '{{dst.Replace("'", "''")}}').Length)"
+                function Invoke-Command { param($Session, $ArgumentList, $ErrorAction, $ScriptBlock) $script:invokes++; & $ScriptBlock @ArgumentList }
+
+                # Path-based reparse checks: plain allowed; direct junction, child file, and non-existent leaf rejected
+                $plainOk = $true; try { Assert-NoReparsePointInPath '{{plainPath.Replace("'", "''")}}' } catch { $plainOk = $false }
+                $directBlocked = $false; try { Assert-NoReparsePointInPath '{{link.Replace("'", "''")}}' } catch { $directBlocked = $_.Exception.Message -like '*reparse point*' }
+                $childBlocked = $false; try { Assert-NoReparsePointInPath '{{Path.Combine(link, "secret.txt").Replace("'", "''")}}' } catch { $childBlocked = $_.Exception.Message -like '*reparse point*' }
+                $missingLeafBlocked = $false; try { Assert-NoReparsePointInPath '{{Path.Combine(link, "nested", "new.txt").Replace("'", "''")}}' } catch { $missingLeafBlocked = $_.Exception.Message -like '*reparse point*' }
+
+                # Handle-verified OpenFileNoReparse & ReadTextBoundedNoReparse
+                $fsW = [VmlabAdminNet]::OpenFileNoReparse('{{writePlainPath.Replace("'", "''")}}', $true)
+                try { $b = [Text.Encoding]::UTF8.GetBytes('hello-safe'); $fsW.Write($b, 0, $b.Length) } finally { $fsW.Dispose() }
+                $readBack = [VmlabAdminNet]::ReadTextBoundedNoReparse('{{writePlainPath.Replace("'", "''")}}', 64)
+                $bigBlocked = $false; try { $null = [VmlabAdminNet]::ReadTextBoundedNoReparse('{{bigPath.Replace("'", "''")}}', 64) } catch { $bigBlocked = $_.Exception.Message -like '*size limit*' }
+                $writeExistingBlocked = $false; try { $null = [VmlabAdminNet]::OpenFileNoReparse('{{Path.Combine(link, "secret.txt").Replace("'", "''")}}', $true) } catch { $writeExistingBlocked = $_.Exception.Message -like '*reparse point*' }
+                $writeNewBlocked = $false; try { $null = [VmlabAdminNet]::OpenFileNoReparse('{{Path.Combine(link, "brandnew.txt").Replace("'", "''")}}', $true) } catch { $writeNewBlocked = $_.Exception.Message -like '*reparse point*' }
+                $secretIntact = (Get-Content -LiteralPath '{{secretPath.Replace("'", "''")}}' -Raw) -eq 'top-secret'
+                $noStrayNew = -not (Test-Path -LiteralPath '{{Path.Combine(target, "brandnew.txt").Replace("'", "''")}}')
+
+                # Pull-File -NoReparsePoint happy path + fast-fail on junction (1 invoke, 0 Remove-PSSession)
+                Pull-File '{{plainPath.Replace("'", "''")}}' '{{dstOk.Replace("'", "''")}}' -NoReparsePoint
+                $pulledText = Get-Content -LiteralPath '{{dstOk.Replace("'", "''")}}' -Raw
+                $script:invokes = 0; $script:removals = 0
+                $pullBlocked = $false; try { Pull-File '{{Path.Combine(link, "secret.txt").Replace("'", "''")}}' '{{dstBlocked.Replace("'", "''")}}' -NoReparsePoint } catch { $pullBlocked = $_.Exception.Message -like '*reparse point*' }
+                "plain=$plainOk;direct=$directBlocked;child=$childBlocked;missingLeaf=$missingLeafBlocked;readBack=$readBack;big=$bigBlocked;wExist=$writeExistingBlocked;wNew=$writeNewBlocked;secret=$secretIntact;noStray=$noStrayNew;pulled=$pulledText;pullBlk=$pullBlocked;inv=$script:invokes;rem=$script:removals;dstLen=$((Get-Item -LiteralPath '{{dstBlocked.Replace("'", "''")}}').Length)"
                 """);
-            Assert.Equal("plain=True;link=True;pull=True;dstLen=0", check);
+            Assert.Equal("plain=True;direct=True;child=True;missingLeaf=True;readBack=hello-safe;big=True;wExist=True;wNew=True;secret=True;noStray=True;pulled=ok-plain;pullBlk=True;inv=1;rem=0;dstLen=0", check);
         }
         finally
         {
@@ -168,6 +219,71 @@ public class GuestAccounts
     }
 
     [Fact]
-    public void RecorderWatchesReadOnlyCancelStopFile() =>
-        Assert.Equal(@"C:\vmlab\cancel\record.stop", VmlabUi.Recorder.StopFile);
+    public void ClearRecordingFilesRemovesKnownFlatFilesAndPreservesJunctionsAndSubdirs()
+    {
+        var dir = Directory.CreateTempSubdirectory("vmlab-clearrec-").FullName;
+        var outside = Directory.CreateTempSubdirectory("vmlab-clearrec-out-").FullName;
+        var rec = Path.Combine(dir, "rec");
+        var juncInRec = Path.Combine(rec, "junc");
+        var juncRec = Path.Combine(dir, "rec-junc");
+        try
+        {
+            Directory.CreateDirectory(rec);
+            Directory.CreateDirectory(Path.Combine(rec, "sub"));
+            foreach (var f in new[] { "started", "recording.mp4", "result.json", "result.json.tmp", "stop", "other.txt" })
+                File.WriteAllText(Path.Combine(rec, f), "x");
+            File.WriteAllText(Path.Combine(rec, "sub", "keep.txt"), "keep");
+            File.WriteAllText(Path.Combine(outside, "started"), "canary");
+
+            using (var p = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("cmd.exe", $"/c mklink /J \"{juncInRec}\" \"{outside}\"") { CreateNoWindow = true, UseShellExecute = false })!) p.WaitForExit();
+            using (var p = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("cmd.exe", $"/c mklink /J \"{juncRec}\" \"{outside}\"") { CreateNoWindow = true, UseShellExecute = false })!) p.WaitForExit();
+
+            var initFile = Path.Combine(dir, "init.ps1");
+            File.WriteAllText(initFile, GuestInitText());
+
+            Ps.RunCode($$"""
+                . '{{initFile.Replace("'", "''")}}'
+                Clear-RecordingFiles '{{rec.Replace("'", "''")}}'
+                Clear-RecordingFiles '{{juncRec.Replace("'", "''")}}'
+                """);
+
+            foreach (var f in new[] { "started", "recording.mp4", "result.json", "result.json.tmp", "stop" })
+                Assert.False(File.Exists(Path.Combine(rec, f)));
+            Assert.True(File.Exists(Path.Combine(rec, "other.txt")));
+            Assert.True(File.Exists(Path.Combine(rec, "sub", "keep.txt")));
+            Assert.Equal("canary", File.ReadAllText(Path.Combine(outside, "started")));
+        }
+        finally
+        {
+            if (Directory.Exists(juncInRec)) try { Directory.Delete(juncInRec, false); } catch { }
+            if (Directory.Exists(juncRec)) try { Directory.Delete(juncRec, false); } catch { }
+            try { Directory.Delete(dir, true); } catch { }
+            try { Directory.Delete(outside, true); } catch { }
+        }
+    }
+
+    [Fact]
+    public void RecorderShouldStopDetectsPrimaryAndLegacyStopFiles()
+    {
+        var dir = Directory.CreateTempSubdirectory("vmlab-recstop-").FullName;
+        try
+        {
+            var primary = Path.Combine(dir, "cancel", "record.stop");
+            var recDir = Path.Combine(dir, "rec");
+            Directory.CreateDirectory(Path.GetDirectoryName(primary)!);
+            Directory.CreateDirectory(recDir);
+
+            Assert.Equal(@"C:\vmlab\cancel\record.stop", VmlabUi.Recorder.StopFile);
+            Assert.False(VmlabUi.Recorder.ShouldStop(primary, recDir));
+
+            File.WriteAllText(primary, "1");
+            Assert.True(VmlabUi.Recorder.ShouldStop(primary, recDir));
+            File.Delete(primary);
+            Assert.False(VmlabUi.Recorder.ShouldStop(primary, recDir));
+
+            File.WriteAllText(Path.Combine(recDir, "stop"), "1");
+            Assert.True(VmlabUi.Recorder.ShouldStop(primary, recDir));
+        }
+        finally { try { Directory.Delete(dir, true); } catch { } }
+    }
 }

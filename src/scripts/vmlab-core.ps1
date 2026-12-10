@@ -549,27 +549,20 @@ function Pull-File([string]$vmPath, [string]$hostFile, [switch]$TryCompress, [sw
   $f = [IO.File]::Create($hostFile)
   try {
     $pos = 0L; $written = 0L
+    $init = if ($NoReparsePoint) { $script:GuestClientInit } else { '' }
     while ($true) {
       $res = $null
       for ($try = 0; $try -lt 3; $try++) {
         try {
           $s = Session
-          $res = Invoke-Command -Session $s -ArgumentList $vmPath, $pos, $chunkSize, ([bool]$TryCompress), ([bool]$NoReparsePoint) -ErrorAction Stop -ScriptBlock {
-            param($p, $o, $sz, $tryGz, $noReparse)
-            if ($noReparse) {
-              $full = [IO.Path]::GetFullPath($p)
-              $root = [IO.Path]::GetPathRoot($full).TrimEnd('\', '/')
-              $cur = $full.TrimEnd('\', '/')
-              while ($cur -and $cur.Length -gt $root.Length) {
-                if ((Test-Path -LiteralPath $cur) -and (([IO.File]::GetAttributes($cur) -band [IO.FileAttributes]::ReparsePoint) -ne 0)) {
-                  throw "refusing to trust reparse point at $cur"
-                }
-                $parent = [IO.Path]::GetDirectoryName($cur)
-                if (-not $parent -or $parent -eq $cur) { break }
-                $cur = $parent.TrimEnd('\', '/')
-              }
+          $res = Invoke-Command -Session $s -ArgumentList $vmPath, $pos, $chunkSize, ([bool]$TryCompress), $init -ErrorAction Stop -ScriptBlock {
+            param($p, $o, $sz, $tryGz, $guestInit)
+            if ($guestInit) {
+              . ([scriptblock]::Create($guestInit))
+              $fs = [VmlabAdminNet]::OpenFileNoReparse($p, $false)
+            } else {
+              $fs = [IO.File]::OpenRead($p)
             }
-            $fs = [IO.File]::OpenRead($p)
             try {
               $b = New-Object byte[] $sz
               $fs.Position = $o
@@ -601,7 +594,7 @@ function Pull-File([string]$vmPath, [string]$hostFile, [switch]$TryCompress, [sw
           }
           break
         } catch {
-          if ($try -eq 2 -or $_.Exception.Message -like 'refusing to trust reparse point*') { throw }
+          if ($try -eq 2 -or $_.Exception.Message -like '*refusing to trust reparse point*') { throw }
           if ($sessions[$Name]) { Remove-PSSession $sessions[$Name] -ErrorAction SilentlyContinue; $sessions.Remove($Name); $vmSessionMeta.Remove($Name) }
           Start-Sleep -Milliseconds 150
         }
@@ -696,11 +689,113 @@ using System.Threading.Tasks;
 using Microsoft.Win32.SafeHandles;
 
 public static class VmlabAdminNet {
+    const uint FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000u;
+    const uint FILE_ATTRIBUTE_REPARSE_POINT = 0x00000400u;
+    const int ERROR_ALREADY_EXISTS = 183;
+
     [DllImport("kernel32.dll", SetLastError = true)]
     public static extern bool GetNamedPipeServerProcessId(SafePipeHandle h, out uint pid);
 
     [DllImport("kernel32.dll", SetLastError = true)]
     static extern bool CancelIoEx(SafeHandle hFile, IntPtr lpOverlapped);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern SafeFileHandle CreateFileW(
+        string lpFileName, uint dwDesiredAccess, uint dwShareMode, IntPtr lpSecurityAttributes,
+        uint dwCreationDisposition, uint dwFlagsAndAttributes, IntPtr hTemplateFile);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern uint GetFinalPathNameByHandleW(SafeFileHandle hFile, StringBuilder lpszFilePath, uint cchFilePath, uint dwFlags);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern uint GetLongPathNameW(string lpszShortPath, StringBuilder lpszLongPath, uint cchBuffer);
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct BY_HANDLE_FILE_INFORMATION {
+        public uint dwFileAttributes;
+        public long ftCreationTime, ftLastAccessTime, ftLastWriteTime;
+        public uint dwVolumeSerialNumber, nFileSizeHigh, nFileSizeLow, nNumberOfLinks, nFileIndexHigh, nFileIndexLow;
+    }
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool GetFileInformationByHandle(SafeFileHandle hFile, out BY_HANDLE_FILE_INFORMATION lpFileInformation);
+
+    static string NormalizePath(string p, bool expandShort) {
+        string full = Path.GetFullPath(p);
+        if (full.StartsWith(@"\\?\")) full = full.Substring(4);
+        if (expandShort) {
+            var sb = new StringBuilder(1024);
+            uint n = GetLongPathNameW(full, sb, (uint)sb.Capacity);
+            if (n >= sb.Capacity) {
+                sb = new StringBuilder((int)n + 1);
+                n = GetLongPathNameW(full, sb, (uint)sb.Capacity);
+            }
+            if (n > 0 && n < sb.Capacity) full = sb.ToString();
+        }
+        return full.TrimEnd('\\');
+    }
+
+    static string VerifyHandleNoReparse(SafeFileHandle h, string expectedPath) {
+        BY_HANDLE_FILE_INFORMATION info;
+        if (!GetFileInformationByHandle(h, out info))
+            throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+        if ((info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
+            throw new IOException("refusing to trust reparse point at " + expectedPath);
+        var sb = new StringBuilder(1024);
+        uint len = GetFinalPathNameByHandleW(h, sb, (uint)sb.Capacity, 0);
+        if (len >= sb.Capacity) {
+            sb = new StringBuilder((int)len + 1);
+            len = GetFinalPathNameByHandleW(h, sb, (uint)sb.Capacity, 0);
+        }
+        if (len == 0) throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+        string actual = NormalizePath(sb.ToString(), false);
+        string expected = NormalizePath(expectedPath, true);
+        if (!string.Equals(actual, expected, StringComparison.OrdinalIgnoreCase))
+            throw new IOException("refusing to trust reparse point at " + expectedPath + " (resolved to " + actual + ")");
+        return actual;
+    }
+
+    public static FileStream OpenFileNoReparse(string path, bool write) {
+        // Open with FILE_FLAG_OPEN_REPARSE_POINT + OPEN_ALWAYS (never truncating before verification), then verify
+        // both the opened handle's attributes (not a symlink) and its final resolved path (no ancestor junction/symlink).
+        uint access = write ? 0x40000000u : 0x80000000u;
+        uint share  = write ? 0u : 0x1u;
+        uint disp   = write ? 4u : 3u;
+        SafeFileHandle h = CreateFileW(path, access, share, IntPtr.Zero, disp, FILE_FLAG_OPEN_REPARSE_POINT, IntPtr.Zero);
+        int openErr = Marshal.GetLastWin32Error();
+        if (h.IsInvalid) throw new System.ComponentModel.Win32Exception(openErr);
+        bool createdNew = write && openErr != ERROR_ALREADY_EXISTS;
+        try {
+            VerifyHandleNoReparse(h, path);
+            var fs = new FileStream(h, write ? FileAccess.Write : FileAccess.Read);
+            if (write) fs.SetLength(0);
+            return fs;
+        } catch {
+            string createdActual = null;
+            if (createdNew) {
+                var sb = new StringBuilder(1024);
+                uint len = GetFinalPathNameByHandleW(h, sb, (uint)sb.Capacity, 0);
+                if (len > 0 && len < sb.Capacity) createdActual = NormalizePath(sb.ToString(), false);
+            }
+            h.Dispose();
+            if (createdActual != null) { try { File.Delete(createdActual); } catch { } }
+            throw;
+        }
+    }
+
+    public static string ReadTextBoundedNoReparse(string path, int maxBytes) {
+        using (var fs = OpenFileNoReparse(path, false)) {
+            if (fs.Length > maxBytes) throw new InvalidDataException("file exceeds size limit (" + maxBytes + " bytes): " + path);
+            var buf = new byte[(int)fs.Length];
+            int off = 0;
+            while (off < buf.Length) {
+                int n = fs.Read(buf, off, buf.Length - off);
+                if (n == 0) break;
+                off += n;
+            }
+            return Encoding.UTF8.GetString(buf, 0, off).TrimStart('\uFEFF');
+        }
+    }
 
     public static string ReadLineBounded(PipeStream pipe, int maxBytes, int timeoutMs) {
         var ms = new MemoryStream();
@@ -821,6 +916,17 @@ function Assert-NoReparsePointInPath([string]$path) {
     $parent = [IO.Path]::GetDirectoryName($cur)
     if (-not $parent -or $parent -eq $cur) { break }
     $cur = $parent.TrimEnd('\', '/')
+  }
+}
+function Clear-RecordingFiles([string]$dir = 'C:\vmlab\rec') {
+  # Remove only known flat non-reparse-point recording files (never elevated recursive delete on Users:Modify).
+  if (-not (Test-Path -LiteralPath $dir)) { return }
+  if (([IO.File]::GetAttributes($dir) -band [IO.FileAttributes]::ReparsePoint) -ne 0) { return }
+  foreach ($f in 'started', 'recording.mp4', 'result.json', 'result.json.tmp', 'stop') {
+    $p = Join-Path $dir $f
+    if ((Test-Path -LiteralPath $p) -and (([IO.File]::GetAttributes($p) -band ([IO.FileAttributes]::ReparsePoint -bor [IO.FileAttributes]::Directory)) -eq 0)) {
+      Remove-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue
+    }
   }
 }
 function Set-ProtectedDirAcl([string]$path, [string]$usersRights) {
@@ -1680,8 +1786,7 @@ try {
         $t0 = Get-Date
         while (-not (Test-Path -LiteralPath $resultFile) -and ((Get-Date) - $t0).TotalSeconds -lt 120) { Start-Sleep -Milliseconds 200 }
         if (Test-Path -LiteralPath $resultFile) {
-          Assert-NoReparsePointInPath $resultFile
-          Get-Content -LiteralPath $resultFile -Raw
+          [VmlabAdminNet]::ReadTextBoundedNoReparse($resultFile, 65536)
         } else { 'timeout' }
       }
       if ($res -eq 'none') { throw "$Name isn't being recorded. Start a recording first: vmlab record $Name --start" }
@@ -1697,15 +1802,7 @@ try {
             . ([scriptblock]::Create($init))
             Protect-VmlabTree
             Remove-Item -LiteralPath 'C:\vmlab\cancel\record.stop' -Force -ErrorAction SilentlyContinue
-            # Remove only known flat non-reparse-point recording files (never elevated recursive delete on Users:Modify).
-            if ((Test-Path -LiteralPath 'C:\vmlab\rec') -and (([IO.File]::GetAttributes('C:\vmlab\rec') -band [IO.FileAttributes]::ReparsePoint) -eq 0)) {
-              foreach ($f in 'started', 'recording.mp4', 'result.json', 'result.json.tmp', 'stop') {
-                $p = "C:\vmlab\rec\$f"
-                if ((Test-Path -LiteralPath $p) -and (([IO.File]::GetAttributes($p) -band ([IO.FileAttributes]::ReparsePoint -bor [IO.FileAttributes]::Directory)) -eq 0)) {
-                  Remove-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue
-                }
-              }
-            }
+            Clear-RecordingFiles 'C:\vmlab\rec'
           }
         } catch { }
       }
@@ -1893,13 +1990,13 @@ try {
     'cp-in' {
       $null = Assert-VmRunning $Name $vm
       Enable-Gsi
+      Invoke-Vm -AllowRetry -ArgumentList @($script:GuestClientInit) -ScriptBlock {
+        param([string]$init)
+        . ([scriptblock]::Create($init))
+        Protect-VmlabTree
+        New-Item -ItemType Directory -Force 'C:\vmlab\admin\in' | Out-Null
+      }
       if (Test-Path -LiteralPath $Src -PathType Container) {
-        Invoke-Vm -AllowRetry -ArgumentList @($script:GuestClientInit) -ScriptBlock {
-          param([string]$init)
-          . ([scriptblock]::Create($init))
-          Protect-VmlabTree
-          New-Item -ItemType Directory -Force 'C:\vmlab\admin\in' | Out-Null
-        }
         $zip = "$Src.zip"; $vmZip = "C:\vmlab\admin\in\$([guid]::NewGuid().ToString('N')).zip"
         [IO.Compression.ZipFile]::CreateFromDirectory($Src, $zip, [IO.Compression.CompressionLevel]::NoCompression, $false)
         Copy-VMFile -Name $Name -SourcePath $zip -DestinationPath $vmZip -FileSource Host -CreateFullPath -Force
@@ -1908,33 +2005,53 @@ try {
           . ([scriptblock]::Create($init))
           Protect-VmlabTree
           Add-Type -AssemblyName System.IO.Compression.FileSystem
-          Assert-NoReparsePointInPath $d
-          New-Item -ItemType Directory -Force $d | Out-Null
-          Assert-NoReparsePointInPath $d
-          $a = [IO.Compression.ZipFile]::OpenRead($z)
+          $a = $null
           try {
+            Assert-NoReparsePointInPath $d
+            New-Item -ItemType Directory -Force $d | Out-Null
+            Assert-NoReparsePointInPath $d
+            $a = [IO.Compression.ZipFile]::OpenRead($z)
             foreach ($e in $a.Entries) {
               $t = Join-Path $d $e.FullName
               Assert-NoReparsePointInPath $t
-              if (-not $e.Name) { New-Item -ItemType Directory -Force $t | Out-Null; continue }
+              if (-not $e.Name) { New-Item -ItemType Directory -Force $t | Out-Null; Assert-NoReparsePointInPath $t; continue }
               $tp = [IO.Path]::GetDirectoryName($t)
               Assert-NoReparsePointInPath $tp
               New-Item -ItemType Directory -Force $tp | Out-Null
-              Assert-NoReparsePointInPath $t
-              [IO.Compression.ZipFileExtensions]::ExtractToFile($e, $t, $true)
+              $es = $e.Open()
+              try {
+                $fs = [VmlabAdminNet]::OpenFileNoReparse($t, $true)
+                try { $es.CopyTo($fs) } finally { $fs.Dispose() }
+              } finally { $es.Dispose() }
             }
-          } finally { $a.Dispose(); Remove-Item -LiteralPath $z -Force -ErrorAction SilentlyContinue }
+          } finally {
+            if ($a) { $a.Dispose() }
+            Remove-Item -LiteralPath $z -Force -ErrorAction SilentlyContinue
+          }
         }
       } else {
-        $target = Invoke-Vm -AllowRetry -ArgumentList @($script:GuestClientInit, $Dst, (Split-Path $Src -Leaf)) -ScriptBlock {
-          param([string]$init, $d, $leaf)
+        # Stage single files into admin-only C:\vmlab\admin\in\ so SYSTEM (Copy-VMFile) never writes into user-writable paths.
+        $vmTmp = "C:\vmlab\admin\in\$([guid]::NewGuid().ToString('N')).bin"
+        Copy-VMFile -Name $Name -SourcePath $Src -DestinationPath $vmTmp -FileSource Host -CreateFullPath -Force
+        Invoke-Vm -AllowRetry -ArgumentList @($script:GuestClientInit, $vmTmp, $Dst, (Split-Path $Src -Leaf)) -ScriptBlock {
+          param([string]$init, $srcTmp, $d, $leaf)
           . ([scriptblock]::Create($init))
-          Assert-NoReparsePointInPath $d
-          $t = if (Test-Path -LiteralPath $d -PathType Container) { Join-Path $d $leaf } else { $d }
-          Assert-NoReparsePointInPath $t
-          $t
+          Protect-VmlabTree
+          try {
+            Assert-NoReparsePointInPath $d
+            $t = if (Test-Path -LiteralPath $d -PathType Container) { Join-Path $d $leaf } else { $d }
+            Assert-NoReparsePointInPath $t
+            $tp = [IO.Path]::GetDirectoryName($t)
+            if ($tp) { Assert-NoReparsePointInPath $tp; New-Item -ItemType Directory -Force $tp | Out-Null }
+            $inFs = [IO.File]::OpenRead($srcTmp)
+            try {
+              $outFs = [VmlabAdminNet]::OpenFileNoReparse($t, $true)
+              try { $inFs.CopyTo($outFs) } finally { $outFs.Dispose() }
+            } finally { $inFs.Dispose() }
+          } finally {
+            Remove-Item -LiteralPath $srcTmp -Force -ErrorAction SilentlyContinue
+          }
         }
-        Copy-VMFile -Name $Name -SourcePath $Src -DestinationPath $target -FileSource Host -CreateFullPath -Force
       }
       Done @{}
     }

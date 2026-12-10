@@ -71,6 +71,26 @@ function New-Unattend([string]$Template, [string]$AdminPassword, [string]$UserPa
   $x = { param($s) [Security.SecurityElement]::Escape($s) }
   $Template.Replace('__ADMIN_PASSWORD__', (& $x $AdminPassword)).Replace('__USER_PASSWORD__', (& $x $UserPassword)).Replace('__ARCH__', $Arch).Replace('__TIMEZONE__', (& $x $TimeZone)).Replace('__LANG__', (& $x $Lang))
 }
+function Invoke-NativeChecked([string]$Exe, [string[]]$ArgList) {
+  $prev = $ErrorActionPreference
+  $ErrorActionPreference = 'Continue'
+  try { $out = & $Exe @ArgList 2>&1; $code = $LASTEXITCODE } finally { $ErrorActionPreference = $prev }
+  if ($code -ne 0) { throw "$Exe $($ArgList -join ' ') failed ($code): $out" }
+}
+function Dismount-RegHive([string]$HiveKey, [int]$Attempts = 10, [int]$DelayMs = 1000) {
+  $prev = $ErrorActionPreference
+  $ErrorActionPreference = 'Continue'
+  try {
+    $out = $null
+    for ($i = 0; $i -lt $Attempts; $i++) {
+      [gc]::Collect()
+      if ($DelayMs -gt 0) { Start-Sleep -Milliseconds $DelayMs }
+      $out = & reg.exe unload $HiveKey 2>&1
+      if ($LASTEXITCODE -eq 0) { return }
+    }
+    throw "reg.exe unload $HiveKey failed after $Attempts attempts ($LASTEXITCODE): $out"
+  } finally { $ErrorActionPreference = $prev }
+}
 function Remove-UnattendFiles([string[]]$Paths = @(
   'C:\Windows\Panther\unattend.xml',
   'C:\Windows\Panther\Unattend\unattend.xml',
@@ -166,21 +186,21 @@ try {
     Set-Content "${w}:\Windows\Panther\unattend.xml" -Encoding UTF8
   Copy-Item (Join-Path $here 'guest-helper.ps1') "${w}:\vmlab\guest-helper.ps1" -Force
   Copy-Item (Join-Path $here 'job-worker.ps1') "${w}:\vmlab\job-worker.ps1" -Force
-  & reg load HKLM\VMLAB_IMG "${w}:\Windows\System32\config\SOFTWARE" | Out-Null
+  Invoke-NativeChecked 'reg.exe' @('load', 'HKLM\VMLAB_IMG', "${w}:\Windows\System32\config\SOFTWARE")
   try {
-    & reg add 'HKLM\VMLAB_IMG\Microsoft\Windows\CurrentVersion\Run' /v vmlab-guest /t REG_SZ /d 'C:\Windows\System32\conhost.exe --headless powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\vmlab\guest-helper.ps1' /f | Out-Null
-    & reg add 'HKLM\VMLAB_IMG\Microsoft\Windows\CurrentVersion\AppModelUnlock' /v AllowDevelopmentWithoutDevLicense /t REG_DWORD /d 1 /f | Out-Null
-    & reg add 'HKLM\VMLAB_IMG\Policies\Microsoft\Windows\Personalization' /v NoLockScreen /t REG_DWORD /d 1 /f | Out-Null
+    Invoke-NativeChecked 'reg.exe' @('add', 'HKLM\VMLAB_IMG\Microsoft\Windows\CurrentVersion\Run', '/v', 'vmlab-guest', '/t', 'REG_SZ', '/d', 'C:\Windows\System32\conhost.exe --headless powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\vmlab\guest-helper.ps1', '/f')
+    Invoke-NativeChecked 'reg.exe' @('add', 'HKLM\VMLAB_IMG\Microsoft\Windows\CurrentVersion\AppModelUnlock', '/v', 'AllowDevelopmentWithoutDevLicense', '/t', 'REG_DWORD', '/d', '1', '/f')
+    Invoke-NativeChecked 'reg.exe' @('add', 'HKLM\VMLAB_IMG\Policies\Microsoft\Windows\Personalization', '/v', 'NoLockScreen', '/t', 'REG_DWORD', '/d', '1', '/f')
     Set-OfflineGuestPolicies 'HKLM\VMLAB_IMG'
-  } finally { $null = Invoke-RegUnload 'HKLM\VMLAB_IMG' }
+  } finally { Dismount-RegHive 'HKLM\VMLAB_IMG' }
   Remove-OfflineDefaultOneDrive "${w}:\"
   # Disable screensaver in the default user hive so new profiles (vmlab, vmlab-admin) inherit it without FirstLogonCommands.
   $defHive = "${w}:\Users\Default\NTUSER.DAT"
   if (Test-Path -LiteralPath $defHive) {
-    & reg load HKU\VMLAB_DEF $defHive | Out-Null
+    Invoke-NativeChecked 'reg.exe' @('load', 'HKU\VMLAB_DEF', $defHive)
     try {
-      & reg add 'HKU\VMLAB_DEF\Control Panel\Desktop' /v ScreenSaveActive /t REG_SZ /d 0 /f | Out-Null
-    } finally { $null = Invoke-RegUnload 'HKU\VMLAB_DEF' }
+      Invoke-NativeChecked 'reg.exe' @('add', 'HKU\VMLAB_DEF\Control Panel\Desktop', '/v', 'ScreenSaveActive', '/t', 'REG_SZ', '/d', '0', '/f')
+    } finally { Dismount-RegHive 'HKU\VMLAB_DEF' }
   }
 } finally { Dismount-VHD -Path $Out }
 
@@ -224,8 +244,10 @@ Invoke-Command -VMName $vm -Credential $cred -ArgumentList ([string]${function:R
     @('powercfg.exe', '/SETACVALUEINDEX', 'SCHEME_CURRENT', 'SUB_NONE', 'CONSOLELOCK', '0'),
     @('powercfg.exe', '/SETACTIVE', 'SCHEME_CURRENT')
   )) {
-    $out = & $cmd[0] $cmd[1..($cmd.Length - 1)] 2>&1
-    if ($LASTEXITCODE -ne 0) { throw "$($cmd -join ' ') failed ($LASTEXITCODE): $out" }
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try { $out = & $cmd[0] $cmd[1..($cmd.Length - 1)] 2>&1; $code = $LASTEXITCODE } finally { $ErrorActionPreference = $prevEap }
+    if ($code -ne 0) { throw "$($cmd -join ' ') failed ($code): $out" }
   }
   $a = New-ScheduledTaskAction -Execute 'C:\Windows\System32\conhost.exe' -Argument '--headless powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\vmlab\guest-helper.ps1'
   $t = New-ScheduledTaskTrigger -AtLogOn -User vmlab

@@ -113,11 +113,13 @@ second:
   switch's gateway are allowed. Code inside the VM can't undo them. Public addresses your PC routes over a VPN are not
   blocked. `--offline` VMs have no network adapter at all.
 - vmlab-core talks to the VM over **PowerShell Direct**, which goes through Hyper-V itself rather than the network.
-  Copies into the VM use Hyper-V's `Copy-VMFile`, which is also host-to-VM only, so the VM can't use it to reach your PC.
-  Copies out of the VM (and recordings) come back in 4 MB chunks with transient-error retries (and adaptive per-chunk
-  GZip with host-side decompressed size bounds for compressible files, or `Fastest` zip compression for folders) into a
-  staging file the service names. The service then unpacks them as you, after checking that every file name stays inside
-  the folder you copy to. So a VM never decides which file on your PC gets written.
+  Copies into the VM use Hyper-V's `Copy-VMFile` (host-to-VM only, so the VM can't use it to reach your PC) staged
+  through admin-only `C:\vmlab\admin\in\` and written via handle-verified `FILE_FLAG_OPEN_REPARSE_POINT` opens so
+  desktop junctions or symlinks can't redirect privileged writes. Copies out of the VM read with guest administrator
+  privileges (so logs anywhere in the VM can be collected) and come back in 4 MB chunks with transient-error retries
+  (and adaptive per-chunk GZip with host-side decompressed size bounds for compressible files, or `Fastest` zip
+  compression for folders) into a staging file the service names. The service then unpacks them as you, after checking
+  that every file name stays inside the folder you copy to. So a VM never decides which file on your PC gets written.
 
 Inside the VM, the **guest helper** starts when the Standard User `vmlab` account signs in (launched under
 `conhost.exe --headless` so Windows 11 doesn't attach its console to Windows Terminal), so it runs on the real desktop
