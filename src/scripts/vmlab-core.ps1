@@ -120,11 +120,55 @@ function Get-ImageFileIdentity([string]$imageName) {
   "$($fi.Length)-$($fi.LastWriteTimeUtc.Ticks)"
 }
 
-# Standby VM Notes key: binds standby strictly to image name + file identity + current Default Switch gateway + helper version.
+# Standby VM Notes key: binds standby strictly to image name + file identity + current Default Switch gateway + helper version + memory mode.
 function Get-ExpectedStandbyNote([string]$imageName, [string]$gw) {
   $fid = Get-ImageFileIdentity $imageName
   if (-not $fid -or -not $gw) { return $null }
-  "vmlab-standby;$imageName;$fid;$gw;$($script:helperHash)"
+  "vmlab-standby;$imageName;$fid;$gw;$($script:helperHash);dyn"
+}
+
+# Computes Hyper-V memory settings for a VM: Dynamic Memory by default (min 1 GB, startup 2 GB, max MemGB, 20% buffer,
+# clamped for small VMs), or pinned Static Memory when requested.
+function Get-VmMemoryConfig([int]$MemGB, [bool]$Static = $false) {
+  $memBytes = [int64]$MemGB * 1GB
+  if ($Static) {
+    return @{
+      Dynamic      = $false
+      StartupBytes = $memBytes
+      MinimumBytes = $memBytes
+      MaximumBytes = $memBytes
+      Buffer       = 0
+    }
+  }
+  @{
+    Dynamic      = $true
+    StartupBytes = [int64][Math]::Min([int64]2GB, $memBytes)
+    MinimumBytes = [int64][Math]::Min([int64]1GB, $memBytes)
+    MaximumBytes = $memBytes
+    Buffer       = 20
+  }
+}
+
+# Applies the computed memory settings to a newly created (Off) VM before first boot and before capturing vmlab-clean.
+function Set-VmMemoryMode([string]$vmName, [hashtable]$memCfg) {
+  if ($memCfg.Dynamic) {
+    Set-VMMemory -VMName $vmName -DynamicMemoryEnabled $true -StartupBytes $memCfg.StartupBytes -MinimumBytes $memCfg.MinimumBytes -MaximumBytes $memCfg.MaximumBytes -Buffer $memCfg.Buffer
+  } else {
+    Set-VM -Name $vmName -StaticMemory
+  }
+}
+
+# Computes accurate memory fields for 'list': max configured GB (MemoryMaximum when Dynamic Memory is enabled,
+# MemoryStartup when static) plus currently assigned RAM in MB when the VM has memory assigned.
+function Get-VmMemoryInfo($vm) {
+  $dyn = [bool]$vm.DynamicMemoryEnabled
+  $capBytes = if ($dyn -and [int64]$vm.MemoryMaximum -gt 0) { [int64]$vm.MemoryMaximum } else { [int64]$vm.MemoryStartup }
+  $assignedBytes = [int64]$vm.MemoryAssigned
+  @{
+    memGB         = [int][Math]::Round($capBytes / 1GB)
+    memAssignedMB = if ($assignedBytes -gt 0) { [int][Math]::Round($assignedBytes / 1MB) } else { 0 }
+    dynamicMemory = $dyn
+  }
 }
 
 # Collects every VHDX/AVHDX/MRT/RCT file under $clones proven to belong to a VM object (including checkpoints and
@@ -980,7 +1024,7 @@ function Try-ClaimStandby([string]$targetName, [string]$expectedNote, [string]$o
 }
 
 function Invoke-Request([string]$Verb, [string]$Name, [string]$Script, [string]$Src, [string]$Dst,
-                        [int]$Timeout = 600, [int]$Cpu = 4, [int]$MemGB = 4, [string]$Offline, [string]$Owner, [string]$Admin, [string]$UiArgs,
+                        [int]$Timeout = 600, [int]$Cpu = 4, [int]$MemGB = 4, [string]$Offline, [string]$StaticMemory, [string]$Owner, [string]$Admin, [string]$UiArgs,
                         [int]$Fps = 15, [int]$MaxEdge, [string]$Cursor, [int]$Duration, [string]$Image, [string]$NewImage,
                         [string]$JobId, [string]$JobKind = '', [int]$VmGen = 0, [string]$AllowStandby = 'true', [string]$Result) {
 $sw = [Diagnostics.Stopwatch]::StartNew()
@@ -1012,9 +1056,11 @@ try {
       if (-not $Name) { $Name = 'vm-' + [guid]::NewGuid().ToString('N').Substring(0, 6) }
       if ($Name -like 'vmlab-standby*') { throw "VM names starting with 'vmlab-standby' are reserved for internal standby VMs" }
       if (Get-VM -Name $Name -ErrorAction SilentlyContinue) { throw "a VM named '$Name' already exists" }
-      # VM memory is reserved up front, and its disk grows as Windows runs: keep room for this PC.
+      $memCfg = Get-VmMemoryConfig $MemGB ($StaticMemory -eq 'true')
+      # Keep room for this PC: static VMs lock MemGB up front; dynamic VMs start at StartupBytes (up to 2 GB) and grow on demand.
       $freeGB = (Get-CimInstance Win32_OperatingSystem).FreePhysicalMemory / 1MB
-      if ($freeGB -lt $MemGB + 2) { throw ('not enough free memory for a {0} GB VM ({1:N1} GB free). Delete VMs you no longer need: vmlab list' -f $MemGB, $freeGB) }
+      $needGB = [int]($memCfg.StartupBytes / 1GB) + 2
+      if ($freeGB -lt $needGB) { throw ('not enough free memory for a {0} GB VM ({1:N1} GB free, {2} GB needed). Delete VMs you no longer need: vmlab list' -f $MemGB, $freeGB, $needGB) }
       if (-not $Image) { $Image = $defaultImage }
       if (-not $imageInfo[$Image]) { throw "no image named '$Image'. Images: $($imageInfo.Keys -join ', ') (see: vmlab images)" }
       $base = Join-Path $images $imageInfo[$Image].file
@@ -1026,7 +1072,7 @@ try {
       # Claiming an already-allocated standby consumes no extra upfront disk (~5.4 GB is already on disk), so allow
       # >= 14 GB free for standby claim while keeping the full 20 GB floor for cold creation.
       $claimedStandby = $false
-      if ($diskGB -ge 14 -and $AllowStandby -ne 'false' -and (Test-StandbyEnabled) -and $Offline -ne 'true' -and $Cpu -eq 4 -and $MemGB -eq 4 -and $Image -eq $defaultImage) {
+      if ($diskGB -ge 14 -and $AllowStandby -ne 'false' -and (Test-StandbyEnabled) -and $Offline -ne 'true' -and $StaticMemory -ne 'true' -and $Cpu -eq 4 -and $MemGB -eq 4 -and $Image -eq $defaultImage) {
         $gw = Get-DefaultSwitchGateway
         $expectedNote = Get-ExpectedStandbyNote $Image $gw
         if ($expectedNote -and (Try-ClaimStandby $Name $expectedNote $Owner)) {
@@ -1044,7 +1090,7 @@ try {
 
       if (-not $claimedStandby) {
         if ($diskGB -lt 20) { throw ('not enough free disk space for a VM ({0:N1} GB free, 20 GB needed). Delete VMs (vmlab rm) or disable standby (vmlab setup --standby off) to free space.' -f $diskGB) }
-        Progress "Creating $Name from image '$Image' ($Cpu $(if ($Cpu -eq 1) { 'core' } else { 'cores' }), $MemGB GB)"
+        Progress "Creating $Name from image '$Image' ($Cpu $(if ($Cpu -eq 1) { 'core' } else { 'cores' }), $MemGB GB$(if (-not $memCfg.Dynamic) { ' static' }))"
         $vhd = Join-Path $clones "$Name.vhdx"
         if (Test-Path -LiteralPath $vhd) {
           $vhd = Join-Path $clones "$Name-$([guid]::NewGuid().ToString('N').Substring(0, 6)).vhdx"
@@ -1053,9 +1099,10 @@ try {
         try {
           New-VHD -Path $vhd -ParentPath $base -Differencing | Out-Null
           $createdVhd = $true
-          New-VM -Name $Name -Generation 2 -MemoryStartupBytes ([int64]$MemGB * 1GB) -VHDPath $vhd -SwitchName 'Default Switch' | Out-Null
+          New-VM -Name $Name -Generation 2 -MemoryStartupBytes $memCfg.StartupBytes -VHDPath $vhd -SwitchName 'Default Switch' | Out-Null
           # Throwaway: turned off (not saved) when the PC shuts down, and not started again afterwards.
-          Set-VM -Name $Name -ProcessorCount $Cpu -StaticMemory -CheckpointType Standard -AutomaticCheckpointsEnabled $false -AutomaticStopAction TurnOff -AutomaticStartAction Nothing -Notes "vmlab;$Owner"
+          Set-VM -Name $Name -ProcessorCount $Cpu -CheckpointType Standard -AutomaticCheckpointsEnabled $false -AutomaticStopAction TurnOff -AutomaticStartAction Nothing -Notes "vmlab;$Owner"
+          Set-VmMemoryMode $Name $memCfg
           try { Set-VMKeyProtector -VMName $Name -NewLocalKeyProtector; Enable-VMTPM -VMName $Name } catch { }
           try { Set-VMVideo -VMName $Name -HorizontalResolution 1920 -VerticalResolution 1080 -ResolutionType Single } catch { }
           if ($Offline -eq 'true') { Remove-VMNetworkAdapter -VMName $Name } else { Set-InternetOnly $Name }
@@ -1076,7 +1123,7 @@ try {
           "$((Get-CimInstance Win32_OperatingSystem).Caption -replace '^Microsoft ', ''), $($v.CurrentBuild).$($v.UBR)"
         }
       }
-      Done @{ name = $Name; image = $Image; cpu = $Cpu; memGB = $MemGB; windows = "$os"; standby = $claimedStandby }
+      Done @{ name = $Name; image = $Image; cpu = $Cpu; memGB = $MemGB; dynamicMemory = [bool]$memCfg.Dynamic; windows = "$os"; standby = $claimedStandby }
     }
     'standby-prepare' {
       # Internal service-only verb: keeps at most 1 Saved-State standby VM (0 GB idle RAM) for the default image.
@@ -1103,11 +1150,12 @@ try {
         if ($valid.Count -gt 0) { $valid[0].Name } else { $null }
       }
       if ($existingStandby) { Done @{ ready = $true; created = $false; name = $existingStandby }; return }
+      $memCfg = Get-VmMemoryConfig 4 $false
       $freeGB = (Get-CimInstance Win32_OperatingSystem).FreePhysicalMemory / 1MB
       New-Item -ItemType Directory -Force $clones | Out-Null
       $diskGB = Get-FreeDiskGB $clones
       # Building a standby allocates ~5.4 GB (VHDX/AVHDX + saved state); require >= 28 GB so C: stays well above new's 20 GB floor.
-      if ($freeGB -lt 6 -or $diskGB -lt 28) { Done @{ ready = $false; skipped = 'low-resources' }; return }
+      if ($freeGB -lt ([int]($memCfg.StartupBytes / 1GB) + 2) -or $diskGB -lt 28) { Done @{ ready = $false; skipped = 'low-resources' }; return }
       $Name = 'vmlab-standby-' + [guid]::NewGuid().ToString('N').Substring(0, 6)
       $vhd = Join-Path $clones "$Name.vhdx"
       if (Test-Path -LiteralPath $vhd) {
@@ -1118,15 +1166,16 @@ try {
       try {
         New-VHD -Path $vhd -ParentPath $base -Differencing | Out-Null
         $createdVhd = $true
-        New-VM -Name $Name -Generation 2 -MemoryStartupBytes (4GB) -VHDPath $vhd -SwitchName 'Default Switch' | Out-Null
-        Set-VM -Name $Name -ProcessorCount 4 -StaticMemory -CheckpointType Standard -AutomaticCheckpointsEnabled $false -AutomaticStopAction TurnOff -AutomaticStartAction Nothing -Notes "vmlab-standby-building;$targetImage"
+        New-VM -Name $Name -Generation 2 -MemoryStartupBytes $memCfg.StartupBytes -VHDPath $vhd -SwitchName 'Default Switch' | Out-Null
+        Set-VM -Name $Name -ProcessorCount 4 -CheckpointType Standard -AutomaticCheckpointsEnabled $false -AutomaticStopAction TurnOff -AutomaticStartAction Nothing -Notes "vmlab-standby-building;$targetImage"
+        Set-VmMemoryMode $Name $memCfg
         try { Set-VMKeyProtector -VMName $Name -NewLocalKeyProtector; Enable-VMTPM -VMName $Name } catch { }
         try { Set-VMVideo -VMName $Name -HorizontalResolution 1920 -VerticalResolution 1080 -ResolutionType Single } catch { }
         Set-InternetOnly $Name
         Enable-VMIntegrationService -VMName $Name -Name 'Guest Service Interface'
         Start-VM -Name $Name
         Wait-Desktop
-        if (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'vmlab-ui.exe')) { try { $null = Ui-Exe } catch { } }
+        if ($PSScriptRoot -and (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'vmlab-ui.exe'))) { try { $null = Ui-Exe } catch { } }
         try { Invoke-Vm -AllowRetry -ScriptBlock { Write-VolumeCache -DriveLetter C -ErrorAction SilentlyContinue } } catch { }
         Checkpoint-VM -Name $Name -SnapshotName $script:cleanCheckpoint
         Clear-VmCache $Name
@@ -1595,7 +1644,10 @@ try {
         }
       }
       Done @{
-        vms = @($all | Where-Object { Test-Owner $_.Notes $Owner $Admin } | ForEach-Object { @{ name = $_.Name; state = "$($_.State)"; uptime = [int]$_.Uptime.TotalMinutes; cpu = $_.ProcessorCount; memGB = [int]($_.MemoryStartup / 1GB); image = "$(Image-Of $_.Name)" } })
+        vms = @($all | Where-Object { Test-Owner $_.Notes $Owner $Admin } | ForEach-Object {
+          $m = Get-VmMemoryInfo $_
+          @{ name = $_.Name; state = "$($_.State)"; uptime = [int]$_.Uptime.TotalMinutes; cpu = $_.ProcessorCount; memGB = $m.memGB; memAssignedMB = $m.memAssignedMB; dynamicMemory = $m.dynamicMemory; image = "$(Image-Of $_.Name)" }
+        })
         standby = $standbyState
       }
     }

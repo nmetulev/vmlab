@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Globalization;
 using System.Security.Principal;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
@@ -13,26 +14,10 @@ static class Cli
         {
             case "new":
                 {
-                    const string usage = "usage: vmlab new [name] [--image <image>] [--cpu <n>] [--memory <GB>] [--offline]";
-                    var req = new JsonObject { ["verb"] = "new" };
-                    for (int i = 1; i < a.Length; i++)
-                    {
-                        var flag = a[i];
-                        if (flag == "--offline") { req["offline"] = true; continue; }
-                        if (flag is "--image" or "--cpu" or "--memory")
-                        {
-                            if (i + 1 >= a.Length) throw new ArgumentException($"{flag} needs a value. {usage}");
-                            var v = a[++i];
-                            if (flag == "--image") req["image"] = v;
-                            else req[flag == "--cpu" ? "cpu" : "memGB"] = int.TryParse(v, out var n) ? n : throw new ArgumentException($"{flag} needs a number, not '{v}'");
-                            continue;
-                        }
-                        if (flag.StartsWith('-') || req["name"] is not null) throw new ArgumentException($"unexpected '{flag}'. {usage}");
-                        req["name"] = flag;
-                    }
+                    var req = ParseNewArgs(a);
                     // Progress goes to stderr so scripts can keep using the name printed on stdout.
                     var r = Client.Check(await Client.Call(req, progress: m => Console.Error.WriteLine(m + "...")));
-                    Console.Error.WriteLine($"{r["name"]} is ready ({r["sec"]} s): image '{r["image"]}' ({r["windows"]}), {Cores(r["cpu"])}, {r["memGB"]} GB");
+                    Console.Error.WriteLine($"{r["name"]} is ready ({r["sec"]} s): image '{r["image"]}' ({r["windows"]}), {Cores(r["cpu"])}, {r["memGB"]} GB{(r["dynamicMemory"]?.GetValue<bool>() == false ? " (static)" : "")}");
                     Console.WriteLine(r["name"]);
                     return 0;
                 }
@@ -196,7 +181,7 @@ static class Cli
                     var vms = r["vms"]!.AsArray();
                     if (json) { Console.WriteLine(vms.ToJsonString()); return 0; }
                     if (vms.Count == 0) { Console.WriteLine("no VMs"); return 0; }
-                    foreach (var v in vms) Console.WriteLine($"{v!["name"],-24} {v["state"],-8} {v["uptime"],4} min  {Cores(v["cpu"]),-8} {v["memGB"],2} GB  {v["image"]}{(v["windows"] is { } w ? $" ({w})" : "")}");
+                    foreach (var v in vms) Console.WriteLine(ListLine(v!.AsObject()));
                     return 0;
                 }
             case "status":
@@ -205,7 +190,7 @@ static class Cli
                     var r = Client.Check(await Client.Call(new JsonObject { ["verb"] = "ping" }, 10));
                     var list = Client.Check(await Client.Call(new JsonObject { ["verb"] = "list" }));
                     var vms = list["vms"]!.AsArray().Where(v => v!["state"]?.GetValue<string>() == "Running").ToList();
-                    var load = vms.Count == 0 ? "No VMs running." : $"{vms.Count} VM{(vms.Count == 1 ? "" : "s")} running ({vms.Sum(v => v!["cpu"]?.GetValue<int>() ?? 0)} cores, {vms.Sum(v => v!["memGB"]?.GetValue<int>() ?? 0)} GB).";
+                    var load = vms.Count == 0 ? "No VMs running." : $"{vms.Count} VM{(vms.Count == 1 ? "" : "s")} running ({vms.Sum(v => v!["cpu"]?.GetValue<int>() ?? 0)} cores, {RunningMemSummary(vms)}).";
                     var images = r["images"]?.AsArray() ?? [];
                     var sbState = list["standby"]?.GetValue<string>() ?? (r["standbyEnabled"]?.GetValue<bool>() == true ? "idle" : "off");
                     var sbText = sbState switch
@@ -255,6 +240,55 @@ static class Cli
     internal static string ImageLine(JsonObject i) =>
         $"{i["name"],-20} {(i["default"]?.GetValue<bool>() == true ? "*" : " ")} {i["windows"]?.GetValue<string>() ?? "(Windows version shows after its first VM)",-48} {i["sizeGB"],5} GB  {i["vms"]} VM{(i["vms"]?.GetValue<int>() == 1 ? "" : "s")}" +
         (i["evalExpires"]?.GetValue<string>() is { } e ? $"  evaluation until {e}" : "") + (i["exists"]?.GetValue<bool>() == false ? "  (file missing)" : "");
+
+    internal static JsonObject ParseNewArgs(string[] a)
+    {
+        const string usage = "usage: vmlab new [name] [--image <image>] [--cpu <n>] [--memory <GB>] [--static-memory] [--offline]";
+        var req = new JsonObject { ["verb"] = "new" };
+        for (int i = 1; i < a.Length; i++)
+        {
+            var flag = a[i];
+            if (flag == "--offline") { req["offline"] = true; continue; }
+            if (flag == "--static-memory") { req["staticMemory"] = true; continue; }
+            if (flag is "--image" or "--cpu" or "--memory")
+            {
+                if (i + 1 >= a.Length) throw new ArgumentException($"{flag} needs a value. {usage}");
+                var v = a[++i];
+                if (flag == "--image") req["image"] = v;
+                else req[flag == "--cpu" ? "cpu" : "memGB"] = int.TryParse(v, out var n) ? n : throw new ArgumentException($"{flag} needs a number, not '{v}'");
+                continue;
+            }
+            if (flag.StartsWith('-') || req["name"] is not null) throw new ArgumentException($"unexpected '{flag}'. {usage}");
+            req["name"] = flag;
+        }
+        return req;
+    }
+
+    internal static string Memory(JsonObject v)
+    {
+        var mem = v["memGB"]?.GetValue<int>() ?? 0;
+        var dyn = v["dynamicMemory"]?.GetValue<bool>();
+        var assignedMb = v["memAssignedMB"]?.GetValue<int>() ?? 0;
+        if (dyn == true && assignedMb > 0)
+            return string.Create(CultureInfo.InvariantCulture, $"{assignedMb / 1024.0:F1}/{mem} GB");
+        if (dyn == false)
+            return $"{mem} GB (static)";
+        return $"{mem} GB";
+    }
+
+    internal static string ListLine(JsonObject v) =>
+        $"{v["name"],-24} {v["state"],-8} {v["uptime"],4} min  {Cores(v["cpu"]),-8} {Memory(v),-14}  {v["image"]}{(v["windows"] is { } w ? $" ({w})" : "")}";
+
+    static string RunningMemSummary(List<JsonNode?> vms)
+    {
+        var totalMax = vms.Sum(v => v!["memGB"]?.GetValue<int>() ?? 0);
+        if (vms.Any(v => v!["dynamicMemory"]?.GetValue<bool>() == true && (v["memAssignedMB"]?.GetValue<int>() ?? 0) > 0))
+        {
+            var totalAssigned = vms.Sum(v => v!["memAssignedMB"]?.GetValue<int>() is > 0 and var mb ? mb / 1024.0 : (v["memGB"]?.GetValue<int>() ?? 0));
+            return string.Create(CultureInfo.InvariantCulture, $"{totalAssigned:F1}/{totalMax} GB");
+        }
+        return $"{totalMax} GB";
+    }
 
     internal static string Cores(JsonNode? n) => n?.GetValue<int>() == 1 ? "1 core" : $"{n} cores";
 

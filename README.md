@@ -71,7 +71,7 @@ since October 2024. This is a practical guide, not legal advice; your license te
 
 | Command | What it does |
 |---|---|
-| `vmlab new [name]` | Create a fresh VM. Prints its name (and on stderr its image, Windows build, cores and memory). `--image <name>` picks a base image (default: the default image), `--cpu <n>` (1-16, default 4), `--memory <GB>` (2-32, default 4), `--offline` for no network at all. Default VMs resume from a saved-state standby (0 GB idle RAM) when enabled and ready. |
+| `vmlab new [name]` | Create a fresh VM. Prints its name (and on stderr its image, Windows build, cores and memory). `--image <name>` picks a base image (default: the default image), `--cpu <n>` (1-16, default 4), `--memory <GB>` (2-32, default 4; Hyper-V Dynamic Memory by default: 1 GB min, 2 GB startup, `--memory` max, 20% buffer), `--static-memory` to pin full RAM up front (skips standby), `--offline` for no network at all. Default VMs resume from a saved-state standby (0 GB idle RAM) when enabled and ready. |
 | `vmlab reset <vm>` | Reset a VM back to a clean post-boot desktop state (wipes all files and changes made since creation). |
 | `vmlab exec <vm> -- '<command>'` | Run PowerShell on the VM's desktop as the `vmlab` user, which is in Administrators but not elevated (like any app you start yourself). UI apps, automation and screen recording all work. |
 | `vmlab exec <vm> --admin -- '<command>'` | Run elevated (as administrator) inside the VM, with no desktop: installs, certificates, services. |
@@ -81,7 +81,7 @@ since October 2024. This is a practical guide, not legal advice; your license te
 | `vmlab screenshot <vm> screen.png` | Take a screenshot of the VM. |
 | `vmlab record <vm> --start` / `--stop out.mp4` | Record the VM's whole screen to MP4 while you keep running commands. `--fps <n>` (default 15), `--max-edge <px>`, `--cursor`, `--duration-sec <n>`. |
 | `vmlab rm <vm>...` | Delete VMs. `vmlab rm --all` deletes all of your VMs. |
-| `vmlab list [--json]` | List your VMs, with their cores, memory, image and Windows build (`--json` outputs the JSON array). |
+| `vmlab list [--json]` | List your VMs, with their cores, assigned/max memory, image and Windows build (`--json` outputs the JSON array including `memGB`, `memAssignedMB`, and `dynamicMemory`). |
 | `vmlab stop <vm>` / `vmlab start <vm>` | Shut a VM down cleanly, keeping its disk (files you copied in stay) / start it again to its signed-in desktop. VMs also turn off when your PC restarts. |
 | `vmlab open <vm>` | Open the VM's window (Hyper-V's Virtual Machine Connection), already signed in. See [Open a VM's window](#open-a-vms-window). |
 | `vmlab images` | List base images: Windows edition and build, size, VMs using each, the default (`*`), evaluation expiry. See [Images](#images). |
@@ -160,7 +160,7 @@ vmlab rm vm1
 { "mcpServers": { "vmlab": { "type": "local", "command": "vmlab", "args": ["mcp"], "tools": ["*"] } } }
 ```
 Restart your agent app after setup, so it sees `vmlab` on your PATH.
-The agent gets `vm_new` (with `image`, `cpu`, `memory_gb`), `vm_images`, `vm_start`, `vm_stop`, `vm_reset`, `vm_exec`,
+The agent gets `vm_new` (with `image`, `cpu`, `memory_gb`, `static_memory`), `vm_images`, `vm_start`, `vm_stop`, `vm_reset`, `vm_exec`,
 `vm_exec_admin`, `vm_ui`, `vm_copy_in`, `vm_copy_out`, `vm_screenshot`, `vm_record`, `vm_list` and `vm_rm`, so it can test untrusted code inside a VM instead of on your PC. Calls that take longer than 45 seconds
 return a job id for `vm_wait`, so agents don't time out.
 
@@ -216,8 +216,9 @@ remove the old one first (`Get-AppxPackage <Name> | Remove-AppxPackage`) or star
 - **Your files stay yours.** `cp` and `screenshot` only read and write files you could open yourself, and file names
   sent by a VM can't point outside the folder you copy to.
 - **Your VMs are yours.** Other users of this PC can't see or use them (administrators can, from an elevated terminal).
-- **VMs use your PC's resources.** Each VM takes 4 cores and 4 GB of memory unless you choose otherwise
-  (`--cpu`, `--memory`); `new` refuses when memory or disk runs low.
+- **VMs use your PC's resources.** Each VM defaults to 4 cores and 4 GB max memory with Hyper-V Dynamic Memory
+  (starts at 2 GB, scales between 1 GB and `--memory` with a 20% buffer so idle VMs use less RAM; pass `--static-memory`
+  for workloads that need pinned RAM). `new` refuses when memory or disk runs low.
 - **Screenshots** use 16-bit color (what Hyper-V's screenshot API returns), so gradients can show bands.
 - **New Windows image:** run `vmlab setup --image <file>` (or `--eval`) again, with `--name` for an image other than
   `default`. This deletes the VMs made from that image, so if there are any, setup asks you to delete them first or to

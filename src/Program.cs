@@ -38,9 +38,10 @@ static class Program
     public static int Usage() => Print($"""
         vmlab {Version} - throwaway Windows VMs
 
-          vmlab new [name] [--image <image>] [--cpu <n>] [--memory <GB>] [--offline]
+          vmlab new [name] [--image <image>] [--cpu <n>] [--memory <GB>] [--static-memory] [--offline]
                                               create a fresh VM (signed in, desktop ready); prints its name
-                                              defaults: the default image, 4 cores, 4 GB; --offline: no network
+                                              defaults: the default image, 4 cores, 4 GB (dynamic memory)
+                                              --static-memory: pin full RAM   --offline: no network
           vmlab exec <vm> [--admin] -- 'cmd'  run PowerShell on the VM's desktop; quote the command
                                               --admin: elevated, no UI   --timeout <sec>: 10-3600, default 600
                                               --json: the result as one JSON object (also for ui and cp)

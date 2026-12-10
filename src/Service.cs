@@ -208,6 +208,7 @@ sealed partial class PipeServer : BackgroundService
                         if (mem is < 2 or > 32) throw new ArgumentException("--memory must be 2 to 32 (GB)");
                         args.AddRange(["-Cpu", cpu.ToString(), "-MemGB", mem.ToString()]);
                         if (req["offline"]?.GetValue<bool>() == true) args.AddRange(["-Offline", "true"]);
+                        if (req["staticMemory"]?.GetValue<bool>() == true) args.AddRange(["-StaticMemory", "true"]);
                         if (image is not null) args.AddRange(["-Image", image]);
                         break;
                     }
@@ -262,11 +263,7 @@ sealed partial class PipeServer : BackgroundService
             string? jobId = verb is "exec" or "exec-admin" or "ui" ? "job-" + Guid.NewGuid().ToString("N")[..8] : null;
             if (jobId is not null) args.AddRange(["-JobId", jobId]);
             // Compute standby eligibility before acquiring per-VM lock so config I/O errors can never leak _vmLocks.
-            bool standbyEligible = verb == "new"
-                && req["offline"]?.GetValue<bool>() != true
-                && (req["cpu"]?.GetValue<int>() ?? 4) == 4
-                && (req["memGB"]?.GetValue<int>() ?? 4) == 4
-                && (image is null || string.Equals(image, Config.Load().DefaultImage, StringComparison.OrdinalIgnoreCase));
+            bool standbyEligible = verb == "new" && IsStandbyEligible(req, Config.Load().DefaultImage);
             // Commands for one VM run one at a time, except rm: deleting a VM stuck in a long command shouldn't wait.
             var lk = name is null || verb == "rm" ? null : _vmLocks.GetOrAdd(name, _ => new SemaphoreSlim(1, 1));
             if (lk is not null && !lk.Wait(0))
@@ -411,6 +408,16 @@ sealed partial class PipeServer : BackgroundService
                     break;
                 }
         }
+    }
+
+    internal static bool IsStandbyEligible(JsonObject req, string defaultImage)
+    {
+        var image = req["image"]?.GetValue<string>();
+        return req["offline"]?.GetValue<bool>() != true
+            && req["staticMemory"]?.GetValue<bool>() != true
+            && (req["cpu"]?.GetValue<int>() ?? 4) == 4
+            && (req["memGB"]?.GetValue<int>() ?? 4) == 4
+            && (image is null || string.Equals(image, defaultImage, StringComparison.OrdinalIgnoreCase));
     }
 
     static string Req(JsonObject r, string k) => r[k]?.GetValue<string>() is { Length: > 0 } v ? v : throw new ArgumentException($"missing {k}");

@@ -78,10 +78,15 @@ second:
 - Each VM records who created it, and only that user (or an elevated admin) can use it.
 - A new VM gets a **copy-on-write disk** on top of a read-only base image (its parent disk chain is also how vmlab knows,
   later, which image and password a VM has). `vmlab image save` merges a stopped VM's disk with its image into a new
-  image. When standby is enabled (default on single-user PCs, default off on multi-user/shared hosts; toggle with
-  `vmlab setup --standby on|off`), the service keeps at most one **saved-state standby VM** (0 GB idle RAM, hidden from
-  `vmlab list` and `list --json`, keyed on the default image's name, file identity, current gateway, and helper version,
-  replenished only after 60 s of real idleness). Default `vmlab new` claims it atomically in a few seconds; `--offline`,
+  image. New VMs and the standby VM use **Hyper-V Dynamic Memory** by default (min `min(1 GB, MemGB)`, startup
+  `min(2 GB, MemGB)`, max `MemGB`, 20% buffer), configured before first boot and before capturing `vmlab-clean` so
+  `vmlab reset` preserves it. Passing `--static-memory` (MCP `static_memory: true`) pins the full `MemGB` up front and
+  bypasses standby. `vmlab list` reports accurate configured max RAM (`MemoryMaximum` for Dynamic Memory, `MemoryStartup`
+  for static) and currently assigned RAM (`MemoryAssigned`) rather than `MemoryStartup`. When standby is enabled
+  (default on single-user PCs, default off on multi-user/shared hosts; toggle with `vmlab setup --standby on|off`), the
+  service keeps at most one **saved-state standby VM** (0 GB idle RAM, hidden from `vmlab list` and `list --json`, keyed
+  on the default image's name, file identity, current gateway, helper version, and memory mode, replenished only after
+  60 s of real idleness). Default `vmlab new` claims it atomically in a few seconds; `--offline`, `--static-memory`,
   custom `--cpu`/`--memory`, or non-default `--image` boot cold without checkpoint overhead. `vmlab reset` restores a
   VM's `vmlab-clean` Hyper-V Standard Checkpoint in seconds (or recreates a cold VM's differencing disk and snapshots it
   lazily for future resets). Startup gates PowerShell Direct on Hyper-V `Heartbeat == OK`, caches the opened session,
