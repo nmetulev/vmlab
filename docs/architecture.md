@@ -17,7 +17,7 @@ flowchart TD
     D -- ok --> F["Build the base disk from the ISO or VHDX<br/>(--eval: download Microsoft's evaluation<br/>ISO, check its SHA-256)"]
     F --> G["Add answer file:<br/>vmlab account, auto sign-in,<br/>image's language, this PC's time zone"]
     G --> H["First boot in a build VM<br/>(internet-only rules):<br/>Windows setup + sign-in"]
-    H --> I["Start the guest helper<br/>from a logon task; delete the<br/>answer file; disk read-only"]
+    H --> I["Start the guest helper<br/>from a logon task; delete the<br/>answer file; trim guest bloat;<br/>disk read-only"]
     I --> J["Copy itself to<br/>Program Files\vmlab\vmlab.exe;<br/>swap in the new image"]
     J --> K["Start the 'vmlab' service;<br/>add vmlab to PATH"]
     K --> L["Open a new terminal:<br/>vmlab new"]
@@ -35,8 +35,11 @@ local `vmlab` account, never locks, uses the image's own language, and uses this
 clock in that zone). It also adds a small **guest helper** script.
 
 Windows then boots once in a temporary VM with a name of its own and the same internet-only rules as every VM. Setup
-switches the guest helper to a logon task, deletes the answer file (it holds the VM password), shuts the VM down, and
-makes the disk read-only. Finally setup copies itself to `C:\Program Files\vmlab\vmlab.exe` and swaps the new disk
+switches the guest helper to a logon task, deletes the answer file (it holds the VM password), applies best-effort
+base-image trimming (disabling `WSearch`, `SysMain`, `DiagTrack`, and `UsoSvc`; setting policy registry keys to turn
+off Widgets, GameDVR, and web search; removing OneDrive auto-start entries; and adding a Windows Defender exclusion
+for `C:\vmlab`—without touching `AppXSvc`, `ClipSVC`, Developer Mode, Explorer, UI Automation, or Defender real-time
+protection), shuts the VM down, and makes the disk read-only. Finally setup copies itself to `C:\Program Files\vmlab\vmlab.exe` and swaps the new disk
 in, saving it together with its random VM password in `C:\ProgramData\vmlab\config.json` (only SYSTEM and admins can
 read it; setup refuses that folder if another user created it). The old disk is kept until then. Setup starts the
 `vmlab` service and adds vmlab to your PATH. Running setup again without `--image` just updates vmlab and keeps the

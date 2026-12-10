@@ -4,7 +4,7 @@
 #   3. Add the answer file (local account, auto sign-in, never locks, the image's language, this PC's time zone), the guest
 #      helper, and Developer Mode.
 #   4. Boot once (internet only) until the desktop is ready, switch the guest helper to a logon task, remove the answer
-#      file, shut down, and mark the disk read-only.
+#      file, trim noisy background services and shell bloat, shut down, and mark the disk read-only.
 # The VM password comes in a file only administrators can read (not on the command line); it is deleted once read.
 param([Parameter(Mandatory)][string]$Image, [Parameter(Mandatory)][string]$Out, [Parameter(Mandatory)][string]$PasswordFile)
 $ErrorActionPreference = 'Stop'
@@ -195,6 +195,61 @@ Invoke-Command -VMName $vm -Credential $cred -ScriptBlock {
   # Prevent Windows Automatic Repair (WinRE) from trapping throwaway VMs after hard TurnOff shutdowns.
   & bcdedit.exe /set '{default}' recoveryenabled No 2>$null | Out-Null
   & bcdedit.exe /set '{default}' bootstatuspolicy ignoreallfailures 2>$null | Out-Null
+  # Trim noisy background services and shell clutter in the base image (best-effort across Win10 LTSC / Win11 x64 & Arm64).
+  # Keeps AppXSvc, ClipSVC, Developer Mode, Explorer, and UI Automation intact; does not disable Defender real-time protection.
+  function Optimize-VmlabGuest {
+    foreach ($svc in 'WSearch', 'SysMain', 'DiagTrack', 'UsoSvc') {
+      try {
+        if (Get-Service -Name $svc -ErrorAction SilentlyContinue) {
+          try { Set-Service -Name $svc -StartupType Disabled -ErrorAction SilentlyContinue } catch { }
+          try { Stop-Service -Name $svc -Force -ErrorAction SilentlyContinue } catch { }
+        }
+      } catch { }
+    }
+    $policies = @(
+      @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Dsh'; Name = 'AllowNewsAndInterests'; Value = 0 }
+      @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\GameDVR'; Name = 'AllowGameDVR'; Value = 0 }
+      @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\Windows Search'; Name = 'DisableWebSearch'; Value = 1 }
+      @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\Windows Search'; Name = 'ConnectedSearchUseWeb'; Value = 0 }
+    )
+    foreach ($p in $policies) {
+      try {
+        if (-not (Test-Path -LiteralPath $p.Path)) {
+          New-Item -Path $p.Path -Force -ErrorAction SilentlyContinue | Out-Null
+        }
+        New-ItemProperty -Path $p.Path -Name $p.Name -Value $p.Value -PropertyType DWord -Force -ErrorAction SilentlyContinue | Out-Null
+      } catch { }
+    }
+    foreach ($val in 'OneDriveSetup', 'OneDrive') {
+      try { Remove-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -Name $val -Force -ErrorAction SilentlyContinue } catch { }
+    }
+    $defaultHive = 'C:\Users\Default\NTUSER.DAT'
+    try {
+      if (Test-Path -LiteralPath $defaultHive) {
+        $loaded = $false
+        try {
+          & reg load HKU\VMLAB_DEF $defaultHive 2>$null | Out-Null
+          if ($LASTEXITCODE -eq 0) {
+            $loaded = $true
+            foreach ($val in 'OneDriveSetup', 'OneDrive') {
+              try { & reg delete 'HKU\VMLAB_DEF\Software\Microsoft\Windows\CurrentVersion\Run' /v $val /f 2>$null | Out-Null } catch { }
+            }
+          }
+        } catch { } finally {
+          if ($loaded) {
+            for ($i = 0; $i -lt 10; $i++) {
+              if ($i -gt 0) { [gc]::Collect(); Start-Sleep -Milliseconds 200 }
+              $unloaded = $false
+              try { & reg unload HKU\VMLAB_DEF 2>$null | Out-Null; $unloaded = ($LASTEXITCODE -eq 0) } catch { }
+              if ($unloaded) { break }
+            }
+          }
+        }
+      }
+    } catch { }
+    try { Add-MpPreference -ExclusionPath 'C:\vmlab' -ErrorAction SilentlyContinue } catch { }
+  }
+  Optimize-VmlabGuest
 }
 Stop-VM $vm -Force
 } finally { Get-VM -Id $vmId -ErrorAction SilentlyContinue | ForEach-Object { if ($_.State -ne 'Off') { Stop-VM -VM $_ -TurnOff -Force -ErrorAction SilentlyContinue }; Remove-VM -VM $_ -Force } }
