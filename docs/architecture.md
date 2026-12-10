@@ -15,9 +15,9 @@ flowchart TD
     D -- "Hyper-V off" --> E["Turn Hyper-V on;<br/>restart and run setup again"]
     D -- "VMs, no --force" --> X
     D -- ok --> F["Build the base disk from the ISO or VHDX<br/>(--eval: download Microsoft's evaluation<br/>ISO, check its SHA-256)"]
-    F --> G["Add answer file:<br/>vmlab account, auto sign-in,<br/>image's language, this PC's time zone"]
+    F --> G["Add answer file, guest helper,<br/>shell policies, and Default-profile<br/>OneDrive cleanup offline"]
     G --> H["First boot in a build VM<br/>(internet-only rules):<br/>Windows setup + sign-in"]
-    H --> I["Start the guest helper<br/>from a logon task; delete the<br/>answer file; disk read-only"]
+    H --> I["Start the guest helper<br/>from a logon task; delete the<br/>answer file; disable noisy services<br/>and exclude helper paths; disk read-only"]
     I --> J["Copy itself to<br/>Program Files\vmlab\vmlab.exe;<br/>swap in the new image"]
     J --> K["Start the 'vmlab' service;<br/>add vmlab to PATH"]
     K --> L["Open a new terminal:<br/>vmlab new"]
@@ -32,11 +32,17 @@ new virtual disk; a sysprepped VHDX is copied. With `--eval`, setup first finds 
 ISO on Microsoft's Evaluation Center, downloads it from Microsoft, and checks it against the SHA-256 Microsoft
 publishes; the ISO is deleted once the disk is built, and `vmlab status` counts down its 90 days. Setup adds an answer file so Windows signs in automatically as a
 local `vmlab` account, never locks, uses the image's own language, and uses this PC's time zone (Hyper-V gives VMs a
-clock in that zone). It also adds a small **guest helper** script.
+clock in that zone). It also adds a small **guest helper** script, writes offline policy registry keys to turn off
+Widgets, GameDVR, and web search, and removes OneDrive auto-start entries from the Default user profile before first
+sign-in.
 
 Windows then boots once in a temporary VM with a name of its own and the same internet-only rules as every VM. Setup
-switches the guest helper to a logon task, deletes the answer file (it holds the VM password), shuts the VM down, and
-makes the disk read-only. Finally setup copies itself to `C:\Program Files\vmlab\vmlab.exe` and swaps the new disk
+switches the guest helper to a logon task, deletes the answer file (it holds the VM password), applies remaining
+best-effort base-image trimming (disabling `WSearch`, `SysMain`, `DiagTrack`, and `UsoSvc` for subsequent boots;
+cleaning any `HKCU` OneDrive Run entries; and adding Windows Defender exclusions for only the admin-owned helper paths
+`C:\vmlab\guest-helper.ps1`, `C:\vmlab\job-worker.ps1`, `C:\vmlab\admin`, and `C:\vmlab\ui`—leaving guest-writable
+`C:\vmlab\outbox` and `C:\vmlab\rec`, `AppXSvc`, `ClipSVC`, Developer Mode, Explorer, UI Automation, and Defender
+real-time protection intact), shuts the VM down, and makes the disk read-only. Finally setup copies itself to `C:\Program Files\vmlab\vmlab.exe` and swaps the new disk
 in, saving it together with its random VM password in `C:\ProgramData\vmlab\config.json` (only SYSTEM and admins can
 read it; setup refuses that folder if another user created it). The old disk is kept until then. Setup starts the
 `vmlab` service and adds vmlab to your PATH. Running setup again without `--image` just updates vmlab and keeps the

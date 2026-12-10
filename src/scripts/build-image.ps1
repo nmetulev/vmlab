@@ -2,9 +2,9 @@
 #   1. Get a disk: copy the VHDX, or apply the ISO's install.wim/esd to a new VHDX.
 #   2. Check the Windows architecture matches this PC (an x64 image can't boot on an Arm64 PC, and vice versa).
 #   3. Add the answer file (local account, auto sign-in, never locks, the image's language, this PC's time zone), the guest
-#      helper, and Developer Mode.
+#      helper, Developer Mode, shell policy keys, and Default-profile OneDrive Run cleanup.
 #   4. Boot once (internet only) until the desktop is ready, switch the guest helper to a logon task, remove the answer
-#      file, shut down, and mark the disk read-only.
+#      file, disable noisy background services, add helper Defender exclusions, shut down, and mark the disk read-only.
 # The VM password comes in a file only administrators can read (not on the command line); it is deleted once read.
 param([Parameter(Mandatory)][string]$Image, [Parameter(Mandatory)][string]$Out, [Parameter(Mandatory)][string]$PasswordFile)
 $ErrorActionPreference = 'Stop'
@@ -20,6 +20,45 @@ function Get-WinPartition($disk) {
 function Get-PeArch($file) {
   $b = [IO.File]::ReadAllBytes($file); $pe = [BitConverter]::ToInt32($b, 0x3C)
   switch ([BitConverter]::ToUInt16($b, $pe + 4)) { 0xAA64 { 'arm64' } 0x8664 { 'amd64' } default { 'other' } }
+}
+function Invoke-RegUnload([string]$Key) {
+  for ($i = 0; $i -lt 10; $i++) {
+    if ($i -gt 0) { [gc]::Collect(); Start-Sleep 1 }
+    $unloaded = $false
+    try { & reg unload $Key 2>$null | Out-Null; $unloaded = ($LASTEXITCODE -eq 0) } catch { }
+    if ($unloaded) { return $true }
+  }
+  $false
+}
+function Set-OfflineGuestPolicies([string]$SoftwareKey = 'HKLM\VMLAB_IMG') {
+  $policies = @(
+    @{ SubKey = 'Policies\Microsoft\Dsh'; Name = 'AllowNewsAndInterests'; Value = 0 }
+    @{ SubKey = 'Policies\Microsoft\Windows\GameDVR'; Name = 'AllowGameDVR'; Value = 0 }
+    @{ SubKey = 'Policies\Microsoft\Windows\Windows Search'; Name = 'DisableWebSearch'; Value = 1 }
+    @{ SubKey = 'Policies\Microsoft\Windows\Windows Search'; Name = 'ConnectedSearchUseWeb'; Value = 0 }
+  )
+  foreach ($p in $policies) {
+    try { & reg add "$SoftwareKey\$($p.SubKey)" /v $p.Name /t REG_DWORD /d $p.Value /f 2>$null | Out-Null } catch { }
+  }
+}
+function Remove-OfflineDefaultOneDrive([string]$WinRoot) {
+  $defaultHive = [IO.Path]::Combine($WinRoot, 'Users\Default\NTUSER.DAT')
+  try {
+    if (Test-Path -LiteralPath $defaultHive) {
+      $loaded = $false
+      try {
+        & reg load HKU\VMLAB_DEF $defaultHive 2>$null | Out-Null
+        if ($LASTEXITCODE -eq 0) {
+          $loaded = $true
+          foreach ($val in 'OneDriveSetup', 'OneDrive') {
+            try { & reg delete 'HKU\VMLAB_DEF\Software\Microsoft\Windows\CurrentVersion\Run' /v $val /f 2>$null | Out-Null } catch { }
+          }
+        }
+      } catch { } finally {
+        if ($loaded) { $null = Invoke-RegUnload 'HKU\VMLAB_DEF' }
+      }
+    }
+  } catch { }
 }
 
 $Image = (Resolve-Path $Image).Path
@@ -98,7 +137,9 @@ try {
   try {
     & reg add 'HKLM\VMLAB_IMG\Microsoft\Windows\CurrentVersion\Run' /v vmlab-guest /t REG_SZ /d 'C:\Windows\System32\conhost.exe --headless powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\vmlab\guest-helper.ps1' /f | Out-Null
     & reg add 'HKLM\VMLAB_IMG\Microsoft\Windows\CurrentVersion\AppModelUnlock' /v AllowDevelopmentWithoutDevLicense /t REG_DWORD /d 1 /f | Out-Null
-  } finally { for ($i = 0; $i -lt 10; $i++) { [gc]::Collect(); Start-Sleep 1; & reg unload HKLM\VMLAB_IMG 2>$null | Out-Null; if (-not $LASTEXITCODE) { break } } }
+    Set-OfflineGuestPolicies 'HKLM\VMLAB_IMG'
+  } finally { $null = Invoke-RegUnload 'HKLM\VMLAB_IMG' }
+  Remove-OfflineDefaultOneDrive "${w}:\"
 } finally { Dismount-VHD -Path $Out }
 
 Say 'First boot: Windows setup and first sign-in (about 5-10 minutes)'
@@ -195,6 +236,26 @@ Invoke-Command -VMName $vm -Credential $cred -ScriptBlock {
   # Prevent Windows Automatic Repair (WinRE) from trapping throwaway VMs after hard TurnOff shutdowns.
   & bcdedit.exe /set '{default}' recoveryenabled No 2>$null | Out-Null
   & bcdedit.exe /set '{default}' bootstatuspolicy ignoreallfailures 2>$null | Out-Null
+  # Trim noisy background services and remaining shell clutter in the base image (best-effort across Win10 LTSC / Win11 x64 & Arm64).
+  # Keeps AppXSvc, ClipSVC, Developer Mode, Explorer, and UI Automation intact; does not disable Defender real-time protection.
+  function Optimize-VmlabGuest {
+    # Disable StartupType only; Stop-VM shuts down the build VM right after, avoiding an unbounded Stop-Service wait.
+    foreach ($svc in 'WSearch', 'SysMain', 'DiagTrack', 'UsoSvc') {
+      try {
+        if (Get-Service -Name $svc -ErrorAction SilentlyContinue) {
+          Set-Service -Name $svc -StartupType Disabled -ErrorAction SilentlyContinue
+        }
+      } catch { }
+    }
+    foreach ($val in 'OneDriveSetup', 'OneDrive') {
+      try { Remove-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -Name $val -Force -ErrorAction SilentlyContinue } catch { }
+    }
+    # Exclude only admin-owned, non-user-writable helper paths (leaving guest-writable outbox/rec covered by Defender).
+    try {
+      Add-MpPreference -ExclusionPath @('C:\vmlab\guest-helper.ps1', 'C:\vmlab\job-worker.ps1', 'C:\vmlab\admin', 'C:\vmlab\ui') -ErrorAction SilentlyContinue
+    } catch { }
+  }
+  Optimize-VmlabGuest
 }
 Stop-VM $vm -Force
 } finally { Get-VM -Id $vmId -ErrorAction SilentlyContinue | ForEach-Object { if ($_.State -ne 'Off') { Stop-VM -VM $_ -TurnOff -Force -ErrorAction SilentlyContinue }; Remove-VM -VM $_ -Force } }
