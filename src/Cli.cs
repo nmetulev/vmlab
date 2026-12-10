@@ -302,7 +302,7 @@ static class Cli
         var sleepNote = sleeping == 0 ? "" : $" ({sleeping} sleeping)";
         return vms.Count == 0
             ? $"No VMs running{sleepNote}."
-            : $"{vms.Count} VM{(vms.Count == 1 ? "" : "s")} running ({vms.Sum(v => v!["cpu"]?.GetValue<int>() ?? 0)} cores, {vms.Sum(v => v!["memGB"]?.GetValue<int>() ?? 0)} GB){sleepNote}.";
+            : $"{vms.Count} VM{(vms.Count == 1 ? "" : "s")} running ({vms.Sum(v => v!["cpu"]?.GetValue<int>() ?? 0)} cores, {RunningMemSummary(vms)}){sleepNote}.";
     }
 
     internal static string FormatStandbyStatus(string sbState, string? defaultImage) => sbState switch

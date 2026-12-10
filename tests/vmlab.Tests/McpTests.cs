@@ -78,14 +78,14 @@ public class McpMessages
         Assert.DoesNotContain("vmlab start", errText);
         Assert.Equal("run 'vm_start demo', then 'vm_stop demo'", Mcp.FormatError("run 'vmlab start demo', then 'vmlab stop demo'"));
 
-        // M3 + L3: Status load and standby formatting (including sleeping VMs and <=16 GB paused state).
+        // M3 + L3: Status load and standby formatting (including sleeping Dynamic Memory VMs and <=16 GB paused state).
         Assert.Equal("No VMs running.", Cli.StatusLoad([]));
         Assert.Equal("No VMs running (2 sleeping).", Cli.StatusLoad(new JsonArray(
-            new JsonObject { ["state"] = "Saved", ["cpu"] = 4, ["memGB"] = 4 },
-            new JsonObject { ["state"] = "Saved", ["cpu"] = 4, ["memGB"] = 4 })));
-        Assert.Equal("1 VM running (4 cores, 4 GB) (1 sleeping).", Cli.StatusLoad(new JsonArray(
-            new JsonObject { ["state"] = "Running", ["cpu"] = 4, ["memGB"] = 4 },
-            new JsonObject { ["state"] = "Saved", ["cpu"] = 4, ["memGB"] = 4 })));
+            new JsonObject { ["state"] = "Saved", ["cpu"] = 4, ["memGB"] = 4, ["memAssignedMB"] = 0, ["dynamicMemory"] = true },
+            new JsonObject { ["state"] = "Saved", ["cpu"] = 4, ["memGB"] = 4, ["memAssignedMB"] = 0, ["dynamicMemory"] = true })));
+        Assert.Equal("1 VM running (4 cores, 2.5/4 GB) (1 sleeping).", Cli.StatusLoad(new JsonArray(
+            new JsonObject { ["state"] = "Running", ["cpu"] = 4, ["memGB"] = 4, ["memAssignedMB"] = 2560, ["dynamicMemory"] = true },
+            new JsonObject { ["state"] = "Saved", ["cpu"] = 4, ["memGB"] = 4, ["memAssignedMB"] = 0, ["dynamicMemory"] = true })));
         Assert.Contains("paused (<=16 GB RAM", Cli.FormatStandbyStatus("paused-low-ram", "default"));
     }
 

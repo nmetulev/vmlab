@@ -2269,11 +2269,12 @@ public class CoreFunctions
             var rOther = Path.Combine(dir, "other.json");
             var rStandby = Path.Combine(dir, "standby.json");
             var rLowDisk = Path.Combine(dir, "lowdisk.json");
+            var rDynLowDisk = Path.Combine(dir, "dynlowdisk.json");
 
             var code = $$"""
                 $ErrorActionPreference = 'Stop'
                 $ast = [Management.Automation.Language.Parser]::ParseFile('{{corePath}}', [ref]$null, [ref]$null)
-                foreach ($fn in 'Clear-VmCache','Wait-VmSettled','Test-Owner','Done','Invoke-Request') {
+                foreach ($fn in 'Clear-VmCache','Get-VmSaveMemoryBytes','Wait-VmSettled','Test-Owner','Done','Invoke-Request') {
                   . ([scriptblock]::Create($ast.Find({ param($a) $a -is [Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq $fn }, $true).Extent.Text))
                 }
                 $clones = 'C:\ProgramData\vmlab\clones'
@@ -2290,6 +2291,9 @@ public class CoreFunctions
                 $script:fakeFreeDiskGB = 20.0
                 $script:diskCheckedPaths = @()
                 $script:fakeMemBytes = 4GB
+                $script:fakeAssignedBytes = 0L
+                $script:fakeMaxBytes = 4GB
+                $script:fakeDynamic = $false
                 $script:fakeVmPath = 'D:\HyperV'
                 function Read-Images { $script:cfg = [pscustomobject]@{}; $script:defaultImage = 'default'; $script:imageInfo = @{} }
                 function Progress($m) { }
@@ -2307,12 +2311,12 @@ public class CoreFunctions
                 $script:seqIdx = 0
                 function Get-VM {
                   param([string]$Name, $ErrorAction)
-                  if (-not $Name) { return @([pscustomobject]@{ Name = 'vm1'; Notes = 'vmlab;S-1-5-21-1'; State = 'Running'; Id = [guid]::Empty; Uptime = [TimeSpan]::FromMinutes(1); MemoryStartup = $script:fakeMemBytes; Path = $script:fakeVmPath }) }
+                  if (-not $Name) { return @([pscustomobject]@{ Name = 'vm1'; Notes = 'vmlab;S-1-5-21-1'; State = 'Running'; Id = [guid]::Empty; Uptime = [TimeSpan]::FromMinutes(1); MemoryStartup = $script:fakeMemBytes; MemoryAssigned = $script:fakeAssignedBytes; MemoryMaximum = $script:fakeMaxBytes; DynamicMemoryEnabled = $script:fakeDynamic; Path = $script:fakeVmPath }) }
                   if ($Name -eq 'other') { return [pscustomobject]@{ Name = 'other'; Notes = 'vmlab;S-1-5-21-9'; State = 'Running'; Id = [guid]::Empty; Uptime = [TimeSpan]::Zero; MemoryStartup = 4GB; Path = 'C:\hv' } }
-                  if ($Name -eq 'vmlab-standby-abc123') { return [pscustomobject]@{ Name = $Name; Notes = 'vmlab-standby;default;1-1;172.25.0.1;h1'; State = 'Saved'; Id = [guid]::Empty; Uptime = [TimeSpan]::Zero; MemoryStartup = 4GB; Path = 'C:\hv' } }
+                  if ($Name -eq 'vmlab-standby-abc123') { return [pscustomobject]@{ Name = $Name; Notes = 'vmlab-standby;default;1-1;172.25.0.1;h1;dyn'; State = 'Saved'; Id = [guid]::Empty; Uptime = [TimeSpan]::Zero; MemoryStartup = 2GB; MemoryMaximum = 4GB; DynamicMemoryEnabled = $true; Path = 'C:\hv' } }
                   $st = $script:seq[[Math]::Min($script:seqIdx, $script:seq.Length - 1)]
                   $script:seqIdx++
-                  [pscustomobject]@{ Name = $Name; Notes = 'vmlab;S-1-5-21-1'; State = $st; Id = [guid]::Empty; Uptime = [TimeSpan]::FromMinutes(1); MemoryStartup = $script:fakeMemBytes; Path = $script:fakeVmPath }
+                  [pscustomobject]@{ Name = $Name; Notes = 'vmlab;S-1-5-21-1'; State = $st; Id = [guid]::Empty; Uptime = [TimeSpan]::FromMinutes(1); MemoryStartup = $script:fakeMemBytes; MemoryAssigned = $script:fakeAssignedBytes; MemoryMaximum = $script:fakeMaxBytes; DynamicMemoryEnabled = $script:fakeDynamic; Path = $script:fakeVmPath }
                 }
                 Invoke-Request -Verb 'sleep' -Name 'vm1' -Owner 'S-1-5-21-1' -Admin 'false' -Result '{{rRun}}'
 
@@ -2346,17 +2350,32 @@ public class CoreFunctions
                 Invoke-Request -Verb 'sleep' -Name 'other' -Owner 'S-1-5-21-1' -Admin 'false' -Result '{{rOther}}'
                 Invoke-Request -Verb 'sleep' -Name 'vmlab-standby-abc123' -Owner 'S-1-5-21-1' -Admin 'true' -Result '{{rStandby}}'
 
-                # 8) H1: 16 GB VM on drive with 18 GB free (< 16 + 5 = 21 GB) must refuse Save-VM.
+                # 8) H1: 16 GB static VM on drive with 18 GB free (< 16 + 5 = 21 GB) must refuse Save-VM.
                 $script:fakeVmPath = 'D:\HyperV'
                 $script:fakeMemBytes = 16GB
+                $script:fakeAssignedBytes = 0L
+                $script:fakeDynamic = $false
                 $script:fakeFreeDiskGB = 18.0
                 $script:seq = @('Running', 'Running', 'Running')
                 $script:seqIdx = 0
                 Invoke-Request -Verb 'sleep' -Name 'vm1' -Owner 'S-1-5-21-1' -Admin 'false' -Result '{{rLowDisk}}'
 
-                "removed=$($script:removedSessions);saved=$($script:savedVms -join ',');paths=$($script:diskCheckedPaths -join '|')"
+                # 9) Dynamic Memory VM with 2 GB startup, 8 GB max, 6.5 GB assigned on 10 GB free (< ceil(6.5)+5 = 12 GB) must refuse Save-VM.
+                $script:fakeMemBytes = 2GB
+                $script:fakeAssignedBytes = [int64](6.5 * 1GB)
+                $script:fakeMaxBytes = 8GB
+                $script:fakeDynamic = $true
+                $script:fakeFreeDiskGB = 10.0
+                $script:seq = @('Running', 'Running', 'Running')
+                $script:seqIdx = 0
+                Invoke-Request -Verb 'sleep' -Name 'vm1' -Owner 'S-1-5-21-1' -Admin 'false' -Result '{{rDynLowDisk}}'
+
+                # Fallback check: Dynamic Memory VM with 0 MemoryAssigned uses MemoryMaximum (8 GB).
+                $dynMaxFallback = [int]((Get-VmSaveMemoryBytes ([pscustomobject]@{ DynamicMemoryEnabled = $true; MemoryStartup = 2GB; MemoryMaximum = 8GB; MemoryAssigned = 0L })) / 1GB)
+
+                "removed=$($script:removedSessions);saved=$($script:savedVms -join ',');paths=$($script:diskCheckedPaths -join '|');dynMax=$dynMaxFallback"
                 """;
-            Assert.Equal(@"removed=1;saved=vm1,vm1;paths=D:\HyperV|C:\ProgramData\vmlab\clones|D:\HyperV", RunPs(code));
+            Assert.Equal(@"removed=1;saved=vm1,vm1;paths=D:\HyperV|C:\ProgramData\vmlab\clones|D:\HyperV|D:\HyperV;dynMax=8", RunPs(code));
 
             var run = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(rRun))!.AsObject();
             Assert.True(run["ok"]!.GetValue<bool>());
@@ -2395,6 +2414,10 @@ public class CoreFunctions
             Assert.False(lowDisk["ok"]!.GetValue<bool>());
             Assert.Contains("21 GB needed", lowDisk["error"]!.GetValue<string>());
             Assert.Contains("vmlab stop vm1", lowDisk["error"]!.GetValue<string>());
+
+            var dynLowDisk = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(rDynLowDisk))!.AsObject();
+            Assert.False(dynLowDisk["ok"]!.GetValue<bool>());
+            Assert.Contains("12 GB needed", dynLowDisk["error"]!.GetValue<string>());
         }
         finally { try { Directory.Delete(dir, true); } catch { } }
     }
@@ -2510,7 +2533,7 @@ public class CoreFunctions
             var code = $$"""
                 $ErrorActionPreference = 'Stop'
                 $ast = [Management.Automation.Language.Parser]::ParseFile('{{corePath}}', [ref]$null, [ref]$null)
-                foreach ($fn in 'Clear-VmCache','Test-Owner','Test-StandbyEnabled','Get-HostTotalMemoryGB','Test-StandbyBlockedByLowRam','New-AdminMutexSecurity','New-StandbyMutex','Invoke-WithStandbyLock','Remove-StandbyVms','Try-ClaimStandby','Done','Invoke-Request') {
+                foreach ($fn in 'Clear-VmCache','Test-Owner','Test-StandbyEnabled','Get-VmMemoryConfig','Get-VmMemoryInfo','Get-HostTotalMemoryGB','Test-StandbyBlockedByLowRam','New-AdminMutexSecurity','New-StandbyMutex','Invoke-WithStandbyLock','Remove-StandbyVms','Try-ClaimStandby','Done','Invoke-Request') {
                   . ([scriptblock]::Create($ast.Find({ param($a) $a -is [Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq $fn }, $true).Extent.Text))
                 }
                 $images = '{{imgDir}}'; $clones = '{{cloneDir}}'
@@ -2527,13 +2550,13 @@ public class CoreFunctions
                 function Progress($m) { }
                 function Image-Of($n) { 'default' }
                 function Get-DefaultSwitchGateway { '172.25.0.1' }
-                function Get-ExpectedStandbyNote($i, $g) { "vmlab-standby;$i;1-1;$g;h1" }
+                function Get-ExpectedStandbyNote($i, $g) { "vmlab-standby;$i;1-1;$g;h1;dyn" }
                 function Get-FreeDiskGB($p) { 20.0 } # below 28 GB so unblocked calls stop cleanly at low-resources without touching Hyper-V
                 function Remove-StandbyVmById([guid]$vmId) { $script:prunedIds += "$vmId" }
 
                 # 1) 16 GB host with a Running user VM -> skipped due to low-ram-vm-running.
                 $script:totalKb = 16 * 1024 * 1024
-                $script:vms = @([pscustomobject]@{ Name = 'vm1'; Notes = 'vmlab;S-1-5-21-1'; State = 'Running'; Id = [guid]::NewGuid(); Uptime = [TimeSpan]::FromMinutes(2); ProcessorCount = 4; MemoryStartup = 4GB })
+                $script:vms = @([pscustomobject]@{ Name = 'vm1'; Notes = 'vmlab;S-1-5-21-1'; State = 'Running'; Id = [guid]::NewGuid(); Uptime = [TimeSpan]::FromMinutes(2); ProcessorCount = 4; DynamicMemoryEnabled = $true; MemoryStartup = 2GB; MemoryMaximum = 4GB; MemoryAssigned = [int64](2.4 * 1GB) })
                 function Get-CimInstance($ClassName) { [pscustomobject]@{ FreePhysicalMemory = 10MB; TotalVisibleMemorySize = $script:totalKb } }
                 function Get-VM { param([string]$Name, $ErrorAction) $script:getVmCount++; if ($Name) { $script:vms | Where-Object Name -eq $Name } else { $script:vms } }
                 Invoke-Request -Verb 'standby-prepare' -Result '{{r16Run}}'
@@ -2542,16 +2565,16 @@ public class CoreFunctions
 
                 # 2) 16 GB host where user VMs are only Saved (sleeping) or Off -> NOT blocked by low-RAM guard; list reports standby='idle' (user Saved VM never counts as standby='ready'); Try-ClaimStandby skips user Saved VM.
                 $script:vms = @(
-                  [pscustomobject]@{ Name = 'vm1'; Notes = 'vmlab;S-1-5-21-1'; State = 'Saved'; Id = [guid]::NewGuid(); Uptime = [TimeSpan]::Zero; ProcessorCount = 4; MemoryStartup = 4GB },
-                  [pscustomobject]@{ Name = 'vm2'; Notes = 'vmlab;S-1-5-21-1'; State = 'Off'; Id = [guid]::NewGuid(); Uptime = [TimeSpan]::Zero; ProcessorCount = 4; MemoryStartup = 4GB }
+                  [pscustomobject]@{ Name = 'vm1'; Notes = 'vmlab;S-1-5-21-1'; State = 'Saved'; Id = [guid]::NewGuid(); Uptime = [TimeSpan]::Zero; ProcessorCount = 4; DynamicMemoryEnabled = $true; MemoryStartup = 2GB; MemoryMaximum = 4GB; MemoryAssigned = 0L },
+                  [pscustomobject]@{ Name = 'vm2'; Notes = 'vmlab;S-1-5-21-1'; State = 'Off'; Id = [guid]::NewGuid(); Uptime = [TimeSpan]::Zero; ProcessorCount = 4; DynamicMemoryEnabled = $true; MemoryStartup = 2GB; MemoryMaximum = 4GB; MemoryAssigned = 0L }
                 )
                 Invoke-Request -Verb 'standby-prepare' -Result '{{r16Saved}}'
                 Invoke-Request -Verb 'list' -Owner 'S-1-5-21-1' -Admin 'false' -Result '{{rListSaved}}'
-                $claimUserSaved = Try-ClaimStandby 'newvm' 'vmlab-standby;default;1-1;172.25.0.1;h1' 'S-1-5-21-1'
+                $claimUserSaved = Try-ClaimStandby 'newvm' 'vmlab-standby;default;1-1;172.25.0.1;h1;dyn' 'S-1-5-21-1'
 
                 # 3) 32 GB host with a Running user VM -> NOT blocked by low-RAM guard, and L2 avoids extra Get-VM call.
                 $script:totalKb = 32 * 1024 * 1024
-                $script:vms = @([pscustomobject]@{ Name = 'vm1'; Notes = 'vmlab;S-1-5-21-1'; State = 'Running'; Id = [guid]::NewGuid(); Uptime = [TimeSpan]::FromMinutes(2); ProcessorCount = 4; MemoryStartup = 4GB })
+                $script:vms = @([pscustomobject]@{ Name = 'vm1'; Notes = 'vmlab;S-1-5-21-1'; State = 'Running'; Id = [guid]::NewGuid(); Uptime = [TimeSpan]::FromMinutes(2); ProcessorCount = 4; DynamicMemoryEnabled = $true; MemoryStartup = 2GB; MemoryMaximum = 4GB; MemoryAssigned = [int64](2.4 * 1GB) })
                 $before32 = $script:getVmCount
                 $b32Lazy = Test-StandbyBlockedByLowRam 32.0
                 $lazyCalls = $script:getVmCount - $before32
@@ -2562,14 +2585,14 @@ public class CoreFunctions
                 $readyId = [guid]::NewGuid()
                 $buildId = [guid]::NewGuid()
                 $script:vms = @(
-                  [pscustomobject]@{ Name = 'vm1'; Notes = 'vmlab;S-1-5-21-1'; State = 'Running'; Id = [guid]::NewGuid(); Uptime = [TimeSpan]::FromMinutes(2); ProcessorCount = 4; MemoryStartup = 4GB },
-                  [pscustomobject]@{ Name = 'vmlab-standby-112233'; Notes = 'vmlab-standby;default;1-1;172.25.0.1;h1'; State = 'Saved'; Id = $readyId; Uptime = [TimeSpan]::Zero; ProcessorCount = 4; MemoryStartup = 4GB }
+                  [pscustomobject]@{ Name = 'vm1'; Notes = 'vmlab;S-1-5-21-1'; State = 'Running'; Id = [guid]::NewGuid(); Uptime = [TimeSpan]::FromMinutes(2); ProcessorCount = 4; DynamicMemoryEnabled = $true; MemoryStartup = 2GB; MemoryMaximum = 4GB; MemoryAssigned = [int64](2.4 * 1GB) },
+                  [pscustomobject]@{ Name = 'vmlab-standby-112233'; Notes = 'vmlab-standby;default;1-1;172.25.0.1;h1;dyn'; State = 'Saved'; Id = $readyId; Uptime = [TimeSpan]::Zero; ProcessorCount = 4; DynamicMemoryEnabled = $true; MemoryStartup = 2GB; MemoryMaximum = 4GB; MemoryAssigned = 0L }
                 )
                 Invoke-Request -Verb 'standby-prepare' -Result '{{r16Ready}}'
 
                 # 5) H2: standby-prune -BuildingOnly true removes only vmlab-standby-building* and preserves ready Saved standby.
                 $script:vms = @(
-                  [pscustomobject]@{ Name = 'vmlab-standby-112233'; Notes = 'vmlab-standby;default;1-1;172.25.0.1;h1'; State = 'Saved'; Id = $readyId },
+                  [pscustomobject]@{ Name = 'vmlab-standby-112233'; Notes = 'vmlab-standby;default;1-1;172.25.0.1;h1;dyn'; State = 'Saved'; Id = $readyId },
                   [pscustomobject]@{ Name = 'vmlab-standby-998877'; Notes = 'vmlab-standby-building;default'; State = 'Running'; Id = $buildId }
                 )
                 Invoke-Request -Verb 'standby-prune' -BuildingOnly 'true' -Result '{{rPruneBuild}}'

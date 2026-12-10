@@ -185,6 +185,22 @@ function Get-VmMemoryInfo($vm) {
   }
 }
 
+# Estimates host disk space Save-VM will write: currently assigned RAM when reported (handles Dynamic Memory VMs that
+# grew above MemoryStartup), else MemoryMaximum for Dynamic Memory, else MemoryStartup (default 4 GB).
+function Get-VmSaveMemoryBytes($vm) {
+  if ($vm -and $vm.PSObject.Properties['MemoryAssigned'] -and [int64]$vm.MemoryAssigned -gt 0) {
+    return [double]$vm.MemoryAssigned
+  }
+  if ($vm -and $vm.PSObject.Properties['DynamicMemoryEnabled'] -and [bool]$vm.DynamicMemoryEnabled -and
+      $vm.PSObject.Properties['MemoryMaximum'] -and [int64]$vm.MemoryMaximum -gt 0) {
+    return [double]$vm.MemoryMaximum
+  }
+  if ($vm -and $vm.PSObject.Properties['MemoryStartup'] -and [int64]$vm.MemoryStartup -gt 0) {
+    return [double]$vm.MemoryStartup
+  }
+  [double](4GB)
+}
+
 # Collects every VHDX/AVHDX/MRT/RCT file under $clones proven to belong to a VM object (including checkpoints and
 # renamed standby disks), stopping strictly before $images so base images are never touched.
 function Get-VmCloneFiles($vmOrName) {
@@ -1725,10 +1741,10 @@ try {
       if ($st -eq 'Saved') { Done @{ alreadySaved = $true }; return }
       if ($st -eq 'Off') { throw "VM '$Name' is off (already uses 0 MB RAM). Start it with: vmlab start $Name" }
       if ($st -notin 'Running', 'Paused') { throw "can't sleep VM '$Name' while it is in state '$st'" }
-      # Save-VM writes up to MemoryStartup bytes to the VM's saved-state volume; keep the 5 GB host disk reserve.
+      # Save-VM writes up to the VM's assigned/configured RAM to the saved-state volume; keep the 5 GB host disk reserve.
       $vNow = Get-VM -Name $Name
       $saveDir = if ($vNow.PSObject.Properties['Path'] -and $vNow.Path -and [IO.Path]::IsPathRooted($vNow.Path)) { $vNow.Path } else { $clones }
-      $memBytes = if ($vNow.PSObject.Properties['MemoryStartup'] -and $vNow.MemoryStartup -gt 0) { [double]$vNow.MemoryStartup } else { [double](4GB) }
+      $memBytes = Get-VmSaveMemoryBytes $vNow
       $needGB = [int][math]::Ceiling($memBytes / 1GB) + 5
       $freeDiskGB = Get-FreeDiskGB $saveDir
       if ($freeDiskGB -lt $needGB) {
