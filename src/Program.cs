@@ -31,43 +31,16 @@ static class Program
     }
 
     // '--help' anywhere before '--' shows help and runs nothing (after '--' it belongs to the command run in the VM).
-    // For exec, the command can also start without '--' after <vm>, and for ui everything after <vm> belongs to vmlab-ui.
+    // exec and ui check for help inside their own parsers so help flags after <vm> or '--' still pass through.
     internal static bool ShouldShowHelp(string[] args)
     {
         if (args.Length == 0) return true;
         var cmd = args[0].ToLowerInvariant();
         if (cmd == "help" || IsHelpFlag(cmd)) return true;
-        if (cmd == "exec")
-        {
-            bool sawVm = false;
-            for (int i = 1; i < args.Length; i++)
-            {
-                var a = args[i];
-                if (a == "--") return false;
-                if (IsHelpFlag(a)) return true;
-                if (a is "--admin" or "--json") continue;
-                if (a is "--timeout" or "--file") { i++; continue; }
-                if (!sawVm && !a.StartsWith('-')) { sawVm = true; continue; }
-                return false;
-            }
-            return false;
-        }
-        if (cmd == "ui")
-        {
-            for (int i = 1; i < args.Length; i++)
-            {
-                var a = args[i];
-                if (a == "--") return false;
-                if (IsHelpFlag(a)) return true;
-                if (a.StartsWith('-')) continue;
-                return false;
-            }
-            return false;
-        }
-        return args.TakeWhile(x => x != "--").Any(IsHelpFlag);
+        return cmd is not ("exec" or "ui") && args.TakeWhile(x => x != "--").Any(IsHelpFlag);
     }
 
-    static bool IsHelpFlag(string s) => s is "-h" or "--help" or "/?";
+    internal static bool IsHelpFlag(string s) => s is "-h" or "--help" or "/?";
 
     static int Print(string s) { Console.WriteLine(s); return 0; }
 
@@ -80,7 +53,7 @@ static class Program
                                               --static-memory: pin full RAM   --offline: no network
           vmlab exec <vm> [--admin] -- 'cmd'  run PowerShell on the VM's Standard User desktop; quote the command
                                               --admin: elevated (separate admin account, no UI)   --timeout <sec>: 10-3600, default 600
-                                              --json: the result as one JSON object (also for ui and cp)
+                                              --json: one JSON object (also for ui and cp); exec/ui/cp options may go before <vm>
           vmlab exec <vm> --file <script.ps1> run a script file
           vmlab cp <src> <dst>                copy files or folders; prefix the VM side with <vm>:   vmlab cp .\app vm1:C:\app
           vmlab ui <vm> <command> ...         drive app UI in the VM, like 'winapp ui': list-windows, inspect,

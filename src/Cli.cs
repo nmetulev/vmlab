@@ -78,6 +78,7 @@ static class Cli
             case "exec":
                 {
                     var p = ParseExecArgs(a);
+                    if (p.Help) return Program.Usage();
                     return await Job(p.Vm, new JsonObject { ["verb"] = p.Admin ? "exec-admin" : "exec", ["name"] = p.Vm, ["script"] = p.Script, ["timeout"] = p.Timeout }, p.Timeout, p.Json);
                 }
             case "cp":
@@ -88,6 +89,7 @@ static class Cli
             case "ui":
                 {
                     var p = ParseUiArgs(a);
+                    if (p.Help) return Program.Usage();
                     return await Job(p.Vm, new JsonObject { ["verb"] = "ui", ["name"] = p.Vm, ["args"] = new JsonArray(p.Args.Select(x => (JsonNode)x).ToArray()), ["timeout"] = p.Timeout }, p.Timeout, p.Json);
                 }
             case "record":
@@ -226,12 +228,11 @@ static class Cli
         return req;
     }
 
-    internal sealed record ExecArgs(string Vm, bool Admin, bool Json, int Timeout, string Script);
+    internal sealed record ExecArgs(string Vm, bool Admin, bool Json, int Timeout, string Script, bool Help = false);
 
     internal static ExecArgs ParseExecArgs(string[] a, Func<string, string>? readFile = null)
     {
         const string usage = "usage: vmlab exec <vm> [--admin] [--timeout <sec>] [--json] -- <command>   or   --file <script.ps1>";
-        if (a.Length < 3) throw new ArgumentException(usage);
         readFile ??= File.ReadAllText;
         string? vm = null, scriptFile = null, script = null;
         bool admin = false, json = false;
@@ -240,6 +241,7 @@ static class Cli
         for (int i = 1; i < a.Length; i++)
         {
             var tok = a[i];
+            if (Program.IsHelpFlag(tok)) return new ExecArgs("", false, false, 600, "", Help: true);
             if (tok == "--admin") admin = true;
             else if (tok == "--json") json = true;
             else if (tok == "--timeout")
@@ -279,26 +281,33 @@ static class Cli
                 break;
             }
         }
-        if (vm is null) throw new ArgumentException(usage);
+        if (vm is null || a.Length < 3) throw new ArgumentException(usage);
         if (scriptFile is not null) script = readFile(scriptFile);
         if (string.IsNullOrWhiteSpace(script)) throw new ArgumentException("nothing to run");
         return new ExecArgs(vm, admin, json, timeout, script);
     }
 
-    internal sealed record UiArgsResult(string Vm, string[] Args, bool Json, int Timeout);
+    internal sealed record UiArgsResult(string Vm, string[] Args, bool Json, int Timeout, bool Help = false);
 
     internal static UiArgsResult ParseUiArgs(string[] a)
     {
         const string usage = "usage: vmlab ui <vm> <command> ... [--json]   (vmlab ui <vm> --help lists the commands)";
         // Everything after the VM name goes to vmlab-ui in the VM as is: 'vmlab ui vm1 invoke Save -a notepad'.
-        // --json anywhere before '--' (including before <vm>, as with winapp ui) is vmlab's: the result as one JSON object.
+        // --json anywhere (including before <vm>, unless after an explicit '--' right after <vm>) is vmlab's.
         bool json = false;
         var rest = new List<string>(Math.Max(0, a.Length - 1));
         for (int i = 1; i < a.Length; i++)
         {
-            if (a[i] == "--") { rest.AddRange(a[i..]); break; }
-            if (a[i] == "--json") json = true;
-            else rest.Add(a[i]);
+            var tok = a[i];
+            if (rest.Count == 0 && Program.IsHelpFlag(tok))
+                return new UiArgsResult("", [], false, 60, Help: true);
+            if (tok == "--" && rest.Count == 1 && !rest[0].StartsWith('-'))
+            {
+                rest.AddRange(a[(i + 1)..]);
+                break;
+            }
+            if (tok == "--json") json = true;
+            else rest.Add(tok);
         }
         if (rest.Count == 0) throw new ArgumentException(usage);
         if (rest[0].StartsWith('-')) throw new ArgumentException($"unknown option '{rest[0]}' (expected a VM name). {usage}");
@@ -344,33 +353,25 @@ static class Cli
         return json;
     }
 
-    internal static string ParseSingleVmArgs(string[] a, string usage)
+    static string[] ParsePositional(string[] a, int start, int count, string firstExpected, string usage)
     {
-        if (a.Length > 1 && a[1].StartsWith('-'))
-            throw new ArgumentException($"unknown option '{a[1]}' (expected a VM name). {usage}");
-        if (a.Length != 2)
-        {
-            if (a.Skip(1).FirstOrDefault(x => x.StartsWith('-')) is { } flag)
-                throw new ArgumentException($"unknown option '{flag}'. {usage}");
+        if (a.Length > start && a[start].StartsWith('-'))
+            throw new ArgumentException($"unknown option '{a[start]}' (expected {firstExpected}). {usage}");
+        for (int i = start + 1; i < a.Length; i++)
+            if (a[i].StartsWith('-'))
+                throw new ArgumentException($"unknown option '{a[i]}'. {usage}");
+        if (a.Length - start != count)
             throw new ArgumentException(usage);
-        }
-        return a[1];
+        return a[start..];
     }
+
+    internal static string ParseSingleVmArgs(string[] a, string usage) =>
+        ParsePositional(a, 1, 1, "a VM name", usage)[0];
 
     internal static (string Vm, string Dst) ParseScreenshotArgs(string[] a)
     {
-        const string usage = "usage: vmlab screenshot <vm> <file.png>";
-        if (a.Length > 1 && a[1].StartsWith('-'))
-            throw new ArgumentException($"unknown option '{a[1]}' (expected a VM name). {usage}");
-        if (a.Length != 3)
-        {
-            if (a.Skip(1).FirstOrDefault(x => x.StartsWith('-')) is { } flag)
-                throw new ArgumentException($"unknown option '{flag}'. {usage}");
-            throw new ArgumentException(usage);
-        }
-        if (a[2].StartsWith('-'))
-            throw new ArgumentException($"unknown option '{a[2]}'. {usage}");
-        return (a[1], Path.GetFullPath(a[2]));
+        var p = ParsePositional(a, 1, 2, "a VM name", "usage: vmlab screenshot <vm> <file.png>");
+        return (p[0], Path.GetFullPath(p[1]));
     }
 
     internal sealed record RecordArgs(string Vm, JsonObject Req, string? StopDst);
@@ -379,7 +380,9 @@ static class Cli
     {
         const string usage = "usage: vmlab record <vm> --start [--fps <n>] [--max-edge <px>] [--cursor] [--duration-sec <n>]   or   vmlab record <vm> --stop <file.mp4>";
         if (a.Length > 1 && a[1].StartsWith('-'))
-            throw new ArgumentException($"unexpected option '{a[1]}' before <vm> (put the VM name first). {usage}");
+            throw new ArgumentException(a[1] is "--start" or "--stop" or "--fps" or "--max-edge" or "--cursor" or "--duration-sec"
+                ? $"unexpected option '{a[1]}' before <vm> (put the VM name first). {usage}"
+                : $"unknown option '{a[1]}' (expected a VM name). {usage}");
         if (a.Length < 3) throw new ArgumentException(usage);
         var vm = a[1];
         if (a[2] == "--stop")
@@ -424,21 +427,15 @@ static class Cli
         const string usage = "usage: vmlab image rm <image>  |  vmlab image default <image>  |  vmlab image save <vm> --name <image>";
         if (a.Length < 2) throw new ArgumentException(usage);
         if (a[1] == "rm")
-        {
-            if (a.Length > 2 && a[2].StartsWith('-')) throw new ArgumentException($"unknown option '{a[2]}' (expected an image name). {usage}");
-            if (a.Length != 3) throw new ArgumentException(usage);
-            return ("image-rm", a[2], null);
-        }
+            return ("image-rm", ParsePositional(a, 2, 1, "an image name", usage)[0], null);
         if (a[1] == "default")
-        {
-            if (a.Length > 2 && a[2].StartsWith('-')) throw new ArgumentException($"unknown option '{a[2]}' (expected an image name). {usage}");
-            if (a.Length != 3) throw new ArgumentException(usage);
-            return ("image-default", a[2], null);
-        }
+            return ("image-default", ParsePositional(a, 2, 1, "an image name", usage)[0], null);
         if (a[1] == "save")
         {
             if (a.Length > 2 && a[2].StartsWith('-'))
-                throw new ArgumentException($"unexpected option '{a[2]}' before <vm> (put the VM name first). {usage}");
+                throw new ArgumentException(a[2] == "--name"
+                    ? $"unexpected option '--name' before <vm> (put the VM name first). {usage}"
+                    : $"unknown option '{a[2]}' (expected a VM name). {usage}");
             if (a.Length != 5 || a[3] != "--name")
             {
                 if (a.Skip(2).FirstOrDefault(x => x.StartsWith('-') && x != "--name") is { } flag)
