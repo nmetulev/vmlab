@@ -22,14 +22,19 @@ function Get-PeArch($file) {
   $b = [IO.File]::ReadAllBytes($file); $pe = [BitConverter]::ToInt32($b, 0x3C)
   switch ([BitConverter]::ToUInt16($b, $pe + 4)) { 0xAA64 { 'arm64' } 0x8664 { 'amd64' } default { 'other' } }
 }
-function Invoke-RegUnload([string]$Key) {
-  for ($i = 0; $i -lt 10; $i++) {
-    if ($i -gt 0) { [gc]::Collect(); Start-Sleep 1 }
-    $unloaded = $false
-    try { & reg unload $Key 2>$null | Out-Null; $unloaded = ($LASTEXITCODE -eq 0) } catch { }
-    if ($unloaded) { return $true }
-  }
-  $false
+function Invoke-RegUnload([string]$Key, [int]$Attempts = 10, [switch]$ThrowOnFailure) {
+  $prev = $ErrorActionPreference
+  $ErrorActionPreference = 'Continue'
+  try {
+    $out = $null
+    for ($i = 0; $i -lt $Attempts; $i++) {
+      if ($i -gt 0) { [gc]::Collect(); Start-Sleep 1 }
+      $out = & reg unload $Key 2>&1
+      if ($LASTEXITCODE -eq 0) { return $true }
+    }
+    if ($ThrowOnFailure) { throw "reg unload $Key failed after $Attempts attempts ($LASTEXITCODE): $out" }
+    return $false
+  } finally { $ErrorActionPreference = $prev }
 }
 function Set-OfflineGuestPolicies([string]$SoftwareKey = 'HKLM\VMLAB_IMG') {
   $policies = @(
@@ -42,7 +47,17 @@ function Set-OfflineGuestPolicies([string]$SoftwareKey = 'HKLM\VMLAB_IMG') {
     try { & reg add "$SoftwareKey\$($p.SubKey)" /v $p.Name /t REG_DWORD /d $p.Value /f 2>$null | Out-Null } catch { }
   }
 }
-function Remove-OfflineDefaultOneDrive([string]$WinRoot) {
+function Remove-OfflineDefaultOneDrive([string]$WinRoot, [string]$LoadedKey = '') {
+  if ($LoadedKey) {
+    $prev = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+      foreach ($val in 'OneDriveSetup', 'OneDrive') {
+        try { & reg delete "$LoadedKey\Software\Microsoft\Windows\CurrentVersion\Run" /v $val /f 2>$null | Out-Null } catch { }
+      }
+    } finally { $ErrorActionPreference = $prev }
+    return
+  }
   $defaultHive = [IO.Path]::Combine($WinRoot, 'Users\Default\NTUSER.DAT')
   try {
     if (Test-Path -LiteralPath $defaultHive) {
@@ -76,20 +91,6 @@ function Invoke-NativeChecked([string]$Exe, [string[]]$ArgList) {
   $ErrorActionPreference = 'Continue'
   try { $out = & $Exe @ArgList 2>&1; $code = $LASTEXITCODE } finally { $ErrorActionPreference = $prev }
   if ($code -ne 0) { throw "$Exe $($ArgList -join ' ') failed ($code): $out" }
-}
-function Dismount-RegHive([string]$HiveKey, [int]$Attempts = 10, [int]$DelayMs = 1000) {
-  $prev = $ErrorActionPreference
-  $ErrorActionPreference = 'Continue'
-  try {
-    $out = $null
-    for ($i = 0; $i -lt $Attempts; $i++) {
-      [gc]::Collect()
-      if ($DelayMs -gt 0) { Start-Sleep -Milliseconds $DelayMs }
-      $out = & reg.exe unload $HiveKey 2>&1
-      if ($LASTEXITCODE -eq 0) { return }
-    }
-    throw "reg.exe unload $HiveKey failed after $Attempts attempts ($LASTEXITCODE): $out"
-  } finally { $ErrorActionPreference = $prev }
 }
 function Remove-UnattendFiles([string[]]$Paths = @(
   'C:\Windows\Panther\unattend.xml',
@@ -186,21 +187,24 @@ try {
     Set-Content "${w}:\Windows\Panther\unattend.xml" -Encoding UTF8
   Copy-Item (Join-Path $here 'guest-helper.ps1') "${w}:\vmlab\guest-helper.ps1" -Force
   Copy-Item (Join-Path $here 'job-worker.ps1') "${w}:\vmlab\job-worker.ps1" -Force
-  Invoke-NativeChecked 'reg.exe' @('load', 'HKLM\VMLAB_IMG', "${w}:\Windows\System32\config\SOFTWARE")
+  $hiveSuffix = [guid]::NewGuid().ToString('N').Substring(0, 8)
+  $imgHive = "HKLM\VMLAB_IMG_$hiveSuffix"
+  Invoke-NativeChecked 'reg.exe' @('load', $imgHive, "${w}:\Windows\System32\config\SOFTWARE")
   try {
-    Invoke-NativeChecked 'reg.exe' @('add', 'HKLM\VMLAB_IMG\Microsoft\Windows\CurrentVersion\Run', '/v', 'vmlab-guest', '/t', 'REG_SZ', '/d', 'C:\Windows\System32\conhost.exe --headless powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\vmlab\guest-helper.ps1', '/f')
-    Invoke-NativeChecked 'reg.exe' @('add', 'HKLM\VMLAB_IMG\Microsoft\Windows\CurrentVersion\AppModelUnlock', '/v', 'AllowDevelopmentWithoutDevLicense', '/t', 'REG_DWORD', '/d', '1', '/f')
-    Invoke-NativeChecked 'reg.exe' @('add', 'HKLM\VMLAB_IMG\Policies\Microsoft\Windows\Personalization', '/v', 'NoLockScreen', '/t', 'REG_DWORD', '/d', '1', '/f')
-    Set-OfflineGuestPolicies 'HKLM\VMLAB_IMG'
-  } finally { Dismount-RegHive 'HKLM\VMLAB_IMG' }
-  Remove-OfflineDefaultOneDrive "${w}:\"
-  # Disable screensaver in the default user hive so new profiles (vmlab, vmlab-admin) inherit it without FirstLogonCommands.
+    Invoke-NativeChecked 'reg.exe' @('add', "$imgHive\Microsoft\Windows\CurrentVersion\Run", '/v', 'vmlab-guest', '/t', 'REG_SZ', '/d', 'C:\Windows\System32\conhost.exe --headless powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\vmlab\guest-helper.ps1', '/f')
+    Invoke-NativeChecked 'reg.exe' @('add', "$imgHive\Microsoft\Windows\CurrentVersion\AppModelUnlock", '/v', 'AllowDevelopmentWithoutDevLicense', '/t', 'REG_DWORD', '/d', '1', '/f')
+    Invoke-NativeChecked 'reg.exe' @('add', "$imgHive\Policies\Microsoft\Windows\Personalization", '/v', 'NoLockScreen', '/t', 'REG_DWORD', '/d', '1', '/f')
+    Set-OfflineGuestPolicies $imgHive
+  } finally { $null = Invoke-RegUnload $imgHive -ThrowOnFailure }
+  # Load the default user hive once to disable screensaver (avoids FirstLogonCommands) and remove OneDrive Run entries.
   $defHive = "${w}:\Users\Default\NTUSER.DAT"
   if (Test-Path -LiteralPath $defHive) {
-    Invoke-NativeChecked 'reg.exe' @('load', 'HKU\VMLAB_DEF', $defHive)
+    $defKey = "HKU\VMLAB_DEF_$hiveSuffix"
+    Invoke-NativeChecked 'reg.exe' @('load', $defKey, $defHive)
     try {
-      Invoke-NativeChecked 'reg.exe' @('add', 'HKU\VMLAB_DEF\Control Panel\Desktop', '/v', 'ScreenSaveActive', '/t', 'REG_SZ', '/d', '0', '/f')
-    } finally { Dismount-RegHive 'HKU\VMLAB_DEF' }
+      Invoke-NativeChecked 'reg.exe' @('add', "$defKey\Control Panel\Desktop", '/v', 'ScreenSaveActive', '/t', 'REG_SZ', '/d', '0', '/f')
+      Remove-OfflineDefaultOneDrive "${w}:\" $defKey
+    } finally { $null = Invoke-RegUnload $defKey -ThrowOnFailure }
   }
 } finally { Dismount-VHD -Path $Out }
 
@@ -282,13 +286,15 @@ Invoke-Command -VMName $vm -Credential $cred -ArgumentList ([string]${function:R
   $aAcl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($sysSid,   [System.Security.AccessControl.FileSystemRights]::FullControl, $inherit, $noProp, $allow)))
   $aAcl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($adminSid, [System.Security.AccessControl.FileSystemRights]::FullControl, $inherit, $noProp, $allow)))
   Set-Acl -LiteralPath 'C:\vmlab\admin' -AclObject $aAcl
+  $rwDirRights = [System.Security.AccessControl.FileSystemRights]::ReadAndExecute -bor [System.Security.AccessControl.FileSystemRights]::WriteData -bor [System.Security.AccessControl.FileSystemRights]::AppendData
   foreach ($rwDir in 'C:\vmlab\outbox', 'C:\vmlab\rec') {
     $wAcl = New-Object System.Security.AccessControl.DirectorySecurity
     $wAcl.SetOwner($adminSid)
     $wAcl.SetAccessRuleProtection($true, $false)
     $wAcl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($sysSid,   [System.Security.AccessControl.FileSystemRights]::FullControl, $inherit, $noProp, $allow)))
     $wAcl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($adminSid, [System.Security.AccessControl.FileSystemRights]::FullControl, $inherit, $noProp, $allow)))
-    $wAcl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($usrSid,   [System.Security.AccessControl.FileSystemRights]::Modify,      $inherit, $noProp, $allow)))
+    $wAcl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($usrSid,   $rwDirRights, [System.Security.AccessControl.InheritanceFlags]::None, $noProp, $allow)))
+    $wAcl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($usrSid,   [System.Security.AccessControl.FileSystemRights]::Modify, $inherit, [System.Security.AccessControl.PropagationFlags]::InheritOnly, $allow)))
     Set-Acl -LiteralPath $rwDir -AclObject $wAcl
   }
   Copy-Item -LiteralPath 'C:\vmlab\job-worker.ps1' -Destination 'C:\vmlab\admin\job-worker.ps1' -Force -ErrorAction SilentlyContinue
@@ -329,8 +335,16 @@ Invoke-Command -VMName $vm -Credential $cred -ArgumentList ([string]${function:R
         }
       } catch { }
     }
-    foreach ($val in 'OneDriveSetup', 'OneDrive') {
-      try { Remove-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -Name $val -Force -ErrorAction SilentlyContinue } catch { }
+    $runKeys = @('HKCU:\Software\Microsoft\Windows\CurrentVersion\Run')
+    try {
+      $vmlabSid = (New-Object System.Security.Principal.NTAccount($env:COMPUTERNAME, 'vmlab')).Translate([System.Security.Principal.SecurityIdentifier]).Value
+      $vmlabRun = "Registry::HKEY_USERS\$vmlabSid\Software\Microsoft\Windows\CurrentVersion\Run"
+      if (Test-Path -LiteralPath $vmlabRun) { $runKeys += $vmlabRun }
+    } catch { }
+    foreach ($rk in $runKeys) {
+      foreach ($val in 'OneDriveSetup', 'OneDrive') {
+        try { Remove-ItemProperty -Path $rk -Name $val -Force -ErrorAction SilentlyContinue } catch { }
+      }
     }
     # Exclude only admin-owned, non-user-writable helper paths (leaving guest-writable outbox/rec covered by Defender).
     try {

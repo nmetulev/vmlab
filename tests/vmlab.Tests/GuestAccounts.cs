@@ -108,7 +108,7 @@ public class GuestAccounts
         var code = $$"""
             $ErrorActionPreference = 'Stop'
             $ast = [Management.Automation.Language.Parser]::ParseFile('{{buildPath}}', [ref]$null, [ref]$null)
-            foreach ($fn in 'Invoke-NativeChecked', 'Dismount-RegHive') {
+            foreach ($fn in 'Invoke-NativeChecked', 'Invoke-RegUnload', 'Remove-OfflineDefaultOneDrive') {
               . ([scriptblock]::Create($ast.Find({ param($a) $a -is [Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq $fn }, $true).Extent.Text))
             }
             # 1) Exit 0 with stderr must NOT throw under ErrorActionPreference=Stop
@@ -117,23 +117,29 @@ public class GuestAccounts
             # 2) Non-zero exit throws with exit code and stderr
             $failMsg = ''
             try { Invoke-NativeChecked 'cmd.exe' @('/c', 'echo fatal-err 1>&2 & exit 5') } catch { $failMsg = $_.Exception.Message }
-            # 3) Dismount-RegHive retries past transient native stderr errors under ErrorActionPreference=Stop
-            $script:calls = 0
-            function reg.exe {
+            # 3) Invoke-RegUnload retries past transient native stderr errors under ErrorActionPreference=Stop
+            $script:calls = 0; $script:sleeps = 0
+            function Start-Sleep { param($Seconds) $script:sleeps++ }
+            function reg {
               param([Parameter(ValueFromRemainingArguments)]$a)
               $script:calls++
               if ($script:calls -lt 3) { & cmd.exe /c 'echo Access is denied. 1>&2 & exit 1' }
               else { & cmd.exe /c 'exit 0' }
             }
-            Dismount-RegHive 'HKU\TEST_HIVE' 5 0
-            $retried = $script:calls
-            # 4) Dismount-RegHive throws when all attempts fail
-            function reg.exe { param([Parameter(ValueFromRemainingArguments)]$a) & cmd.exe /c 'echo busy 1>&2 & exit 1' }
+            $okUnload = Invoke-RegUnload 'HKU\TEST_HIVE' 5 -ThrowOnFailure
+            $retried = $script:calls; $retrySleeps = $script:sleeps
+            # 4) Invoke-RegUnload -ThrowOnFailure throws when all attempts fail
+            function reg { param([Parameter(ValueFromRemainingArguments)]$a) & cmd.exe /c 'echo busy 1>&2 & exit 1' }
             $exhausted = ''
-            try { Dismount-RegHive 'HKU\TEST_HIVE' 2 0 } catch { $exhausted = $_.Exception.Message }
-            "okWarn=$okWarn;failCode=$($failMsg -like '*failed (5)*fatal-err*');retried=$retried;exhausted=$($exhausted -like '*failed after 2 attempts*')"
+            try { $null = Invoke-RegUnload 'HKU\TEST_HIVE' 2 -ThrowOnFailure } catch { $exhausted = $_.Exception.Message }
+            # 5) Remove-OfflineDefaultOneDrive with LoadedKey skips load/unload (single hive mount)
+            $script:odCalls = [System.Collections.Generic.List[string]]::new()
+            function reg { param([Parameter(ValueFromRemainingArguments)]$a) $script:odCalls.Add(($a -join ' ')); $global:LASTEXITCODE = 0 }
+            Remove-OfflineDefaultOneDrive 'X:\' 'HKU\VMLAB_DEF_TEST'
+            $odNoLoad = ($script:odCalls.Count -eq 2) -and ($script:odCalls[0] -like 'delete HKU\VMLAB_DEF_TEST*') -and ($script:odCalls[1] -like 'delete HKU\VMLAB_DEF_TEST*')
+            "okWarn=$okWarn;failCode=$($failMsg -like '*failed (5)*fatal-err*');okUnload=$okUnload;retried=$retried;sleeps=$retrySleeps;exhausted=$($exhausted -like '*failed after 2 attempts*');odNoLoad=$odNoLoad"
             """;
-        Assert.Equal("okWarn=True;failCode=True;retried=3;exhausted=True", Ps.RunCode(code));
+        Assert.Equal("okWarn=True;failCode=True;okUnload=True;retried=3;sleeps=2;exhausted=True;odNoLoad=True", Ps.RunCode(code));
     }
 
     [Fact]
@@ -208,6 +214,11 @@ public class GuestAccounts
                 $readJuncBlocked = $false; try { $null = [VmlabAdminNet]::ReadTextBoundedNoReparse('{{Path.Combine(link, "secret.txt").Replace("'", "''")}}', 64) } catch { $readJuncBlocked = $_.Exception.Message -like '*reparse point*' }
                 $bhfiType = [VmlabAdminNet].GetNestedType('BY_HANDLE_FILE_INFORMATION', [Reflection.BindingFlags]'NonPublic')
                 $bhfiSize = [Runtime.InteropServices.Marshal]::SizeOf([Activator]::CreateInstance($bhfiType))
+                $fdiType = [VmlabAdminNet].GetNestedType('FILE_DISPOSITION_INFO', [Reflection.BindingFlags]'NonPublic')
+                $fdiSize = [Runtime.InteropServices.Marshal]::SizeOf([Activator]::CreateInstance($fdiType))
+                $nulBlocked = $false; try { $null = [VmlabAdminNet]::OpenFileNoReparse('\\.\NUL', $false) } catch { $nulBlocked = $_.Exception.Message -like '*non-disk*' }
+                $delJunc = [VmlabAdminNet]::DeleteFileNoReparse('{{Path.Combine(link, "secret.txt").Replace("'", "''")}}')
+                $delDir = [VmlabAdminNet]::DeleteFileNoReparse('{{dir.Replace("'", "''")}}')
                 $bigBlocked = $false; try { $null = [VmlabAdminNet]::ReadTextBoundedNoReparse('{{bigPath.Replace("'", "''")}}', 64) } catch { $bigBlocked = $_.Exception.Message -like '*size limit*' }
                 $writeExistingBlocked = $false; try { $null = [VmlabAdminNet]::OpenFileNoReparse('{{Path.Combine(link, "secret.txt").Replace("'", "''")}}', $true) } catch { $writeExistingBlocked = $_.Exception.Message -like '*reparse point*' }
                 $writeNewBlocked = $false; try { $null = [VmlabAdminNet]::OpenFileNoReparse('{{Path.Combine(link, "brandnew.txt").Replace("'", "''")}}', $true) } catch { $writeNewBlocked = $_.Exception.Message -like '*reparse point*' }
@@ -219,9 +230,9 @@ public class GuestAccounts
                 $pulledText = Get-Content -LiteralPath '{{dstOk.Replace("'", "''")}}' -Raw
                 $script:invokes = 0; $script:removals = 0
                 $pullBlocked = $false; try { Pull-File '{{Path.Combine(link, "secret.txt").Replace("'", "''")}}' '{{dstBlocked.Replace("'", "''")}}' -NoReparsePoint } catch { $pullBlocked = $_.Exception.Message -like '*reparse point*' }
-                "plain=$plainOk;direct=$directBlocked;child=$childBlocked;missingLeaf=$missingLeafBlocked;driveRoot=$driveRootOk;nested=$nestedCreated;dirJunc=$dirJuncBlocked;readBack=$readBack;readJunc=$readJuncBlocked;bhfi=$bhfiSize;big=$bigBlocked;wExist=$writeExistingBlocked;wNew=$writeNewBlocked;secret=$secretIntact;noStray=$noStrayNew;pulled=$pulledText;pullBlk=$pullBlocked;inv=$script:invokes;rem=$script:removals;dstLen=$((Get-Item -LiteralPath '{{dstBlocked.Replace("'", "''")}}').Length)"
+                "plain=$plainOk;direct=$directBlocked;child=$childBlocked;missingLeaf=$missingLeafBlocked;driveRoot=$driveRootOk;nested=$nestedCreated;dirJunc=$dirJuncBlocked;readBack=$readBack;readJunc=$readJuncBlocked;bhfi=$bhfiSize;fdi=$fdiSize;nul=$nulBlocked;delJunc=$delJunc;delDir=$delDir;big=$bigBlocked;wExist=$writeExistingBlocked;wNew=$writeNewBlocked;secret=$secretIntact;noStray=$noStrayNew;pulled=$pulledText;pullBlk=$pullBlocked;inv=$script:invokes;rem=$script:removals;dstLen=$((Get-Item -LiteralPath '{{dstBlocked.Replace("'", "''")}}').Length)"
                 """);
-            Assert.Equal("plain=True;direct=True;child=True;missingLeaf=True;driveRoot=True;nested=True;dirJunc=True;readBack=short;readJunc=True;bhfi=52;big=True;wExist=True;wNew=True;secret=True;noStray=True;pulled=ok-plain;pullBlk=True;inv=1;rem=0;dstLen=0", check);
+            Assert.Equal("plain=True;direct=True;child=True;missingLeaf=True;driveRoot=True;nested=True;dirJunc=True;readBack=short;readJunc=True;bhfi=52;fdi=1;nul=True;delJunc=False;delDir=False;big=True;wExist=True;wNew=True;secret=True;noStray=True;pulled=ok-plain;pullBlk=True;inv=1;rem=0;dstLen=0", check);
         }
         finally
         {
@@ -284,6 +295,38 @@ public class GuestAccounts
             try { Directory.Delete(dir, true); } catch { }
             try { Directory.Delete(outside, true); } catch { }
         }
+    }
+
+    [Fact]
+    public void ModifyChildrenAclDeniesWriteAttributesAndDeleteOnFolderItself()
+    {
+        var dir = Directory.CreateTempSubdirectory("vmlab-acl-").FullName;
+        try
+        {
+            var initFile = Path.Combine(dir, "init.ps1");
+            File.WriteAllText(initFile, GuestInitText());
+            var target = Path.Combine(dir, "rec");
+            Directory.CreateDirectory(target);
+
+            // Capture the DirectorySecurity built by Set-ProtectedDirAcl for 'ModifyChildren' without requiring admin SetOwner.
+            var check = Ps.RunCode($$"""
+                . '{{initFile.Replace("'", "''")}}'
+                $script:captured = $null
+                function Set-Acl { param($LiteralPath, $AclObject) $script:captured = $AclObject }
+                Set-ProtectedDirAcl '{{target.Replace("'", "''")}}' 'ModifyChildren'
+                $rules = @($script:captured.GetAccessRules($true, $false, [System.Security.Principal.SecurityIdentifier]))
+                $usrRules = @($rules | Where-Object { $_.IdentityReference.Value -eq 'S-1-5-32-545' })
+                $folderRule = $usrRules | Where-Object { $_.InheritanceFlags -eq 'None' -and $_.PropagationFlags -eq 'None' } | Select-Object -First 1
+                $childRule  = $usrRules | Where-Object { $_.PropagationFlags -eq 'InheritOnly' } | Select-Object -First 1
+                $hasCreate  = $null -ne $folderRule -and (($folderRule.FileSystemRights -band ([System.Security.AccessControl.FileSystemRights]::WriteData -bor [System.Security.AccessControl.FileSystemRights]::AppendData -bor [System.Security.AccessControl.FileSystemRights]::ReadAndExecute)) -eq ([System.Security.AccessControl.FileSystemRights]::WriteData -bor [System.Security.AccessControl.FileSystemRights]::AppendData -bor [System.Security.AccessControl.FileSystemRights]::ReadAndExecute))
+                $noWriteAttr = $null -ne $folderRule -and (($folderRule.FileSystemRights -band [System.Security.AccessControl.FileSystemRights]::WriteAttributes) -eq 0)
+                $noDelete    = $null -ne $folderRule -and (($folderRule.FileSystemRights -band [System.Security.AccessControl.FileSystemRights]::Delete) -eq 0)
+                $childMod    = $null -ne $childRule -and (($childRule.FileSystemRights -band [System.Security.AccessControl.FileSystemRights]::Modify) -eq [System.Security.AccessControl.FileSystemRights]::Modify)
+                "protected=$($script:captured.AreAccessRulesProtected);usrCount=$($usrRules.Count);create=$hasCreate;noWa=$noWriteAttr;noDel=$noDelete;childMod=$childMod"
+                """);
+            Assert.Equal("protected=True;usrCount=2;create=True;noWa=True;noDel=True;childMod=True", check);
+        }
+        finally { try { Directory.Delete(dir, true); } catch { } }
     }
 
     [Fact]

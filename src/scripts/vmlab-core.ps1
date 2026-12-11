@@ -690,7 +690,10 @@ using Microsoft.Win32.SafeHandles;
 
 public static class VmlabAdminNet {
     const uint FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000u;
+    const uint SECURITY_SQOS_PRESENT = 0x00100000u;
     const uint FILE_ATTRIBUTE_REPARSE_POINT = 0x00000400u;
+    const uint FILE_ATTRIBUTE_DIRECTORY = 0x00000010u;
+    const uint FILE_TYPE_DISK = 1u;
     const int ERROR_ACCESS_DENIED = 5;
     const int ERROR_ALREADY_EXISTS = 183;
     const int FileDispositionInfo = 4;
@@ -712,6 +715,9 @@ public static class VmlabAdminNet {
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     static extern uint GetLongPathNameW(string lpszShortPath, StringBuilder lpszLongPath, uint cchBuffer);
 
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern uint GetFileType(SafeFileHandle hFile);
+
     [StructLayout(LayoutKind.Sequential, Pack = 4)]
     struct BY_HANDLE_FILE_INFORMATION {
         public uint dwFileAttributes;
@@ -721,8 +727,7 @@ public static class VmlabAdminNet {
 
     [StructLayout(LayoutKind.Sequential)]
     struct FILE_DISPOSITION_INFO {
-        [MarshalAs(UnmanagedType.Bool)]
-        public bool DeleteFile;
+        public byte DeleteFile;
     }
 
     [DllImport("kernel32.dll", SetLastError = true)]
@@ -747,6 +752,8 @@ public static class VmlabAdminNet {
     }
 
     static string VerifyHandleNoReparse(SafeFileHandle h, string expectedPath) {
+        if (GetFileType(h) != FILE_TYPE_DISK)
+            throw new IOException("refusing to trust non-disk file at " + expectedPath);
         BY_HANDLE_FILE_INFORMATION info;
         if (!GetFileInformationByHandle(h, out info))
             throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
@@ -767,16 +774,17 @@ public static class VmlabAdminNet {
     }
 
     public static FileStream OpenFileNoReparse(string path, bool write) {
-        // Open with FILE_FLAG_OPEN_REPARSE_POINT + OPEN_ALWAYS (never truncating before verification), then verify
-        // both the opened handle's attributes (not a symlink) and its final resolved path (no ancestor junction/symlink).
-        // Request DELETE on write opens so a newly created mismatched file is deleted by handle (no post-close path race).
+        // Open with FILE_FLAG_OPEN_REPARSE_POINT | SECURITY_SQOS_PRESENT + OPEN_ALWAYS (never truncating before
+        // verification), then verify the handle is a non-reparse disk file at the exact expected path. Request DELETE
+        // on write opens so a newly created mismatched file is deleted by handle (no post-close path race).
+        uint flags  = FILE_FLAG_OPEN_REPARSE_POINT | SECURITY_SQOS_PRESENT;
         uint access = write ? 0x40010000u : 0x80000000u;
         uint share  = write ? 0u : 0x1u;
         uint disp   = write ? 4u : 3u;
-        SafeFileHandle h = CreateFileW(path, access, share, IntPtr.Zero, disp, FILE_FLAG_OPEN_REPARSE_POINT, IntPtr.Zero);
+        SafeFileHandle h = CreateFileW(path, access, share, IntPtr.Zero, disp, flags, IntPtr.Zero);
         int openErr = Marshal.GetLastWin32Error();
         if (h.IsInvalid && write && openErr == ERROR_ACCESS_DENIED) {
-            h = CreateFileW(path, 0x40000000u, share, IntPtr.Zero, 3u, FILE_FLAG_OPEN_REPARSE_POINT, IntPtr.Zero);
+            h = CreateFileW(path, 0x40000000u, share, IntPtr.Zero, 3u, flags, IntPtr.Zero);
             openErr = Marshal.GetLastWin32Error();
             if (!h.IsInvalid) openErr = ERROR_ALREADY_EXISTS;
         }
@@ -789,11 +797,30 @@ public static class VmlabAdminNet {
             return fs;
         } catch {
             if (createdNew) {
-                var dispInfo = new FILE_DISPOSITION_INFO { DeleteFile = true };
+                var dispInfo = new FILE_DISPOSITION_INFO { DeleteFile = 1 };
                 SetFileInformationByHandle(h, FileDispositionInfo, ref dispInfo, (uint)Marshal.SizeOf(typeof(FILE_DISPOSITION_INFO)));
             }
             h.Dispose();
             throw;
+        }
+    }
+
+    public static bool DeleteFileNoReparse(string path) {
+        // Delete only a verified non-reparse, non-directory disk file at the exact expected path via its opened handle.
+        uint flags = FILE_FLAG_OPEN_REPARSE_POINT | SECURITY_SQOS_PRESENT;
+        SafeFileHandle h = CreateFileW(path, 0x00010000u, 0x7u, IntPtr.Zero, 3u, flags, IntPtr.Zero);
+        if (h.IsInvalid) return false;
+        try {
+            BY_HANDLE_FILE_INFORMATION info;
+            if (!GetFileInformationByHandle(h, out info)) return false;
+            if ((info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) != 0) return false;
+            VerifyHandleNoReparse(h, path);
+            var dispInfo = new FILE_DISPOSITION_INFO { DeleteFile = 1 };
+            return SetFileInformationByHandle(h, FileDispositionInfo, ref dispInfo, (uint)Marshal.SizeOf(typeof(FILE_DISPOSITION_INFO)));
+        } catch {
+            return false;
+        } finally {
+            h.Dispose();
         }
     }
 
@@ -940,14 +967,11 @@ function Ensure-GuestDir([string]$path) {
   Assert-NoReparsePointInPath $path
 }
 function Clear-RecordingFiles([string]$dir = 'C:\vmlab\rec') {
-  # Remove only known flat non-reparse-point recording files (never elevated recursive delete on Users:Modify).
+  # Delete only known flat non-reparse-point recording files by verified handle (never path-based delete on Users-writable dirs).
   if (-not (Test-Path -LiteralPath $dir)) { return }
   if (([IO.File]::GetAttributes($dir) -band [IO.FileAttributes]::ReparsePoint) -ne 0) { return }
   foreach ($f in 'started', 'recording.mp4', 'result.json', 'result.json.tmp', 'stop') {
-    $p = Join-Path $dir $f
-    if ((Test-Path -LiteralPath $p) -and (([IO.File]::GetAttributes($p) -band ([IO.FileAttributes]::ReparsePoint -bor [IO.FileAttributes]::Directory)) -eq 0)) {
-      Remove-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue
-    }
+    $null = [VmlabAdminNet]::DeleteFileNoReparse((Join-Path $dir $f))
   }
 }
 function Set-ProtectedDirAcl([string]$path, [string]$usersRights) {
@@ -964,7 +988,14 @@ function Set-ProtectedDirAcl([string]$path, [string]$usersRights) {
   $acl.SetAccessRuleProtection($true, $false)
   $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($sysSid,   [System.Security.AccessControl.FileSystemRights]::FullControl, $inherit, $noProp, $allow)))
   $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($adminSid, [System.Security.AccessControl.FileSystemRights]::FullControl, $inherit, $noProp, $allow)))
-  if ($usersRights) {
+  if ($usersRights -eq 'ModifyChildren') {
+    # Allow Users to traverse and create children in the folder without WriteAttributes/Delete on the folder itself
+    # (blocking in-place FSCTL_SET_REPARSE_POINT mount-point conversion), while granting Modify on subfolders and files.
+    $usrSid = New-Object System.Security.Principal.SecurityIdentifier 'S-1-5-32-545'
+    $dirRights = [System.Security.AccessControl.FileSystemRights]::ReadAndExecute -bor [System.Security.AccessControl.FileSystemRights]::WriteData -bor [System.Security.AccessControl.FileSystemRights]::AppendData
+    $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($usrSid, $dirRights, [System.Security.AccessControl.InheritanceFlags]::None, $noProp, $allow)))
+    $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($usrSid, [System.Security.AccessControl.FileSystemRights]::Modify, $inherit, [System.Security.AccessControl.PropagationFlags]::InheritOnly, $allow)))
+  } elseif ($usersRights) {
     $usrSid = New-Object System.Security.Principal.SecurityIdentifier 'S-1-5-32-545'
     $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($usrSid, [System.Security.AccessControl.FileSystemRights]::$usersRights, $inherit, $noProp, $allow)))
   }
@@ -975,13 +1006,13 @@ function Protect-VmlabTree {
   #   C:\vmlab         -> Users ReadAndExecute (strips inherited Authenticated Users:Modify from C:\)
   #   C:\vmlab\admin   -> SYSTEM + Administrators FullControl only
   #   C:\vmlab\cancel  -> Users ReadAndExecute (guest-helper reads cancel flags; cannot plant symlinks)
-  #   C:\vmlab\outbox  -> Users Modify (desktop job scripts/alive/ver)
-  #   C:\vmlab\rec     -> Users Modify (screen recorder output)
+  #   C:\vmlab\outbox  -> Users create/traverse on folder (no WriteAttributes/Delete) + Modify on children
+  #   C:\vmlab\rec     -> Users create/traverse on folder (no WriteAttributes/Delete) + Modify on children
   Set-ProtectedDirAcl 'C:\vmlab'        'ReadAndExecute'
   Set-ProtectedDirAcl 'C:\vmlab\admin'  ''
   Set-ProtectedDirAcl 'C:\vmlab\cancel' 'ReadAndExecute'
-  Set-ProtectedDirAcl 'C:\vmlab\outbox' 'Modify'
-  Set-ProtectedDirAcl 'C:\vmlab\rec'    'Modify'
+  Set-ProtectedDirAcl 'C:\vmlab\outbox' 'ModifyChildren'
+  Set-ProtectedDirAcl 'C:\vmlab\rec'    'ModifyChildren'
 }
 function Protect-VmlabAdminDir { Protect-VmlabTree }
 function Write-FileFlushed([string]$path, [byte[]]$bytes) {
