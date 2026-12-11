@@ -78,7 +78,7 @@ public class DynamicMemoryTests
         if (dynamic is not null) vm["dynamicMemory"] = dynamic.Value;
 
         Assert.Equal(expectedMem, Cli.Memory(vm));
-        Assert.Contains(expectedMem, Cli.ListLine(vm));
+        Assert.Contains(expectedMem, Cli.FormatListTable(new JsonArray(vm.DeepClone())));
         Assert.Contains($", {expectedMem}, ", Mcp.FormatList(new JsonArray(vm.DeepClone())));
     }
 
