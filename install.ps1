@@ -580,7 +580,7 @@ param(
         $provider = $null
         $drive = $null
         $resolved = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($trimmed, [ref]$provider, [ref]$drive)
-        if ($null -eq $provider -or $provider.Name -ne 'FileSystem') {
+        if ($null -eq $provider -or $provider.Name -ne 'FileSystem' -or $resolved.StartsWith('\\', [StringComparison]::Ordinal) -or $resolved.StartsWith('//', [StringComparison]::Ordinal)) {
             throw "Image path must be a local filesystem path: '$Image'."
         }
         if (-not [IO.File]::Exists($resolved)) {
@@ -647,7 +647,8 @@ param(
 
         $cleanUserSid = $UserSid.Trim()
         if (-not $cleanUser -and $cleanUserSid) {
-            if ($cleanUserSid -notmatch '^S-1-[0-9]+(-[0-9]+)+$') {
+            # Accept individual local/AD domain (S-1-5-21-...) and Entra ID (S-1-12-1-...) user SIDs only.
+            if ($cleanUserSid -notmatch '^S-1-(5-21|12-1)(-[0-9]+){4}$') {
                 throw "Invalid user SID '$UserSid'."
             }
         }
@@ -741,6 +742,41 @@ param(
         return ($CurrentPath.TrimEnd(';') + ';' + $target)
     }
 
+    function Format-VmlabPowerShellString {
+        param(
+            [Parameter(Mandatory)]
+            [AllowEmptyString()]
+            [string]$Value
+        )
+
+        if ($Value -match '[\r\n\x00]') {
+            throw 'Argument values cannot contain line breaks or NUL characters.'
+        }
+        # PowerShell collapses doubled Unicode smart quotes (U+2018..U+201B) inside '...'
+        # into ASCII "'", which would corrupt paths containing those characters.
+        if ($Value -match '[\u2018-\u201B]') {
+            $parts = [System.Collections.Generic.List[string]]::new()
+            $sb = New-Object System.Text.StringBuilder
+            foreach ($ch in $Value.ToCharArray()) {
+                $code = [int]$ch
+                if ($code -ge 0x2018 -and $code -le 0x201B) {
+                    if ($sb.Length -gt 0) {
+                        $parts.Add("'" + [Management.Automation.Language.CodeGeneration]::EscapeSingleQuotedStringContent($sb.ToString()) + "'")
+                        $null = $sb.Clear()
+                    }
+                    $parts.Add("[char]$code")
+                } else {
+                    $null = $sb.Append($ch)
+                }
+            }
+            if ($sb.Length -gt 0) {
+                $parts.Add("'" + [Management.Automation.Language.CodeGeneration]::EscapeSingleQuotedStringContent($sb.ToString()) + "'")
+            }
+            return '(' + ($parts -join ' + ') + ')'
+        }
+        return "'" + [Management.Automation.Language.CodeGeneration]::EscapeSingleQuotedStringContent($Value) + "'"
+    }
+
     function Get-VmlabRerunCommand {
         param(
             [AllowEmptyString()]
@@ -759,20 +795,12 @@ param(
             [string]$Url = 'https://raw.githubusercontent.com/nmetulev/vmlab/main/install.ps1'
         )
 
-        $quote = {
-            param([string]$v)
-            if ($v -match '[\r\n\x00]') {
-                throw 'Argument values cannot contain line breaks or NUL characters.'
-            }
-            return "'" + [Management.Automation.Language.CodeGeneration]::EscapeSingleQuotedStringContent($v) + "'"
-        }
-
         $parts = [System.Collections.Generic.List[string]]::new()
-        if (-not [string]::IsNullOrWhiteSpace($Version)) { $parts.Add("-Version $(& $quote $Version.Trim())") }
+        if (-not [string]::IsNullOrWhiteSpace($Version)) { $parts.Add("-Version $(Format-VmlabPowerShellString -Value $Version.Trim())") }
         if ($Eval) { $parts.Add('-Eval') }
-        if (-not [string]::IsNullOrWhiteSpace($Image)) { $parts.Add("-Image $(& $quote $Image)") }
-        if (-not [string]::IsNullOrWhiteSpace($Name)) { $parts.Add("-Name $(& $quote $Name.Trim())") }
-        if (-not [string]::IsNullOrWhiteSpace($User)) { $parts.Add("-User $(& $quote $User.Trim())") }
+        if (-not [string]::IsNullOrWhiteSpace($Image)) { $parts.Add("-Image $(Format-VmlabPowerShellString -Value $Image)") }
+        if (-not [string]::IsNullOrWhiteSpace($Name)) { $parts.Add("-Name $(Format-VmlabPowerShellString -Value $Name.Trim())") }
+        if (-not [string]::IsNullOrWhiteSpace($User)) { $parts.Add("-User $(Format-VmlabPowerShellString -Value $User.Trim())") }
         if (-not [string]::IsNullOrWhiteSpace($Standby)) { $parts.Add("-Standby $($Standby.Trim().ToLowerInvariant())") }
         if ($Force) { $parts.Add('-Force') }
         if ($AllowUnsigned) { $parts.Add('-AllowUnsigned') }
@@ -812,7 +840,21 @@ param(
     }
 
     function Test-VmlabIsInteractive {
-        return [Environment]::UserInteractive
+        param(
+            [bool]$UserInteractive = [Environment]::UserInteractive,
+            [string[]]$CommandLineArgs = [Environment]::GetCommandLineArgs(),
+            [string]$HostName = $(if ($null -ne $Host) { [string]$Host.Name } else { '' }),
+            [bool]$IsInputRedirected = $(try { [Console]::IsInputRedirected } catch { $false })
+        )
+
+        if (-not $UserInteractive) { return $false }
+        foreach ($arg in @($CommandLineArgs)) {
+            if ($arg -match '^[-/]noni(?:n(?:t(?:e(?:r(?:a(?:c(?:t(?:i(?:v(?:e)?)?)?)?)?)?)?)?)?)?$') {
+                return $false
+            }
+        }
+        if ($HostName -eq 'ConsoleHost' -and $IsInputRedirected) { return $false }
+        return $true
     }
 
     function Get-VmlabCurrentUserSid {
@@ -863,21 +905,12 @@ param(
     function Get-VmlabPowerShellPath {
         param(
             [AllowEmptyString()]
-            [string]$WindowsDir = '',
-            [AllowEmptyString()]
-            [string]$SystemDir = '',
-            [bool]$IsWow64 = ([Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProcess)
+            [string]$SystemDir = ''
         )
 
-        # Always elevate inbox Windows PowerShell under %SystemRoot% rather than an unverified
-        # $PSHOME\pwsh.exe (which may be user-writable portable/Scoop or an MSIX WindowsApps binary).
-        $winRoot = if (-not [string]::IsNullOrWhiteSpace($WindowsDir)) { $WindowsDir } else { [Environment]::GetFolderPath('Windows') }
-        if ($IsWow64 -and -not [string]::IsNullOrWhiteSpace($winRoot)) {
-            $sysnative = [IO.Path]::Combine($winRoot, 'Sysnative', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
-            if ([IO.File]::Exists($sysnative)) {
-                return $sysnative
-            }
-        }
+        # Always elevate inbox Windows PowerShell under System32 rather than an unverified
+        # $PSHOME\pwsh.exe (portable/Scoop or MSIX WindowsApps) or 32-bit-only Sysnative
+        # (which fails under ShellExecuteEx Verb=runas because AppInfo is 64-bit).
         $sysRoot = if (-not [string]::IsNullOrWhiteSpace($SystemDir)) { $SystemDir } else { [Environment]::GetFolderPath('System') }
         return [IO.Path]::Combine($sysRoot, 'WindowsPowerShell', 'v1.0', 'powershell.exe')
     }
@@ -915,47 +948,17 @@ param(
         }
 
         $cleanUserSid = $UserSid.Trim()
-        if ($cleanUserSid -and $cleanUserSid -notmatch '^S-1-[0-9]+(-[0-9]+)+$') {
+        if ($cleanUserSid -and $cleanUserSid -notmatch '^S-1-(5-21|12-1)(-[0-9]+){4}$') {
             throw "Invalid user SID '$UserSid'."
         }
 
-        $quote = {
-            param([string]$v)
-            if ($v -match '[\r\n\x00]') {
-                throw 'Argument values cannot contain line breaks or NUL characters.'
-            }
-            # PowerShell collapses doubled Unicode smart quotes (U+2018..U+201B) inside '...'
-            # into ASCII "'", which would corrupt paths containing those characters.
-            if ($v -match '[\u2018-\u201B]') {
-                $parts = [System.Collections.Generic.List[string]]::new()
-                $sb = New-Object System.Text.StringBuilder
-                foreach ($ch in $v.ToCharArray()) {
-                    $code = [int]$ch
-                    if ($code -ge 0x2018 -and $code -le 0x201B) {
-                        if ($sb.Length -gt 0) {
-                            $parts.Add("'" + [Management.Automation.Language.CodeGeneration]::EscapeSingleQuotedStringContent($sb.ToString()) + "'")
-                            $null = $sb.Clear()
-                        }
-                        $parts.Add("[char]$code")
-                    } else {
-                        $null = $sb.Append($ch)
-                    }
-                }
-                if ($sb.Length -gt 0) {
-                    $parts.Add("'" + [Management.Automation.Language.CodeGeneration]::EscapeSingleQuotedStringContent($sb.ToString()) + "'")
-                }
-                return '(' + ($parts -join ' + ') + ')'
-            }
-            return "'" + [Management.Automation.Language.CodeGeneration]::EscapeSingleQuotedStringContent($v) + "'"
-        }
-
         $entries = [System.Collections.Generic.List[string]]::new()
-        if (-not [string]::IsNullOrWhiteSpace($Version)) { $entries.Add("Version = $(& $quote $Version.Trim())") }
+        if (-not [string]::IsNullOrWhiteSpace($Version)) { $entries.Add("Version = $(Format-VmlabPowerShellString -Value $Version.Trim())") }
         if ($Eval) { $entries.Add('Eval = $true') }
-        if (-not [string]::IsNullOrWhiteSpace($Image)) { $entries.Add("Image = $(& $quote $Image)") }
-        if (-not [string]::IsNullOrWhiteSpace($Name)) { $entries.Add("Name = $(& $quote $Name.Trim())") }
-        if (-not [string]::IsNullOrWhiteSpace($User)) { $entries.Add("User = $(& $quote $User.Trim())") }
-        if (-not [string]::IsNullOrWhiteSpace($Standby)) { $entries.Add("Standby = $(& $quote $Standby.Trim().ToLowerInvariant())") }
+        if (-not [string]::IsNullOrWhiteSpace($Image)) { $entries.Add("Image = $(Format-VmlabPowerShellString -Value $Image)") }
+        if (-not [string]::IsNullOrWhiteSpace($Name)) { $entries.Add("Name = $(Format-VmlabPowerShellString -Value $Name.Trim())") }
+        if (-not [string]::IsNullOrWhiteSpace($User)) { $entries.Add("User = $(Format-VmlabPowerShellString -Value $User.Trim())") }
+        if (-not [string]::IsNullOrWhiteSpace($Standby)) { $entries.Add("Standby = $(Format-VmlabPowerShellString -Value $Standby.Trim().ToLowerInvariant())") }
         if ($Force) { $entries.Add('Force = $true') }
         if ($AllowUnsigned) { $entries.Add('AllowUnsigned = $true') }
 
@@ -964,12 +967,8 @@ param(
         } else {
             '@{}'
         }
-        $quotedUrl = & $quote 'https://raw.githubusercontent.com/nmetulev/vmlab/main/install.ps1'
-        $sidLine = if ([string]::IsNullOrWhiteSpace($User) -and $cleanUserSid) {
-            "[Environment]::SetEnvironmentVariable('VMLAB_INSTALL_USER_SID', '$cleanUserSid', 'Process')"
-        } else {
-            "[Environment]::SetEnvironmentVariable('VMLAB_INSTALL_USER_SID', `$null, 'Process')"
-        }
+        $quotedUrl = Format-VmlabPowerShellString -Value 'https://raw.githubusercontent.com/nmetulev/vmlab/main/install.ps1'
+        $bootstrapSid = if ([string]::IsNullOrWhiteSpace($User) -and $cleanUserSid) { $cleanUserSid } else { '' }
 
         return @"
 Set-StrictMode -Version Latest
@@ -1043,15 +1042,14 @@ try {
         throw 'Downloaded main/install.ps1 does not match the script you started (for example, a pinned release tag or commit). To run a pinned or reviewed install.ps1, open an Administrator PowerShell terminal and run it directly.'
     }
     `$__params = $splatBody
-    [Environment]::SetEnvironmentVariable('VMLAB_INSTALL_ELEVATED', '1', 'Process')
-    [Environment]::SetEnvironmentVariable('VMLAB_INSTALL_OUTCOME', `$null, 'Process')
-    $sidLine
+    `$__vmlabBootstrap = @{ Elevated = `$true; UserSid = '$bootstrapSid'; Outcome = '' }
+    `$__outcome = ''
     try {
         & ([scriptblock]::Create(`$__code)) @__params
     } finally {
-        [Environment]::SetEnvironmentVariable('VMLAB_INSTALL_USER_SID', `$null, 'Process')
+        `$__outcome = [string]`$__vmlabBootstrap['Outcome']
+        `$__vmlabBootstrap = `$null
     }
-    `$__outcome = [Environment]::GetEnvironmentVariable('VMLAB_INSTALL_OUTCOME', 'Process')
     if (`$__outcome -eq 'installed') {
         exit 0
     }
@@ -1470,13 +1468,17 @@ try {
     $installedExePath = [IO.Path]::Combine($installDir, 'vmlab.exe')
     $dataDir = Get-VmlabDataDir
     $isAdmin = Test-VmlabIsAdmin
+    # Read elevation bootstrap state only from an in-memory PowerShell hashtable (never OS env vars,
+    # which non-elevated processes can pre-populate via HKCU\Environment across split-token UAC).
+    $bootstrapVar = Get-Variable -Name '__vmlabBootstrap' -ErrorAction SilentlyContinue
+    $bootstrap = if ($null -ne $bootstrapVar -and $bootstrapVar.Value -is [hashtable] -and $bootstrapVar.Value.ContainsKey('Elevated') -and [bool]$bootstrapVar.Value['Elevated']) {
+        $bootstrapVar.Value
+    } else {
+        $null
+    }
     $callerUserSid = ''
-    if ($isAdmin) {
-        $rawSid = [Environment]::GetEnvironmentVariable('VMLAB_INSTALL_USER_SID', 'Process')
-        [Environment]::SetEnvironmentVariable('VMLAB_INSTALL_USER_SID', $null, 'Process')
-        if (-not [string]::IsNullOrWhiteSpace($rawSid)) {
-            $callerUserSid = $rawSid.Trim()
-        }
+    if ($isAdmin -and $null -ne $bootstrap -and $bootstrap.ContainsKey('UserSid') -and -not [string]::IsNullOrWhiteSpace([string]$bootstrap['UserSid'])) {
+        $callerUserSid = ([string]$bootstrap['UserSid']).Trim()
     }
     $resolvedImage = Resolve-VmlabImagePath -Image $Image
     $setupArgs = @(Get-VmlabSetupArguments -Eval:$Eval -Image $resolvedImage -Name $Name -User $User -UserSid $callerUserSid -Standby $Standby -Force:$Force)
@@ -1494,6 +1496,9 @@ try {
     }
 
     if (-not $isAdmin) {
+        if ($null -ne $bootstrap) {
+            throw "Administrator permission is required to install vmlab. Open an Administrator PowerShell terminal and run:`n  $rerunCommand"
+        }
         if (-not [string]::IsNullOrWhiteSpace($PSCommandPath)) {
             throw "Refusing to auto-elevate a local install.ps1 file by fetching main/install.ps1 from GitHub. Open an Administrator PowerShell terminal and run this script directly."
         }
@@ -1503,7 +1508,7 @@ try {
         $elevUserSid = ''
         if ([string]::IsNullOrWhiteSpace($User)) {
             $elevUserSid = Get-VmlabCurrentUserSid
-            if ([string]::IsNullOrWhiteSpace($elevUserSid) -or $elevUserSid -notmatch '^S-1-[0-9]+(-[0-9]+)+$') {
+            if ([string]::IsNullOrWhiteSpace($elevUserSid) -or $elevUserSid -notmatch '^S-1-(5-21|12-1)(-[0-9]+){4}$') {
                 throw "Could not determine the current Windows user SID. Pass -User <DOMAIN\name> or run in an Administrator PowerShell terminal."
             }
         }
@@ -1622,21 +1627,19 @@ try {
         }
     }
 
-    $isElevatedBootstrap = ([Environment]::GetEnvironmentVariable('VMLAB_INSTALL_ELEVATED', 'Process') -eq '1')
     $installedNow = (-not $needsHyperVRestart) -and
                     (Test-Path -LiteralPath $installedExePath -PathType Leaf) -and
                     ((Get-FileHash -LiteralPath $installedExePath -Algorithm SHA256).Hash.ToLowerInvariant() -eq $expectedHash)
     if (-not $installedNow) {
-        if ($isElevatedBootstrap) {
-            $outcome = if ($needsHyperVRestart) { 'reboot' } else { 'not-installed' }
-            [Environment]::SetEnvironmentVariable('VMLAB_INSTALL_OUTCOME', $outcome, 'Process')
+        if ($null -ne $bootstrap) {
+            $bootstrap['Outcome'] = if ($needsHyperVRestart) { 'reboot' } else { 'not-installed' }
         }
         Write-Host (Get-VmlabNextStepMessage -Installed $false -RerunCommand $rerunCommand)
         return
     }
 
-    if ($isElevatedBootstrap) {
-        [Environment]::SetEnvironmentVariable('VMLAB_INSTALL_OUTCOME', 'installed', 'Process')
+    if ($null -ne $bootstrap) {
+        $bootstrap['Outcome'] = 'installed'
     }
 
     $currentPath = [Environment]::GetEnvironmentVariable('PATH', 'Process')
