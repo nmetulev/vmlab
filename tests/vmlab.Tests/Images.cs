@@ -106,6 +106,157 @@ public class Images
         Assert.Equal(expected, opts.Standby);
     }
 
+    [Theory]
+    [InlineData(".\\clean-retail.ps1", "default", true, null, "--eval", "--provision", ".\\clean-retail.ps1")]
+    [InlineData("C:\\cfg\\dev-box.dsc.yaml", "dev-box", true, null, "--eval", "--name", "dev-box", "--provision", "C:\\cfg\\dev-box.dsc.yaml")]
+    [InlineData("C:\\cfg\\dev.winget", "win11", false, "C:\\iso\\win11.iso", "--image", "C:\\iso\\win11.iso", "--name", "win11", "--provision", "C:\\cfg\\dev.winget")]
+    public void SetupParsesProvisionFlagWithEvalOrImage(string expectedProvision, string expectedName, bool expectedEval, string? expectedImage, params string[] args)
+    {
+        var opts = Setup.ParseArgs(args);
+        Assert.Equal(expectedProvision, opts.Provision);
+        Assert.Equal(expectedName, opts.ImageName);
+        Assert.Equal(expectedEval, opts.Eval);
+        Assert.Equal(expectedImage, opts.Image);
+    }
+
+    [Theory]
+    [InlineData("--provision")]
+    [InlineData("--provision", "--eval")]
+    [InlineData("--eval", "--provision")]
+    [InlineData("--provision", ".\\script.ps1")]
+    [InlineData("--provision", ".\\script.ps1", "--standby", "on")]
+    [InlineData("--provision", ".\\script.ps1", "--user", "DOMAIN\\alice")]
+    public void SetupRejectsInvalidProvisionArgs(params string[] args) =>
+        Assert.Throws<ArgumentException>(() => Setup.ParseArgs(args));
+
+    [Fact]
+    public void SetupValidatesStagesAndForwardsProvisionFiles()
+    {
+        var dir = Directory.CreateTempSubdirectory("vmlab-prov-").FullName;
+        var work = Directory.CreateTempSubdirectory("vmlab-prov-work-").FullName;
+        try
+        {
+            foreach (var (fileName, expectedExt) in new[]
+            {
+                ("clean.ps1", ".ps1"),
+                ("dev-box.dsc.yaml", ".dsc.yaml"),
+                ("UPPER.DSC.YAML", ".dsc.yaml"),
+                ("tools.winget", ".winget"),
+                ("setup.yaml", ".yaml"),
+            })
+            {
+                var p = Path.Combine(dir, fileName);
+                File.WriteAllText(p, $"# {fileName}");
+                var validated = Setup.ValidateProvisionFile(p);
+                Assert.Equal(Path.GetFullPath(p), validated.FullPath);
+                Assert.Equal(expectedExt, validated.Extension);
+
+                var staged = Setup.StageProvisionFile(p, work);
+                Assert.Equal(Path.Combine(work, "provision" + expectedExt), staged);
+                Assert.Equal($"# {fileName}", File.ReadAllText(staged));
+            }
+
+            var original = new[] { "--image", ".\\win.iso", "--provision", ".\\clean.ps1", "--force" };
+            var resolved = Setup.WithResolvedPaths(original, ".\\win.iso", @"C:\abs\clean.ps1");
+            Assert.Equal(@".\win.iso", original[1]);
+            Assert.Equal(@".\clean.ps1", original[3]);
+            Assert.Equal(Path.GetFullPath(@".\win.iso"), resolved[1]);
+            Assert.Equal(@"C:\abs\clean.ps1", resolved[3]);
+
+            var withProv = Setup.BuildImageArgs(@"C:\work\build-image.ps1", @"C:\iso\win.iso", @"C:\out\img.vhdx", @"C:\work\password.txt", @"C:\work\provision.dsc.yaml", "dev-box.dsc.yaml");
+            Assert.Contains("-Provision", withProv);
+            Assert.Contains(@"C:\work\provision.dsc.yaml", withProv);
+            Assert.Contains("-ProvisionName", withProv);
+            Assert.Contains("dev-box.dsc.yaml", withProv);
+
+            var withoutProv = Setup.BuildImageArgs(@"C:\work\build-image.ps1", @"C:\iso\win.iso", @"C:\out\img.vhdx", @"C:\work\password.txt");
+            Assert.DoesNotContain("-Provision", withoutProv);
+            Assert.DoesNotContain("-ProvisionName", withoutProv);
+        }
+        finally
+        {
+            Directory.Delete(dir, true);
+            Directory.Delete(work, true);
+        }
+    }
+
+    [Fact]
+    public void SetupValidateProvisionFileRejectsMissingUnsupportedUncDirectoryAndLinks()
+    {
+        var dir = Directory.CreateTempSubdirectory("vmlab-prov-bad-").FullName;
+        var work = Directory.CreateTempSubdirectory("vmlab-prov-bad-work-").FullName;
+        var targetDir = Path.Combine(dir, "target");
+        var juncDir = Path.Combine(dir, "junc");
+        var juncNamedPs1 = Path.Combine(dir, "junc.ps1");
+        try
+        {
+            Directory.CreateDirectory(targetDir);
+            var targetFile = Path.Combine(targetDir, "real.ps1");
+            File.WriteAllText(targetFile, "Write-Output 'ok'");
+
+            // Missing file
+            Assert.Throws<FileNotFoundException>(() => Setup.ValidateProvisionFile(Path.Combine(dir, "missing.ps1")));
+
+            // UNC, verbatim (\\?\), and device (\\.\) paths must be rejected before touching the filesystem.
+            foreach (var remote in new[]
+            {
+                @"\\server\share\provision.ps1",
+                @"\\?\C:\provision.ps1",
+                @"\\?\UNC\server\share\provision.ps1",
+                @"\\.\C:\provision.ps1",
+                "//server/share/provision.ps1",
+            })
+            {
+                var exUnc = Assert.Throws<ArgumentException>(() => Setup.ValidateProvisionFile(remote));
+                Assert.Contains("local file path", exUnc.Message, StringComparison.OrdinalIgnoreCase);
+            }
+
+            // Unsupported extensions and malformed names
+            foreach (var bad in new[] { "notes.txt", "cfg.yml", "run.bat", "script.ps1.txt", "noext", ".ps1", "foo.txt:bar.ps1" })
+            {
+                var p = Path.Combine(dir, bad);
+                if (!bad.Contains(':')) File.WriteAllText(p, "x");
+                Assert.Throws<ArgumentException>(() => Setup.ValidateProvisionFile(p));
+            }
+
+            // Directory with valid extension
+            var dirAsPs1 = Path.Combine(dir, "folder.ps1");
+            Directory.CreateDirectory(dirAsPs1);
+            var exDir = Assert.Throws<ArgumentException>(() => Setup.ValidateProvisionFile(dirAsPs1));
+            Assert.Contains("directory", exDir.Message, StringComparison.OrdinalIgnoreCase);
+
+            // Directory junctions work without admin rights and exercise both leaf LinkTarget and ancestor LinkTarget checks.
+            using (var p1 = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("cmd.exe", $"/c mklink /J \"{juncDir}\" \"{targetDir}\"") { CreateNoWindow = true, UseShellExecute = false })!)
+            {
+                p1.WaitForExit();
+                Assert.Equal(0, p1.ExitCode);
+            }
+            using (var p2 = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("cmd.exe", $"/c mklink /J \"{juncNamedPs1}\" \"{targetDir}\"") { CreateNoWindow = true, UseShellExecute = false })!)
+            {
+                p2.WaitForExit();
+                Assert.Equal(0, p2.ExitCode);
+            }
+
+            var exLeaf = Assert.Throws<ArgumentException>(() => Setup.ValidateProvisionFile(juncNamedPs1));
+            Assert.Contains("link", exLeaf.Message, StringComparison.OrdinalIgnoreCase);
+
+            var viaJunction = Path.Combine(juncDir, "real.ps1");
+            var exAncestor = Assert.Throws<ArgumentException>(() => Setup.ValidateProvisionFile(viaJunction));
+            Assert.Contains("link", exAncestor.Message, StringComparison.OrdinalIgnoreCase);
+
+            // Handle-verified StageProvisionFile also rejects junction-redirected paths and leaves no staged artifact.
+            Assert.Throws<ArgumentException>(() => Setup.StageProvisionFile(viaJunction, work));
+            Assert.Empty(Directory.GetFiles(work));
+        }
+        finally
+        {
+            if (Directory.Exists(juncDir)) Directory.Delete(juncDir);
+            if (Directory.Exists(juncNamedPs1)) Directory.Delete(juncNamedPs1);
+            Directory.Delete(dir, true);
+            Directory.Delete(work, true);
+        }
+    }
+
     [Fact]
     public void ConfigAdminMutexSecurityGrantsSystemAndAdminsOnly()
     {

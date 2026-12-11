@@ -4,10 +4,16 @@
 #   3. Add the answer file (Standard User 'vmlab' auto sign-in, admin 'vmlab-admin', never locks, the image's language,
 #      this PC's time zone), the guest helper, Developer Mode, shell policy keys, and Default-profile cleanup.
 #   4. Boot once (internet only) until the desktop is ready, switch the guest helper to a logon task, lock down C:\vmlab
-#      ACLs, remove the answer file, disable noisy background services, add helper Defender exclusions, shut down, and
-#      mark the disk read-only.
+#      ACLs, remove the answer file, disable noisy background services, add helper Defender exclusions, optionally run a
+#      --provision script/WinGet config elevated, shut down, and mark the disk read-only.
 # The vmlab-admin password comes in a file only administrators can read (not on the command line); it is deleted once read.
-param([Parameter(Mandatory)][string]$Image, [Parameter(Mandatory)][string]$Out, [Parameter(Mandatory)][string]$PasswordFile)
+param(
+  [Parameter(Mandatory)][string]$Image,
+  [Parameter(Mandatory)][string]$Out,
+  [Parameter(Mandatory)][string]$PasswordFile,
+  [string]$Provision = '',
+  [string]$ProvisionName = ''
+)
 $ErrorActionPreference = 'Stop'
 $Password = (Get-Content -LiteralPath $PasswordFile -Raw).Trim(); Remove-Item -LiteralPath $PasswordFile -Force
 $here = $PSScriptRoot
@@ -113,7 +119,160 @@ function Remove-UnattendFiles([string[]]$Paths = @(
     if (Test-Path -LiteralPath $up) { throw "Answer file still present after deletion: $up" }
   }
 }
+function Resolve-ProvisionFile([string]$Path) {
+  if ([string]::IsNullOrWhiteSpace($Path)) { throw 'Provision path cannot be empty.' }
+  if ($Path.StartsWith('\\') -or $Path.StartsWith('//')) {
+    throw "Provision path must be a local file path (UNC and device paths are not supported): $Path"
+  }
+  $trimmed = $Path.TrimEnd('\', '/')
+  if ($trimmed.Length -gt 2 -and $trimmed.IndexOf(':', 2) -ge 0) {
+    throw "Invalid provision file name: $Path"
+  }
+  $leaf = [IO.Path]::GetFileName($trimmed)
+  if (-not $leaf -or $leaf.Contains(':')) { throw "Invalid provision file name: $Path" }
+  $ext = $null
+  foreach ($candidate in '.dsc.yaml', '.ps1', '.winget', '.yaml') {
+    if ($leaf.Length -gt $candidate.Length -and $leaf.EndsWith($candidate, [StringComparison]::OrdinalIgnoreCase)) {
+      $ext = $candidate
+      break
+    }
+  }
+  if (-not $ext) {
+    throw "Unsupported provision file type '$leaf': use .ps1, .dsc.yaml, .winget, or .yaml."
+  }
+  $full = [IO.Path]::GetFullPath($Path)
+  if ($full -notmatch '^[A-Za-z]:\\') {
+    throw "Provision path must be a local file path: $Path"
+  }
+  if ($full.TrimEnd('\', '/').Length -ne $full.Length) {
+    throw "Provision path must be a file, not a directory: $Path"
+  }
+  $attr = $null
+  try { $attr = [IO.File]::GetAttributes($full) }
+  catch [IO.FileNotFoundException], [IO.DirectoryNotFoundException] {
+    throw "Provision file not found: $Path"
+  }
+  if (($attr -band [IO.FileAttributes]::Directory) -ne 0) {
+    throw "Provision path must be a file, not a directory: $Path"
+  }
+  [pscustomobject]@{
+    Path      = $full
+    Extension = $ext
+    Kind      = if ($ext -eq '.ps1') { 'ps1' } else { 'winget' }
+  }
+}
+function Resolve-WingetExe {
+  $cmd = Get-Command winget.exe -ErrorAction SilentlyContinue
+  if ($cmd) { return $(if ($cmd.Source) { $cmd.Source } else { $cmd.Name }) }
+  $alias = if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA 'Microsoft\WindowsApps\winget.exe' } else { $null }
+  if ($alias -and (Test-Path -LiteralPath $alias -PathType Leaf)) { return $alias }
+  # vmlab-admin connects over PowerShell Direct without an interactive logon, so App Installer may be present
+  # machine-wide without yet being registered for vmlab-admin's profile.
+  $pkg = $null
+  try {
+    $pkg = Get-AppxPackage -AllUsers -Name 'Microsoft.DesktopAppInstaller' -ErrorAction SilentlyContinue |
+      Sort-Object { try { [version]$_.Version } catch { [version]'0.0.0.0' } } -Descending |
+      Select-Object -First 1
+  } catch { }
+  if ($pkg) {
+    try {
+      if ($pkg.PackageFamilyName) {
+        Add-AppxPackage -RegisterByFamilyName -MainPackage $pkg.PackageFamilyName -ErrorAction SilentlyContinue
+      } elseif ($pkg.InstallLocation) {
+        $manifest = Join-Path $pkg.InstallLocation 'AppxManifest.xml'
+        if (Test-Path -LiteralPath $manifest -PathType Leaf) {
+          Add-AppxPackage -Register $manifest -DisableDevelopmentMode -ErrorAction SilentlyContinue
+        }
+      }
+    } catch { }
+    $cmd = Get-Command winget.exe -ErrorAction SilentlyContinue
+    if ($cmd) { return $(if ($cmd.Source) { $cmd.Source } else { $cmd.Name }) }
+    if ($alias -and (Test-Path -LiteralPath $alias -PathType Leaf)) { return $alias }
+    if ($pkg.InstallLocation) {
+      $direct = Join-Path $pkg.InstallLocation 'winget.exe'
+      if (Test-Path -LiteralPath $direct -PathType Leaf) { return $direct }
+    }
+  }
+  return $null
+}
+function Invoke-GuestProvision {
+  param(
+    [Parameter(Mandatory)][string]$Path,
+    [Parameter(Mandatory)][ValidateSet('ps1', 'winget')][string]$Kind
+  )
+  $ErrorActionPreference = 'Stop'
+  try {
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
+      throw "Staged provision file not found in VM: $Path"
+    }
+    if ($Kind -eq 'ps1') {
+      $prevEap = $ErrorActionPreference
+      $ErrorActionPreference = 'Continue'
+      try {
+        $global:LASTEXITCODE = 0
+        & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $Path 2>&1 | ForEach-Object { "$_" }
+        $code = $global:LASTEXITCODE
+      } finally { $ErrorActionPreference = $prevEap }
+      if ($code -ne 0) {
+        throw "Provisioning script failed with exit code $code."
+      }
+    } else {
+      $wingetExe = Resolve-WingetExe
+      if (-not $wingetExe) {
+        throw 'winget.exe is not installed or not available on this Windows image (for example, Windows LTSC or an offline image without App Installer). Use a .ps1 provisioning script or an image with winget installed.'
+      }
+      $prevEap = $ErrorActionPreference
+      $ErrorActionPreference = 'Continue'
+      try {
+        $global:LASTEXITCODE = 0
+        & $wingetExe configure -f $Path --accept-configuration-agreements --disable-interactivity 2>&1 | ForEach-Object { "$_" }
+        $code = $global:LASTEXITCODE
+      } finally { $ErrorActionPreference = $prevEap }
+      if ($code -ne 0) {
+        throw "winget configure failed with exit code $code."
+      }
+    }
+  } finally {
+    if (Test-Path -LiteralPath $Path) {
+      Remove-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
+    }
+  }
+  if (Test-Path -LiteralPath $Path) {
+    throw "Failed to remove staged provision file: $Path"
+  }
+}
+function Invoke-BuildVmProvision([string]$VmName, [pscredential]$Credential, $ProvisionInfo, [string]$DisplayName = '', [string]$GuestAdminDir = 'C:\vmlab\admin') {
+  $label = if ($DisplayName) { $DisplayName } else { Split-Path $ProvisionInfo.Path -Leaf }
+  $guestProvision = Join-Path $GuestAdminDir "provision$($ProvisionInfo.Extension)"
+  $bytes = [IO.File]::ReadAllBytes($ProvisionInfo.Path)
+  Say "Provisioning image with $label"
+  Invoke-Command -VMName $VmName -Credential $Credential -ErrorAction Stop -ArgumentList @([string]${function:Resolve-WingetExe}, [string]${function:Invoke-GuestProvision}, $guestProvision, $ProvisionInfo.Kind, $bytes) -ScriptBlock {
+    param([string]$resolveWgBody, [string]$provisionBody, [string]$file, [string]$kind, [byte[]]$content)
+    $ErrorActionPreference = 'Stop'
+    . ([scriptblock]::Create("function Resolve-WingetExe { $resolveWgBody }"))
+    . ([scriptblock]::Create("function Invoke-GuestProvision { $provisionBody }"))
+    try {
+      [IO.File]::WriteAllBytes($file, $content)
+      Invoke-GuestProvision -Path $file -Kind $kind
+    } finally {
+      if (Test-Path -LiteralPath $file) {
+        Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue
+      }
+    }
+  }
+}
+function Remove-BuildVmAndDisk([guid]$VmId, [string]$DiskPath, [bool]$DeleteDisk) {
+  Get-VM -Id $VmId -ErrorAction SilentlyContinue | Where-Object { $_ } | ForEach-Object {
+    if ($_.State -ne 'Off') { Stop-VM -VM $_ -TurnOff -Force -ErrorAction SilentlyContinue }
+    Remove-VM -VM $_ -Force
+  }
+  if ($DeleteDisk -and $DiskPath -and (Test-Path -LiteralPath $DiskPath)) {
+    try { Set-ItemProperty -LiteralPath $DiskPath -Name IsReadOnly -Value $false -ErrorAction SilentlyContinue } catch { }
+    Remove-Item -LiteralPath $DiskPath -Force -ErrorAction SilentlyContinue
+  }
+}
 
+$provisionInfo = if ($Provision) { Resolve-ProvisionFile $Provision } else { $null }
 $Image = (Resolve-Path $Image).Path
 if (Test-Path $Out) { Set-ItemProperty $Out IsReadOnly $false; Remove-Item $Out -Force }
 New-Item -ItemType Directory -Force (Split-Path $Out) | Out-Null
@@ -212,6 +371,7 @@ Say 'First boot: Windows setup and first sign-in (about 5-10 minutes)'
 # A name of its own, and only this VM (by its ID) is removed again, so no one else's VM is touched.
 $vm = 'vmlab-image-build-' + [guid]::NewGuid().ToString('N').Substring(0, 6)
 $vmId = (New-VM -Name $vm -Generation 2 -MemoryStartupBytes 4GB -VHDPath $Out -SwitchName 'Default Switch').Id
+$buildSucceeded = $false
 try {
 Set-VM -Name $vm -ProcessorCount 4 -StaticMemory -AutomaticCheckpointsEnabled $false
 . (Join-Path $here 'network.ps1'); Set-InternetOnly $vm
@@ -353,7 +513,13 @@ Invoke-Command -VMName $vm -Credential $cred -ArgumentList ([string]${function:R
   }
   Optimize-VmlabGuest
 }
+if ($provisionInfo) {
+  Invoke-BuildVmProvision $vm $cred $provisionInfo $ProvisionName
+}
 Stop-VM $vm -Force
-} finally { Get-VM -Id $vmId -ErrorAction SilentlyContinue | ForEach-Object { if ($_.State -ne 'Off') { Stop-VM -VM $_ -TurnOff -Force -ErrorAction SilentlyContinue }; Remove-VM -VM $_ -Force } }
+$buildSucceeded = $true
+} finally {
+  Remove-BuildVmAndDisk $vmId $Out (-not $buildSucceeded)
+}
 Set-ItemProperty $Out IsReadOnly $true
 Say "Image ready: $Out"

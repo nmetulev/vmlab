@@ -8,7 +8,7 @@ After that you never need admin: the service does the privileged work, but only 
 
 ```mermaid
 flowchart TD
-    A["You run<br/>vmlab-x64.exe setup --image win.iso<br/>(or --eval)"] --> B{"Image file<br/>exists?"}
+    A["You run<br/>vmlab-x64.exe setup --image win.iso<br/>(or --eval) [--provision file]"] --> B{"Image & provision<br/>files valid?"}
     B -- no --> X["Error, nothing changed"]
     B -- yes --> C["One UAC prompt:<br/>setup re-runs as admin"]
     C --> D{"Hyper-V on?<br/>VMs to delete<br/>without --force?"}
@@ -17,13 +17,15 @@ flowchart TD
     D -- ok --> F["Build the base disk from the ISO or VHDX<br/>(--eval: download Microsoft's evaluation<br/>ISO, check its SHA-256)"]
     F --> G["Add answer file (Standard User vmlab,<br/>admin vmlab-admin), guest helper,<br/>shell policies, and Default-profile<br/>cleanup offline"]
     G --> H["First boot in a build VM<br/>(internet-only rules):<br/>Windows setup + sign-in"]
-    H --> I["Start the guest helper from a logon task;<br/>lock down C:\vmlab; delete answer file;<br/>disable noisy services and exclude helper<br/>paths; disk read-only"]
+    H --> I["Start the guest helper from a logon task;<br/>lock down C:\vmlab; delete answer file;<br/>disable noisy services and exclude helper<br/>paths; run optional --provision elevated<br/>and delete staged file; disk read-only"]
     I --> J["Copy itself to<br/>Program Files\vmlab\vmlab.exe;<br/>swap in the new image"]
     J --> K["Start the 'vmlab' service;<br/>add vmlab to PATH"]
     K --> L["Open a new terminal:<br/>vmlab new"]
 ```
 
-You download `vmlab-x64.exe` (or `vmlab-arm64.exe`) and run it with `setup`. It checks the image file first, then asks
+You download `vmlab-x64.exe` (or `vmlab-arm64.exe`) and run it with `setup`. It checks the image file (and any optional
+`--provision <file>`, verifying it is a local drive file, exists, is not a directory or link, and ends in `.ps1`,
+`.dsc.yaml`, `.winget`, or `.yaml`) first, resolves relative `--image` and `--provision` paths, and then asks
 for admin rights once; the elevated copy sends its output back over a pipe. If Hyper-V is off, it turns it on and asks
 you to restart. A new image means deleting every vmlab VM, so if there are any, setup stops unless you add `--force`.
 
@@ -47,8 +49,17 @@ Automatic Repair, applies remaining best-effort base-image trimming (disabling `
 `UsoSvc` for subsequent boots; cleaning any `HKCU` OneDrive Run entries; and adding Windows Defender exclusions for only
 the admin-owned helper paths `C:\vmlab\guest-helper.ps1`, `C:\vmlab\job-worker.ps1`, `C:\vmlab\admin`, and
 `C:\vmlab\ui`—leaving guest-writable `C:\vmlab\outbox` and `C:\vmlab\rec`, `AppXSvc`, `ClipSVC`, Developer Mode,
-Explorer, UI Automation, and Defender real-time protection intact), shuts the VM down, and makes the disk read-only.
-Finally setup copies itself to `C:\Program Files\vmlab\vmlab.exe` and swaps the new disk in, saving it together with its
+Explorer, UI Automation, and Defender real-time protection intact). If `--provision <file>` was supplied, setup stages
+the handle-verified file into admin-only `C:\ProgramData\vmlab\tmp\...` before downloading/building, transfers its bytes
+over PowerShell Direct into admin-only `C:\vmlab\admin\provision.<ext>`, and runs it elevated as `vmlab-admin` right
+after `Optimize-VmlabGuest` (either `powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File` for `.ps1`
+or `winget configure -f <file> --accept-configuration-agreements --disable-interactivity` for `.dsc.yaml`, `.winget`, or
+`.yaml`, registering `Microsoft.DesktopAppInstaller` for `vmlab-admin` if present and failing clearly if `winget.exe` is
+absent). Because provisioning runs as `vmlab-admin` (a separate user profile from Standard User `vmlab`), use
+`--provision` for machine-wide changes and `vmlab exec` + `vmlab stop` + `vmlab image save` for per-user `vmlab`
+customizations or fast (~2-minute) derived images. The staged file is always removed before sealing; any non-zero exit
+code or interruption aborts image creation, turns off and removes the build VM, and deletes the temporary VHDX so no
+half-configured image is committed. Finally setup shuts the build VM down, marks the disk read-only, copies itself to `C:\Program Files\vmlab\vmlab.exe`, and swaps the new disk in, saving it together with its
 `adminUser` (`vmlab-admin`, defaulting to `vmlab` for older single-account images) and random admin password in
 `C:\ProgramData\vmlab\config.json` (only SYSTEM and admins can read it; setup refuses that folder if another user
 created it). The old disk is kept until then. Setup starts the

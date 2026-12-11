@@ -9,16 +9,135 @@ using Microsoft.Win32;
 
 namespace Vmlab;
 
-// vmlab setup [--image <vhdx|iso> | --eval] [--name <image>] [--user DOMAIN\name] [--force]   (as admin; asks for elevation if needed)
+// vmlab setup [--image <vhdx|iso> | --eval] [--name <image>] [--provision <file>] [--user DOMAIN\name] [--force]   (as admin; asks for elevation if needed)
 // vmlab uninstall [--purge] [--force]
 static partial class Setup
 {
-    internal sealed record SetupOptions(string? Image, string? User, string? UserSid, bool? Standby, bool Force, bool Eval, string ImageName, bool HasNameFlag);
+    internal sealed record SetupOptions(string? Image, string? User, string? UserSid, bool? Standby, bool Force, bool Eval, string ImageName, bool HasNameFlag, string? Provision = null);
+    internal sealed record ValidatedProvision(string FullPath, string Extension);
+
+    static readonly string[] ProvisionExtensions = [".dsc.yaml", ".ps1", ".winget", ".yaml"];
+
+    internal static string ProvisionExtension(string path)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+            throw new ArgumentException("--provision needs a file path");
+        var fileName = Path.GetFileName(path.TrimEnd('\\', '/'));
+        if (fileName.Contains(':'))
+            throw new ArgumentException($"invalid --provision file name '{fileName}'");
+        foreach (var ext in ProvisionExtensions)
+        {
+            if (fileName.Length > ext.Length && fileName.EndsWith(ext, StringComparison.OrdinalIgnoreCase))
+                return ext;
+        }
+        throw new ArgumentException($"unsupported --provision file type '{(fileName.Length > 0 ? fileName : path)}': use .ps1, .dsc.yaml, .winget, or .yaml");
+    }
+
+    internal static ValidatedProvision ValidateProvisionFile(string path)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+            throw new ArgumentException("--provision needs a file path");
+        if (path.StartsWith(@"\\", StringComparison.Ordinal) || path.StartsWith("//", StringComparison.Ordinal))
+            throw new ArgumentException($"--provision must be a local file path (UNC and device paths are not supported): {path}");
+        var ext = ProvisionExtension(path);
+        string full;
+        try { full = Path.GetFullPath(path); }
+        catch (Exception e) { throw new ArgumentException($"invalid --provision path '{path}': {e.Message}", e); }
+        if (full.Length < 3 || !char.IsAsciiLetter(full[0]) || full[1] != ':' || full[2] != '\\')
+            throw new ArgumentException($"--provision must be a local file path: {path}");
+        if (full.IndexOf(':', 2) >= 0)
+            throw new ArgumentException($"invalid --provision path '{path}'");
+        if (full.TrimEnd('\\', '/').Length != full.Length)
+            throw new ArgumentException($"--provision must be a file, not a directory: {path}");
+        FileAttributes attr;
+        try { attr = File.GetAttributes(full); }
+        catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException)
+        {
+            throw new FileNotFoundException($"--provision file not found: {path}");
+        }
+        // Check LinkTarget rather than raw FileAttributes.ReparsePoint so OneDrive and CompactOS files work while
+        // symlinks and directory junctions are rejected.
+        FileSystemInfo leafInfo = attr.HasFlag(FileAttributes.Directory) ? new DirectoryInfo(full) : new FileInfo(full);
+        if (leafInfo.LinkTarget is not null)
+            throw new ArgumentException($"--provision cannot use a link: {path}");
+        if (attr.HasFlag(FileAttributes.Directory))
+            throw new ArgumentException($"--provision must be a file, not a directory: {path}");
+        var root = Path.GetPathRoot(full)?.TrimEnd('\\', '/') ?? "";
+        for (var cur = Path.GetDirectoryName(full)?.TrimEnd('\\', '/');
+             !string.IsNullOrEmpty(cur) && cur.Length > root.Length;
+             cur = Path.GetDirectoryName(cur)?.TrimEnd('\\', '/'))
+        {
+            var di = new DirectoryInfo(cur);
+            if (di.LinkTarget is not null)
+                throw new ArgumentException($"--provision path cannot go through a link ({cur})");
+        }
+        return new ValidatedProvision(full, ext);
+    }
+
+    internal static string StageProvisionFile(string path, string workDir)
+    {
+        var validated = ValidateProvisionFile(path);
+        Directory.CreateDirectory(workDir);
+        var staged = Path.Combine(workDir, "provision" + validated.Extension);
+        using var handle = CreateFileW(validated.FullPath, GENERIC_READ, FILE_SHARE_READ, 0, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, 0);
+        if (handle.IsInvalid)
+        {
+            int err = Marshal.GetLastWin32Error();
+            if (err is 2 or 3) throw new FileNotFoundException($"--provision file not found: {path}");
+            throw new IOException($"could not open --provision file '{path}' (error {err})");
+        }
+        if (!GetFileInformationByHandle(handle, out var info))
+            throw new IOException($"could not inspect --provision file '{path}' (error {Marshal.GetLastWin32Error()})");
+        if ((info.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0)
+            throw new ArgumentException($"--provision must be a file, not a directory: {path}");
+        // Verify the open handle's resolved final path matches the validated long path so swapped symlinks/junctions
+        // cannot redirect reads (TOCTOU) while still allowing OneDrive/CompactOS files and 8.3 short paths.
+        var finalPath = GetFinalPath(handle);
+        var expectedLong = GetLongPath(validated.FullPath);
+        if (!string.Equals(finalPath, expectedLong, StringComparison.OrdinalIgnoreCase))
+            throw new ArgumentException($"--provision cannot use a link or redirected path: {path}");
+        using var src = new FileStream(handle, FileAccess.Read);
+        using var dst = new FileStream(staged, FileMode.Create, FileAccess.Write, FileShare.None);
+        src.CopyTo(dst);
+        return staged;
+    }
+
+    internal static string[] WithResolvedPaths(string[] a, string? imagePath, string? provisionFullPath)
+    {
+        if (imagePath is null && provisionFullPath is null) return a;
+        var imageFull = imagePath is not null ? Path.GetFullPath(imagePath) : null;
+        var copy = (string[])a.Clone();
+        for (int i = 0; i + 1 < copy.Length; i++)
+        {
+            if (copy[i] == "--provision" && provisionFullPath is not null)
+                copy[++i] = provisionFullPath;
+            else if (copy[i] == "--image" && imageFull is not null)
+                copy[++i] = imageFull;
+        }
+        return copy;
+    }
+
+    internal static string BuildImageArgs(string scriptPath, string imagePath, string outPath, string passwordFile, string? provisionPath = null, string? provisionName = null)
+    {
+        List<string> args = ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", scriptPath,
+            "-Image", Path.GetFullPath(imagePath), "-Out", outPath, "-PasswordFile", passwordFile];
+        if (provisionPath is not null)
+        {
+            args.Add("-Provision");
+            args.Add(provisionPath);
+            if (!string.IsNullOrWhiteSpace(provisionName))
+            {
+                args.Add("-ProvisionName");
+                args.Add(provisionName);
+            }
+        }
+        return string.Join(" ", args.Select(Quote));
+    }
 
     internal static SetupOptions ParseArgs(string[] a)
     {
-        const string usage = "usage: vmlab setup [--image <vhdx|iso> | --eval] [--name <image>] [--user DOMAIN\\name] [--standby on|off] [--force]";
-        string? image = null, user = null, userSid = null, standbyOpt = null, name = null;
+        const string usage = "usage: vmlab setup [--image <vhdx|iso> | --eval] [--name <image>] [--provision <file>] [--user DOMAIN\\name] [--standby on|off] [--force]";
+        string? image = null, user = null, userSid = null, standbyOpt = null, name = null, provision = null;
         bool force = false, eval = false;
         for (int i = 0; i < a.Length; i++)
         {
@@ -32,6 +151,9 @@ static partial class Setup
                 case "--name":
                     if (i + 1 >= a.Length || a[i + 1].StartsWith('-')) throw new ArgumentException($"--name needs an image name. {usage}");
                     name = a[++i]; break;
+                case "--provision":
+                    if (i + 1 >= a.Length || a[i + 1].StartsWith('-')) throw new ArgumentException($"--provision needs a file path. {usage}");
+                    provision = a[++i]; break;
                 case "--user":
                     if (i + 1 >= a.Length || a[i + 1].StartsWith('-')) throw new ArgumentException($"--user needs a user name. {usage}");
                     user = a[++i]; break;
@@ -60,7 +182,8 @@ static partial class Setup
         var imageName = name ?? Config.DefaultName;
         if (!Config.ValidName(imageName)) throw new ArgumentException("image names are 2-40 letters, digits, '.', '_' or '-'");
         if (name is not null && image is null && !eval) throw new ArgumentException("--name goes with --image <file> or --eval");
-        return new SetupOptions(image, user, userSid, standbySetting, force, eval, imageName, name is not null);
+        if (provision is not null && image is null && !eval) throw new ArgumentException("--provision goes with --image <file> or --eval");
+        return new SetupOptions(image, user, userSid, standbySetting, force, eval, imageName, name is not null, provision);
     }
 
     public static int Install(string[] a)
@@ -71,10 +194,11 @@ static partial class Setup
         bool force = opts.Force, eval = opts.Eval;
         var imageName = opts.ImageName;
         if (image is not null && !File.Exists(image)) throw new FileNotFoundException($"not found: {image}");
+        ValidatedProvision? provision = opts.Provision is not null ? ValidateProvisionFile(opts.Provision) : null;
         if (eval && System.Runtime.InteropServices.RuntimeInformation.OSArchitecture != System.Runtime.InteropServices.Architecture.X64)
             throw new ArgumentException("Microsoft's evaluation of Windows 11 Enterprise is only for x64 PCs. On an Arm PC, use an Arm64 ISO with --image; see 'Where do I get a Windows image?' in the README.");
         bool rebuild = image is not null || eval;
-        if (!IsAdmin()) return Elevate(["setup", .. a, "--user-sid", WindowsIdentity.GetCurrent().User!.Value]);
+        if (!IsAdmin()) return Elevate(["setup", .. WithResolvedPaths(a, image, provision?.FullPath), "--user-sid", WindowsIdentity.GetCurrent().User!.Value]);
         using var one = OneAtATime();
 
         var sid = userSid ?? (user is not null ? new NTAccount(user).Translate(typeof(SecurityIdentifier)).Value : WindowsIdentity.GetCurrent().User!.Value);
@@ -113,29 +237,44 @@ static partial class Setup
         SecureData(sid);
 
         // Build the new image first, so a bad image leaves the current install working.
-        string? newImage = null, password = null, download = null;
-        if (eval)
+        string? newImage = null, password = null, download = null, work = null, stagedProvision = null;
+        string? provisionName = provision is not null ? Path.GetFileName(provision.FullPath) : null;
+        try
         {
-            download = Path.Combine(Paths.Data, "tmp", "setup-eval-" + Guid.NewGuid().ToString("N"));
-            try { image = Eval.Download(download); }
-            catch { try { Directory.Delete(download, true); } catch { } throw; }
+            // Stage the provision file into admin-only Paths.Data\tmp before Eval.Download starts so the user's file
+            // cannot be modified or swapped during a multi-minute ISO download.
+            if (provision is not null)
+            {
+                work = Path.Combine(Paths.Data, "tmp", "setup-" + Guid.NewGuid().ToString("N"));
+                stagedProvision = StageProvisionFile(provision.FullPath, work);
+            }
+            if (eval)
+            {
+                download = Path.Combine(Paths.Data, "tmp", "setup-eval-" + Guid.NewGuid().ToString("N"));
+                image = Eval.Download(download);
+            }
+            if (image is not null)
+            {
+                Say("Building the base image from " + image + (provisionName is not null ? $" (provision: {provisionName})" : ""));
+                work ??= Path.Combine(Paths.Data, "tmp", "setup-" + Guid.NewGuid().ToString("N"));
+                ExtractScripts(work);
+                // Leading '.' is disallowed by Config.ValidName, so this staging file can never collide with a registered image.
+                newImage = Path.Combine(Paths.Images, $".{imageName}.{Guid.NewGuid():N}.tmp.vhdx");
+                password = "Vm!" + Convert.ToHexString(RandomNumberGenerator.GetBytes(12));
+                // The password goes in a file only SYSTEM and Administrators can read, not on a command line.
+                var pwFile = Path.Combine(work, "password.txt");
+                File.WriteAllText(pwFile, password);
+                var code = Run("powershell.exe", BuildImageArgs(Path.Combine(work, "build-image.ps1"), image, newImage, pwFile, stagedProvision, provisionName), check: false, echo: true);
+                if (code != 0) { TryDelete(newImage); throw new InvalidOperationException("building the base image failed (see above). Nothing was changed."); }
+            }
         }
-        if (image is not null)
+        finally
         {
-            Say("Building the base image from " + image);
-            var work = Path.Combine(Paths.Data, "tmp", "setup-" + Guid.NewGuid().ToString("N"));
-            ExtractScripts(work);
-            // Leading '.' is disallowed by Config.ValidName, so this staging file can never collide with a registered image.
-            newImage = Path.Combine(Paths.Images, $".{imageName}.{Guid.NewGuid():N}.tmp.vhdx");
-            password = "Vm!" + Convert.ToHexString(RandomNumberGenerator.GetBytes(12));
-            // The password goes in a file only SYSTEM and Administrators can read, not on a command line.
-            var pwFile = Path.Combine(work, "password.txt");
-            File.WriteAllText(pwFile, password);
-            var code = Run("powershell.exe", string.Join(" ", new[] { "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", Path.Combine(work, "build-image.ps1"),
-                "-Image", Path.GetFullPath(image), "-Out", newImage, "-PasswordFile", pwFile }.Select(Quote)), check: false, echo: true);
-            try { Directory.Delete(work, true); } catch { }
+            if (work is not null) try { Directory.Delete(work, true); } catch { }
             if (download is not null) try { Directory.Delete(download, true); } catch { }
-            if (code != 0) { TryDelete(newImage); throw new InvalidOperationException("building the base image failed (see above). Nothing was changed."); }
+        }
+        if (newImage is not null)
+        {
             // Re-check config after the build: a concurrent 'vmlab image save' may have created this image name
             // (or someone may have created VMs from it) while the image was being built.
             oldFile = Config.Load().Images.TryGetValue(imageName, out var existingAfterBuild) ? existingAfterBuild.File : null;
@@ -760,6 +899,63 @@ static partial class Setup
 
     internal static string WithoutDir(string path, string dir) =>
         string.Join(";", path.Split(';').Where(x => !x.TrimEnd('\\').Equals(dir, StringComparison.OrdinalIgnoreCase)));
+
+    const uint GENERIC_READ = 0x80000000;
+    const uint FILE_SHARE_READ = 0x00000001;
+    const uint OPEN_EXISTING = 3;
+    const uint FILE_ATTRIBUTE_NORMAL = 0x00000080;
+    const uint FILE_ATTRIBUTE_DIRECTORY = 0x00000010;
+    const uint VOLUME_NAME_DOS = 0x0;
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct ByHandleFileInformation
+    {
+        public uint FileAttributes;
+        public ulong CreationTime, LastAccessTime, LastWriteTime;
+        public uint VolumeSerialNumber, FileSizeHigh, FileSizeLow, NumberOfLinks, FileIndexHigh, FileIndexLow;
+    }
+
+    static string GetFinalPath(Microsoft.Win32.SafeHandles.SafeFileHandle h)
+    {
+        var buf = new char[512];
+        uint n = GetFinalPathNameByHandleW(h, buf, (uint)buf.Length, VOLUME_NAME_DOS);
+        if (n >= buf.Length)
+        {
+            buf = new char[n + 1];
+            n = GetFinalPathNameByHandleW(h, buf, (uint)buf.Length, VOLUME_NAME_DOS);
+        }
+        if (n == 0 || n >= buf.Length)
+            throw new IOException($"could not verify provision file path (error {Marshal.GetLastWin32Error()})");
+        var s = new string(buf, 0, (int)n);
+        return s.StartsWith(@"\\?\", StringComparison.Ordinal) ? s[4..] : s;
+    }
+
+    static string GetLongPath(string path)
+    {
+        var buf = new char[512];
+        uint n = GetLongPathNameW(path, buf, (uint)buf.Length);
+        if (n >= buf.Length)
+        {
+            buf = new char[n + 1];
+            n = GetLongPathNameW(path, buf, (uint)buf.Length);
+        }
+        return n > 0 && n < buf.Length ? new string(buf, 0, (int)n) : path;
+    }
+
+    [LibraryImport("kernel32.dll", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
+    private static partial Microsoft.Win32.SafeHandles.SafeFileHandle CreateFileW(
+        string lpFileName, uint dwDesiredAccess, uint dwShareMode, nint lpSecurityAttributes,
+        uint dwCreationDisposition, uint dwFlagsAndAttributes, nint hTemplateFile);
+
+    [LibraryImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool GetFileInformationByHandle(Microsoft.Win32.SafeHandles.SafeFileHandle hFile, out ByHandleFileInformation lpFileInformation);
+
+    [LibraryImport("kernel32.dll", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
+    private static partial uint GetFinalPathNameByHandleW(Microsoft.Win32.SafeHandles.SafeFileHandle hFile, [Out] char[] lpszFilePath, uint cchFilePath, uint dwFlags);
+
+    [LibraryImport("kernel32.dll", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
+    private static partial uint GetLongPathNameW(string lpszShortPath, [Out] char[] lpszLongPath, uint cchBuffer);
 
     [LibraryImport("user32.dll", StringMarshalling = StringMarshalling.Utf16)]
     private static partial nint SendMessageTimeoutW(nint hwnd, uint msg, nint wParam, string lParam, uint flags, uint timeout, out nint result);
