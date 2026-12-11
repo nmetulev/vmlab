@@ -209,7 +209,9 @@ static partial class Setup
         if (!ServiceExists("vmms"))
         {
             Say("Hyper-V isn't enabled. Enabling it now...");
-            Run("dism.exe", "/online /enable-feature /featurename:Microsoft-Hyper-V-All /all /norestart");
+            var dismCode = Run("dism.exe", "/online /enable-feature /featurename:Microsoft-Hyper-V-All /all /norestart", check: false);
+            if (!IsDismSuccessExitCode(dismCode))
+                throw new InvalidOperationException($"dism.exe /online /enable-feature /featurename:Microsoft-Hyper-V-All /all /norestart failed ({dismCode})");
             Say("Restart your PC, then run this setup again.");
             return 0;
         }
@@ -802,6 +804,7 @@ static partial class Setup
     }
 
     static string? Opt(string[] a, string name) { var i = Array.IndexOf(a, name); return i >= 0 && i + 1 < a.Length ? a[i + 1] : null; }
+    internal static bool IsDismSuccessExitCode(int exitCode) => exitCode is 0 or 3010;
     static bool IsAdmin() => new WindowsPrincipal(WindowsIdentity.GetCurrent()).IsInRole(WindowsBuiltInRole.Administrator);
     static void Say(string m) => Console.WriteLine(m);
     static void TryDelete(string f) { try { File.SetAttributes(f, FileAttributes.Normal); File.Delete(f); } catch { } }

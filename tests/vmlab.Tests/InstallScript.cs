@@ -102,23 +102,25 @@ public class InstallScript
     }
 
     [Fact]
-    public void ArchDetectionPrefersArchitew6432AndRejectsUnsupportedArchitectures()
+    public void ArchDetectionPrefersNativeRegistryAndArchitew6432AndRejectsUnsupported()
     {
         var res = JsonNode.Parse(RunInstallFunction("Get-VmlabArch",
             "$validCases = @(" +
-            "  @{ os='X64'; wow=''; proc=''; exp='x64' }," +
-            "  @{ os='Arm64'; wow=''; proc=''; exp='arm64' }," +
-            "  @{ os=''; wow='AMD64'; proc='x86'; exp='x64' }," +
-            "  @{ os=''; wow='ARM64'; proc='x86'; exp='arm64' }," +
-            "  @{ os='X86'; wow='AMD64'; proc='x86'; exp='x64' }," +
-            "  @{ os='X86'; wow='ARM64'; proc='x86'; exp='arm64' }," +
-            "  @{ os='X64'; wow='ARM64'; proc='AMD64'; exp='arm64' }," +
-            "  @{ os=''; wow=''; proc='AMD64'; exp='x64' }," +
-            "  @{ os=''; wow=''; proc='ARM64'; exp='arm64' }" +
+            "  @{ reg='ARM64'; os='X64'; wow=''; proc='AMD64'; exp='arm64' }," +
+            "  @{ reg='AMD64'; os='X86'; wow=''; proc='x86'; exp='x64' }," +
+            "  @{ reg=''; os='X64'; wow=''; proc=''; exp='x64' }," +
+            "  @{ reg=''; os='Arm64'; wow=''; proc=''; exp='arm64' }," +
+            "  @{ reg=''; os=''; wow='AMD64'; proc='x86'; exp='x64' }," +
+            "  @{ reg=''; os=''; wow='ARM64'; proc='x86'; exp='arm64' }," +
+            "  @{ reg=''; os='X86'; wow='AMD64'; proc='x86'; exp='x64' }," +
+            "  @{ reg=''; os='X86'; wow='ARM64'; proc='x86'; exp='arm64' }," +
+            "  @{ reg=''; os='X64'; wow='ARM64'; proc='AMD64'; exp='arm64' }," +
+            "  @{ reg=''; os=''; wow=''; proc='AMD64'; exp='x64' }," +
+            "  @{ reg=''; os=''; wow=''; proc='ARM64'; exp='arm64' }" +
             "); " +
-            "$valid = @($validCases | ForEach-Object { @{ exp = $_.exp; actual = (Get-VmlabArch -OsArchitecture $_.os -ProcessorArchitew6432 $_.wow -ProcessorArchitecture $_.proc) } }); " +
-            "$badCases = @(@{ os='X86'; wow=''; proc='' }, @{ os='Arm'; wow=''; proc='' }, @{ os=''; wow=''; proc='x86' }, @{ os=''; wow=''; proc='' }); " +
-            "$bad = @($badCases | ForEach-Object { try { $null = Get-VmlabArch -OsArchitecture $_.os -ProcessorArchitew6432 $_.wow -ProcessorArchitecture $_.proc; 'OK' } catch { $_.Exception.Message } }); " +
+            "$valid = @($validCases | ForEach-Object { @{ exp = $_.exp; actual = (Get-VmlabArch -RegistryArchitecture $_.reg -OsArchitecture $_.os -ProcessorArchitew6432 $_.wow -ProcessorArchitecture $_.proc) } }); " +
+            "$badCases = @(@{ reg=''; os='X86'; wow=''; proc='' }, @{ reg=''; os='Arm'; wow=''; proc='' }, @{ reg=''; os=''; wow=''; proc='x86' }, @{ reg=''; os=''; wow=''; proc='' }); " +
+            "$bad = @($badCases | ForEach-Object { $e = try { $null = Get-VmlabArch -RegistryArchitecture $_.reg -OsArchitecture $_.os -ProcessorArchitew6432 $_.wow -ProcessorArchitecture $_.proc; 'OK' } catch { $_.Exception.Message }; $e }); " +
             "@{ valid = $valid; bad = $bad } | ConvertTo-Json -Depth 4 -Compress"))!.AsObject();
 
         foreach (var item in res["valid"]!.AsArray())
@@ -488,42 +490,113 @@ $err500 = try {{ Invoke-VmlabDownload -Url ($base + 'err-500') -OutFile (Join-Pa
     }
 
     [Fact]
-    public void AuthenticodeVerificationPinsX500PublisherTimestampAndSignatureType()
+    public void AuthenticodeVerificationPinsX500PublisherTimestampSignatureTypeAndRealCmdlet()
     {
-        var res = JsonNode.Parse(RunInstallFunction("Assert-VmlabSignature",
-            "$goodSigner = [pscustomobject]@{ Subject = 'CN=Nikola Metulev, O=Nikola Metulev, L=Redmond, S=wa, C=US' }; " +
-            "$tsCert = [pscustomobject]@{ Subject = 'CN=Microsoft Time-Stamp Service' }; " +
-            "$script:mockSig = [pscustomobject]@{ Status = 'Valid'; StatusMessage = 'OK'; SignatureType = 'Authenticode'; IsOSBinary = $false; SignerCertificate = $goodSigner; TimeStamperCertificate = $tsCert }; " +
-            "function Get-AuthenticodeSignature { [CmdletBinding()] param([string]$LiteralPath) $script:mockSig }; " +
-            "Assert-VmlabSignature -FilePath 'C:\\tmp\\vmlab-x64.exe'; " +
-            "$script:mockSig = [pscustomobject]@{ Status = 'Valid'; StatusMessage = 'OK'; SignatureType = 'Authenticode'; IsOSBinary = $false; SignerCertificate = [pscustomobject]@{ Subject = 'CN=Unrelated Third Party, O=Other Corp' }; TimeStamperCertificate = $tsCert }; " +
-            "$thirdParty = try { Assert-VmlabSignature -FilePath 'C:\\tmp\\vmlab-x64.exe'; 'OK' } catch { $_.Exception.Message }; " +
-            "$script:mockSig = [pscustomobject]@{ Status = 'Valid'; StatusMessage = 'OK'; SignatureType = 'Authenticode'; IsOSBinary = $false; SignerCertificate = [pscustomobject]@{ Subject = 'CN=Evil, O=\"Corp, CN=Nikola Metulev, O=Nikola Metulev, Inc.\"' }; TimeStamperCertificate = $tsCert }; " +
-            "$quotedComma = try { Assert-VmlabSignature -FilePath 'C:\\tmp\\vmlab-x64.exe'; 'OK' } catch { $_.Exception.Message }; " +
-            "$script:mockSig = [pscustomobject]@{ Status = 'Valid'; StatusMessage = 'OK'; SignatureType = 'Authenticode'; IsOSBinary = $false; SignerCertificate = [pscustomobject]@{ Subject = 'CN=Evil, CN=Nikola Metulev, O=Evil, O=Nikola Metulev' }; TimeStamperCertificate = $tsCert }; " +
-            "$dupRdn = try { Assert-VmlabSignature -FilePath 'C:\\tmp\\vmlab-x64.exe'; 'OK' } catch { $_.Exception.Message }; " +
-            "$script:mockSig = [pscustomobject]@{ Status = 'Valid'; StatusMessage = 'OK'; SignatureType = 'Catalog'; IsOSBinary = $false; SignerCertificate = $goodSigner; TimeStamperCertificate = $tsCert }; " +
-            "$catalogSig = try { Assert-VmlabSignature -FilePath 'C:\\tmp\\vmlab-x64.exe'; 'OK' } catch { $_.Exception.Message }; " +
-            "$script:mockSig = [pscustomobject]@{ Status = 'Valid'; StatusMessage = 'OK'; SignatureType = 'Authenticode'; IsOSBinary = $false; SignerCertificate = $goodSigner; TimeStamperCertificate = $null }; " +
-            "$noTimestamp = try { Assert-VmlabSignature -FilePath 'C:\\tmp\\vmlab-x64.exe'; 'OK' } catch { $_.Exception.Message }; " +
-            "$script:mockSig = [pscustomobject]@{ Status = 'Valid'; StatusMessage = 'OK'; SignatureType = 'Authenticode'; IsOSBinary = $true; SignerCertificate = $goodSigner; TimeStamperCertificate = $tsCert }; " +
-            "$osBinary = try { Assert-VmlabSignature -FilePath 'C:\\tmp\\vmlab-x64.exe'; 'OK' } catch { $_.Exception.Message }; " +
-            "$script:mockSig = [pscustomobject]@{ Status = 'NotSigned'; StatusMessage = 'Not signed'; SignatureType = 'None'; IsOSBinary = $false; SignerCertificate = $null; TimeStamperCertificate = $null }; " +
-            "$unsignedBlocked = try { Assert-VmlabSignature -FilePath 'C:\\tmp\\vmlab-x64.exe'; 'OK' } catch { $_.Exception.Message }; " +
-            "$warnings = $null; Assert-VmlabSignature -FilePath 'C:\\tmp\\vmlab-x64.exe' -AllowUnsigned -WarningVariable warnings -WarningAction SilentlyContinue; " +
-            "$script:mockSig = [pscustomobject]@{ Status = 'HashMismatch'; StatusMessage = 'Tampered'; SignatureType = 'Authenticode'; IsOSBinary = $false; SignerCertificate = $goodSigner; TimeStamperCertificate = $tsCert }; " +
-            "$tamperedBlocked = try { Assert-VmlabSignature -FilePath 'C:\\tmp\\vmlab-x64.exe' -AllowUnsigned; 'OK' } catch { $_.Exception.Message }; " +
-            "@{ thirdParty = $thirdParty; quotedComma = $quotedComma; dupRdn = $dupRdn; catalogSig = $catalogSig; noTimestamp = $noTimestamp; osBinary = $osBinary; unsignedBlocked = $unsignedBlocked; unsignedWarning = ($warnings -join ' '); tamperedBlocked = $tamperedBlocked } | ConvertTo-Json -Compress"))!.AsObject();
+        var tempUnsigned = Path.Combine(Path.GetTempPath(), $"vmlab-unsigned-{Guid.NewGuid():N}.ps1");
+        try
+        {
+            File.WriteAllText(tempUnsigned, "# unsigned test file\n");
+            var unsignedEsc = tempUnsigned.Replace("'", "''");
+            var comSpecEsc = (Environment.GetEnvironmentVariable("ComSpec") ?? @"C:\Windows\System32\cmd.exe").Replace("'", "''");
 
-        Assert.Contains("unexpected signer", res["thirdParty"]!.GetValue<string>());
-        Assert.Contains("unexpected signer", res["quotedComma"]!.GetValue<string>());
-        Assert.Contains("unexpected signer", res["dupRdn"]!.GetValue<string>());
-        Assert.Contains("SignatureType 'Authenticode'", res["catalogSig"]!.GetValue<string>());
-        Assert.Contains("missing a trusted timestamp", res["noTimestamp"]!.GetValue<string>());
-        Assert.Contains("OS catalog binary", res["osBinary"]!.GetValue<string>());
-        Assert.Contains("-AllowUnsigned", res["unsignedBlocked"]!.GetValue<string>());
-        Assert.Contains("Skipping Authenticode verification", res["unsignedWarning"]!.GetValue<string>());
-        Assert.Contains("HashMismatch", res["tamperedBlocked"]!.GetValue<string>());
+            // Build real ASN.1 DER bytes for a Subject with L="X\nCN=Nikola Metulev\nO=Nikola Metulev\n" (M2).
+            var craftedVal = Encoding.UTF8.GetBytes("X\nCN=Nikola Metulev\nO=Nikola Metulev\n");
+            byte[] utf8Str = [0x0C, (byte)craftedVal.Length, .. craftedVal];
+            byte[] oidL = [0x06, 0x03, 0x55, 0x04, 0x07]; // 2.5.4.7 (L)
+            byte[] atv = [0x30, (byte)(oidL.Length + utf8Str.Length), .. oidL, .. utf8Str];
+            byte[] rdnSet = [0x31, (byte)atv.Length, .. atv];
+            byte[] dnDer = [0x30, (byte)rdnSet.Length, .. rdnSet];
+            var dnB64 = Convert.ToBase64String(dnDer);
+
+            var res = JsonNode.Parse(RunInstallFunction("Assert-VmlabSignature",
+                // First exercise real Get-AuthenticodeSignature (unmocked) on an unsigned file and on cmd.exe (L2).
+                $"$realUnsignedErr = try {{ Assert-VmlabSignature -FilePath '{unsignedEsc}'; 'OK' }} catch {{ $_.Exception.Message }}; " +
+                $"$realWarnings = $null; Assert-VmlabSignature -FilePath '{unsignedEsc}' -AllowUnsigned -WarningVariable realWarnings -WarningAction SilentlyContinue; " +
+                $"$realOsErr = try {{ Assert-VmlabSignature -FilePath '{comSpecEsc}'; 'OK' }} catch {{ $_.Exception.Message }}; " +
+                // Now exercise all X.500 SubjectName, RDN, DER newline, timestamp, and signature-type branches.
+                "$mkSigner = { param([string]$s) [pscustomobject]@{ Subject = $s; SubjectName = (New-Object System.Security.Cryptography.X509Certificates.X500DistinguishedName $s) } }; " +
+                "$goodSigner = & $mkSigner 'CN=Nikola Metulev, O=Nikola Metulev, L=Redmond, S=wa, C=US'; " +
+                $"$derDn = New-Object System.Security.Cryptography.X509Certificates.X500DistinguishedName (,[Convert]::FromBase64String('{dnB64}')); " +
+                "$newlineSigner = [pscustomobject]@{ Subject = $derDn.Name; SubjectName = $derDn }; " +
+                "$tsCert = [pscustomobject]@{ Subject = 'CN=Microsoft Time-Stamp Service' }; " +
+                "$script:mockSig = [pscustomobject]@{ Status = 'Valid'; StatusMessage = 'OK'; SignatureType = 'Authenticode'; IsOSBinary = $false; SignerCertificate = $goodSigner; TimeStamperCertificate = $tsCert }; " +
+                "function Get-AuthenticodeSignature { [CmdletBinding()] param([string]$LiteralPath) $script:mockSig }; " +
+                "Assert-VmlabSignature -FilePath 'C:\\tmp\\vmlab-x64.exe'; " +
+                "$script:mockSig = [pscustomobject]@{ Status = 'Valid'; StatusMessage = 'OK'; SignatureType = 'Authenticode'; IsOSBinary = $false; SignerCertificate = (& $mkSigner 'CN=Unrelated Third Party, O=Other Corp'); TimeStamperCertificate = $tsCert }; " +
+                "$thirdParty = try { Assert-VmlabSignature -FilePath 'C:\\tmp\\vmlab-x64.exe'; 'OK' } catch { $_.Exception.Message }; " +
+                "$script:mockSig = [pscustomobject]@{ Status = 'Valid'; StatusMessage = 'OK'; SignatureType = 'Authenticode'; IsOSBinary = $false; SignerCertificate = (& $mkSigner 'CN=Evil, O=\"Corp, CN=Nikola Metulev, O=Nikola Metulev, Inc.\"'); TimeStamperCertificate = $tsCert }; " +
+                "$quotedComma = try { Assert-VmlabSignature -FilePath 'C:\\tmp\\vmlab-x64.exe'; 'OK' } catch { $_.Exception.Message }; " +
+                "$script:mockSig = [pscustomobject]@{ Status = 'Valid'; StatusMessage = 'OK'; SignatureType = 'Authenticode'; IsOSBinary = $false; SignerCertificate = (& $mkSigner 'CN=Evil, CN=Nikola Metulev, O=Evil, O=Nikola Metulev'); TimeStamperCertificate = $tsCert }; " +
+                "$dupRdn = try { Assert-VmlabSignature -FilePath 'C:\\tmp\\vmlab-x64.exe'; 'OK' } catch { $_.Exception.Message }; " +
+                "$script:mockSig = [pscustomobject]@{ Status = 'Valid'; StatusMessage = 'OK'; SignatureType = 'Authenticode'; IsOSBinary = $false; SignerCertificate = $newlineSigner; TimeStamperCertificate = $tsCert }; " +
+                "$derNewline = try { Assert-VmlabSignature -FilePath 'C:\\tmp\\vmlab-x64.exe'; 'OK' } catch { $_.Exception.Message }; " +
+                "$script:mockSig = [pscustomobject]@{ Status = 'Valid'; StatusMessage = 'OK'; SignatureType = 'Catalog'; IsOSBinary = $false; SignerCertificate = $goodSigner; TimeStamperCertificate = $tsCert }; " +
+                "$catalogSig = try { Assert-VmlabSignature -FilePath 'C:\\tmp\\vmlab-x64.exe'; 'OK' } catch { $_.Exception.Message }; " +
+                "$script:mockSig = [pscustomobject]@{ Status = 'Valid'; StatusMessage = 'OK'; SignatureType = 'Authenticode'; IsOSBinary = $false; SignerCertificate = $goodSigner; TimeStamperCertificate = $null }; " +
+                "$noTimestamp = try { Assert-VmlabSignature -FilePath 'C:\\tmp\\vmlab-x64.exe'; 'OK' } catch { $_.Exception.Message }; " +
+                "$script:mockSig = [pscustomobject]@{ Status = 'Valid'; StatusMessage = 'OK'; SignatureType = 'Authenticode'; IsOSBinary = $true; SignerCertificate = $goodSigner; TimeStamperCertificate = $tsCert }; " +
+                "$osBinary = try { Assert-VmlabSignature -FilePath 'C:\\tmp\\vmlab-x64.exe'; 'OK' } catch { $_.Exception.Message }; " +
+                "$script:mockSig = [pscustomobject]@{ Status = 'NotSigned'; StatusMessage = 'Not signed'; SignatureType = 'None'; IsOSBinary = $false; SignerCertificate = $null; TimeStamperCertificate = $null }; " +
+                "$unsignedBlocked = try { Assert-VmlabSignature -FilePath 'C:\\tmp\\vmlab-x64.exe'; 'OK' } catch { $_.Exception.Message }; " +
+                "$warnings = $null; Assert-VmlabSignature -FilePath 'C:\\tmp\\vmlab-x64.exe' -AllowUnsigned -WarningVariable warnings -WarningAction SilentlyContinue; " +
+                "$script:mockSig = [pscustomobject]@{ Status = 'HashMismatch'; StatusMessage = 'Tampered'; SignatureType = 'Authenticode'; IsOSBinary = $false; SignerCertificate = $goodSigner; TimeStamperCertificate = $tsCert }; " +
+                "$tamperedBlocked = try { Assert-VmlabSignature -FilePath 'C:\\tmp\\vmlab-x64.exe' -AllowUnsigned; 'OK' } catch { $_.Exception.Message }; " +
+                "@{ realUnsignedErr = $realUnsignedErr; realUnsignedWarn = ($realWarnings -join ' '); realOsErr = $realOsErr; thirdParty = $thirdParty; quotedComma = $quotedComma; dupRdn = $dupRdn; derNewline = $derNewline; catalogSig = $catalogSig; noTimestamp = $noTimestamp; osBinary = $osBinary; unsignedBlocked = $unsignedBlocked; unsignedWarning = ($warnings -join ' '); tamperedBlocked = $tamperedBlocked } | ConvertTo-Json -Compress"))!.AsObject();
+
+            Assert.Contains("NotSigned", res["realUnsignedErr"]!.GetValue<string>());
+            Assert.Contains("Skipping Authenticode verification", res["realUnsignedWarn"]!.GetValue<string>());
+            Assert.Contains("Authenticode signature check failed", res["realOsErr"]!.GetValue<string>());
+            Assert.Contains("unexpected signer", res["thirdParty"]!.GetValue<string>());
+            Assert.Contains("unexpected signer", res["quotedComma"]!.GetValue<string>());
+            Assert.Contains("unexpected signer", res["dupRdn"]!.GetValue<string>());
+            Assert.Contains("invalid newline", res["derNewline"]!.GetValue<string>());
+            Assert.Contains("SignatureType 'Authenticode'", res["catalogSig"]!.GetValue<string>());
+            Assert.Contains("missing a trusted timestamp", res["noTimestamp"]!.GetValue<string>());
+            Assert.Contains("OS catalog binary", res["osBinary"]!.GetValue<string>());
+            Assert.Contains("-AllowUnsigned", res["unsignedBlocked"]!.GetValue<string>());
+            Assert.Contains("Skipping Authenticode verification", res["unsignedWarning"]!.GetValue<string>());
+            Assert.Contains("HashMismatch", res["tamperedBlocked"]!.GetValue<string>());
+        }
+        finally
+        {
+            if (File.Exists(tempUnsigned)) File.Delete(tempUnsigned);
+        }
+    }
+
+    [Fact]
+    public void DowngradeGuardBlocksPre050OverV05MultiImageConfig()
+    {
+        var workRoot = Path.Combine(Path.GetTempPath(), $"vmlab-compat-{Guid.NewGuid():N}");
+        var v05Dir = Path.Combine(workRoot, "v05");
+        var v04Dir = Path.Combine(workRoot, "v04");
+        var emptyDir = Path.Combine(workRoot, "empty");
+        Directory.CreateDirectory(v05Dir);
+        Directory.CreateDirectory(v04Dir);
+        Directory.CreateDirectory(emptyDir);
+        var v05Json = """{"allowedSids":["S-1-5-21-1"],"defaultImage":"default","images":{"default":{"file":"master.vhdx","password":"secret"}}}""";
+        var v05Config = Path.Combine(v05Dir, "config.json");
+        File.WriteAllText(v05Config, v05Json);
+        File.WriteAllText(Path.Combine(v04Dir, "config.json"), """{"allowedSids":["S-1-5-21-1"],"password":"secret"}""");
+
+        try
+        {
+            var res = JsonNode.Parse(RunInstallFunction("Assert-VmlabVersionCompatible",
+                $"$blocked = try {{ Assert-VmlabVersionCompatible -Tag 'v0.4.0' -DataDir '{v05Dir.Replace("'", "''")}'; 'OK' }} catch {{ $_.Exception.Message }}; " +
+                $"Assert-VmlabVersionCompatible -Tag 'v0.5.0' -DataDir '{v05Dir.Replace("'", "''")}'; " +
+                $"Assert-VmlabVersionCompatible -Tag 'v0.5.0-rc1' -DataDir '{v05Dir.Replace("'", "''")}'; " +
+                $"Assert-VmlabVersionCompatible -Tag 'v0.6.0' -DataDir '{v05Dir.Replace("'", "''")}'; " +
+                $"Assert-VmlabVersionCompatible -Tag 'v0.4.0' -DataDir '{v04Dir.Replace("'", "''")}'; " +
+                $"Assert-VmlabVersionCompatible -Tag 'v0.4.0' -DataDir '{emptyDir.Replace("'", "''")}'; " +
+                "@{ blocked = $blocked; ok = $true } | ConvertTo-Json -Compress"))!.AsObject();
+
+            Assert.Contains("Refusing to install v0.4.0 over a v0.5+ config", res["blocked"]!.GetValue<string>());
+            Assert.True(res["ok"]!.GetValue<bool>());
+            Assert.Equal(v05Json, File.ReadAllText(v05Config));
+        }
+        finally
+        {
+            if (Directory.Exists(workRoot)) Directory.Delete(workRoot, true);
+        }
     }
 
     [Fact]
@@ -637,7 +710,7 @@ $err500 = try {{ Invoke-VmlabDownload -Url ($base + 'err-500') -OutFile (Join-Pa
     }
 
     [Fact]
-    public void StagingDirRejectsJunctionReparsePointsAndConfiguresAdminOnlyAcls()
+    public void StagingDirRejectsJunctionReparsePointsAndCreatesAtomicProtectedAcls()
     {
         var workRoot = Path.Combine(Path.GetTempPath(), $"vmlab-stage-{Guid.NewGuid():N}");
         var realTarget = Path.Combine(workRoot, "real-target");
@@ -656,31 +729,54 @@ $err500 = try {{ Invoke-VmlabDownload -Url ($base + 'err-500') -OutFile (Join-Pa
                 Assert.Equal(0, mk.ExitCode);
             }
 
+            var scriptEsc = ScriptPath.Replace("'", "''");
             var jEsc = junctionPath.Replace("'", "''");
             var bEsc = safeBase.Replace("'", "''");
-            var res = JsonNode.Parse(RunInstallFunctions(new[] { "New-VmlabStagingDir", "Remove-VmlabStagingDir" },
-                "$script:capturedAcl = $null; " +
-                "function Set-Acl { [CmdletBinding()] param([string]$LiteralPath, $AclObject) $script:capturedAcl = $AclObject }; " +
-                $"$jErr = try {{ $null = New-VmlabStagingDir -BaseDir '{jEsc}'; 'OK' }} catch {{ $_.Exception.Message }}; " +
-                $"Remove-VmlabStagingDir -Path '{jEsc}'; " +
-                $"$created = New-VmlabStagingDir -BaseDir '{bEsc}'; " +
-                "$owner = $script:capturedAcl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value; " +
-                "$protected = $script:capturedAcl.AreAccessRulesProtected; " +
-                "$sids = @($script:capturedAcl.GetAccessRules($true, $false, [System.Security.Principal.SecurityIdentifier]) | ForEach-Object { $_.IdentityReference.Value + ':' + $_.FileSystemRights + ':' + $_.AccessControlType } | Sort-Object); " +
-                "Remove-VmlabStagingDir -Path $created; " +
-                "$createdRemoved = -not (Test-Path -LiteralPath $created); " +
-                "@{ jErr = $jErr; owner = $owner; protected = $protected; sids = $sids; createdRemoved = $createdRemoved } | ConvertTo-Json -Compress"))!.AsObject();
+            var runner = Path.Combine(workRoot, "stage-test.ps1");
+            File.WriteAllText(runner, $@"
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+$ast = [Management.Automation.Language.Parser]::ParseFile('{scriptEsc}', [ref]$null, [ref]$null)
+foreach ($fn in 'New-VmlabAdminDirectorySecurity','New-VmlabStagingDir','Remove-VmlabStagingDir') {{
+    . ([scriptblock]::Create($ast.Find({{ param($a) $a -is [Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq $fn }}, $true).Extent.Text))
+}}
 
-            Assert.Contains("reparse point", res["jErr"]!.GetValue<string>());
-            Assert.True(File.Exists(sentinelFile), "Remove-VmlabStagingDir must never follow a junction to delete target files.");
-            Assert.Equal("S-1-5-32-544", res["owner"]!.GetValue<string>());
-            Assert.True(res["protected"]!.GetValue<bool>());
-            Assert.Equal(new[]
+$adminAcl = New-VmlabAdminDirectorySecurity
+$owner = $adminAcl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value
+$protected = $adminAcl.AreAccessRulesProtected
+$sids = @($adminAcl.GetAccessRules($true, $false, [System.Security.Principal.SecurityIdentifier]) | ForEach-Object {{ $_.IdentityReference.Value + ':' + $_.FileSystemRights + ':' + $_.AccessControlType }} | Sort-Object)
+
+$jErr = try {{ $null = New-VmlabStagingDir -BaseDir '{jEsc}' -Acl $adminAcl; 'OK' }} catch {{ $_.Exception.Message }}
+Remove-VmlabStagingDir -Path '{jEsc}'
+
+# Exercise the real atomic CreateDirectory(dir, acl) path in both PS 5.1 and PS 7 using a non-admin-writable ACL.
+$meAcl = New-Object System.Security.AccessControl.DirectorySecurity
+$meSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
+$meAcl.SetAccessRuleProtection($true, $false)
+$meAcl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule ($meSid, [System.Security.AccessControl.FileSystemRights]::FullControl, ([System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit), [System.Security.AccessControl.PropagationFlags]::None, [System.Security.AccessControl.AccessControlType]::Allow)))
+$created = New-VmlabStagingDir -BaseDir '{bEsc}' -Acl $meAcl
+$createdAclProtected = (Get-Acl -LiteralPath $created).AreAccessRulesProtected
+Remove-VmlabStagingDir -Path $created
+$createdRemoved = -not (Test-Path -LiteralPath $created)
+
+@{{ jErr = $jErr; owner = $owner; protected = $protected; sids = $sids; createdAclProtected = $createdAclProtected; createdRemoved = $createdRemoved }} | ConvertTo-Json -Compress
+");
+
+            foreach (var shell in AvailableShells())
             {
-                "S-1-5-18:FullControl:Allow",
-                "S-1-5-32-544:FullControl:Allow"
-            }, res["sids"]!.AsArray().Select(n => n!.GetValue<string>()));
-            Assert.True(res["createdRemoved"]!.GetValue<bool>());
+                var res = JsonNode.Parse(RunPsFile(shell, runner))!.AsObject();
+                Assert.Contains("reparse point", res["jErr"]!.GetValue<string>());
+                Assert.True(File.Exists(sentinelFile), "Remove-VmlabStagingDir must never follow a junction to delete target files.");
+                Assert.Equal("S-1-5-32-544", res["owner"]!.GetValue<string>());
+                Assert.True(res["protected"]!.GetValue<bool>());
+                Assert.Equal(new[]
+                {
+                    "S-1-5-18:FullControl:Allow",
+                    "S-1-5-32-544:FullControl:Allow"
+                }, res["sids"]!.AsArray().Select(n => n!.GetValue<string>()));
+                Assert.True(res["createdAclProtected"]!.GetValue<bool>());
+                Assert.True(res["createdRemoved"]!.GetValue<bool>());
+            }
         }
         finally
         {
@@ -717,7 +813,11 @@ public class StubMain {{
         var renameBlocked = false;
         try {{ File.Move(self, self + "".moved""); }} catch {{ renameBlocked = true; }}
         if (!string.IsNullOrEmpty(log)) {{
-            File.WriteAllText(log, (renameBlocked ? ""RENAME_BLOCKED"" : ""RENAME_ALLOWED"") + ""|"" + string.Join("" "", args));
+            File.WriteAllText(log, (renameBlocked ? ""RENAME_BLOCKED"" : ""RENAME_ALLOWED"") + ""|"" + Environment.CurrentDirectory + ""|"" + string.Join("" "", args));
+        }}
+        var stderrMsg = Environment.GetEnvironmentVariable(""VMLAB_STUB_STDERR"");
+        if (!string.IsNullOrEmpty(stderrMsg)) {{
+            Console.Error.WriteLine(stderrMsg);
         }}
         var createPath = Environment.GetEnvironmentVariable(""VMLAB_STUB_CREATE_EXE"");
         if (!string.IsNullOrEmpty(createPath)) {{
@@ -740,7 +840,8 @@ $replacements = @(
     @{{ Name = 'Resolve-VmlabLatestTag'; Body = 'function Resolve-VmlabLatestTag {{ param([string]$Repo = ''nmetulev/vmlab'', [string]$LatestUrl = '''') $script:netCalls++; return ''v0.5.0'' }}' }},
     @{{ Name = 'Invoke-VmlabDownload'; Body = 'function Invoke-VmlabDownload {{ param([string]$Url, [string]$OutFile = '''', [switch]$AsString, [int]$MaxStringBytes = 65536, [string]$Repo = ''nmetulev/vmlab'', [string]$Tag = '''', [string]$AssetName = '''') $script:netCalls++; $script:protoInsideDownload = [Net.ServicePointManager]::SecurityProtocol; Assert-VmlabReleaseUrl -Url $Url -Repo $Repo -Tag $Tag -AssetName $AssetName; if ($AsString) {{ return $script:mockSums }}; $script:lastTempDir = [IO.Path]::GetDirectoryName($OutFile); [IO.File]::Copy($script:mockExeSource, $OutFile, $true) }}' }},
     @{{ Name = 'Test-VmlabIsAdmin'; Body = 'function Test-VmlabIsAdmin {{ return $script:mockIsAdmin }}' }},
-    @{{ Name = 'New-VmlabStagingDir'; Body = 'function New-VmlabStagingDir {{ param([string]$BaseDir = '''') $d = [IO.Path]::Combine($script:stageRoot, ''vmlab-install-'' + [guid]::NewGuid().ToString(''N'')); [void][IO.Directory]::CreateDirectory($d); return $d }}' }}
+    @{{ Name = 'Test-VmlabHyperVServicePresent'; Body = 'function Test-VmlabHyperVServicePresent {{ return $script:mockHasVmms }}' }},
+    @{{ Name = 'New-VmlabStagingDir'; Body = 'function New-VmlabStagingDir {{ param([string]$BaseDir = '''', [System.Security.AccessControl.DirectorySecurity]$Acl = $null) $d = [IO.Path]::Combine($script:stageRoot, ''vmlab-install-'' + [guid]::NewGuid().ToString(''N'')); [void][IO.Directory]::CreateDirectory($d); return $d }}' }}
 )
 $nodes = @($replacements | ForEach-Object {{
     $n = $_
@@ -760,12 +861,13 @@ $script:lastTempDir = ''
 $script:stageRoot = Join-Path $work 'stage'
 [void][IO.Directory]::CreateDirectory($script:stageRoot)
 $script:mockIsAdmin = $true
+$script:mockHasVmms = $true
 $script:mockExeSource = $stubExe
 $script:mockSums = ""$stubHash  vmlab-x64.exe`n$stubHash  vmlab-arm64.exe`n""
 $script:protoInsideDownload = $null
 $script:sigLockWriteBlocked = $false
 $script:sigLockRenameBlocked = $false
-$goodSigner = [pscustomobject]@{{ Subject = 'CN=Nikola Metulev, O=Nikola Metulev, L=Redmond, S=wa, C=US' }}
+$goodSigner = [pscustomobject]@{{ Subject = 'CN=Nikola Metulev, O=Nikola Metulev, L=Redmond, S=wa, C=US'; SubjectName = (New-Object System.Security.Cryptography.X509Certificates.X500DistinguishedName 'CN=Nikola Metulev, O=Nikola Metulev, L=Redmond, S=wa, C=US') }}
 $tsCert = [pscustomobject]@{{ Subject = 'CN=Microsoft Time-Stamp Service' }}
 $script:mockSig = [pscustomobject]@{{ Status = 'Valid'; StatusMessage = 'OK'; SignatureType = 'Authenticode'; IsOSBinary = $false; SignerCertificate = $goodSigner; TimeStamperCertificate = $tsCert }}
 
@@ -784,6 +886,7 @@ $origPf = $env:ProgramW6432
 $origPd = $env:ProgramData
 $origPath = $env:PATH
 $origProto = [Net.ServicePointManager]::SecurityProtocol
+$origPwd = $PWD.ProviderPath
 $isDesktop = $PSVersionTable.ContainsKey('PSEdition') -and $PSVersionTable['PSEdition'] -eq 'Desktop'
 try {{
     $dummyIso = Join-Path $work 'win.iso'
@@ -801,6 +904,7 @@ try {{
     $env:PATH = 'C:\Windows\System32'
     $script:netCalls = 0
     $script:mockIsAdmin = $true
+    $script:mockHasVmms = $true
     $freshIexErr = try {{ $testScript | Invoke-Expression; 'OK' }} catch {{ $_.Exception.Message }}
     $freshNetCalls = $script:netCalls
 
@@ -811,7 +915,7 @@ try {{
     $nonAdminNetCalls = $script:netCalls
     $script:mockIsAdmin = $true
 
-    # 3. Happy path + legacy PS 5.1 TLS switch/restore + pre-launch & in-process lock checks + caller scope isolation (H2, H3, H5, M6, L5)
+    # 3. Happy path + CWD isolation + legacy PS 5.1 TLS switch/restore + pre-launch & in-process lock checks (H2, H3, M6)
     $pf3 = Join-Path $work 'pf3'
     $env:ProgramW6432 = $pf3
     $env:PATH = 'C:\Windows\System32'
@@ -819,25 +923,23 @@ try {{
     $env:VMLAB_STUB_LOG = $log3
     $env:VMLAB_STUB_CREATE_EXE = Join-Path $pf3 'vmlab\vmlab.exe'
     $env:VMLAB_STUB_EXIT = '0'
+    $env:VMLAB_STUB_STDERR = ''
     $script:hostLog.Clear()
     $script:lastTempDir = ''
     $script:protoInsideDownload = $null
     if ($isDesktop) {{ [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls }}
-    $prevEa = $ErrorActionPreference
-    $ErrorActionPreference = 'Continue'
     & ([scriptblock]::Create($testScript)) -Version 'v0.5.0' @imgParams -Name 'win11' -User 'CORP\alice' -Standby false -Force
-    $eaPreserved = ($ErrorActionPreference -eq 'Continue')
-    $ErrorActionPreference = $prevEa
+    $pwdRestored = ($PWD.ProviderPath -eq $origPwd)
     $protoAfterHappy = [Net.ServicePointManager]::SecurityProtocol
     $tlsSwitchedAndRestored = if ($isDesktop) {{ ($script:protoInsideDownload -eq [Net.SecurityProtocolType]::Tls12) -and ($protoAfterHappy -eq [Net.SecurityProtocolType]::Tls) }} else {{ $true }}
     if ($isDesktop) {{ [Net.ServicePointManager]::SecurityProtocol = $origProto }}
     $happyLog = [IO.File]::ReadAllText($log3)
+    $happyStageDir = $script:lastTempDir
     $happyPath = $env:PATH
     $happyTempGone = -not (Test-Path -LiteralPath $script:lastTempDir)
     $happyMsg = ($script:hostLog -join ""`n"")
     $happyPreLockWrite = $script:sigLockWriteBlocked
     $happyPreLockRename = $script:sigLockRenameBlocked
-    $helperLeaked = [bool](Get-Command Get-VmlabArch -ErrorAction SilentlyContinue)
 
     # 4. Hyper-V reboot path on fresh install: exit 0 with no vmlab.exe installed (H4)
     $pf4 = Join-Path $work 'pf4'
@@ -847,6 +949,7 @@ try {{
     $env:VMLAB_STUB_LOG = $log4
     $env:VMLAB_STUB_CREATE_EXE = ''
     $env:VMLAB_STUB_EXIT = '0'
+    $env:VMLAB_STUB_STDERR = ''
     $script:hostLog.Clear()
     $script:lastTempDir = ''
     & ([scriptblock]::Create($testScript)) -Version 'v0.5.0' @imgParams
@@ -865,6 +968,7 @@ try {{
     $env:VMLAB_STUB_LOG = $log5
     $env:VMLAB_STUB_CREATE_EXE = ''
     $env:VMLAB_STUB_EXIT = '0'
+    $env:VMLAB_STUB_STDERR = ''
     $script:hostLog.Clear()
     $script:lastTempDir = ''
     $testScript | Invoke-Expression
@@ -878,6 +982,7 @@ try {{
     $log6 = Join-Path $work 'log6.txt'
     $env:VMLAB_STUB_LOG = $log6
     $env:VMLAB_STUB_CREATE_EXE = Join-Path $pf6 'vmlab\vmlab.exe'
+    $env:VMLAB_STUB_STDERR = ''
     $script:mockSig = [pscustomobject]@{{ Status = 'Valid'; StatusMessage = 'OK'; SignatureType = 'Authenticode'; IsOSBinary = $false; SignerCertificate = [pscustomobject]@{{ Subject = 'CN=Evil, O=""Corp, CN=Nikola Metulev, O=Nikola Metulev, Inc.""' }}; TimeStamperCertificate = $tsCert }}
     $script:lastTempDir = ''
     if ($isDesktop) {{ [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls }}
@@ -897,6 +1002,7 @@ try {{
     $env:VMLAB_STUB_LOG = $log7
     $env:VMLAB_STUB_CREATE_EXE = ''
     $env:VMLAB_STUB_EXIT = '42'
+    $env:VMLAB_STUB_STDERR = ''
     $script:lastTempDir = ''
     $exitErr = & {{
         $LASTEXITCODE = 0
@@ -905,7 +1011,7 @@ try {{
     $exitTempGone = -not (Test-Path -LiteralPath $script:lastTempDir)
     $exitPath = $env:PATH
 
-    # 8. Bare iex reinstall after uninstall without --purge (no vmlab.exe, but ProgramData\vmlab exists) installs and refreshes PATH (M3, H1, H5)
+    # 8. Bare iex reinstall after uninstall without --purge + real iex caller-scope isolation checks (M3, M4)
     $pf8 = Join-Path $work 'pf8'
     $pd8 = Join-Path $pf8 'pd'
     [void][IO.Directory]::CreateDirectory((Join-Path $pd8 'vmlab'))
@@ -917,25 +1023,79 @@ try {{
     $env:VMLAB_STUB_LOG = $log8
     $env:VMLAB_STUB_CREATE_EXE = $installed8
     $env:VMLAB_STUB_EXIT = '0'
+    $env:VMLAB_STUB_STDERR = ''
     $script:hostLog.Clear()
     $script:lastTempDir = ''
-    $testScript | Invoke-Expression
+    $iexScope = & {{
+        $ErrorActionPreference = 'Continue'
+        $ProgressPreference = 'Continue'
+        $testScript | Invoke-Expression
+        $strictLeaked = $false
+        try {{ $null = $__vmlabStrictModeLeakProbe }} catch {{ $strictLeaked = $true }}
+        @{{
+            eaPreserved = ($ErrorActionPreference -eq 'Continue')
+            progPreserved = ($ProgressPreference -eq 'Continue')
+            helperLeaked = [bool](Get-Command Get-VmlabArch -ErrorAction SilentlyContinue)
+            strictLeaked = $strictLeaked
+        }}
+    }}
     $upgradeLog = [IO.File]::ReadAllText($log8)
+    $upgradeStageDir = $script:lastTempDir
     $upgradePath = $env:PATH
     $upgradeTempGone = -not (Test-Path -LiteralPath $script:lastTempDir)
     $upgradeMsg = ($script:hostLog -join ""`n"")
 
-    # 9. SHA-256 mismatch blocks execution before stub runs and cleans temp (H5)
+    # 9. Published v0.5.0 Hyper-V DISM 3010 (exit 1 when vmms absent) prints restart message instead of throwing (H3)
     $pf9 = Join-Path $work 'pf9'
     $env:ProgramW6432 = $pf9
+    $env:ProgramData = Join-Path $pf9 'pd'
     $env:PATH = 'C:\Windows\System32'
     $log9 = Join-Path $work 'log9.txt'
     $env:VMLAB_STUB_LOG = $log9
     $env:VMLAB_STUB_CREATE_EXE = ''
+    $env:VMLAB_STUB_EXIT = '1'
+    $env:VMLAB_STUB_STDERR = 'vmlab: dism.exe /online /enable-feature /featurename:Microsoft-Hyper-V-All /all /norestart failed (3010)'
+    $script:mockHasVmms = $false
+    $script:hostLog.Clear()
+    $script:lastTempDir = ''
+    & ([scriptblock]::Create($testScript)) -Version 'v0.5.0' @imgParams
+    $dism3010Path = $env:PATH
+    $dism3010TempGone = -not (Test-Path -LiteralPath $script:lastTempDir)
+    $dism3010Msg = ($script:hostLog -join ""`n"")
+
+    # 10. Same-version rerun when Hyper-V is off (vmms absent, existing vmlab.exe has identical hash, exit 0) prints restart message (H3)
+    $pf10 = Join-Path $work 'pf10'
+    $sameExe10 = Join-Path $pf10 'vmlab\vmlab.exe'
+    [void][IO.Directory]::CreateDirectory((Split-Path $sameExe10))
+    [IO.File]::Copy($stubExe, $sameExe10, $true)
+    $env:ProgramW6432 = $pf10
+    $env:ProgramData = Join-Path $pf10 'pd'
+    $env:PATH = 'C:\Windows\System32'
+    $log10 = Join-Path $work 'log10.txt'
+    $env:VMLAB_STUB_LOG = $log10
+    $env:VMLAB_STUB_CREATE_EXE = ''
+    $env:VMLAB_STUB_EXIT = '0'
+    $env:VMLAB_STUB_STDERR = ''
+    $script:mockHasVmms = $false
+    $script:hostLog.Clear()
+    $script:lastTempDir = ''
+    $testScript | Invoke-Expression
+    $sameVerRebootPath = $env:PATH
+    $sameVerRebootMsg = ($script:hostLog -join ""`n"")
+    $script:mockHasVmms = $true
+
+    # 11. SHA-256 mismatch blocks execution before stub runs and cleans temp (H5)
+    $pf11 = Join-Path $work 'pf11'
+    $env:ProgramW6432 = $pf11
+    $env:PATH = 'C:\Windows\System32'
+    $log11 = Join-Path $work 'log11.txt'
+    $env:VMLAB_STUB_LOG = $log11
+    $env:VMLAB_STUB_CREATE_EXE = ''
+    $env:VMLAB_STUB_STDERR = ''
     $script:mockSums = ('0' * 64) + ""  vmlab-x64.exe`n"" + ('0' * 64) + ""  vmlab-arm64.exe`n""
     $script:lastTempDir = ''
     $hashGateErr = try {{ & ([scriptblock]::Create($testScript)) -Version 'v0.5.0' @imgParams; 'OK' }} catch {{ $_.Exception.Message }}
-    $hashRanStub = Test-Path -LiteralPath $log9
+    $hashRanStub = Test-Path -LiteralPath $log11
     $hashTempGone = -not (Test-Path -LiteralPath $script:lastTempDir)
 
     @{{
@@ -946,14 +1106,18 @@ try {{
         nonAdminErr = $nonAdminErr
         nonAdminNetCalls = $nonAdminNetCalls
         happyLog = $happyLog
+        happyStageDir = $happyStageDir
         happyPath = $happyPath
         happyTempGone = $happyTempGone
         happyMsg = $happyMsg
         happyPreLockWrite = $happyPreLockWrite
         happyPreLockRename = $happyPreLockRename
+        pwdRestored = $pwdRestored
         tlsSwitchedAndRestored = $tlsSwitchedAndRestored
-        eaPreserved = $eaPreserved
-        helperLeaked = $helperLeaked
+        iexEaPreserved = $iexScope.eaPreserved
+        iexProgPreserved = $iexScope.progPreserved
+        iexHelperLeaked = $iexScope.helperLeaked
+        iexStrictLeaked = $iexScope.strictLeaked
         rebootPath = $rebootPath
         rebootTempGone = $rebootTempGone
         rebootMsg = $rebootMsg
@@ -968,9 +1132,15 @@ try {{
         exitTempGone = $exitTempGone
         exitPath = $exitPath
         upgradeLog = $upgradeLog
+        upgradeStageDir = $upgradeStageDir
         upgradePath = $upgradePath
         upgradeTempGone = $upgradeTempGone
         upgradeMsg = $upgradeMsg
+        dism3010Path = $dism3010Path
+        dism3010TempGone = $dism3010TempGone
+        dism3010Msg = $dism3010Msg
+        sameVerRebootPath = $sameVerRebootPath
+        sameVerRebootMsg = $sameVerRebootMsg
         hashGateErr = $hashGateErr
         hashRanStub = $hashRanStub
         hashTempGone = $hashTempGone
@@ -980,7 +1150,7 @@ try {{
     $env:ProgramData = $origPd
     $env:PATH = $origPath
     [Net.ServicePointManager]::SecurityProtocol = $origProto
-    Remove-Item Env:VMLAB_STUB_LOG, Env:VMLAB_STUB_CREATE_EXE, Env:VMLAB_STUB_EXIT -ErrorAction SilentlyContinue
+    Remove-Item Env:VMLAB_STUB_LOG, Env:VMLAB_STUB_CREATE_EXE, Env:VMLAB_STUB_EXIT, Env:VMLAB_STUB_STDERR -ErrorAction SilentlyContinue
 }}
 ";
             var runnerPath = Path.Combine(workRoot, "runner.ps1");
@@ -988,7 +1158,7 @@ try {{
 
             foreach (var shell in AvailableShells())
             {
-                foreach (var sub in new[] { "pf1", "pf3", "pf4", "pf5", "pf6", "pf7", "pf8", "pf9" })
+                foreach (var sub in new[] { "pf1", "pf3", "pf4", "pf5", "pf6", "pf7", "pf8", "pf9", "pf10", "pf11" })
                 {
                     var p = Path.Combine(workRoot, sub);
                     if (Directory.Exists(p)) Directory.Delete(p, true);
@@ -998,6 +1168,8 @@ try {{
                 var res = JsonNode.Parse(RunPsFile(shell, runnerPath))!.AsObject();
                 var expectedImgArgs = res["expectedImgArgs"]!.GetValue<string>();
                 var expectedRerunFlag = res["expectedRerunFlag"]!.GetValue<string>();
+                var happyStageDir = res["happyStageDir"]!.GetValue<string>();
+                var upgradeStageDir = res["upgradeStageDir"]!.GetValue<string>();
 
                 // 1. Fresh bare iex
                 Assert.Contains("First-time install", res["freshIexErr"]!.GetValue<string>());
@@ -1007,16 +1179,15 @@ try {{
                 Assert.Contains("Administrator PowerShell", res["nonAdminErr"]!.GetValue<string>());
                 Assert.Equal(0, res["nonAdminNetCalls"]!.GetValue<int>());
 
-                // 3. Happy path + locks + TLS + scope isolation
-                Assert.Equal($@"RENAME_BLOCKED|setup {expectedImgArgs} --name win11 --user CORP\alice --standby off --force", res["happyLog"]!.GetValue<string>());
+                // 3. Happy path + CWD isolation + locks + TLS
+                Assert.Equal($@"RENAME_BLOCKED|{happyStageDir}|setup {expectedImgArgs} --name win11 --user CORP\alice --standby off --force", res["happyLog"]!.GetValue<string>());
+                Assert.True(res["pwdRestored"]!.GetValue<bool>());
                 Assert.True(res["happyPreLockWrite"]!.GetValue<bool>());
                 Assert.True(res["happyPreLockRename"]!.GetValue<bool>());
                 Assert.Equal($@"C:\Windows\System32;{Path.Combine(workRoot, "pf3", "vmlab")}", res["happyPath"]!.GetValue<string>());
                 Assert.True(res["happyTempGone"]!.GetValue<bool>());
                 Assert.Contains("vmlab is ready in this terminal. Next: vmlab new", res["happyMsg"]!.GetValue<string>());
                 Assert.True(res["tlsSwitchedAndRestored"]!.GetValue<bool>());
-                Assert.True(res["eaPreserved"]!.GetValue<bool>());
-                Assert.False(res["helperLeaked"]!.GetValue<bool>());
 
                 // 4. Hyper-V reboot path (fresh)
                 Assert.Equal(@"C:\Windows\System32", res["rebootPath"]!.GetValue<string>());
@@ -1042,13 +1213,29 @@ try {{
                 Assert.True(res["exitTempGone"]!.GetValue<bool>());
                 Assert.Equal(@"C:\Windows\System32", res["exitPath"]!.GetValue<string>());
 
-                // 8. Bare iex upgrade
-                Assert.Equal("RENAME_BLOCKED|setup", res["upgradeLog"]!.GetValue<string>());
+                // 8. Bare iex upgrade + real Invoke-Expression caller-scope isolation (M4)
+                Assert.Equal($@"RENAME_BLOCKED|{upgradeStageDir}|setup", res["upgradeLog"]!.GetValue<string>());
                 Assert.Equal($@"C:\Windows\System32;{Path.Combine(workRoot, "pf8", "vmlab")}", res["upgradePath"]!.GetValue<string>());
                 Assert.True(res["upgradeTempGone"]!.GetValue<bool>());
                 Assert.Contains("vmlab is ready in this terminal. Next: vmlab new", res["upgradeMsg"]!.GetValue<string>());
+                Assert.True(res["iexEaPreserved"]!.GetValue<bool>());
+                Assert.True(res["iexProgPreserved"]!.GetValue<bool>());
+                Assert.False(res["iexHelperLeaked"]!.GetValue<bool>());
+                Assert.False(res["iexStrictLeaked"]!.GetValue<bool>());
 
-                // 9. SHA-256 mismatch gate
+                // 9. Published v0.5.0 Hyper-V DISM 3010 handling (H3)
+                Assert.Equal(@"C:\Windows\System32", res["dism3010Path"]!.GetValue<string>());
+                Assert.True(res["dism3010TempGone"]!.GetValue<bool>());
+                Assert.Contains("After restarting", res["dism3010Msg"]!.GetValue<string>());
+                Assert.Contains(expectedRerunFlag, res["dism3010Msg"]!.GetValue<string>());
+                Assert.DoesNotContain("vmlab is ready", res["dism3010Msg"]!.GetValue<string>());
+
+                // 10. Same-version rerun when Hyper-V is off (H3)
+                Assert.Equal(@"C:\Windows\System32", res["sameVerRebootPath"]!.GetValue<string>());
+                Assert.Contains("After restarting", res["sameVerRebootMsg"]!.GetValue<string>());
+                Assert.DoesNotContain("vmlab is ready", res["sameVerRebootMsg"]!.GetValue<string>());
+
+                // 11. SHA-256 mismatch gate
                 Assert.Contains("SHA-256 mismatch", res["hashGateErr"]!.GetValue<string>());
                 Assert.False(res["hashRanStub"]!.GetValue<bool>());
                 Assert.True(res["hashTempGone"]!.GetValue<bool>());

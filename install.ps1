@@ -103,6 +103,8 @@ param(
         [CmdletBinding()]
         param(
             [AllowEmptyString()]
+            [string]$RegistryArchitecture,
+            [AllowEmptyString()]
             [string]$OsArchitecture,
             [AllowEmptyString()]
             [string]$ProcessorArchitew6432,
@@ -110,12 +112,28 @@ param(
             [string]$ProcessorArchitecture
         )
 
-        # Check PROCESSOR_ARCHITEW6432 first: Windows only sets it in emulated
-        # processes (WOW64 x86 or x64 emulation on Arm64) to the real host CPU.
-        $raw = if ($PSBoundParameters.ContainsKey('ProcessorArchitew6432')) {
-            $ProcessorArchitew6432
+        # Check the machine's native Session Manager registry value first so WOW64 and
+        # x64-emulated processes on Windows Arm64 still detect the true host CPU.
+        $raw = if ($PSBoundParameters.ContainsKey('RegistryArchitecture')) {
+            $RegistryArchitecture
         } else {
-            [Environment]::GetEnvironmentVariable('PROCESSOR_ARCHITEW6432')
+            try {
+                [string][Microsoft.Win32.Registry]::GetValue(
+                    'HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\Session Manager\Environment',
+                    'PROCESSOR_ARCHITECTURE',
+                    ''
+                )
+            } catch {
+                ''
+            }
+        }
+
+        if ([string]::IsNullOrWhiteSpace($raw)) {
+            $raw = if ($PSBoundParameters.ContainsKey('ProcessorArchitew6432')) {
+                $ProcessorArchitew6432
+            } else {
+                [Environment]::GetEnvironmentVariable('PROCESSOR_ARCHITEW6432')
+            }
         }
 
         if ([string]::IsNullOrWhiteSpace($raw)) {
@@ -515,12 +533,16 @@ param(
             throw "Authenticode signature check failed for '$leaf': signature is missing a trusted timestamp."
         }
 
-        # Parse the X.500 Subject with .NET's ASN.1/RFC 4514 parser so quoted commas and duplicate RDNs cannot bypass pinning.
+        # Parse the X.500 Subject with .NET's ASN.1/RFC 4514 parser and reject embedded CR/LF so
+        # quoted commas, duplicate RDNs, and crafted multiline ASN.1 values cannot bypass pinning.
         $subjectNameProp = $signer.PSObject.Properties['SubjectName']
         $dn = if ($null -ne $subjectNameProp -and $subjectNameProp.Value -is [Security.Cryptography.X509Certificates.X500DistinguishedName]) {
             $subjectNameProp.Value
         } else {
             New-Object Security.Cryptography.X509Certificates.X500DistinguishedName ([string]$signer.Subject)
+        }
+        if ($dn.Decode([Security.Cryptography.X509Certificates.X500DistinguishedNameFlags]::None) -match '[\r\n]') {
+            throw "Authenticode signature check failed for '$leaf': invalid newline in signer subject."
         }
         $rdns = @($dn.Format($true) -split "`r?`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ })
         $cnValues = @($rdns | Where-Object { $_.StartsWith('CN=', [StringComparison]::OrdinalIgnoreCase) })
@@ -777,28 +799,37 @@ param(
         return $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
     }
 
-    function New-VmlabStagingDir {
+    function Test-VmlabHyperVServicePresent {
+        return [bool](Get-Service -Name 'vmms' -ErrorAction SilentlyContinue)
+    }
+
+    function Assert-VmlabVersionCompatible {
         param(
-            [AllowEmptyString()]
-            [string]$BaseDir = ''
+            [Parameter(Mandatory)]
+            [string]$Tag,
+            [Parameter(Mandatory)]
+            [string]$DataDir
         )
 
-        $root = if (-not [string]::IsNullOrWhiteSpace($BaseDir)) {
-            $BaseDir
-        } else {
-            [IO.Path]::Combine([Environment]::GetFolderPath('Windows'), 'Temp')
-        }
+        $m = [regex]::Match($Tag.Trim(), '^v([0-9]+)\.([0-9]+)\.([0-9]+)')
+        if (-not $m.Success) { return }
+        $ver = New-Object Version ([int]$m.Groups[1].Value, [int]$m.Groups[2].Value, [int]$m.Groups[3].Value)
+        if ($ver -ge [Version]'0.5.0') { return }
 
-        if ((Test-Path -LiteralPath $root) -and (([IO.File]::GetAttributes($root) -band [IO.FileAttributes]::ReparsePoint) -ne 0)) {
-            throw "Refusing to stage installer files in reparse point '$root'."
-        }
+        $configPath = [IO.Path]::Combine($DataDir, 'config.json')
+        if (-not [IO.File]::Exists($configPath)) { return }
 
-        $dir = [IO.Path]::Combine($root, 'vmlab-install-' + [guid]::NewGuid().ToString('N'))
-        $null = [IO.Directory]::CreateDirectory($dir)
-        if (([IO.File]::GetAttributes($dir) -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
-            throw "Refusing to use reparse point staging directory '$dir'."
+        try {
+            $cfg = [IO.File]::ReadAllText($configPath) | ConvertFrom-Json
+        } catch {
+            return
         }
+        if ($null -ne $cfg -and $cfg.PSObject.Properties['images']) {
+            throw "Refusing to install $Tag over a v0.5+ config at '$configPath': vmlab < v0.5.0 cannot read multi-image config.json and would erase registered images and VM passwords. Upgrade to v0.5.0+ or run 'vmlab uninstall --purge' first."
+        }
+    }
 
+    function New-VmlabAdminDirectorySecurity {
         $acl = New-Object System.Security.AccessControl.DirectorySecurity
         $adminSid = New-Object System.Security.Principal.SecurityIdentifier ([System.Security.Principal.WellKnownSidType]::BuiltinAdministratorsSid, $null)
         $sysSid = New-Object System.Security.Principal.SecurityIdentifier ([System.Security.Principal.WellKnownSidType]::LocalSystemSid, $null)
@@ -814,7 +845,40 @@ param(
             )
             $acl.AddAccessRule($rule)
         }
-        Set-Acl -LiteralPath $dir -AclObject $acl
+        return $acl
+    }
+
+    function New-VmlabStagingDir {
+        param(
+            [AllowEmptyString()]
+            [string]$BaseDir = '',
+            [System.Security.AccessControl.DirectorySecurity]$Acl = $null
+        )
+
+        $root = if (-not [string]::IsNullOrWhiteSpace($BaseDir)) {
+            $BaseDir
+        } else {
+            [IO.Path]::Combine([Environment]::GetFolderPath('Windows'), 'Temp')
+        }
+
+        if ((Test-Path -LiteralPath $root) -and (([IO.File]::GetAttributes($root) -band [IO.FileAttributes]::ReparsePoint) -ne 0)) {
+            throw "Refusing to stage installer files in reparse point '$root'."
+        }
+
+        $dir = [IO.Path]::Combine($root, 'vmlab-install-' + [guid]::NewGuid().ToString('N'))
+        $security = if ($null -ne $Acl) { $Acl } else { New-VmlabAdminDirectorySecurity }
+
+        # Create the staging directory atomically with the protected ACL descriptor (PS 7 and PS 5.1).
+        $aclExtType = 'System.IO.FileSystemAclExtensions' -as [type]
+        if ($null -ne $aclExtType) {
+            $null = [System.IO.FileSystemAclExtensions]::CreateDirectory($security, $dir)
+        } else {
+            $null = [IO.Directory]::CreateDirectory($dir, $security)
+        }
+
+        if (([IO.File]::GetAttributes($dir) -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+            throw "Refusing to use reparse point staging directory '$dir'."
+        }
         return $dir
     }
 
@@ -851,6 +915,9 @@ param(
     $rerunCommand = Get-VmlabRerunCommand -Version $requestedTag -Eval:$Eval -Image $resolvedImage -Name $Name -User $User -Standby $Standby -Force:$Force -AllowUnsigned:$AllowUnsigned -Url $scriptUrl
     $hasExistingInstall = (Test-Path -LiteralPath $installedExePath -PathType Leaf) -or [IO.Directory]::Exists($dataDir)
     Assert-VmlabInstallPreconditions -Arch $arch -Eval:$Eval -Image $resolvedImage -HasExistingInstall $hasExistingInstall -IsAdmin (Test-VmlabIsAdmin) -RerunCommand $rerunCommand -ScriptUrl $scriptUrl
+    if ($requestedTag) {
+        Assert-VmlabVersionCompatible -Tag $requestedTag -DataDir $dataDir
+    }
 
     # $PSVersionTable is a hashtable, so use ContainsKey rather than PSObject.Properties.
     $edition = if ($PSVersionTable.ContainsKey('PSEdition')) {
@@ -870,6 +937,8 @@ param(
     $tempDir = ''
     $exeLock = $null
     $expectedHash = ''
+    $hadVmmsBefore = Test-VmlabHyperVServicePresent
+    $needsHyperVRestart = $false
     try {
         $tag = if ($requestedTag) {
             $requestedTag
@@ -877,6 +946,7 @@ param(
             Write-Host "Resolving latest release from $repo..."
             Resolve-VmlabLatestTag -Repo $repo
         }
+        Assert-VmlabVersionCompatible -Tag $tag -DataDir $dataDir
 
         $assetName = "vmlab-$arch.exe"
         $sumsUrl = "https://github.com/$repo/releases/download/$tag/SHA256SUMS.txt"
@@ -902,11 +972,39 @@ param(
         Assert-VmlabSignature -FilePath $exePath -AllowUnsigned:$AllowUnsigned
 
         Write-Host "Running $assetName $($setupArgs -join ' ')..."
-        $global:LASTEXITCODE = 0
-        & $exePath @setupArgs
-        $exitCode = $global:LASTEXITCODE
+        # Run with the admin-only staging directory as CWD so bare helper lookups (sc.exe, dism.exe, etc.)
+        # in elevated setup can never resolve untrusted binaries from the caller's working directory.
+        $sawDism3010 = $false
+        $exitCode = 0
+        Push-Location -LiteralPath $tempDir
+        try {
+            $prevEa = $ErrorActionPreference
+            $ErrorActionPreference = 'Continue'
+            try {
+                $global:LASTEXITCODE = 0
+                & $exePath @setupArgs 2>&1 | ForEach-Object {
+                    $line = $_.ToString()
+                    if ($line -match 'dism\.exe.*Microsoft-Hyper-V-All.*failed \(3010\)') {
+                        $sawDism3010 = $true
+                    }
+                    Write-Host $line
+                }
+                $exitCode = $global:LASTEXITCODE
+            } finally {
+                $ErrorActionPreference = $prevEa
+            }
+        } finally {
+            Pop-Location
+        }
+
         if ($exitCode -ne 0) {
-            throw "vmlab setup failed (exit code $exitCode)."
+            if (-not $hadVmmsBefore -and $sawDism3010) {
+                $needsHyperVRestart = $true
+            } else {
+                throw "vmlab setup failed (exit code $exitCode)."
+            }
+        } elseif (-not $hadVmmsBefore) {
+            $needsHyperVRestart = $true
         }
     } finally {
         if ($null -ne $exeLock) {
@@ -919,7 +1017,8 @@ param(
         }
     }
 
-    $installedNow = (Test-Path -LiteralPath $installedExePath -PathType Leaf) -and
+    $installedNow = (-not $needsHyperVRestart) -and
+                    (Test-Path -LiteralPath $installedExePath -PathType Leaf) -and
                     ((Get-FileHash -LiteralPath $installedExePath -Algorithm SHA256).Hash.ToLowerInvariant() -eq $expectedHash)
     if (-not $installedNow) {
         Write-Host (Get-VmlabNextStepMessage -Installed $false -RerunCommand $rerunCommand)
