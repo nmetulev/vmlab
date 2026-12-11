@@ -196,7 +196,7 @@ static partial class Setup
         if (image is not null && !File.Exists(image)) throw new FileNotFoundException($"not found: {image}");
         ValidatedProvision? provision = opts.Provision is not null ? ValidateProvisionFile(opts.Provision) : null;
         if (eval && System.Runtime.InteropServices.RuntimeInformation.OSArchitecture != System.Runtime.InteropServices.Architecture.X64)
-            throw new ArgumentException("Microsoft's evaluation of Windows 11 Enterprise is only for x64 PCs. On an Arm PC, use an Arm64 ISO with --image; see 'Where do I get a Windows image?' in the README.");
+            throw new ArgumentException("Microsoft's evaluation of Windows 11 Enterprise is only for x64 PCs. On an Arm PC, use an Arm64 ISO with --image; see 'Where to get a Windows image' in docs/setup.md.");
         bool rebuild = image is not null || eval;
         if (!IsAdmin()) return Elevate(["setup", .. WithResolvedPaths(a, image, provision?.FullPath), "--user-sid", WindowsIdentity.GetCurrent().User!.Value]);
         using var one = OneAtATime();

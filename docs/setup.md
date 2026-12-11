@@ -14,19 +14,19 @@ Only `vmlab setup` and `vmlab uninstall` require administrator rights. Day-to-da
 
 ## Install with `install.ps1`
 
-`install.ps1` detects your 64-bit Windows CPU architecture (`x64` or `arm64`), downloads the matching release binary and `SHA256SUMS.txt` from GitHub Releases over HTTPS, verifies the SHA-256 hash and Authenticode publisher signature (including timestamp) while holding an exclusive read lock, runs `vmlab setup`, cleans up its staging folder, and adds `C:\Program Files\vmlab` to `PATH` in your current PowerShell session.
+Run `install.ps1` in an **Administrator PowerShell** terminal. It detects your 64-bit Windows CPU architecture (`x64` or `arm64`), resolves the latest or requested GitHub Release tag, downloads `SHA256SUMS.txt` into memory and `vmlab-<arch>.exe` into an administrator-only staging folder under `%SystemRoot%\Temp` over HTTPS, holds a `FileShare.Read` lock across SHA-256 verification, Authenticode publisher/timestamp verification, and `vmlab setup`, cleans up the staging folder, and adds `C:\Program Files\vmlab` to `PATH` in your current PowerShell session.
 
-First-time install on x64 with Microsoft's free 90-day Windows 11 Enterprise evaluation (~8 GB):
+First-time install on x64 (Administrator PowerShell) with Microsoft's free 90-day Windows 11 Enterprise evaluation (~8 GB):
 ```powershell
 & ([scriptblock]::Create((irm https://raw.githubusercontent.com/nmetulev/vmlab/main/install.ps1))) -Eval
 ```
 
-First-time install on x64 or Arm64 with a local Windows ISO or sysprepped VHDX:
+First-time install on x64 or Arm64 (Administrator PowerShell) with a local Windows ISO or sysprepped VHDX:
 ```powershell
 & ([scriptblock]::Create((irm https://raw.githubusercontent.com/nmetulev/vmlab/main/install.ps1))) -Image C:\path\to\windows.iso
 ```
 
-Upgrade an existing `vmlab` install (keeps your base images):
+Upgrade an existing `vmlab` install (Administrator PowerShell; keeps your base images):
 ```powershell
 irm https://raw.githubusercontent.com/nmetulev/vmlab/main/install.ps1 | iex
 ```
@@ -40,12 +40,13 @@ irm https://raw.githubusercontent.com/nmetulev/vmlab/main/install.ps1 | iex
 | `-Version <tag>` | Install a specific GitHub Release tag (for example, `v0.5.0`). Defaults to the latest release. |
 | `-Eval` | Forward `--eval` to `vmlab setup` (x64 only). |
 | `-Image <path>` | Forward `--image <path>` to `vmlab setup` (supports `~` and relative paths). |
-| `-Name <name>` | Forward `--name <name>` to `vmlab setup` (requires `-Eval` or `-Image`). |
+| `-Name <name>` | Forward `--name <name>` to `vmlab setup` (requires `-Eval` or `-Image`; 2–40 letters, digits, `.`, `_`, or `-`). |
+| `-User <DOMAIN\name>` | Forward `--user <DOMAIN\name>` to `vmlab setup` when installing for another user. |
 | `-Standby on\|off` | Forward `--standby` to `vmlab setup` (also accepts `true` or `false`). |
 | `-Force` | Forward `--force` to `vmlab setup` when replacing an existing base image that has VMs. |
-| `-AllowUnsigned` | Allow installing an older unsigned release (`NotSigned`). Tampered, untrusted, or third-party signed binaries are still rejected. |
+| `-AllowUnsigned` | Allow installing an older unsigned release (`NotSigned`). Tampered, untrusted, catalog-signed, or third-party signed binaries are still rejected. |
 
-Example pinning a specific release tag:
+Example installing a specific release tag (`-Version` selects the release binary while loading `install.ps1` from `main`; to pin the installer script itself or review it before running, fetch `install.ps1` from a specific release tag or commit, or use [manual download and verification](#manual-download-and-verification)):
 ```powershell
 & ([scriptblock]::Create((irm https://raw.githubusercontent.com/nmetulev/vmlab/main/install.ps1))) -Version v0.5.0 -Eval
 ```
@@ -58,10 +59,11 @@ Example pinning a specific release tag:
    Get-FileHash .\vmlab-x64.exe   # Hash must match vmlab-x64.exe in SHA256SUMS.txt
    ```
    Releases are built and published by [GitHub Actions](../.github/workflows/release.yml) from the tagged source, not on anyone's PC. Each release links to the workflow run that built it.
-3. For signed releases, verify the Authenticode signature:
+3. For signed releases, verify the Authenticode signature, publisher, and trusted timestamp:
    ```powershell
-   Get-AuthenticodeSignature .\vmlab-x64.exe | Format-List Status, SignerCertificate   # Status must be Valid
+   Get-AuthenticodeSignature .\vmlab-x64.exe | Format-List Status, SignerCertificate, TimeStamperCertificate
    ```
+   Confirm `Status` is `Valid`, `TimeStamperCertificate` is present, and `SignerCertificate.Subject` matches the publisher listed in the release notes.
    Older unsigned releases may trigger Windows SmartScreen ("Windows protected your PC"). If the SHA-256 hash matches `SHA256SUMS.txt`, choose **More info → Run anyway**.
 4. Run setup from the download folder:
    ```powershell
@@ -130,8 +132,8 @@ Standby defaults to **on** on single-user PCs and **off** on multi-user/shared h
 
 ## Updating vmlab and rebuilding images
 
-- **Update `vmlab` without touching images:** Run `irm https://raw.githubusercontent.com/nmetulev/vmlab/main/install.ps1 | iex`, or run `.\vmlab-x64.exe setup` with no `--image` or `--eval`.
-- **Rebuild an image:** Run `vmlab setup --image <file>` (or `--eval`) with `--name <name>` for non-default images. Rebuilding deletes only the VMs made from that image, and requires `--force` if any exist.
+- **Update `vmlab` without touching images:** Run `irm https://raw.githubusercontent.com/nmetulev/vmlab/main/install.ps1 | iex` in an Administrator PowerShell terminal, or run `.\vmlab-x64.exe setup` with no `--image` or `--eval`.
+- **Rebuild an image:** Run `vmlab setup --image <file>` (or `--eval`) with `--name <name>` for any image other than `default`. Rebuilding deletes only the VMs made from that image, and requires `--force` if any exist.
 - **Check evaluation expiry:** Run `vmlab status` to see days remaining on an evaluation image.
 
 ## Security and isolation boundaries
@@ -146,9 +148,9 @@ For architectural details, see [docs/architecture.md](architecture.md).
 ## Uninstall
 
 ```powershell
-vmlab uninstall                 # removes the vmlab service, binaries, and VMs (asks if VMs exist)
-vmlab uninstall --force         # also deletes existing vmlab VMs
-vmlab uninstall --force --purge # also deletes base images and C:\ProgramData\vmlab
+vmlab uninstall                 # removes the vmlab service and binaries, keeping base images (stops with an error if VMs exist)
+vmlab uninstall --force         # also deletes all vmlab VMs on this PC
+vmlab uninstall --purge         # also deletes base images and C:\ProgramData\vmlab (combine with --force if VMs exist)
 ```
 
 ## Licensing

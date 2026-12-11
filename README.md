@@ -7,7 +7,7 @@ Think of it as Windows Sandbox, except you can run several VMs at once, script t
 
 Requires Windows 10 or 11 Pro, Enterprise, or Education (x64 or Arm64) with Hyper-V.
 
-1. **Install vmlab and build a base image** (approves one admin prompt; takes 5–15 min):
+1. **Install vmlab and build a base image** in an **Administrator PowerShell** terminal (takes 5–15 min):
 
    On x64, using Microsoft's free 90-day Windows 11 Enterprise evaluation:
    ```powershell
@@ -20,8 +20,8 @@ Requires Windows 10 or 11 Pro, Enterprise, or Education (x64 or Arm64) with Hype
    ```
 
    If Hyper-V is off, setup turns it on — restart your PC and run the same command again.
-   To upgrade later, run `irm https://raw.githubusercontent.com/nmetulev/vmlab/main/install.ps1 | iex`.
-   Manual `vmlab-x64.exe` and `vmlab-arm64.exe` binaries are also on [Releases](https://github.com/nmetulev/vmlab/releases) (`.\vmlab-x64.exe setup --eval` or `--image <windows.iso>`).
+   To upgrade later, run `irm https://raw.githubusercontent.com/nmetulev/vmlab/main/install.ps1 | iex` in an Administrator PowerShell terminal.
+   Manual `vmlab-x64.exe` and `vmlab-arm64.exe` binaries are also on [Releases](https://github.com/nmetulev/vmlab/releases) — [verify your download](docs/setup.md#manual-download-and-verification), then run `.\vmlab-x64.exe setup --eval` or `--image <windows.iso>`.
 
 2. **Run your first VM** (day-to-day commands need no admin):
    ```powershell
@@ -53,10 +53,9 @@ Run `vmlab <command> --help` for full options and examples.
 ## More docs
 
 - [Setup guide](docs/setup.md) — requirements, installer options, manual downloads and verification, Windows images, `--provision`, multi-user setup, standby pool, Arm64, uninstall, and licensing.
-- [Agents, CI & app testing](docs/agents.md) — MCP server (`vmlab mcp`), unattended CI and `--json` outcomes, `vmlab ui`, `vmlab record`, and testing notes.
+- [Agents, CI & app testing](docs/automation.md) — MCP server (`vmlab mcp`), unattended CI and `--json` outcomes, `vmlab ui`, `vmlab record`, and testing notes.
 - [Images & VM lifecycle](docs/images.md) — multiple base images, `image save`, `reset`, `sleep`/`start`/`stop`, `open`, Dynamic Memory, and standby pool.
 - [Architecture & building](docs/architecture.md) — how vmlab works, isolation model, and building from source.
 - [Security](SECURITY.md) — reporting vulnerabilities and isolation boundaries.
 
 Licensed under the [MIT license](LICENSE).
-```

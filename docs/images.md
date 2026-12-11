@@ -50,7 +50,7 @@ vmlab image rm win10-ltsc        # delete an image that no VM uses
 
 Notes:
 - `vmlab sleep` checks free host disk space first (requiring VM memory + 5 GB reserve). Running `exec`, `ui`, `cp`, or `screenshot` on a sleeping VM fails fast with a hint to run `vmlab start`.
-- When your PC restarts, running VMs turn off cleanly; sleeping VMs remain saved on disk.
+- When your PC restarts, running VMs power off without a guest shutdown (run `vmlab stop` or `vmlab sleep` first if you need to keep unsaved state); sleeping VMs remain saved on disk.
 - `vmlab reset` restores the VM's `vmlab-clean` Hyper-V Standard Checkpoint (or recreates a cold VM's differencing disk and snapshots it lazily for future resets).
 
 ## Open a VM's window (`vmlab open`)
