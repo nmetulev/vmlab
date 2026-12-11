@@ -563,6 +563,46 @@ param(
         }
     }
 
+    function Test-VmlabReparsePointIsLink {
+        param(
+            [Parameter(Mandatory)]
+            [string]$Path,
+            [Parameter(Mandatory)]
+            [IO.FileAttributes]$Attributes
+        )
+
+        if (($Attributes -band [IO.FileAttributes]::ReparsePoint) -eq 0) {
+            return $false
+        }
+        $item = Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
+        if ($null -eq $item) {
+            # Fail closed when a reparse point cannot be inspected.
+            return $true
+        }
+        # PowerShell 7+ (.NET 8+) exposes LinkTarget directly from FindFirstFileW (safe even on Deny ReadData links).
+        $linkTargetProp = $item.PSObject.Properties['LinkTarget']
+        if ($null -ne $linkTargetProp) {
+            return ($null -ne $linkTargetProp.Value)
+        }
+        # Windows PowerShell 5.1: reject explicit SymbolicLink/Junction, and fail closed if a ReparsePoint
+        # directory cannot be enumerated (Deny ReadData hides LinkType in PS 5.1) or a ReparsePoint file
+        # lacks cloud placeholder attributes (OneDrive Files On-Demand: Offline/Pinned/Unpinned/Recall*).
+        $linkTypeProp = $item.PSObject.Properties['LinkType']
+        if ($null -ne $linkTypeProp -and $linkTypeProp.Value -in 'SymbolicLink', 'Junction') {
+            return $true
+        }
+        if (($Attributes -band [IO.FileAttributes]::Directory) -ne 0) {
+            try {
+                $enum = [IO.Directory]::EnumerateFileSystemEntries($Path).GetEnumerator()
+                try { $null = $enum.MoveNext() } finally { $enum.Dispose() }
+                return $false
+            } catch {
+                return $true
+            }
+        }
+        return (([int]$Attributes -band 0x005C1000) -eq 0)
+    }
+
     function Resolve-VmlabImagePath {
         [CmdletBinding()]
         param(
@@ -596,38 +636,34 @@ param(
             throw "Image path cannot be on a network drive: '$Image'. Copy the image to a local drive first."
         }
 
-        # Reject symlinks/junctions on ancestor directories and the file itself before checking
-        # existence so a local link cannot redirect an elevated process to a remote UNC share,
-        # while still allowing OneDrive Files On-Demand and CompactOS files (LinkType is null).
-        $root = [IO.Path]::GetPathRoot($resolved).TrimEnd('\', '/')
-        $cur = [IO.Path]::GetDirectoryName($resolved)
-        while (-not [string]::IsNullOrEmpty($cur) -and $cur.TrimEnd('\', '/').Length -gt $root.Length) {
-            if ([IO.Directory]::Exists($cur)) {
-                $dirAttrs = [IO.File]::GetAttributes($cur)
-                if (($dirAttrs -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
-                    $dirLt = (Get-Item -LiteralPath $cur -Force -ErrorAction SilentlyContinue).LinkType
-                    if ($dirLt -in 'SymbolicLink', 'Junction') {
-                        throw "Image path cannot go through a link ($cur): '$Image'."
-                    }
+        # Walk top-down from the drive root one segment at a time so parent symlinks/junctions are
+        # inspected and rejected BEFORE touching any child path beneath them (preventing SMB auth
+        # through a UNC link) while still allowing OneDrive Files On-Demand and CompactOS files.
+        $root = [IO.Path]::GetPathRoot($resolved)
+        $rel = $resolved.Substring($root.Length)
+        $segments = @($rel -split '[\\/]' | Where-Object { $_ })
+        if ($segments.Count -eq 0) {
+            throw "Image file not found: '$resolved'."
+        }
+        $cur = $root.TrimEnd('\', '/')
+        for ($i = 0; $i -lt $segments.Count; $i++) {
+            $cur = $cur + '\' + $segments[$i]
+            $isLeaf = ($i -eq ($segments.Count - 1))
+            $attrs = [IO.FileAttributes]0
+            try {
+                $attrs = [IO.File]::GetAttributes($cur)
+            } catch [IO.FileNotFoundException], [IO.DirectoryNotFoundException] {
+                throw "Image file not found: '$resolved'."
+            }
+            if (Test-VmlabReparsePointIsLink -Path $cur -Attributes $attrs) {
+                if ($isLeaf) {
+                    throw "Image path cannot use a link: '$Image'."
                 }
+                throw "Image path cannot go through a link ($cur): '$Image'."
             }
-            $cur = [IO.Path]::GetDirectoryName($cur)
-        }
-
-        $fileAttrs = [IO.FileAttributes]0
-        try {
-            $fileAttrs = [IO.File]::GetAttributes($resolved)
-        } catch [IO.FileNotFoundException], [IO.DirectoryNotFoundException] {
-            throw "Image file not found: '$resolved'."
-        }
-        if (($fileAttrs -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
-            $fileLt = (Get-Item -LiteralPath $resolved -Force -ErrorAction SilentlyContinue).LinkType
-            if ($fileLt -in 'SymbolicLink', 'Junction') {
-                throw "Image path cannot use a link: '$Image'."
+            if ($isLeaf -and (($attrs -band [IO.FileAttributes]::Directory) -ne 0 -or -not [IO.File]::Exists($cur))) {
+                throw "Image file not found: '$resolved'."
             }
-        }
-        if (($fileAttrs -band [IO.FileAttributes]::Directory) -ne 0 -or -not [IO.File]::Exists($resolved)) {
-            throw "Image file not found: '$resolved'."
         }
         return $resolved
     }
@@ -1002,6 +1038,8 @@ param(
             [string]$ExpectedScriptHash,
             [AllowEmptyString()]
             [string]$LogPipe = '',
+            [AllowEmptyString()]
+            [string]$PipeOwnerSid = '',
             [string]$ScriptUrl = 'https://raw.githubusercontent.com/nmetulev/vmlab/main/install.ps1'
         )
 
@@ -1023,6 +1061,11 @@ param(
         $cleanLogPipe = $LogPipe.Trim()
         if ($cleanLogPipe -and $cleanLogPipe -notmatch '^vmlab-install-[0-9a-f]{32}$') {
             throw "Invalid log pipe name '$LogPipe'."
+        }
+
+        $cleanPipeOwnerSid = $PipeOwnerSid.Trim()
+        if ($cleanPipeOwnerSid -and -not (Test-VmlabUserSid -Sid $cleanPipeOwnerSid)) {
+            throw "Invalid pipe owner SID '$PipeOwnerSid'."
         }
 
         $entries = [System.Collections.Generic.List[string]]::new()
@@ -1053,17 +1096,26 @@ Set-StrictMode -Version Latest
 `$env:PSModulePath = if (`$__homeMods -ieq `$__sysMods) { `$__sysMods } else { "`$__homeMods;`$__sysMods" }
 `$__pipeClient = `$null
 `$__pipeWriter = `$null
+`$__pipeBroken = `$false
 if ('$cleanLogPipe') {
     try {
-        `$__pipeClient = New-Object System.IO.Pipes.NamedPipeClientStream ('.', '$cleanLogPipe', [IO.Pipes.PipeDirection]::Out, [IO.Pipes.PipeOptions]::None, [Security.Principal.TokenImpersonationLevel]::Identification)
+        `$__rights = [IO.Pipes.PipeAccessRights]::WriteData -bor [IO.Pipes.PipeAccessRights]::ReadPermissions
+        `$__pipeClient = New-Object System.IO.Pipes.NamedPipeClientStream ('.', '$cleanLogPipe', `$__rights, [IO.Pipes.PipeOptions]::None, [Security.Principal.TokenImpersonationLevel]::Identification, [IO.HandleInheritability]::None)
         `$__pipeClient.Connect(5000)
+        if ('$cleanPipeOwnerSid') {
+            `$__aclExt = 'System.IO.Pipes.PipesAclExtensions' -as [type]
+            `$__sec = if (`$null -ne `$__aclExt) { `$__aclExt::GetAccessControl(`$__pipeClient) } else { `$__pipeClient.GetAccessControl() }
+            `$__owner = `$__sec.GetOwner([Security.Principal.SecurityIdentifier]).Value
+            if (-not `$__owner.Equals('$cleanPipeOwnerSid', [StringComparison]::OrdinalIgnoreCase)) {
+                throw 'Pipe owner mismatch.'
+            }
+        }
         `$__pipeWriter = New-Object IO.StreamWriter (`$__pipeClient, (New-Object Text.UTF8Encoding `$false))
         `$__pipeWriter.AutoFlush = `$true
     } catch {
         if (`$null -ne `$__pipeWriter) { try { `$__pipeWriter.Dispose() } catch {} }
         if (`$null -ne `$__pipeClient) { try { `$__pipeClient.Dispose() } catch {} }
-        `$__pipeWriter = `$null
-        `$__pipeClient = `$null
+        exit 2
     }
 }
 function Write-Host {
@@ -1071,7 +1123,14 @@ function Write-Host {
     param([Parameter(Position = 0, ValueFromRemainingArguments = `$true)]`$Object, [ConsoleColor]`$ForegroundColor, [ConsoleColor]`$BackgroundColor, [switch]`$NoNewline)
     `$text = (@(`$Object) | ForEach-Object { if (`$null -ne `$_) { `$_.ToString() } }) -join ' '
     if (`$null -ne `$__pipeWriter) {
-        try { `$__pipeWriter.WriteLine(`$text) } catch {}
+        if (`$__pipeBroken) { return }
+        try {
+            `$__pipeWriter.WriteLine(`$text)
+        } catch {
+            `$__pipeBroken = `$true
+            `$__bv = Get-Variable -Name '__vmlabBootstrap' -ErrorAction SilentlyContinue
+            if (`$null -ne `$__bv -and `$__bv.Value -is [hashtable]) { `$__bv.Value['PipeBroken'] = `$true }
+        }
     } else {
         Microsoft.PowerShell.Utility\Write-Host `$text
     }
@@ -1079,7 +1138,14 @@ function Write-Host {
 function Write-Warning {
     param([Parameter(Position = 0)]`$Message)
     if (`$null -ne `$__pipeWriter) {
-        try { `$__pipeWriter.WriteLine('WARNING: ' + [string]`$Message) } catch {}
+        if (`$__pipeBroken) { return }
+        try {
+            `$__pipeWriter.WriteLine('WARNING: ' + [string]`$Message)
+        } catch {
+            `$__pipeBroken = `$true
+            `$__bv = Get-Variable -Name '__vmlabBootstrap' -ErrorAction SilentlyContinue
+            if (`$null -ne `$__bv -and `$__bv.Value -is [hashtable]) { `$__bv.Value['PipeBroken'] = `$true }
+        }
     } else {
         Microsoft.PowerShell.Utility\Write-Warning `$Message
     }
@@ -1150,7 +1216,7 @@ try {
         throw 'Downloaded main/install.ps1 does not match the script you started (for example, a pinned release tag or commit). To run a pinned or reviewed install.ps1, open an Administrator PowerShell terminal and run it directly.'
     }
     `$__params = $splatBody
-    `$__vmlabBootstrap = @{ Elevated = `$true; UserSid = '$bootstrapSid'; Outcome = '' }
+    `$__vmlabBootstrap = @{ Elevated = `$true; UserSid = '$bootstrapSid'; Outcome = ''; PipeBroken = `$__pipeBroken }
     `$__outcome = ''
     try {
         & ([scriptblock]::Create(`$__code)) @__params
@@ -1226,7 +1292,11 @@ exit `$__exitCode
                 if ($connectTask.Status -eq [Threading.Tasks.TaskStatus]::RanToCompletion) {
                     $reader = New-Object IO.StreamReader ($pipe, [Text.Encoding]::UTF8)
                     try {
-                        while ($null -ne ($line = $reader.ReadLine())) {
+                        while ($true) {
+                            $readTask = $reader.ReadLineAsync()
+                            while (-not $readTask.Wait(200)) { }
+                            $line = $readTask.Result
+                            if ($null -eq $line) { break }
                             Write-Host $line
                         }
                     } finally {
@@ -1234,7 +1304,7 @@ exit `$__exitCode
                     }
                 }
             }
-            $proc.WaitForExit()
+            while (-not $proc.WaitForExit(200)) { }
             return [int]$proc.ExitCode
         } finally {
             if ($null -ne $proc) { $proc.Dispose() }
@@ -1256,16 +1326,20 @@ exit `$__exitCode
             [AllowEmptyString()]
             [string]$UserSid = '',
             [AllowEmptyString()]
+            [string]$PipeOwnerSid = '',
+            [AllowEmptyString()]
             [string]$Standby = '',
             [switch]$Force,
             [switch]$AllowUnsigned,
             [Parameter(Mandatory)]
             [string]$ExpectedScriptHash,
+            [AllowEmptyString()]
+            [string]$RerunCommand = '',
             [string]$ScriptUrl = 'https://raw.githubusercontent.com/nmetulev/vmlab/main/install.ps1'
         )
 
         $logPipe = 'vmlab-install-' + [guid]::NewGuid().ToString('N')
-        $elevatedScript = New-VmlabElevatedScript -Version $Version -Eval:$Eval -Image $Image -Name $Name -User $User -UserSid $UserSid -Standby $Standby -Force:$Force -AllowUnsigned:$AllowUnsigned -ExpectedScriptHash $ExpectedScriptHash -LogPipe $logPipe -ScriptUrl $ScriptUrl
+        $elevatedScript = New-VmlabElevatedScript -Version $Version -Eval:$Eval -Image $Image -Name $Name -User $User -UserSid $UserSid -Standby $Standby -Force:$Force -AllowUnsigned:$AllowUnsigned -ExpectedScriptHash $ExpectedScriptHash -LogPipe $logPipe -PipeOwnerSid $PipeOwnerSid -ScriptUrl $ScriptUrl
         $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($elevatedScript))
         $psExe = Get-VmlabPowerShellPath
         $sysDir = [Environment]::GetFolderPath('System')
@@ -1297,6 +1371,10 @@ exit `$__exitCode
 
         if ($exitCode -eq 0 -or $exitCode -eq 3010) {
             return $exitCode
+        }
+        if ($exitCode -eq 2) {
+            $cmdHint = if (-not [string]::IsNullOrWhiteSpace($RerunCommand)) { $RerunCommand } else { "irm $ScriptUrl | iex" }
+            throw "Could not connect to the elevated installer output stream. Open an Administrator PowerShell terminal and run:`n  $cmdHint"
         }
         if ($exitCode -eq -1073741510) {
             throw 'Elevated installer was interrupted before installation finished.'
@@ -1647,15 +1725,17 @@ exit `$__exitCode
         if (-not (Test-VmlabIsInteractive)) {
             throw "Cannot prompt for UAC in a non-interactive session. Run in an Administrator PowerShell terminal:`n  $rerunCommand"
         }
+        $callerSid = Get-VmlabCurrentUserSid
         $elevUserSid = ''
+        $pipeOwnerSid = if (Test-VmlabUserSid -Sid $callerSid) { $callerSid } else { '' }
         if ([string]::IsNullOrWhiteSpace($User)) {
-            $elevUserSid = Get-VmlabCurrentUserSid
-            if (-not (Test-VmlabUserSid -Sid $elevUserSid)) {
+            if (-not $pipeOwnerSid) {
                 throw "Could not determine the current Windows user SID. Pass -User <DOMAIN\name> or run in an Administrator PowerShell terminal."
             }
+            $elevUserSid = $pipeOwnerSid
         }
         $expectedScriptHash = Get-VmlabCurrentScriptHash
-        $elevExitCode = Invoke-VmlabElevation -Version $requestedTag -Eval:$Eval -Image $resolvedImage -Name $Name -User $User -UserSid $elevUserSid -Standby $Standby -Force:$Force -AllowUnsigned:$AllowUnsigned -ExpectedScriptHash $expectedScriptHash -ScriptUrl $scriptUrl
+        $elevExitCode = Invoke-VmlabElevation -Version $requestedTag -Eval:$Eval -Image $resolvedImage -Name $Name -User $User -UserSid $elevUserSid -PipeOwnerSid $pipeOwnerSid -Standby $Standby -Force:$Force -AllowUnsigned:$AllowUnsigned -ExpectedScriptHash $expectedScriptHash -RerunCommand $rerunCommand -ScriptUrl $scriptUrl
 
         if ($elevExitCode -eq 3010) {
             Write-Host (Get-VmlabNextStepMessage -Installed $false -RerunCommand $rerunCommand)
@@ -1722,6 +1802,10 @@ exit `$__exitCode
 
         Write-Host 'Verifying Authenticode signature...'
         Assert-VmlabSignature -FilePath $exePath -AllowUnsigned:$AllowUnsigned
+
+        if ($null -ne $bootstrap -and $bootstrap.ContainsKey('PipeBroken') -and [bool]$bootstrap['PipeBroken']) {
+            throw 'Installer output pipe closed before setup started.'
+        }
 
         Write-Host "Running $assetName $($setupArgs -join ' ')..."
         # Run with the admin-only staging directory as CWD so bare helper lookups (sc.exe, dism.exe, etc.)
