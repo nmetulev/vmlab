@@ -653,11 +653,16 @@ sealed partial class PipeServer : BackgroundService
             }
         }
 
+        internal static ProcessStartInfo CreateStartInfo(string shell)
+        {
+            var psi = Setup.SanitizePowerShellEnv(new ProcessStartInfo(shell) { UseShellExecute = false, CreateNoWindow = true, RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true });
+            foreach (var x in new[] { "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", Path.Combine(Paths.Scripts, "vmlab-core.ps1") }) psi.ArgumentList.Add(x);
+            return psi;
+        }
+
         static async Task<Worker> StartShellAsync(string shell, CancellationToken cancel)
         {
-            var psi = new ProcessStartInfo(shell) { UseShellExecute = false, CreateNoWindow = true, RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true };
-            foreach (var x in new[] { "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", Path.Combine(Paths.Scripts, "vmlab-core.ps1") }) psi.ArgumentList.Add(x);
-            var w = new Worker { P = Process.Start(psi)! };
+            var w = new Worker { P = Process.Start(CreateStartInfo(shell))! };
             w.P.ErrorDataReceived += (s, e) => { if (e.Data is { } d) { w._err.Enqueue(d); while (w._err.Count > 50) w._err.TryDequeue(out _); } };
             w.P.BeginErrorReadLine();
             using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancel);
