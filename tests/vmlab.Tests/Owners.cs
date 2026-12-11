@@ -1258,7 +1258,7 @@ public class CoreFunctions
             var code = $$"""
                 $ErrorActionPreference = 'Stop'
                 $ast = [Management.Automation.Language.Parser]::ParseFile('{{corePath}}', [ref]$null, [ref]$null)
-                foreach ($fn in 'Clear-VmCache','Get-VmMemoryInfo','Get-VmCloneFiles','Test-Owner','Test-StandbyEnabled','New-AdminMutexSecurity','New-StandbyMutex','Invoke-WithStandbyLock','Test-StrandedStandbyClaim','Test-StandbyVm','Test-UserVmlabVm','Remove-StandbyVmById','Remove-StandbyVms','Remove-StrandedStandbyClaims','Try-ClaimStandby','Done','Invoke-Request') {
+                foreach ($fn in 'Clear-VmCache','Get-VmMemoryInfo','Get-VmCloneFiles','Get-HostTotalMemoryGB','Test-StandbyBlockedByLowRam','Test-Owner','Test-StandbyEnabled','New-AdminMutexSecurity','New-StandbyMutex','Invoke-WithStandbyLock','Test-StrandedStandbyClaim','Test-StandbyVm','Test-UserVmlabVm','Remove-StandbyVmById','Remove-StandbyVms','Remove-StrandedStandbyClaims','Try-ClaimStandby','Done','Invoke-Request') {
                   . ([scriptblock]::Create($ast.Find({ param($a) $a -is [Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq $fn }, $true).Extent.Text))
                 }
                 $script:standbyMutexName = '{{mutexName}}'
@@ -1445,7 +1445,7 @@ public class CoreFunctions
             var recoverCode = $$"""
                 $ErrorActionPreference = 'Stop'
                 $ast = [Management.Automation.Language.Parser]::ParseFile('{{corePath}}', [ref]$null, [ref]$null)
-                foreach ($fn in 'Clear-VmCache','Get-VmMemoryInfo','Test-Owner','Test-StandbyEnabled','New-AdminMutexSecurity','New-StandbyMutex','Invoke-WithStandbyLock','Test-VmBusy','Repair-InterruptedReset','Done','Invoke-Request') {
+                foreach ($fn in 'Clear-VmCache','Get-VmMemoryInfo','Get-HostTotalMemoryGB','Test-StandbyBlockedByLowRam','Test-Owner','Test-StandbyEnabled','New-AdminMutexSecurity','New-StandbyMutex','Invoke-WithStandbyLock','Test-VmBusy','Repair-InterruptedReset','Done','Invoke-Request') {
                   . ([scriptblock]::Create($ast.Find({ param($a) $a -is [Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq $fn }, $true).Extent.Text))
                 }
                 $data = '{{dir}}'
@@ -2152,7 +2152,7 @@ public class CoreFunctions
             var code = $$"""
                 $ErrorActionPreference = 'Stop'
                 $ast = [Management.Automation.Language.Parser]::ParseFile('{{corePath}}', [ref]$null, [ref]$null)
-                foreach ($fn in 'Clear-VmCache','Get-VmMemoryInfo','Get-VmCloneFiles','Test-Owner','Test-StandbyEnabled','New-AdminMutexSecurity','New-StandbyMutex','Invoke-WithStandbyLock','Test-StrandedStandbyClaim','Test-StandbyVm','Test-UserVmlabVm','Test-VmBusy','Remove-StandbyVmById','Remove-StandbyVms','Remove-StrandedStandbyClaims','Repair-InterruptedReset','Done','Invoke-Request') {
+                foreach ($fn in 'Clear-VmCache','Get-VmMemoryInfo','Get-VmCloneFiles','Get-HostTotalMemoryGB','Test-StandbyBlockedByLowRam','Wait-VmSettled','Test-Owner','Test-StandbyEnabled','New-AdminMutexSecurity','New-StandbyMutex','Invoke-WithStandbyLock','Test-StrandedStandbyClaim','Test-StandbyVm','Test-UserVmlabVm','Test-VmBusy','Remove-StandbyVmById','Remove-StandbyVms','Remove-StrandedStandbyClaims','Repair-InterruptedReset','Done','Invoke-Request') {
                   . ([scriptblock]::Create($ast.Find({ param($a) $a -is [Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq $fn }, $true).Extent.Text))
                 }
                 $data = '{{dir}}'
@@ -2533,7 +2533,7 @@ public class CoreFunctions
             var code = $$"""
                 $ErrorActionPreference = 'Stop'
                 $ast = [Management.Automation.Language.Parser]::ParseFile('{{corePath}}', [ref]$null, [ref]$null)
-                foreach ($fn in 'Clear-VmCache','Test-Owner','Test-StandbyEnabled','Get-VmMemoryConfig','Get-VmMemoryInfo','Get-HostTotalMemoryGB','Test-StandbyBlockedByLowRam','New-AdminMutexSecurity','New-StandbyMutex','Invoke-WithStandbyLock','Remove-StandbyVms','Try-ClaimStandby','Done','Invoke-Request') {
+                foreach ($fn in 'Clear-VmCache','Test-Owner','Test-StandbyEnabled','Get-VmMemoryConfig','Get-VmMemoryInfo','Get-HostTotalMemoryGB','Test-StandbyBlockedByLowRam','New-AdminMutexSecurity','New-StandbyMutex','Invoke-WithStandbyLock','Test-StandbyVm','Remove-StandbyVms','Try-ClaimStandby','Done','Invoke-Request') {
                   . ([scriptblock]::Create($ast.Find({ param($a) $a -is [Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq $fn }, $true).Extent.Text))
                 }
                 $images = '{{imgDir}}'; $clones = '{{cloneDir}}'

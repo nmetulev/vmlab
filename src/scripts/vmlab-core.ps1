@@ -442,12 +442,15 @@ function Test-StandbyBlockedByLowRam([double]$totalRamGB, $allVms = $null) {
 }
 
 function Wait-VmSettled([string]$vmName, [int]$waitSec = 30) {
-  $transitional = 'Stopping', 'Saving', 'Pausing', 'Resetting', 'Starting', 'Resuming'
+  $transitional = 'Stopping', 'Saving', 'Pausing', 'Reset', 'Starting', 'Resuming', 'FastSaving', 'ForceShutdown', 'ForceReboot'
+  $hasBusy = [bool](Get-Command Test-VmBusy -ErrorAction SilentlyContinue)
   $t = [Diagnostics.Stopwatch]::StartNew()
-  $st = (Get-VM -Name $vmName).State.ToString()
-  while ($t.Elapsed.TotalSeconds -lt $waitSec -and $st -in $transitional) {
+  $v = Get-VM -Name $vmName
+  $st = $v.State.ToString()
+  while ($t.Elapsed.TotalSeconds -lt $waitSec -and ($st -in $transitional -or ($hasBusy -and (Test-VmBusy $v)))) {
     Start-Sleep -Milliseconds 200
-    $st = (Get-VM -Name $vmName).State.ToString()
+    $v = Get-VM -Name $vmName
+    $st = $v.State.ToString()
   }
   $st
 }
@@ -1735,7 +1738,7 @@ try {
     'sleep' {
       Clear-VmCache $Name
       $st = Wait-VmSettled $Name 30
-      if ($st -in 'Stopping', 'Saving', 'Pausing', 'Resetting', 'Starting', 'Resuming') {
+      if ($st -in 'Stopping', 'Saving', 'Pausing', 'Reset', 'Starting', 'Resuming', 'FastSaving', 'ForceShutdown', 'ForceReboot') {
         throw "VM '$Name' is still in state '$st' after 30 s; try again shortly"
       }
       if ($st -eq 'Saved') { Done @{ alreadySaved = $true }; return }
@@ -1743,6 +1746,9 @@ try {
       if ($st -notin 'Running', 'Paused') { throw "can't sleep VM '$Name' while it is in state '$st'" }
       # Save-VM writes up to the VM's assigned/configured RAM to the saved-state volume; keep the 5 GB host disk reserve.
       $vNow = Get-VM -Name $Name
+      if ((Get-Command Test-VmBusy -ErrorAction SilentlyContinue) -and (Test-VmBusy $vNow)) {
+        throw "VM '$Name' is still busy with a Hyper-V operation after 30 s; try again shortly"
+      }
       $saveDir = if ($vNow.PSObject.Properties['Path'] -and $vNow.Path -and [IO.Path]::IsPathRooted($vNow.Path)) { $vNow.Path } else { $clones }
       $memBytes = Get-VmSaveMemoryBytes $vNow
       $needGB = [int][math]::Ceiling($memBytes / 1GB) + 5
