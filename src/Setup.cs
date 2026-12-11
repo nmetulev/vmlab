@@ -117,6 +117,21 @@ static partial class Setup
         return copy;
     }
 
+    internal static string ResolveBuildImageInput(string image, string workDir, Action<string> log)
+    {
+        if (!image.EndsWith(".iso", StringComparison.OrdinalIgnoreCase))
+            return image;
+        try
+        {
+            return IsoReader.ExtractInstallImage(image, workDir, log);
+        }
+        catch (NotSupportedException e)
+        {
+            log($"ISO format not directly supported ({e.Message}); falling back to Windows ISO mount");
+            return image;
+        }
+    }
+
     internal static string BuildImageArgs(string scriptPath, string imagePath, string outPath, string passwordFile, string? provisionPath = null, string? provisionName = null)
     {
         List<string> args = ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", scriptPath,
@@ -260,13 +275,14 @@ static partial class Setup
                 Say("Building the base image from " + image + (provisionName is not null ? $" (provision: {provisionName})" : ""));
                 work ??= Path.Combine(Paths.Data, "tmp", "setup-" + Guid.NewGuid().ToString("N"));
                 ExtractScripts(work);
+                var buildInput = ResolveBuildImageInput(image, work, Say);
                 // Leading '.' is disallowed by Config.ValidName, so this staging file can never collide with a registered image.
                 newImage = Path.Combine(Paths.Images, $".{imageName}.{Guid.NewGuid():N}.tmp.vhdx");
                 password = "Vm!" + Convert.ToHexString(RandomNumberGenerator.GetBytes(12));
                 // The password goes in a file only SYSTEM and Administrators can read, not on a command line.
                 var pwFile = Path.Combine(work, "password.txt");
                 File.WriteAllText(pwFile, password);
-                var code = Run("powershell.exe", BuildImageArgs(Path.Combine(work, "build-image.ps1"), image, newImage, pwFile, stagedProvision, provisionName), check: false, echo: true);
+                var code = Run("powershell.exe", BuildImageArgs(Path.Combine(work, "build-image.ps1"), buildInput, newImage, pwFile, stagedProvision, provisionName), check: false, echo: true);
                 if (code != 0)
                 {
                     TryDelete(newImage);

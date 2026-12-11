@@ -1,5 +1,5 @@
-# Builds the vmlab base image (master.vhdx) from a Windows VHDX or ISO. Run as admin (vmlab setup does this).
-#   1. Get a disk: copy the VHDX, or apply the ISO's install.wim/esd to a new VHDX.
+# Builds the vmlab base image (master.vhdx) from a Windows VHDX, ISO, or install.wim/esd. Run as admin (vmlab setup does this).
+#   1. Get a disk: copy the VHDX, or apply an install.wim/esd (direct or from a mounted ISO) to a new VHDX.
 #   2. Check the Windows architecture matches this PC (an x64 image can't boot on an Arm64 PC, and vice versa).
 #   3. Add the answer file (Standard User 'vmlab' auto sign-in, admin 'vmlab-admin', never locks, the image's language,
 #      this PC's time zone), the guest helper, Developer Mode, shell policy keys, and Default-profile cleanup.
@@ -360,18 +360,22 @@ $Image = (Resolve-Path $Image).Path
 if (Test-Path $Out) { Set-ItemProperty $Out IsReadOnly $false; Remove-Item $Out -Force }
 New-Item -ItemType Directory -Force (Split-Path $Out) | Out-Null
 
-if ($Image -match '\.iso$') {
+if ($Image -match '\.(iso|wim|esd)$') {
   Say "Reading $Image"
   $mount = $null
   try {
-    $mount = Mount-IsoImage -ImagePath $Image
-    $dl = $mount.DriveLetter
-    $wim = "${dl}:\sources\install.wim"; if (-not (Test-Path $wim)) { $wim = "${dl}:\sources\install.esd" }
+    if ($Image -match '\.iso$') {
+      $mount = Mount-IsoImage -ImagePath $Image
+      $dl = $mount.DriveLetter
+      $wim = "${dl}:\sources\install.wim"; if (-not (Test-Path $wim)) { $wim = "${dl}:\sources\install.esd" }
+    } else {
+      $wim = $Image
+    }
     $all = Get-WindowsImage -ImagePath $wim
     $pick = ($all | Where-Object ImageName -match 'Enterprise(?! N)' | Select-Object -First 1), ($all | Where-Object ImageName -match 'Pro(?! N)' | Select-Object -First 1), $all[0] | Where-Object { $_ } | Select-Object -First 1
     $info = Get-WindowsImage -ImagePath $wim -Index $pick.ImageIndex
     $arch = switch ($info.Architecture) { 12 { 'arm64' } 9 { 'amd64' } default { "type $($info.Architecture)" } }
-    if ($arch -ne $hostArch) { throw "This ISO is $arch Windows, but this PC is $hostArch. Use an ISO or VHDX made for $hostArch." }
+    if ($arch -ne $hostArch) { throw "This image is $arch Windows, but this PC is $hostArch. Use an ISO or VHDX made for $hostArch." }
     Say "Applying '$($pick.ImageName)' to a new disk (a few minutes)"
     New-VHD -Path $Out -SizeBytes 80GB -Dynamic | Out-Null
     $disk = Mount-VHD -Path $Out -Passthru | Get-Disk
@@ -406,7 +410,7 @@ if ($Image -match '\.iso$') {
 } elseif ($Image -match '\.vhdx?$') {
   Say "Copying $Image"
   Copy-Item $Image $Out
-} else { throw "Use a .vhdx or .iso file." }
+} else { throw "Use a .vhdx, .iso, .wim, or .esd file." }
 
 Say 'Preparing the image'
 $disk = Mount-VHD -Path $Out -Passthru | Get-Disk

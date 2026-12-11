@@ -767,4 +767,59 @@ public class BuildImage
         Assert.Empty(res["fatalSleeps"]!.AsArray());
         Assert.Contains("Access is denied", res["fatalErr"]!.GetValue<string>());
     }
+
+    [Fact]
+    public void BuildImageAstRoutesDirectWimAndEsdWithoutCallingMountDiskImage()
+    {
+        var path = Path.Combine(Ps.Scripts, "build-image.ps1").Replace("'", "''");
+        var res = JsonNode.Parse(Ps.RunCode(
+            $"$errs = $null; $ast = [Management.Automation.Language.Parser]::ParseFile('{path}', [ref]$null, [ref]$errs); " +
+            "$dispatchIf = $ast.Find({ param($n) $n -is [Management.Automation.Language.IfStatementAst] -and $n.Clauses[0].Item1.Extent.Text -match 'wim\\|esd' }, $true); " +
+            "$isoGuard = if ($dispatchIf) { $dispatchIf.Clauses[0].Item2.Find({ param($n) $n -is [Management.Automation.Language.IfStatementAst] -and $n.Clauses[0].Item1.Extent.Text -match '\\\\.iso\\$' }, $true) }; " +
+            "$mountCallInGuard = if ($isoGuard) { $isoGuard.Clauses[0].Item2.Find({ param($n) $n -is [Management.Automation.Language.CommandAst] -and $n.GetCommandName() -eq 'Mount-IsoImage' }, $true) }; " +
+            "$elseClauseText = if ($isoGuard -and $isoGuard.ElseClause) { $isoGuard.ElseClause.Extent.Text } else { '' }; " +
+            "$sharedBlockText = if ($dispatchIf) { $dispatchIf.Clauses[0].Item2.Extent.Text } else { '' }; " +
+            "function RunBranch([string]$Image) { " +
+            "  $script:mountIsoCalled = $false; $script:mountDiskCalled = $false; $script:wimSeen = $null; " +
+            "  function Mount-IsoImage([string]$ImagePath) { $script:mountIsoCalled = $true; [pscustomobject]@{ DriveLetter = 'Z'; ShouldDismount = $true } }; " +
+            "  function Mount-DiskImage { $script:mountDiskCalled = $true }; " +
+            "  function Test-Path([string]$p) { return $true }; " +
+            "  $mount = $null; $wim = $null; " +
+            "  if ($Image -match '\\.(iso|wim|esd)$') { " +
+            "    . ([scriptblock]::Create($isoGuard.Extent.Text)); " +
+            "    $script:wimSeen = $wim " +
+            "  }; " +
+            "  @{ mountIsoCalled = $script:mountIsoCalled; mountDiskCalled = $script:mountDiskCalled; wimSeen = $script:wimSeen } " +
+            "}; " +
+            "@{ " +
+            "  parseErrors = $errs.Count; " +
+            "  hasDispatch = ($null -ne $dispatchIf); " +
+            "  mountGuardedByIsoCheck = ($null -ne $mountCallInGuard); " +
+            "  elseSetsWimDirect = ($elseClauseText -match '\\$wim\\s*=\\s*\\$Image'); " +
+            "  usesSharedPipeline = ($sharedBlockText -match 'Get-WindowsImage' -and $sharedBlockText -match 'Expand-WindowsImage' -and $sharedBlockText -match 'bcdboot'); " +
+            "  wimRun = RunBranch 'C:\\tmp\\install.wim'; " +
+            "  esdRun = RunBranch 'C:\\tmp\\install.esd'; " +
+            "  isoRun = RunBranch 'C:\\tmp\\win11.iso' " +
+            "} | ConvertTo-Json -Depth 4 -Compress"))!.AsObject();
+
+        Assert.Equal(0, res["parseErrors"]!.GetValue<int>());
+        Assert.True(res["hasDispatch"]!.GetValue<bool>());
+        Assert.True(res["mountGuardedByIsoCheck"]!.GetValue<bool>());
+        Assert.True(res["elseSetsWimDirect"]!.GetValue<bool>());
+        Assert.True(res["usesSharedPipeline"]!.GetValue<bool>());
+
+        var wimRun = res["wimRun"]!.AsObject();
+        Assert.False(wimRun["mountIsoCalled"]!.GetValue<bool>());
+        Assert.False(wimRun["mountDiskCalled"]!.GetValue<bool>());
+        Assert.Equal(@"C:\tmp\install.wim", wimRun["wimSeen"]!.GetValue<string>());
+
+        var esdRun = res["esdRun"]!.AsObject();
+        Assert.False(esdRun["mountIsoCalled"]!.GetValue<bool>());
+        Assert.False(esdRun["mountDiskCalled"]!.GetValue<bool>());
+        Assert.Equal(@"C:\tmp\install.esd", esdRun["wimSeen"]!.GetValue<string>());
+
+        var isoRun = res["isoRun"]!.AsObject();
+        Assert.True(isoRun["mountIsoCalled"]!.GetValue<bool>());
+        Assert.Equal(@"Z:\sources\install.wim", isoRun["wimSeen"]!.GetValue<string>());
+    }
 }
