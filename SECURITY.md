@@ -9,5 +9,6 @@ Include what you did, what happened, and the vmlab version (`vmlab --version`).
 
 Only the latest release gets security fixes.
 
-What vmlab aims to guarantee is described under "Good to know" in the [README](README.md), including its limits
-(for example, company servers on public IP addresses reached over a VPN).
+What vmlab aims to guarantee is described under [Security and isolation boundaries](docs/setup.md#security-and-isolation-boundaries)
+and in [docs/architecture.md](docs/architecture.md), including its limits (for example, company servers on public IP
+addresses reached over a VPN).

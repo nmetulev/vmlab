@@ -1,0 +1,90 @@
+# Images and VM lifecycle
+
+This guide covers managing multiple base images, saving derived images, resetting or sleeping VMs, opening a VM window, and configuring memory and the standby pool.
+
+## Base images
+
+A base image is the read-only Windows disk that new VMs start from. `vmlab setup` creates the first image named `default`. You can add more images — for example, to test on another Windows version:
+```powershell
+vmlab setup --image C:\iso\win10-ltsc-2021.iso --name win10-ltsc    # as admin; builds a second image
+vmlab new t1 --image win10-ltsc                                     # omit --image to use the default
+vmlab images
+#   default        * Windows 11 Enterprise, 26100.1742                 19.9 GB  2 VMs
+#   win10-ltsc       Windows 10 Enterprise LTSC Evaluation, 19044.1288  8.3 GB  2 VMs
+```
+
+- `*` marks the default image used by `vmlab new`.
+- `vmlab list`, `vmlab new`, and MCP `vm_new` report each VM's image name and Windows build so test results can be traced back.
+- Rebuilding an image (`vmlab setup --image <file> --name <name>`) deletes only the VMs created from that image, and only when you pass `--force`. VMs from other images are untouched.
+- Base images built before the Standard User split keep working unchanged and are marked `(legacy admin desktop)` in `vmlab images`. Rebuild them with `vmlab setup --image/--eval --force` to adopt the Standard User `vmlab` desktop.
+
+### Save a prepared VM as an image
+
+To build a derived image in ~2 minutes without reinstalling Windows from an ISO, customize a VM, shut it down cleanly with `vmlab stop`, and save it:
+```powershell
+vmlab new prep
+vmlab exec prep --admin -- 'choco install git -y'
+vmlab stop prep
+vmlab image save prep --name with-tools
+```
+New VMs from `with-tools` start with everything saved on `prep`'s disk.
+- The VM must be stopped cleanly with `vmlab stop` first so Windows flushes all writes to disk.
+- Saved images are not sysprepped: they keep the same guest accounts and password as the source image.
+- Use `vmlab image save` for per-user `vmlab` desktop customizations or fast derived images. For repeatable automated builds from an ISO/VHDX with machine-wide settings, use `vmlab setup --provision` (see [Setup guide](setup.md#provisioning-base-images)).
+
+### Switch default or remove an image
+
+```powershell
+vmlab image default with-tools   # make with-tools the default for 'vmlab new'
+vmlab image rm win10-ltsc        # delete an image that no VM uses
+```
+
+## VM lifecycle (`reset`, `sleep`, `stop`, `start`)
+
+| Command | Effect on RAM / CPU | Effect on disk / state | When to use |
+|---|---|---|---|
+| `vmlab reset <vm>` | Stays running | Wipes all changes back to clean post-boot desktop in seconds | Repeat clean tests without `rm` + `new` |
+| `vmlab sleep <vm>` | 0 MB RAM, 0% CPU | Saves RAM to disk; keeps open apps and files | Pause idle VMs and wake fast (~8–10 s) with `vmlab start` |
+| `vmlab stop <vm>` | 0 MB RAM, 0% CPU | Clean Windows shutdown; keeps disk and copied files | Prepare a VM for `vmlab image save` or save disk space vs. `sleep` |
+| `vmlab start <vm>` | Running | Boots a stopped VM or wakes a sleeping VM to its desktop | Resume a stopped or sleeping VM |
+
+Notes:
+- `vmlab sleep` checks free host disk space first (requiring VM memory + 5 GB reserve). Running `exec`, `ui`, `cp`, or `screenshot` on a sleeping VM fails fast with a hint to run `vmlab start`.
+- When your PC restarts, running VMs turn off cleanly; sleeping VMs remain saved on disk.
+- `vmlab reset` restores the VM's `vmlab-clean` Hyper-V Standard Checkpoint (or recreates a cold VM's differencing disk and snapshots it lazily for future resets).
+
+## Open a VM's window (`vmlab open`)
+
+`vmlab open <vm>` opens the VM in Hyper-V's Virtual Machine Connection (`vmconnect.exe`), already signed in as `vmlab`, so you can inspect or debug interactively. Closing the window leaves the VM running.
+
+- Requires Hyper-V access (membership in the `Hyper-V Administrators` group, or an elevated admin terminal).
+- `vmlab` disables Remote Desktop in the VM so the window opens directly to the signed-in basic desktop session instead of asking for a password.
+- If you open a VM from Hyper-V Manager and it asks for a password, turn off **View > Enhanced session**.
+- If you need guest administrator credentials (for a UAC prompt inside the VM or Enhanced session), the admin account is `vmlab-admin` (`vmlab` on legacy single-account images). Its random per-image password is stored in `C:\ProgramData\vmlab\config.json` (readable by administrators only):
+  ```powershell
+  (Get-Content C:\ProgramData\vmlab\config.json | ConvertFrom-Json).images.default.password   # run in an admin terminal
+  ```
+
+## Dynamic Memory and `--static-memory`
+
+By default, new VMs use **Hyper-V Dynamic Memory** so idle VMs consume less host RAM:
+- **Minimum:** `min(1 GB, --memory)`
+- **Startup:** `min(2 GB, --memory)`
+- **Maximum:** `--memory` (default `4` GB, range `2`–`32` GB)
+- **Buffer:** 20%
+
+Pass `--static-memory` (or MCP `static_memory: true`) to pin the full `--memory` allocation up front for workloads sensitive to memory ballooning:
+```powershell
+vmlab new bench --memory 8 --static-memory
+```
+
+`vmlab list` displays both assigned and configured max memory. `vmlab list --json` includes `memGB`, `memAssignedMB`, and `dynamicMemory`.
+
+## Standby pool
+
+When enabled, `vmlab` keeps at most one **saved-state standby VM** (0 GB idle RAM, hidden from `vmlab list`) built from the default image. A default `vmlab new` claims it atomically and resumes in seconds instead of booting cold.
+
+- **Defaults:** Enabled by default on single-user PCs; disabled by default on multi-user/shared hosts.
+- **Toggle:** `vmlab setup --standby on|off` (inspect with `vmlab status`).
+- **When standby is bypassed:** VMs created with `--offline`, `--static-memory`, custom `--cpu` or `--memory`, or a non-default `--image` boot cold without using the standby VM.
+- **Low-RAM safeguard:** Standby replenishes after 60 seconds of idleness. On PCs with 16 GB or less total RAM, replenishment waits until no user VMs are running (and any in-flight standby build is cancelled before a foreground `new`, `start`, or `reset`) so background standby never competes for RAM with active VMs.
