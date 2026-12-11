@@ -570,21 +570,27 @@ $err500 = try {{ Invoke-VmlabDownload -Url ($base + 'err-500') -OutFile (Join-Pa
         var v05Dir = Path.Combine(workRoot, "v05");
         var v05AdminDir = Path.Combine(workRoot, "v05-admin");
         var psBaseDir = Path.Combine(workRoot, "psbase");
+        var keysDir = Path.Combine(workRoot, "keys");
         var corruptDir = Path.Combine(workRoot, "corrupt");
+        var arrayRootDir = Path.Combine(workRoot, "array-root");
         var v04Dir = Path.Combine(workRoot, "v04");
         var emptyDir = Path.Combine(workRoot, "empty");
-        foreach (var d in new[] { v05Dir, v05AdminDir, psBaseDir, corruptDir, v04Dir, emptyDir })
+        foreach (var d in new[] { v05Dir, v05AdminDir, psBaseDir, keysDir, corruptDir, arrayRootDir, v04Dir, emptyDir })
             Directory.CreateDirectory(d);
 
         var v05Json = """{"allowedSids":["S-1-5-21-1"],"defaultImage":"default","images":{"default":{"file":"master.vhdx","password":"secret","adminUser":"vmlab"}}}""";
         var v05AdminJson = """{"allowedSids":["S-1-5-21-1"],"defaultImage":"default","images":{"default":{"file":"master.vhdx","password":"secret","adminUser":"vmlab-admin"}}}""";
         var psBaseJson = """{"allowedSids":["S-1-5-21-1"],"defaultImage":"PSBase","images":{"PSBase":{"file":"PSBase.vhdx","password":"secret","adminUser":"vmlab-admin"}}}""";
+        var keysJson = """{"allowedSids":["S-1-5-21-1"],"defaultImage":"default","images":{"Keys":{"file":"Keys.vhdx","password":"p1","adminUser":"vmlab-admin"},"default":{"file":"master.vhdx","password":"p2","adminUser":"vmlab-admin"}}}""";
+        var corruptWithSecret = """{"allowedSids":["S-1-5-21-1"],"images":{"default":{"file":"master.vhdx","password":"SENTINEL-PASSWORD-XYZ","adminUser":"vmlab-admin"}""";
         var v05Config = Path.Combine(v05Dir, "config.json");
         var v05AdminConfig = Path.Combine(v05AdminDir, "config.json");
         File.WriteAllText(v05Config, v05Json);
         File.WriteAllText(v05AdminConfig, v05AdminJson);
         File.WriteAllText(Path.Combine(psBaseDir, "config.json"), psBaseJson);
-        File.WriteAllText(Path.Combine(corruptDir, "config.json"), "{ invalid json");
+        File.WriteAllText(Path.Combine(keysDir, "config.json"), keysJson);
+        File.WriteAllText(Path.Combine(corruptDir, "config.json"), corruptWithSecret);
+        File.WriteAllText(Path.Combine(arrayRootDir, "config.json"), "[]");
         File.WriteAllText(Path.Combine(v04Dir, "config.json"), """{"allowedSids":["S-1-5-21-1"],"password":"secret"}""");
 
         try
@@ -613,8 +619,14 @@ $v04OverPsBase = try {{ Assert-VmlabVersionCompatible -Tag 'v0.4.0' -DataDir '{p
 $v05OverPsBase = try {{ Assert-VmlabVersionCompatible -Tag 'v0.5.0' -DataDir '{psBaseDir.Replace("'", "''")}'; 'OK' }} catch {{ $_.Exception.Message }}
 Assert-VmlabVersionCompatible -Tag 'v0.6.0' -DataDir '{psBaseDir.Replace("'", "''")}'
 
+$v05OverKeys = try {{ Assert-VmlabVersionCompatible -Tag 'v0.5.0' -DataDir '{keysDir.Replace("'", "''")}'; 'OK' }} catch {{ $_.Exception.Message }}
+$v04WithName = try {{ Assert-VmlabVersionCompatible -Tag 'v0.4.0' -DataDir '{emptyDir.Replace("'", "''")}' -Name 'extra'; 'OK' }} catch {{ $_.Exception.Message }}
+$v04WithStandby = try {{ Assert-VmlabVersionCompatible -Tag 'v0.4.0' -DataDir '{emptyDir.Replace("'", "''")}' -Standby 'off'; 'OK' }} catch {{ $_.Exception.Message }}
+Assert-VmlabVersionCompatible -Tag 'v0.5.0' -DataDir '{emptyDir.Replace("'", "''")}' -Name 'extra' -Standby 'off'
+
 $corruptV04 = try {{ Assert-VmlabVersionCompatible -Tag 'v0.4.0' -DataDir '{corruptDir.Replace("'", "''")}'; 'OK' }} catch {{ $_.Exception.Message }}
 $corruptV05 = try {{ Assert-VmlabVersionCompatible -Tag 'v0.5.0' -DataDir '{corruptDir.Replace("'", "''")}'; 'OK' }} catch {{ $_.Exception.Message }}
+$arrayRootV05 = try {{ Assert-VmlabVersionCompatible -Tag 'v0.5.0' -DataDir '{arrayRootDir.Replace("'", "''")}'; 'OK' }} catch {{ $_.Exception.Message }}
 
 Assert-VmlabVersionCompatible -Tag 'v0.4.0' -DataDir '{v04Dir.Replace("'", "''")}'
 Assert-VmlabVersionCompatible -Tag 'v0.5.0' -DataDir '{v04Dir.Replace("'", "''")}'
@@ -637,8 +649,12 @@ $expectedDataDir = [IO.Path]::Combine([Environment]::GetFolderPath('CommonApplic
     v04OverAdmin = $v04OverAdmin
     v04OverPsBase = $v04OverPsBase
     v05OverPsBase = $v05OverPsBase
+    v05OverKeys = $v05OverKeys
+    v04WithName = $v04WithName
+    v04WithStandby = $v04WithStandby
     corruptV04 = $corruptV04
     corruptV05 = $corruptV05
+    arrayRootV05 = $arrayRootV05
     dataDirMatchesKnownFolder = ($dataDir -eq $expectedDataDir)
 }} | ConvertTo-Json -Compress
 ");
@@ -653,8 +669,19 @@ $expectedDataDir = [IO.Path]::Combine([Environment]::GetFolderPath('CommonApplic
                 Assert.Contains("Refusing to install v0.4.0 over a v0.5+ config", res["v04OverPsBase"]!.GetValue<string>());
                 Assert.Contains("PSBase", res["v05OverPsBase"]!.GetValue<string>());
                 Assert.Contains("vmlab-admin", res["v05OverPsBase"]!.GetValue<string>());
+                // M1: An image named 'Keys' must not shadow IDictionary iteration.
+                Assert.Contains("post-v0.5.0 config", res["v05OverKeys"]!.GetValue<string>());
+                Assert.Contains("vmlab-admin", res["v05OverKeys"]!.GetValue<string>());
+                // M2: Reject -Name and -Standby on releases older than v0.5.0.
+                Assert.Contains("does not support -Name or -Standby", res["v04WithName"]!.GetValue<string>());
+                Assert.Contains("does not support -Name or -Standby", res["v04WithStandby"]!.GetValue<string>());
+                // H1: Malformed config.json fails closed and NEVER leaks plaintext VM passwords.
                 Assert.Contains("Cannot verify existing vmlab config", res["corruptV04"]!.GetValue<string>());
                 Assert.Contains("Cannot verify existing vmlab config", res["corruptV05"]!.GetValue<string>());
+                Assert.DoesNotContain("SENTINEL-PASSWORD-XYZ", res["corruptV04"]!.GetValue<string>());
+                Assert.DoesNotContain("SENTINEL-PASSWORD-XYZ", res["corruptV05"]!.GetValue<string>());
+                // L2: Non-object JSON root fails closed.
+                Assert.Contains("unexpected JSON root", res["arrayRootV05"]!.GetValue<string>());
                 Assert.True(res["dataDirMatchesKnownFolder"]!.GetValue<bool>());
             }
 
@@ -1172,7 +1199,7 @@ try {{
     $sameVerRebootMsg = ($script:hostLog -join ""`n"")
     $script:mockHasVmms = $true
 
-    # 12. Downgrade guard fast-fails before any network call on v0.4.0 and v0.5.0 over post-v0.5.0 adminUser config (H1, M4)
+    # 12. Downgrade guard fast-fails before any network call on explicit -Version AND after Resolve-VmlabLatestTag on bare iex (H1, M4, L1)
     $pf12 = Join-Path $work 'pf12'
     $pd12 = Join-Path $pf12 'pd\vmlab'
     [void][IO.Directory]::CreateDirectory($pd12)
@@ -1186,6 +1213,9 @@ try {{
     $downgradeV04Err = try {{ & ([scriptblock]::Create($testScript)) -Version 'v0.4.0' @imgParams; 'OK' }} catch {{ $_.Exception.Message }}
     $downgradeV05Err = try {{ & ([scriptblock]::Create($testScript)) -Version 'v0.5.0' @imgParams; 'OK' }} catch {{ $_.Exception.Message }}
     $downgradeNetCalls = $script:netCalls
+    $script:netCalls = 0
+    $downgradeBareErr = try {{ $testScript | Invoke-Expression; 'OK' }} catch {{ $_.Exception.Message }}
+    $downgradeBareNetCalls = $script:netCalls
     $downgradeRanStub = Test-Path -LiteralPath $log12
 
     # 13. SHA-256 mismatch blocks execution before stub runs and cleans temp (H5)
@@ -1252,6 +1282,8 @@ try {{
         downgradeV04Err = $downgradeV04Err
         downgradeV05Err = $downgradeV05Err
         downgradeNetCalls = $downgradeNetCalls
+        downgradeBareErr = $downgradeBareErr
+        downgradeBareNetCalls = $downgradeBareNetCalls
         downgradeRanStub = $downgradeRanStub
         hashGateErr = $hashGateErr
         hashRanStub = $hashRanStub
@@ -1351,10 +1383,12 @@ try {{
                 Assert.Contains("After restarting", res["sameVerRebootMsg"]!.GetValue<string>());
                 Assert.DoesNotContain("vmlab is ready", res["sameVerRebootMsg"]!.GetValue<string>());
 
-                // 12. Downgrade guard fast-fails before any network call (H1, M4)
+                // 12. Downgrade guard fast-fails before any network call on explicit -Version and after Resolve-VmlabLatestTag on bare iex (H1, M4, L1)
                 Assert.Contains("Refusing to install v0.4.0 over a v0.5+ config", res["downgradeV04Err"]!.GetValue<string>());
                 Assert.Contains("post-v0.5.0 config", res["downgradeV05Err"]!.GetValue<string>());
                 Assert.Equal(0, res["downgradeNetCalls"]!.GetValue<int>());
+                Assert.Contains("post-v0.5.0 config", res["downgradeBareErr"]!.GetValue<string>());
+                Assert.Equal(1, res["downgradeBareNetCalls"]!.GetValue<int>());
                 Assert.False(res["downgradeRanStub"]!.GetValue<bool>());
 
                 // 13. SHA-256 mismatch gate

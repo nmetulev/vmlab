@@ -25,7 +25,7 @@ Path to a local Windows ISO or VHDX file, forwarded as --image to
 
 .PARAMETER Name
 Optional base image name forwarded as --name to 'vmlab setup' (requires -Eval
-or -Image; 2-40 letters, digits, '.', '_', or '-').
+or -Image; starts with a letter or digit, 2-40 letters, digits, '.', '_', or '-').
 
 .PARAMETER User
 Optional Windows account (DOMAIN\name) forwarded as --user to 'vmlab setup'
@@ -796,18 +796,26 @@ param(
             [Parameter(Mandatory)]
             [string]$Tag,
             [Parameter(Mandatory)]
-            [string]$DataDir
+            [string]$DataDir,
+            [AllowEmptyString()]
+            [string]$Name = '',
+            [AllowEmptyString()]
+            [string]$Standby = ''
         )
 
         $m = [regex]::Match($Tag.Trim(), '^v([0-9]+)\.([0-9]+)\.([0-9]+)')
         if (-not $m.Success) { return }
         $ver = New-Object Version ([int]$m.Groups[1].Value, [int]$m.Groups[2].Value, [int]$m.Groups[3].Value)
+        if ($ver -lt [Version]'0.5.0' -and (-not [string]::IsNullOrWhiteSpace($Name) -or -not [string]::IsNullOrWhiteSpace($Standby))) {
+            throw "Release $Tag does not support -Name or -Standby (added in v0.5.0). Install v0.5.0+ or omit -Name/-Standby."
+        }
         if ($ver -gt [Version]'0.5.0') { return }
 
         $configPath = [IO.Path]::Combine($DataDir, 'config.json')
         if (-not [IO.File]::Exists($configPath)) { return }
 
         # Parse into plain dictionaries (never PSObject) so reserved names like 'PSBase' cannot fail open.
+        # Throw a fixed message on parse/read failure so raw config.json secrets never leak into logs.
         try {
             $rawJson = [IO.File]::ReadAllText($configPath)
             if ($PSVersionTable.PSVersion.Major -ge 6) {
@@ -817,18 +825,20 @@ param(
                 $cfg = (New-Object System.Web.Script.Serialization.JavaScriptSerializer).DeserializeObject($rawJson)
             }
         } catch {
-            throw "Cannot verify existing vmlab config at '$configPath' before installing ${Tag}: $($_.Exception.Message)"
+            throw "Cannot verify existing vmlab config at '$configPath' before installing ${Tag}: failed to read or parse config.json."
         }
         if ($null -eq $cfg -or -not ($cfg -is [System.Collections.IDictionary])) {
             throw "Cannot verify existing vmlab config at '$configPath' before installing ${Tag}: unexpected JSON root."
         }
 
+        # Use IDictionary.GetEnumerator() instead of .Keys so an image named 'Keys' cannot shadow iteration.
         $images = $null
         $hasImages = $false
-        foreach ($k in $cfg.Keys) {
-            if ([string]$k -ieq 'images') {
+        $cfgEnum = ([System.Collections.IDictionary]$cfg).GetEnumerator()
+        while ($cfgEnum.MoveNext()) {
+            if ([string]$cfgEnum.Key -ieq 'images') {
                 $hasImages = $true
-                $images = $cfg[$k]
+                $images = $cfgEnum.Value
                 break
             }
         }
@@ -839,12 +849,15 @@ param(
         }
 
         if ($images -is [System.Collections.IDictionary]) {
-            foreach ($imgKey in $images.Keys) {
-                $entry = $images[$imgKey]
+            $imgEnum = ([System.Collections.IDictionary]$images).GetEnumerator()
+            while ($imgEnum.MoveNext()) {
+                $imgKey = [string]$imgEnum.Key
+                $entry = $imgEnum.Value
                 if (-not ($entry -is [System.Collections.IDictionary])) { continue }
-                foreach ($ek in $entry.Keys) {
-                    if ([string]$ek -ieq 'adminUser') {
-                        $adminUser = if ($null -ne $entry[$ek]) { ([string]$entry[$ek]).Trim() } else { '' }
+                $entryEnum = ([System.Collections.IDictionary]$entry).GetEnumerator()
+                while ($entryEnum.MoveNext()) {
+                    if ([string]$entryEnum.Key -ieq 'adminUser') {
+                        $adminUser = if ($null -ne $entryEnum.Value) { ([string]$entryEnum.Value).Trim() } else { '' }
                         if ($adminUser -and -not $adminUser.Equals('vmlab', [StringComparison]::OrdinalIgnoreCase)) {
                             throw "Refusing to install $Tag over a post-v0.5.0 config at '$configPath': image '$imgKey' uses adminUser '$adminUser', which $Tag would strip from config.json and break PowerShell Direct authentication. Install a newer release or run 'vmlab uninstall --purge' first."
                         }
@@ -941,7 +954,7 @@ param(
     $hasExistingInstall = (Test-Path -LiteralPath $installedExePath -PathType Leaf) -or [IO.Directory]::Exists($dataDir)
     Assert-VmlabInstallPreconditions -Arch $arch -Eval:$Eval -Image $resolvedImage -HasExistingInstall $hasExistingInstall -IsAdmin (Test-VmlabIsAdmin) -RerunCommand $rerunCommand -ScriptUrl $scriptUrl
     if ($requestedTag) {
-        Assert-VmlabVersionCompatible -Tag $requestedTag -DataDir $dataDir
+        Assert-VmlabVersionCompatible -Tag $requestedTag -DataDir $dataDir -Name $Name -Standby $Standby
     }
 
     # $PSVersionTable is a hashtable, so use ContainsKey rather than PSObject.Properties.
@@ -971,7 +984,7 @@ param(
             Write-Host "Resolving latest release from $repo..."
             Resolve-VmlabLatestTag -Repo $repo
         }
-        Assert-VmlabVersionCompatible -Tag $tag -DataDir $dataDir
+        Assert-VmlabVersionCompatible -Tag $tag -DataDir $dataDir -Name $Name -Standby $Standby
 
         $assetName = "vmlab-$arch.exe"
         $sumsUrl = "https://github.com/$repo/releases/download/$tag/SHA256SUMS.txt"
