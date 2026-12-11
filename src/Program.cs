@@ -8,10 +8,7 @@ static class Program
 
     static async Task<int> Main(string[] args)
     {
-        var cmd = args.Length > 0 ? args[0].ToLowerInvariant() : "help";
-        // '--help' anywhere before '--' shows help and runs nothing (after '--' it belongs to the command run in the VM).
-        // For exec, the command can start without '--', so exec looks for '--help' among its own options itself.
-        if ((cmd is "exec" or "ui" ? args.Take(2) : args.TakeWhile(x => x != "--")).Any(x => x is "-h" or "--help" or "/?")) cmd = "help";
+        var cmd = ShouldShowHelp(args) ? "help" : args[0].ToLowerInvariant();
         if (cmd is "setup" or "uninstall") Setup.RedirectIfLogging(args);
         try
         {
@@ -33,6 +30,18 @@ static class Program
         }
     }
 
+    // '--help' anywhere before '--' shows help and runs nothing (after '--' it belongs to the command run in the VM).
+    // exec and ui check for help inside their own parsers so help flags after <vm> or '--' still pass through.
+    internal static bool ShouldShowHelp(string[] args)
+    {
+        if (args.Length == 0) return true;
+        var cmd = args[0].ToLowerInvariant();
+        if (cmd == "help" || IsHelpFlag(cmd)) return true;
+        return cmd is not ("exec" or "ui") && args.TakeWhile(x => x != "--").Any(IsHelpFlag);
+    }
+
+    internal static bool IsHelpFlag(string s) => s is "-h" or "--help" or "/?";
+
     static int Print(string s) { Console.WriteLine(s); return 0; }
 
     public static int Usage() => Print($"""
@@ -44,7 +53,7 @@ static class Program
                                               --static-memory: pin full RAM   --offline: no network
           vmlab exec <vm> [--admin] -- 'cmd'  run PowerShell on the VM's Standard User desktop; quote the command
                                               --admin: elevated (separate admin account, no UI)   --timeout <sec>: 10-3600, default 600
-                                              --json: the result as one JSON object (also for ui and cp)
+                                              --json: one JSON object (also for ui and cp); exec/ui/cp options may go before <vm>
           vmlab exec <vm> --file <script.ps1> run a script file
           vmlab cp <src> <dst>                copy files or folders; prefix the VM side with <vm>:   vmlab cp .\app vm1:C:\app
           vmlab ui <vm> <command> ...         drive app UI in the VM, like 'winapp ui': list-windows, inspect,

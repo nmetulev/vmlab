@@ -22,15 +22,19 @@ static class Cli
                     return 0;
                 }
             case "stop":
-                if (a.Length != 2) throw new ArgumentException("usage: vmlab stop <vm>");
-                Client.Check(await Client.Call(new JsonObject { ["verb"] = "stop", ["name"] = a[1] }, progress: m => Console.Error.WriteLine(m + "...")));
-                Console.WriteLine($"{a[1]} is off; its disk is kept. Start it again with: vmlab start {a[1]}");
-                return 0;
+                {
+                    var vm = ParseSingleVmArgs(a, "usage: vmlab stop <vm>");
+                    Client.Check(await Client.Call(new JsonObject { ["verb"] = "stop", ["name"] = vm }, progress: m => Console.Error.WriteLine(m + "...")));
+                    Console.WriteLine($"{vm} is off; its disk is kept. Start it again with: vmlab start {vm}");
+                    return 0;
+                }
             case "sleep":
-                if (a.Length != 2) throw new ArgumentException("usage: vmlab sleep <vm>");
-                var sleepRes = Client.Check(await Client.Call(new JsonObject { ["verb"] = "sleep", ["name"] = a[1] }, progress: m => Console.Error.WriteLine(m + "...")));
-                Console.WriteLine(SleepMessage(a[1], sleepRes));
-                return 0;
+                {
+                    var vm = ParseSingleVmArgs(a, "usage: vmlab sleep <vm>");
+                    var sleepRes = Client.Check(await Client.Call(new JsonObject { ["verb"] = "sleep", ["name"] = vm }, progress: m => Console.Error.WriteLine(m + "...")));
+                    Console.WriteLine(SleepMessage(vm, sleepRes));
+                    return 0;
+                }
             case "images":
                 {
                     if (a.Length != 1) throw new ArgumentException("usage: vmlab images");
@@ -41,133 +45,94 @@ static class Cli
                 }
             case "image":
                 {
-                    const string usage = "usage: vmlab image rm <image>  |  vmlab image default <image>  |  vmlab image save <vm> --name <image>";
-                    if (a.Length >= 3 && a[1] == "rm" && a.Length == 3)
+                    var (verb, target, newImage) = ParseImageArgs(a);
+                    if (verb == "image-rm")
                     {
-                        Client.Check(await Client.Call(new JsonObject { ["verb"] = "image-rm", ["image"] = a[2] }));
-                        Console.WriteLine($"removed image {a[2]}");
+                        Client.Check(await Client.Call(new JsonObject { ["verb"] = verb, ["image"] = target }));
+                        Console.WriteLine($"removed image {target}");
                     }
-                    else if (a.Length == 3 && a[1] == "default")
+                    else if (verb == "image-default")
                     {
-                        Client.Check(await Client.Call(new JsonObject { ["verb"] = "image-default", ["image"] = a[2] }));
-                        Console.WriteLine($"'{a[2]}' is now the default image for vmlab new");
+                        Client.Check(await Client.Call(new JsonObject { ["verb"] = verb, ["image"] = target }));
+                        Console.WriteLine($"'{target}' is now the default image for vmlab new");
                     }
-                    else if (a.Length == 5 && a[1] == "save" && a[3] == "--name")
+                    else
                     {
-                        var r = Client.Check(await Client.Call(new JsonObject { ["verb"] = "image-save", ["name"] = a[2], ["newImage"] = a[4] }, 3900, m => Console.Error.WriteLine(m + "...")));
-                        Console.WriteLine($"Saved {a[2]} as image '{a[4]}' ({r["sizeGB"]} GB, based on '{r["source"]}'). Use it with: vmlab new --image {a[4]}");
+                        var r = Client.Check(await Client.Call(new JsonObject { ["verb"] = verb, ["name"] = target, ["newImage"] = newImage }, 3900, m => Console.Error.WriteLine(m + "...")));
+                        Console.WriteLine($"Saved {target} as image '{newImage}' ({r["sizeGB"]} GB, based on '{r["source"]}'). Use it with: vmlab new --image {newImage}");
                     }
-                    else throw new ArgumentException(usage);
                     return 0;
                 }
             case "open":
                 {
-                    if (a.Length != 2) throw new ArgumentException("usage: vmlab open <vm>");
+                    var vm = ParseSingleVmArgs(a, "usage: vmlab open <vm>");
                     // vmconnect talks to Hyper-V directly, so it needs Hyper-V rights that vmlab itself doesn't.
                     var me = new WindowsPrincipal(WindowsIdentity.GetCurrent());
                     if (!me.IsInRole(new SecurityIdentifier("S-1-5-32-578")) && !me.IsInRole(WindowsBuiltInRole.Administrator))
                         throw new InvalidOperationException("opening a VM's window needs Hyper-V access. An admin can add you: net localgroup \"Hyper-V Administrators\" %USERNAME% /add (then sign out and in)");
-                    Client.Check(await Client.Call(new JsonObject { ["verb"] = "console", ["name"] = a[1] }));
-                    Process.Start(new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "vmconnect.exe"), ["localhost", a[1]]) { UseShellExecute = false });
-                    Console.WriteLine($"Opened {a[1]}'s window. It is signed in as 'vmlab'; closing the window leaves the VM running.");
+                    Client.Check(await Client.Call(new JsonObject { ["verb"] = "console", ["name"] = vm }));
+                    Process.Start(new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "vmconnect.exe"), ["localhost", vm]) { UseShellExecute = false });
+                    Console.WriteLine($"Opened {vm}'s window. It is signed in as 'vmlab'; closing the window leaves the VM running.");
                     return 0;
                 }
             case "exec":
                 {
-                    if (a.Length < 3) throw new ArgumentException("usage: vmlab exec <vm> [--admin] [--timeout <sec>] [--json] -- <command>   or   --file <script.ps1>");
-                    bool admin = false, json = false; int timeout = 600; string? script = null;
-                    // vmlab's own options come first; the command starts at '--' or at the first other word.
-                    for (int i = 2; i < a.Length; i++)
-                    {
-                        if (a[i] is "-h" or "--help" or "/?") return Program.Usage();
-                        if (a[i] == "--admin") admin = true;
-                        else if (a[i] == "--json") json = true;
-                        else if (a[i] == "--timeout")
-                        {
-                            if (i + 1 >= a.Length || !int.TryParse(a[++i], out timeout) || timeout is < 10 or > 3600) throw new ArgumentException("--timeout needs a number of seconds from 10 to 3600");
-                        }
-                        else if (a[i] == "--file")
-                        {
-                            if (i + 1 >= a.Length) throw new ArgumentException("--file needs the path of a .ps1 script");
-                            script = File.ReadAllText(a[++i]);
-                        }
-                        else if (script is not null) throw new ArgumentException($"unexpected '{a[i]}' after --file <script>");
-                        else if (a[i] == "--") { script = string.Join(" ", a[(i + 1)..]); break; }
-                        else { script = string.Join(" ", a[i..]); break; }
-                    }
-                    if (string.IsNullOrWhiteSpace(script)) throw new ArgumentException("nothing to run");
-                    return await Job(a[1], new JsonObject { ["verb"] = admin ? "exec-admin" : "exec", ["name"] = a[1], ["script"] = script, ["timeout"] = timeout }, timeout, json);
+                    var p = ParseExecArgs(a);
+                    if (p.Help) return Program.Usage();
+                    return await Job(p.Vm, new JsonObject { ["verb"] = p.Admin ? "exec-admin" : "exec", ["name"] = p.Vm, ["script"] = p.Script, ["timeout"] = p.Timeout }, p.Timeout, p.Json);
                 }
             case "cp":
                 {
-                    // --json may go anywhere: neither side of a copy starts with '--'.
-                    bool json = a.Contains("--json"); a = a.Where(x => x != "--json").ToArray();
-                    if (a.Length != 3) throw new ArgumentException("usage: vmlab cp <src> <dst> [--json]  (one side is <vm>:<path>)");
-                    var (srcVm, srcPath) = SplitVm(a[1]); var (dstVm, dstPath) = SplitVm(a[2]);
-                    if ((srcVm is null) == (dstVm is null)) throw new ArgumentException("exactly one side must be <vm>:<path>, e.g. vm1:C:\\app");
-                    var req = srcVm is null
-                        ? new JsonObject { ["verb"] = "cp-in", ["name"] = dstVm, ["src"] = Path.GetFullPath(srcPath), ["dst"] = dstPath }
-                        : new JsonObject { ["verb"] = "cp-out", ["name"] = srcVm, ["src"] = srcPath, ["dst"] = Path.GetFullPath(dstPath) };
-                    return await Job((srcVm ?? dstVm)!, req, null, json);
+                    var p = ParseCpArgs(a);
+                    return await Job(p.Vm, p.Req, null, p.Json);
                 }
             case "ui":
                 {
-                    // Everything after the VM name goes to vmlab-ui in the VM as is: 'vmlab ui vm1 invoke Save -a notepad'.
-                    // --json (anywhere, as with winapp ui) is vmlab's: the result as one JSON object.
-                    bool json = a.Skip(2).Contains("--json"); a = [.. a.Take(2), .. a.Skip(2).Where(x => x != "--json")];
-                    if (a.Length < 3) throw new ArgumentException("usage: vmlab ui <vm> <command> ... [--json]   (vmlab ui <vm> --help lists the commands)");
-                    int timeout = UiTimeout(a[2..]);
-                    return await Job(a[1], new JsonObject { ["verb"] = "ui", ["name"] = a[1], ["args"] = new JsonArray(a[2..].Select(x => (JsonNode)x).ToArray()), ["timeout"] = timeout }, timeout, json);
+                    var p = ParseUiArgs(a);
+                    if (p.Help) return Program.Usage();
+                    return await Job(p.Vm, new JsonObject { ["verb"] = "ui", ["name"] = p.Vm, ["args"] = new JsonArray(p.Args.Select(x => (JsonNode)x).ToArray()), ["timeout"] = p.Timeout }, p.Timeout, p.Json);
                 }
             case "record":
                 {
-                    const string usage = "usage: vmlab record <vm> --start [--fps <n>] [--max-edge <px>] [--cursor] [--duration-sec <n>]   or   vmlab record <vm> --stop <file.mp4>";
-                    if (a.Length < 3) throw new ArgumentException(usage);
-                    if (a[2] == "--stop")
+                    var p = ParseRecordArgs(a);
+                    if (p.StopDst is not null)
                     {
-                        if (a.Length != 4) throw new ArgumentException(usage);
-                        Console.Error.WriteLine($"Stopping the recording of {a[1]}...");
-                        var r = Client.Check(await Client.Call(new JsonObject { ["verb"] = "record-stop", ["name"] = a[1], ["dst"] = Path.GetFullPath(a[3]) }));
-                        Console.WriteLine(RecordSummary(r, Path.GetFullPath(a[3])));
+                        Console.Error.WriteLine($"Stopping the recording of {p.Vm}...");
+                        var r = Client.Check(await Client.Call(p.Req));
+                        Console.WriteLine(RecordSummary(r, p.StopDst));
                         return 0;
                     }
-                    if (a[2] != "--start") throw new ArgumentException(usage);
-                    var req = new JsonObject { ["verb"] = "record-start", ["name"] = a[1] };
-                    for (int i = 3; i < a.Length; i++)
-                    {
-                        if (a[i] == "--cursor") { req["cursor"] = true; continue; }
-                        var flag = a[i];
-                        var key = flag switch { "--fps" => "fps", "--max-edge" => "maxEdge", "--duration-sec" => "durationSec", _ => throw new ArgumentException($"unexpected '{flag}'. {usage}") };
-                        if (i + 1 >= a.Length || !int.TryParse(a[++i], out var n)) throw new ArgumentException($"{flag} needs a number");
-                        req[key] = n;
-                    }
-                    Client.Check(await Client.Call(req));
-                    var auto = req["durationSec"]?.GetValue<int>() is > 0 and var d ? $"; it stops by itself after {d} s" : "";
-                    Console.WriteLine($"Recording {a[1]}'s screen{auto}. Save it with: vmlab record {a[1]} --stop <file.mp4>");
+                    Client.Check(await Client.Call(p.Req));
+                    var auto = p.Req["durationSec"]?.GetValue<int>() is > 0 and var d ? $"; it stops by itself after {d} s" : "";
+                    Console.WriteLine($"Recording {p.Vm}'s screen{auto}. Save it with: vmlab record {p.Vm} --stop <file.mp4>");
                     return 0;
                 }
             case "start":
-                if (a.Length != 2) throw new ArgumentException("usage: vmlab start <vm>");
-                Client.Check(await Client.Call(new JsonObject { ["verb"] = "start", ["name"] = a[1] }, progress: m => Console.Error.WriteLine(m + "...")));
-                Console.Error.WriteLine($"{a[1]} is ready");
-                return 0;
+                {
+                    var vm = ParseSingleVmArgs(a, "usage: vmlab start <vm>");
+                    Client.Check(await Client.Call(new JsonObject { ["verb"] = "start", ["name"] = vm }, progress: m => Console.Error.WriteLine(m + "...")));
+                    Console.Error.WriteLine($"{vm} is ready");
+                    return 0;
+                }
             case "reset":
                 {
-                    if (a.Length != 2) throw new ArgumentException("usage: vmlab reset <vm>");
-                    var r = Client.Check(await Client.Call(new JsonObject { ["verb"] = "reset", ["name"] = a[1] }, progress: m => Console.Error.WriteLine(m + "...")));
-                    Console.Error.WriteLine($"{a[1]} is reset ({r["sec"]} s)");
+                    var vm = ParseSingleVmArgs(a, "usage: vmlab reset <vm>");
+                    var r = Client.Check(await Client.Call(new JsonObject { ["verb"] = "reset", ["name"] = vm }, progress: m => Console.Error.WriteLine(m + "...")));
+                    Console.Error.WriteLine($"{vm} is reset ({r["sec"]} s)");
                     return 0;
                 }
             case "screenshot":
-                if (a.Length != 3) throw new ArgumentException("usage: vmlab screenshot <vm> <file.png>");
-                Client.Check(await Client.Call(new JsonObject { ["verb"] = "screenshot", ["name"] = a[1], ["dst"] = Path.GetFullPath(a[2]) }));
-                return 0;
+                {
+                    var (vm, dst) = ParseScreenshotArgs(a);
+                    Client.Check(await Client.Call(new JsonObject { ["verb"] = "screenshot", ["name"] = vm, ["dst"] = dst }));
+                    return 0;
+                }
             case "rm":
                 {
-                    if (a.Length < 2) throw new ArgumentException("usage: vmlab rm <vm> [<vm>...]   or   vmlab rm --all");
-                    var names = a[1] == "--all"
+                    var (all, requested) = ParseRmArgs(a);
+                    var names = all
                         ? Client.Check(await Client.Call(new JsonObject { ["verb"] = "list" }))["vms"]!.AsArray().Select(v => v!["name"]!.GetValue<string>()).ToArray()
-                        : a[1..];
+                        : requested;
                     if (names.Length == 0) Console.WriteLine("no VMs");
                     int failed = 0;
                     foreach (var vm in names)
@@ -180,8 +145,7 @@ static class Cli
                 }
             case "list":
                 {
-                    bool json = a.Length == 2 && a[1] == "--json";
-                    if (a.Length > 2 || (a.Length == 2 && !json)) throw new ArgumentException("usage: vmlab list [--json]");
+                    bool json = ParseListArgs(a);
                     var r = Client.Check(await Client.Call(new JsonObject { ["verb"] = "list" }));
                     var vms = r["vms"]!.AsArray();
                     if (json) { Console.WriteLine(vms.ToJsonString()); return 0; }
@@ -279,6 +243,228 @@ static class Cli
             req["name"] = flag;
         }
         return req;
+    }
+
+    internal sealed record ExecArgs(string Vm, bool Admin, bool Json, int Timeout, string Script, bool Help = false);
+
+    internal static ExecArgs ParseExecArgs(string[] a, Func<string, string>? readFile = null)
+    {
+        const string usage = "usage: vmlab exec <vm> [--admin] [--timeout <sec>] [--json] -- <command>   or   --file <script.ps1>";
+        readFile ??= File.ReadAllText;
+        string? vm = null, scriptFile = null, script = null;
+        bool admin = false, json = false;
+        int timeout = 600;
+        // vmlab's own options may appear before or after <vm>; the command starts at '--' or at the first other word after <vm>.
+        for (int i = 1; i < a.Length; i++)
+        {
+            var tok = a[i];
+            if (Program.IsHelpFlag(tok)) return new ExecArgs("", false, false, 600, "", Help: true);
+            if (tok == "--admin") admin = true;
+            else if (tok == "--json") json = true;
+            else if (tok == "--timeout")
+            {
+                if (i + 1 >= a.Length || !int.TryParse(a[++i], out timeout) || timeout is < 10 or > 3600)
+                    throw new ArgumentException("--timeout needs a number of seconds from 10 to 3600");
+            }
+            else if (tok == "--file")
+            {
+                if (scriptFile is not null) throw new ArgumentException("unexpected '--file' after --file <script>");
+                if (i + 1 >= a.Length) throw new ArgumentException("--file needs the path of a .ps1 script");
+                scriptFile = a[++i];
+            }
+            else if (tok == "--")
+            {
+                if (vm is null) throw new ArgumentException($"missing VM name before '--'. {usage}");
+                if (scriptFile is not null) throw new ArgumentException("unexpected '--' after --file <script>");
+                script = string.Join(" ", a[(i + 1)..]);
+                break;
+            }
+            else if (vm is null)
+            {
+                if (tok.StartsWith('-')) throw new ArgumentException($"unknown option '{tok}' (expected a VM name). {usage}");
+                vm = tok;
+            }
+            else if (scriptFile is not null)
+            {
+                throw new ArgumentException($"unexpected '{tok}' after --file <script>");
+            }
+            else if (tok.StartsWith('-'))
+            {
+                throw new ArgumentException($"unknown option '{tok}' (use '--' before a command starting with '-'). {usage}");
+            }
+            else
+            {
+                script = string.Join(" ", a[i..]);
+                break;
+            }
+        }
+        if (vm is null || a.Length < 3) throw new ArgumentException(usage);
+        if (scriptFile is not null) script = readFile(scriptFile);
+        if (string.IsNullOrWhiteSpace(script)) throw new ArgumentException("nothing to run");
+        return new ExecArgs(vm, admin, json, timeout, script);
+    }
+
+    internal sealed record UiArgsResult(string Vm, string[] Args, bool Json, int Timeout, bool Help = false);
+
+    internal static UiArgsResult ParseUiArgs(string[] a)
+    {
+        const string usage = "usage: vmlab ui <vm> <command> ... [--json]   (vmlab ui <vm> --help lists the commands)";
+        // Everything after the VM name goes to vmlab-ui in the VM as is: 'vmlab ui vm1 invoke Save -a notepad'.
+        // --json anywhere (including before <vm>, unless after an explicit '--' right after <vm>) is vmlab's.
+        bool json = false;
+        var rest = new List<string>(Math.Max(0, a.Length - 1));
+        for (int i = 1; i < a.Length; i++)
+        {
+            var tok = a[i];
+            if (rest.Count == 0 && Program.IsHelpFlag(tok))
+                return new UiArgsResult("", [], false, 60, Help: true);
+            if (tok == "--" && rest.Count == 1 && !rest[0].StartsWith('-'))
+            {
+                rest.AddRange(a[(i + 1)..]);
+                break;
+            }
+            if (tok == "--json") json = true;
+            else rest.Add(tok);
+        }
+        if (rest.Count == 0) throw new ArgumentException(usage);
+        if (rest[0].StartsWith('-')) throw new ArgumentException($"unknown option '{rest[0]}' (expected a VM name). {usage}");
+        if (rest.Count < 2) throw new ArgumentException(usage);
+        var uiArgs = rest.Skip(1).ToArray();
+        return new UiArgsResult(rest[0], uiArgs, json, UiTimeout(uiArgs));
+    }
+
+    internal sealed record CpArgs(string Vm, JsonObject Req, bool Json);
+
+    internal static CpArgs ParseCpArgs(string[] a)
+    {
+        const string usage = "usage: vmlab cp <src> <dst> [--json]  (one side is <vm>:<path>)";
+        bool json = false, afterSep = false;
+        var pos = new List<string>(2);
+        for (int i = 1; i < a.Length; i++)
+        {
+            var tok = a[i];
+            if (!afterSep && tok == "--") { afterSep = true; continue; }
+            if (!afterSep && tok == "--json") { json = true; continue; }
+            if (!afterSep && tok.StartsWith('-')) throw new ArgumentException($"unknown option '{tok}'. {usage}");
+            pos.Add(tok);
+        }
+        if (pos.Count != 2) throw new ArgumentException(usage);
+        var (srcVm, srcPath) = SplitVm(pos[0]); var (dstVm, dstPath) = SplitVm(pos[1]);
+        if ((srcVm is null) == (dstVm is null)) throw new ArgumentException("exactly one side must be <vm>:<path>, e.g. vm1:C:\\app");
+        var req = srcVm is null
+            ? new JsonObject { ["verb"] = "cp-in", ["name"] = dstVm, ["src"] = Path.GetFullPath(srcPath), ["dst"] = dstPath }
+            : new JsonObject { ["verb"] = "cp-out", ["name"] = srcVm, ["src"] = srcPath, ["dst"] = Path.GetFullPath(dstPath) };
+        return new CpArgs((srcVm ?? dstVm)!, req, json);
+    }
+
+    internal static bool ParseListArgs(string[] a)
+    {
+        const string usage = "usage: vmlab list [--json]";
+        bool json = false;
+        for (int i = 1; i < a.Length; i++)
+        {
+            if (a[i] == "--json") json = true;
+            else if (a[i].StartsWith('-')) throw new ArgumentException($"unknown option '{a[i]}'. {usage}");
+            else throw new ArgumentException(usage);
+        }
+        return json;
+    }
+
+    static string[] ParsePositional(string[] a, int start, int count, string firstExpected, string usage)
+    {
+        if (a.Length > start && a[start].StartsWith('-'))
+            throw new ArgumentException($"unknown option '{a[start]}' (expected {firstExpected}). {usage}");
+        for (int i = start + 1; i < a.Length; i++)
+            if (a[i].StartsWith('-'))
+                throw new ArgumentException($"unknown option '{a[i]}'. {usage}");
+        if (a.Length - start != count)
+            throw new ArgumentException(usage);
+        return a[start..];
+    }
+
+    internal static string ParseSingleVmArgs(string[] a, string usage) =>
+        ParsePositional(a, 1, 1, "a VM name", usage)[0];
+
+    internal static (string Vm, string Dst) ParseScreenshotArgs(string[] a)
+    {
+        var p = ParsePositional(a, 1, 2, "a VM name", "usage: vmlab screenshot <vm> <file.png>");
+        return (p[0], Path.GetFullPath(p[1]));
+    }
+
+    internal sealed record RecordArgs(string Vm, JsonObject Req, string? StopDst);
+
+    internal static RecordArgs ParseRecordArgs(string[] a)
+    {
+        const string usage = "usage: vmlab record <vm> --start [--fps <n>] [--max-edge <px>] [--cursor] [--duration-sec <n>]   or   vmlab record <vm> --stop <file.mp4>";
+        if (a.Length > 1 && a[1].StartsWith('-'))
+            throw new ArgumentException(a[1] is "--start" or "--stop" or "--fps" or "--max-edge" or "--cursor" or "--duration-sec"
+                ? $"unexpected option '{a[1]}' before <vm> (put the VM name first). {usage}"
+                : $"unknown option '{a[1]}' (expected a VM name). {usage}");
+        if (a.Length < 3) throw new ArgumentException(usage);
+        var vm = a[1];
+        if (a[2] == "--stop")
+        {
+            if (a.Length != 4) throw new ArgumentException(usage);
+            if (a[3].StartsWith('-')) throw new ArgumentException($"unexpected '{a[3]}'. {usage}");
+            var dst = Path.GetFullPath(a[3]);
+            return new RecordArgs(vm, new JsonObject { ["verb"] = "record-stop", ["name"] = vm, ["dst"] = dst }, dst);
+        }
+        if (a[2] != "--start") throw new ArgumentException(usage);
+        var req = new JsonObject { ["verb"] = "record-start", ["name"] = vm };
+        for (int i = 3; i < a.Length; i++)
+        {
+            if (a[i] == "--cursor") { req["cursor"] = true; continue; }
+            var flag = a[i];
+            var key = flag switch { "--fps" => "fps", "--max-edge" => "maxEdge", "--duration-sec" => "durationSec", _ => throw new ArgumentException($"unexpected '{flag}'. {usage}") };
+            if (i + 1 >= a.Length || !int.TryParse(a[++i], out var n)) throw new ArgumentException($"{flag} needs a number");
+            req[key] = n;
+        }
+        return new RecordArgs(vm, req, null);
+    }
+
+    internal static (bool All, string[] Names) ParseRmArgs(string[] a)
+    {
+        const string usage = "usage: vmlab rm <vm> [<vm>...]   or   vmlab rm --all";
+        if (a.Length < 2) throw new ArgumentException(usage);
+        if (a[1] == "--all")
+        {
+            if (a.Length != 2) throw new ArgumentException(usage);
+            return (true, []);
+        }
+        foreach (var arg in a[1..])
+        {
+            if (arg == "--all") throw new ArgumentException(usage);
+            if (arg.StartsWith('-')) throw new ArgumentException($"unknown option '{arg}' (expected a VM name). {usage}");
+        }
+        return (false, a[1..]);
+    }
+
+    internal static (string Verb, string Target, string? NewImage) ParseImageArgs(string[] a)
+    {
+        const string usage = "usage: vmlab image rm <image>  |  vmlab image default <image>  |  vmlab image save <vm> --name <image>";
+        if (a.Length < 2) throw new ArgumentException(usage);
+        if (a[1] == "rm")
+            return ("image-rm", ParsePositional(a, 2, 1, "an image name", usage)[0], null);
+        if (a[1] == "default")
+            return ("image-default", ParsePositional(a, 2, 1, "an image name", usage)[0], null);
+        if (a[1] == "save")
+        {
+            if (a.Length > 2 && a[2].StartsWith('-'))
+                throw new ArgumentException(a[2] == "--name"
+                    ? $"unexpected option '--name' before <vm> (put the VM name first). {usage}"
+                    : $"unknown option '{a[2]}' (expected a VM name). {usage}");
+            if (a.Length != 5 || a[3] != "--name")
+            {
+                if (a.Skip(2).FirstOrDefault(x => x.StartsWith('-') && x != "--name") is { } flag)
+                    throw new ArgumentException($"unknown option '{flag}'. {usage}");
+                throw new ArgumentException(usage);
+            }
+            if (a[4].StartsWith('-'))
+                throw new ArgumentException($"unknown option '{a[4]}' (expected an image name after --name). {usage}");
+            return ("image-save", a[2], a[4]);
+        }
+        if (a[1].StartsWith('-')) throw new ArgumentException($"unknown option '{a[1]}'. {usage}");
+        throw new ArgumentException(usage);
     }
 
     internal static string Memory(JsonObject v)
