@@ -375,7 +375,7 @@ param(
                     if ($null -ne $webResp -and $webResp -is [Net.HttpWebResponse]) {
                         $response = [Net.HttpWebResponse]$webResp
                     } else {
-                        throw
+                        throw "Failed to download '$currentUrl': $($_.Exception.Message)"
                     }
                 }
 
@@ -791,6 +791,36 @@ param(
         return [bool](Get-Service -Name 'vmms' -ErrorAction SilentlyContinue)
     }
 
+    function Assert-VmlabDataDirTrusted {
+        param(
+            [Parameter(Mandatory)]
+            [string]$DataDir,
+            [string[]]$TrustedOwnerSids = @(
+                'S-1-5-18',                                                      # LocalSystem
+                'S-1-5-32-544',                                                  # Builtin Administrators
+                'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464' # TrustedInstaller
+            )
+        )
+
+        $attrs = [IO.FileAttributes]0
+        try {
+            $attrs = [IO.File]::GetAttributes($DataDir)
+        } catch [IO.FileNotFoundException], [IO.DirectoryNotFoundException] {
+            return $false
+        }
+        if (($attrs -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+            throw "$DataDir is a link (junction or symlink), which vmlab never makes. Delete it, then run install again."
+        }
+        if (($attrs -band [IO.FileAttributes]::Directory) -eq 0) {
+            throw "$DataDir is not a directory. Delete it, then run install again."
+        }
+        $ownerSid = (Get-Acl -LiteralPath $DataDir).GetOwner([Security.Principal.SecurityIdentifier]).Value
+        if ($TrustedOwnerSids -notcontains $ownerSid) {
+            throw "$DataDir was not created by an administrator (owner: $ownerSid), so install.ps1 cannot trust it. Delete it, then run install again."
+        }
+        return $true
+    }
+
     function Assert-VmlabVersionCompatible {
         param(
             [Parameter(Mandatory)]
@@ -800,70 +830,140 @@ param(
             [AllowEmptyString()]
             [string]$Name = '',
             [AllowEmptyString()]
-            [string]$Standby = ''
+            [string]$Standby = '',
+            [string[]]$TrustedOwnerSids = @(
+                'S-1-5-18',
+                'S-1-5-32-544',
+                'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464'
+            ),
+            [int]$MaxConfigBytes = 1048576
         )
 
-        $m = [regex]::Match($Tag.Trim(), '^v([0-9]+)\.([0-9]+)\.([0-9]+)')
+        $m = [regex]::Match($Tag.Trim(), '^v([0-9]+)\.([0-9]+)\.([0-9]+)(-[0-9A-Za-z.-]+)?$')
         if (-not $m.Success) { return }
         $ver = New-Object Version ([int]$m.Groups[1].Value, [int]$m.Groups[2].Value, [int]$m.Groups[3].Value)
-        if ($ver -lt [Version]'0.5.0' -and (-not [string]::IsNullOrWhiteSpace($Name) -or -not [string]::IsNullOrWhiteSpace($Standby))) {
-            throw "Release $Tag does not support -Name or -Standby (added in v0.5.0). Install v0.5.0+ or omit -Name/-Standby."
+        $isPrerelease = $m.Groups[4].Success
+        if ($ver -lt [Version]'0.5.0' -and -not [string]::IsNullOrWhiteSpace($Name)) {
+            throw "Release $Tag does not support -Name (added in v0.5.0). Install v0.5.0+ or omit -Name."
+        }
+        if (($ver -lt [Version]'0.5.0' -or ($ver -eq [Version]'0.5.0' -and $isPrerelease)) -and -not [string]::IsNullOrWhiteSpace($Standby)) {
+            throw "Release $Tag does not support -Standby (added in v0.5.0). Install v0.5.0+ or omit -Standby."
         }
         if ($ver -gt [Version]'0.5.0') { return }
 
-        $configPath = [IO.Path]::Combine($DataDir, 'config.json')
-        if (-not [IO.File]::Exists($configPath)) { return }
+        if (-not (Assert-VmlabDataDirTrusted -DataDir $DataDir -TrustedOwnerSids $TrustedOwnerSids)) { return }
 
-        # Parse into plain dictionaries (never PSObject) so reserved names like 'PSBase' cannot fail open.
-        # Throw a fixed message on parse/read failure so raw config.json secrets never leak into logs.
+        $configPath = [IO.Path]::Combine($DataDir, 'config.json')
+        $cfgAttrs = [IO.FileAttributes]0
         try {
-            $rawJson = [IO.File]::ReadAllText($configPath)
-            if ($PSVersionTable.PSVersion.Major -ge 6) {
-                $cfg = $rawJson | ConvertFrom-Json -AsHashtable
-            } else {
+            $cfgAttrs = [IO.File]::GetAttributes($configPath)
+        } catch [IO.FileNotFoundException], [IO.DirectoryNotFoundException] {
+            return
+        }
+        if (($cfgAttrs -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+            throw "$configPath is a link (junction or symlink), which vmlab never makes. Delete it, then run install again."
+        }
+        if (($cfgAttrs -band [IO.FileAttributes]::Directory) -ne 0) {
+            throw "$configPath is not a file. Delete it, then run install again."
+        }
+        if ((New-Object IO.FileInfo $configPath).Length -gt $MaxConfigBytes) {
+            throw "Cannot verify existing vmlab config at '$configPath' before installing ${Tag}: config.json exceeds $MaxConfigBytes bytes."
+        }
+
+        # On PS 7+, parse directly with System.Text.Json.JsonDocument (avoids ConvertFrom-Json pipeline Module Logging).
+        # On PS 5.1, scrub $global:Error on parse failure so JavaScriptSerializer cannot retain raw config.json passwords.
+        $hasImages = $false
+        $badAdminImg = ''
+        $badAdminUser = ''
+        $errBefore = $global:Error.Count
+        if ($PSVersionTable.PSVersion.Major -ge 6) {
+            $doc = $null
+            try {
+                $rawJson = [IO.File]::ReadAllText($configPath)
+                $doc = [System.Text.Json.JsonDocument]::Parse($rawJson)
+            } catch {
+                while ($global:Error.Count -gt $errBefore) { $global:Error.RemoveAt(0) }
+                throw "Cannot verify existing vmlab config at '$configPath' before installing ${Tag}: failed to read or parse config.json."
+            }
+            try {
+                if ($doc.RootElement.ValueKind -ne [System.Text.Json.JsonValueKind]::Object) {
+                    throw "Cannot verify existing vmlab config at '$configPath' before installing ${Tag}: unexpected JSON root."
+                }
+                foreach ($prop in $doc.RootElement.EnumerateObject()) {
+                    if ($prop.Name.Equals('images', [StringComparison]::OrdinalIgnoreCase)) {
+                        $hasImages = $true
+                        if ($ver -ge [Version]'0.5.0' -and $prop.Value.ValueKind -eq [System.Text.Json.JsonValueKind]::Object) {
+                            foreach ($imgProp in $prop.Value.EnumerateObject()) {
+                                if ($imgProp.Value.ValueKind -ne [System.Text.Json.JsonValueKind]::Object) { continue }
+                                foreach ($field in $imgProp.Value.EnumerateObject()) {
+                                    if ($field.Name.Equals('adminUser', [StringComparison]::OrdinalIgnoreCase) -and $field.Value.ValueKind -eq [System.Text.Json.JsonValueKind]::String) {
+                                        $au = $field.Value.GetString().Trim()
+                                        if ($au -and -not $au.Equals('vmlab', [StringComparison]::OrdinalIgnoreCase)) {
+                                            $badAdminImg = $imgProp.Name
+                                            $badAdminUser = $au
+                                            break
+                                        }
+                                    }
+                                }
+                                if ($badAdminImg) { break }
+                            }
+                        }
+                        break
+                    }
+                }
+            } finally {
+                if ($null -ne $doc) { $doc.Dispose() }
+            }
+        } else {
+            try {
+                $rawJson = [IO.File]::ReadAllText($configPath)
                 Add-Type -AssemblyName System.Web.Extensions
                 $cfg = (New-Object System.Web.Script.Serialization.JavaScriptSerializer).DeserializeObject($rawJson)
+            } catch {
+                while ($global:Error.Count -gt $errBefore) { $global:Error.RemoveAt(0) }
+                throw "Cannot verify existing vmlab config at '$configPath' before installing ${Tag}: failed to read or parse config.json."
             }
-        } catch {
-            throw "Cannot verify existing vmlab config at '$configPath' before installing ${Tag}: failed to read or parse config.json."
-        }
-        if ($null -eq $cfg -or -not ($cfg -is [System.Collections.IDictionary])) {
-            throw "Cannot verify existing vmlab config at '$configPath' before installing ${Tag}: unexpected JSON root."
+            if ($null -eq $cfg -or -not ($cfg -is [System.Collections.IDictionary])) {
+                throw "Cannot verify existing vmlab config at '$configPath' before installing ${Tag}: unexpected JSON root."
+            }
+            $images = $null
+            $cfgEnum = ([System.Collections.IDictionary]$cfg).GetEnumerator()
+            while ($cfgEnum.MoveNext()) {
+                if ([string]$cfgEnum.Key -ieq 'images') {
+                    $hasImages = $true
+                    $images = $cfgEnum.Value
+                    break
+                }
+            }
+            if ($hasImages -and $ver -ge [Version]'0.5.0' -and ($images -is [System.Collections.IDictionary])) {
+                $imgEnum = ([System.Collections.IDictionary]$images).GetEnumerator()
+                while ($imgEnum.MoveNext()) {
+                    $imgKey = [string]$imgEnum.Key
+                    $entry = $imgEnum.Value
+                    if (-not ($entry -is [System.Collections.IDictionary])) { continue }
+                    $entryEnum = ([System.Collections.IDictionary]$entry).GetEnumerator()
+                    while ($entryEnum.MoveNext()) {
+                        if ([string]$entryEnum.Key -ieq 'adminUser') {
+                            $au = if ($null -ne $entryEnum.Value) { ([string]$entryEnum.Value).Trim() } else { '' }
+                            if ($au -and -not $au.Equals('vmlab', [StringComparison]::OrdinalIgnoreCase)) {
+                                $badAdminImg = $imgKey
+                                $badAdminUser = $au
+                                break
+                            }
+                        }
+                    }
+                    if ($badAdminImg) { break }
+                }
+            }
         }
 
-        # Use IDictionary.GetEnumerator() instead of .Keys so an image named 'Keys' cannot shadow iteration.
-        $images = $null
-        $hasImages = $false
-        $cfgEnum = ([System.Collections.IDictionary]$cfg).GetEnumerator()
-        while ($cfgEnum.MoveNext()) {
-            if ([string]$cfgEnum.Key -ieq 'images') {
-                $hasImages = $true
-                $images = $cfgEnum.Value
-                break
-            }
-        }
         if (-not $hasImages) { return }
 
         if ($ver -lt [Version]'0.5.0') {
             throw "Refusing to install $Tag over a v0.5+ config at '$configPath': vmlab < v0.5.0 cannot read multi-image config.json and would erase registered images and VM passwords. Upgrade to v0.5.0+ or run 'vmlab uninstall --purge' first."
         }
-
-        if ($images -is [System.Collections.IDictionary]) {
-            $imgEnum = ([System.Collections.IDictionary]$images).GetEnumerator()
-            while ($imgEnum.MoveNext()) {
-                $imgKey = [string]$imgEnum.Key
-                $entry = $imgEnum.Value
-                if (-not ($entry -is [System.Collections.IDictionary])) { continue }
-                $entryEnum = ([System.Collections.IDictionary]$entry).GetEnumerator()
-                while ($entryEnum.MoveNext()) {
-                    if ([string]$entryEnum.Key -ieq 'adminUser') {
-                        $adminUser = if ($null -ne $entryEnum.Value) { ([string]$entryEnum.Value).Trim() } else { '' }
-                        if ($adminUser -and -not $adminUser.Equals('vmlab', [StringComparison]::OrdinalIgnoreCase)) {
-                            throw "Refusing to install $Tag over a post-v0.5.0 config at '$configPath': image '$imgKey' uses adminUser '$adminUser', which $Tag would strip from config.json and break PowerShell Direct authentication. Install a newer release or run 'vmlab uninstall --purge' first."
-                        }
-                    }
-                }
-            }
+        if ($badAdminImg) {
+            throw "Refusing to install $Tag over a post-v0.5.0 config at '$configPath': image '$badAdminImg' uses adminUser '$badAdminUser', which $Tag would strip from config.json and break PowerShell Direct authentication. Install a newer release or run 'vmlab uninstall --purge' first."
         }
     }
 
@@ -951,8 +1051,10 @@ param(
     $setupArgs = @(Get-VmlabSetupArguments -Eval:$Eval -Image $resolvedImage -Name $Name -User $User -Standby $Standby -Force:$Force)
     $requestedTag = if (-not [string]::IsNullOrWhiteSpace($Version)) { Get-VmlabNormalizedTag -Version $Version } else { '' }
     $rerunCommand = Get-VmlabRerunCommand -Version $requestedTag -Eval:$Eval -Image $resolvedImage -Name $Name -User $User -Standby $Standby -Force:$Force -AllowUnsigned:$AllowUnsigned -Url $scriptUrl
-    $hasExistingInstall = (Test-Path -LiteralPath $installedExePath -PathType Leaf) -or [IO.Directory]::Exists($dataDir)
-    Assert-VmlabInstallPreconditions -Arch $arch -Eval:$Eval -Image $resolvedImage -HasExistingInstall $hasExistingInstall -IsAdmin (Test-VmlabIsAdmin) -RerunCommand $rerunCommand -ScriptUrl $scriptUrl
+    $isAdmin = Test-VmlabIsAdmin
+    $dataDirTrusted = if ($isAdmin) { Assert-VmlabDataDirTrusted -DataDir $dataDir } else { $false }
+    $hasExistingInstall = (Test-Path -LiteralPath $installedExePath -PathType Leaf) -or $dataDirTrusted
+    Assert-VmlabInstallPreconditions -Arch $arch -Eval:$Eval -Image $resolvedImage -HasExistingInstall $hasExistingInstall -IsAdmin $isAdmin -RerunCommand $rerunCommand -ScriptUrl $scriptUrl
     if ($requestedTag) {
         Assert-VmlabVersionCompatible -Tag $requestedTag -DataDir $dataDir -Name $Name -Standby $Standby
     }
