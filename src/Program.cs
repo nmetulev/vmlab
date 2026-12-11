@@ -76,8 +76,9 @@ static class Program
           vmlab mcp [--root <folder>]         run as an MCP server (for agents); files on this PC can only be
                                               copied from or to <folder> (default: the current folder)
 
-        Setup (as admin):  vmlab setup --image <windows.vhdx | windows.iso> [--name <image>]   (default name: default)
-                    or:    vmlab setup --eval [--name <image>]   (Microsoft's free 90-day Windows 11 Enterprise evaluation, x64)
+        Setup (as admin):  vmlab setup --image <windows.vhdx | windows.iso> [--name <image>] [--provision <file>]
+                    or:    vmlab setup --eval [--name <image>] [--provision <file>]   (free 90-day Win11 Enterprise eval, x64)
+                           --provision: run a .ps1 or WinGet config (.dsc.yaml/.winget/.yaml) as vmlab-admin (machine-wide) before sealing
                            Rebuilding an image deletes its VMs: add --force.
         Standby pool:            vmlab setup --standby on|off   (default: on for single-user PCs, off on shared hosts)
         Let another user in:     vmlab setup --user <DOMAIN\name>

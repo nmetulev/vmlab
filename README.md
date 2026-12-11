@@ -111,10 +111,33 @@ vmlab images
 #   default        * Windows 11 Enterprise, 26100.1742                 19.9 GB  2 VMs
 #   win10-ltsc       Windows 10 Enterprise LTSC Evaluation, 19044.1288  8.3 GB  2 VMs
 ```
-- **Save a prepared VM as an image** (tools installed, settings made): `vmlab stop vm1`, then
-  `vmlab image save vm1 --name with-tools`. New VMs from it start with everything that was on vm1's disk. The VM must be
-  stopped with `vmlab stop` first, so Windows has written everything to disk. It is not sysprepped: it keeps the same
-  guest accounts and password.
+- **Provision a base image during `vmlab setup`** (automated, repeatable builds from an ISO, VHDX, or `--eval`):
+  pass `--provision <file>` with `--image` or `--eval` to run a PowerShell script (`.ps1`) or a WinGet Configuration
+  file (`.dsc.yaml`, `.winget`, or `.yaml`) elevated inside the build VM during first boot, right before the image is
+  sealed:
+  ```powershell
+  # PowerShell provisioning script (for example, turning Developer Mode off or applying custom Windows settings)
+  vmlab setup --eval --name clean-retail --provision .\clean-retail.ps1
+
+  # WinGet Configuration file (runs winget configure -f <file> --accept-configuration-agreements --disable-interactivity)
+  vmlab setup --eval --name dev-box --provision .\dev-box.dsc.yaml
+  ```
+  The staged file is deleted before the image is sealed. Provisioning runs elevated as `vmlab-admin` (a separate profile
+  from the interactive Standard User `vmlab`), so use `--provision` for machine-wide settings (`HKLM`, machine-scope
+  installs). For per-user `vmlab` desktop settings or per-user MSIX apps, customize a VM with `vmlab exec` and save it
+  with `vmlab image save`. If the script or `winget configure` exits non-zero — or if `winget.exe` is not installed on
+  that Windows image (such as Windows LTSC) — setup aborts, removes the build VM and temporary disk, and leaves existing
+  images untouched.
+- **Save a prepared VM as an image** (fast ~2-minute derived image from an existing base image, without rebuilding
+  Windows from an ISO): customize a VM, shut it down cleanly with `vmlab stop`, and save it:
+  ```powershell
+  vmlab new prep
+  vmlab exec prep --admin -- 'choco install git -y'
+  vmlab stop prep
+  vmlab image save prep --name with-tools
+  ```
+  New VMs from `with-tools` start with everything that was on `prep`'s disk. The VM must be stopped with `vmlab stop`
+  first, so Windows has written everything to disk. It is not sysprepped: it keeps the same guest accounts and password.
 - `vmlab image default <name>` changes which image `vmlab new` uses; `vmlab image rm <name>` deletes an image no VM
   uses any more.
 - Rebuilding an image (`vmlab setup --image <file> --name <name>`) deletes only the VMs made from that image, and only
