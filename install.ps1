@@ -69,6 +69,11 @@ Piping to Invoke-Expression (irm ... | iex) executes the top-level param block
 in the caller's scope, which sets variables named Version, Eval, Image, Name,
 User, Standby, Force, and AllowUnsigned in that shell. Use
 & ([scriptblock]::Create((irm ...))) to avoid modifying caller variables.
+
+Auto-elevation re-fetches main/install.ps1 over HTTPS inside the elevated
+process and verifies that its SHA-256 matches the running script. To run a
+pinned release tag, commit, or locally saved copy of install.ps1, open an
+Administrator PowerShell terminal and run it directly.
 #>
 [CmdletBinding(PositionalBinding = $false)]
 param(
@@ -616,6 +621,8 @@ param(
             [AllowEmptyString()]
             [string]$User = '',
             [AllowEmptyString()]
+            [string]$UserSid = '',
+            [AllowEmptyString()]
             [string]$Standby = '',
             [switch]$Force
         )
@@ -635,6 +642,13 @@ param(
         if ($cleanUser) {
             if ($cleanUser.StartsWith('-') -or $cleanUser -match '[\r\n\t"\x00]') {
                 throw "Invalid user name '$User'."
+            }
+        }
+
+        $cleanUserSid = $UserSid.Trim()
+        if (-not $cleanUser -and $cleanUserSid) {
+            if ($cleanUserSid -notmatch '^S-1-[0-9]+(-[0-9]+)+$') {
+                throw "Invalid user SID '$UserSid'."
             }
         }
 
@@ -663,6 +677,9 @@ param(
         if ($cleanUser) {
             $list.Add('--user')
             $list.Add($cleanUser)
+        } elseif ($cleanUserSid) {
+            $list.Add('--user-sid')
+            $list.Add($cleanUserSid)
         }
         if ($standbyValue) {
             $list.Add('--standby')
@@ -770,13 +787,23 @@ param(
         param(
             [bool]$Installed = $true,
             [AllowEmptyString()]
-            [string]$RerunCommand = ''
+            [string]$RerunCommand = '',
+            [AllowEmptyString()]
+            [string]$Name = '',
+            [switch]$Eval
         )
 
         if (-not $Installed) {
             return "vmlab setup has not finished installing yet (for example, a restart is needed after enabling Hyper-V). After restarting, run:`n  $RerunCommand"
         }
-        return 'PATH refreshed - vmlab is ready in this terminal (no need to open a new one). Next: vmlab new'
+        $cleanName = $Name.Trim()
+        $nextCmd = if ($cleanName -and -not $cleanName.Equals('default', [StringComparison]::OrdinalIgnoreCase)) {
+            "vmlab new --image $cleanName"
+        } else {
+            'vmlab new'
+        }
+        $statusNote = if ($Eval) { ' (run vmlab status to see evaluation expiry)' } else { '' }
+        return "PATH refreshed - vmlab is ready in this terminal (no need to open a new one). Next: $nextCmd$statusNote"
     }
 
     function Test-VmlabIsAdmin {
@@ -784,40 +811,75 @@ param(
         return $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
     }
 
-    function Get-VmlabCurrentUserName {
+    function Test-VmlabIsInteractive {
+        return [Environment]::UserInteractive
+    }
+
+    function Get-VmlabCurrentUserSid {
         try {
-            return [string][Security.Principal.WindowsIdentity]::GetCurrent().Name
+            $id = [Security.Principal.WindowsIdentity]::GetCurrent()
+            if ($null -ne $id -and $null -ne $id.User) {
+                return [string]$id.User.Value
+            }
+            return ''
         } catch {
             return ''
         }
     }
 
+    function Get-VmlabTextSha256 {
+        param(
+            [Parameter(Mandatory)]
+            [AllowEmptyString()]
+            [string]$Text
+        )
+
+        $normalized = $Text
+        if ($normalized.Length -gt 0 -and $normalized[0] -eq [char]0xFEFF) {
+            $normalized = $normalized.Substring(1)
+        }
+        $normalized = $normalized.Replace("`r`n", "`n").Replace("`r", "`n")
+        $bytes = [Text.Encoding]::UTF8.GetBytes($normalized)
+        $sha = [Security.Cryptography.SHA256]::Create()
+        try {
+            return ([BitConverter]::ToString($sha.ComputeHash($bytes)).Replace('-', '').ToLowerInvariant())
+        } finally {
+            $sha.Dispose()
+        }
+    }
+
+    function Get-VmlabCurrentScriptHash {
+        $ast = $MyInvocation.MyCommand.ScriptBlock.Ast
+        while ($null -ne $ast.Parent) {
+            $ast = $ast.Parent
+        }
+        $fullText = $ast.Extent.StartScriptPosition.GetFullScript()
+        if ([string]::IsNullOrWhiteSpace($fullText)) {
+            $fullText = $ast.Extent.Text
+        }
+        return Get-VmlabTextSha256 -Text $fullText
+    }
+
     function Get-VmlabPowerShellPath {
         param(
             [AllowEmptyString()]
-            [string]$Edition = '',
+            [string]$WindowsDir = '',
             [AllowEmptyString()]
-            [string]$PsHomePath = ''
+            [string]$SystemDir = '',
+            [bool]$IsWow64 = ([Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProcess)
         )
 
-        $ed = if (-not [string]::IsNullOrWhiteSpace($Edition)) {
-            $Edition
-        } elseif ($PSVersionTable.ContainsKey('PSEdition')) {
-            [string]$PSVersionTable['PSEdition']
-        } elseif ($PSVersionTable.PSVersion.Major -lt 6) {
-            'Desktop'
-        } else {
-            'Core'
-        }
-        $homeDir = if (-not [string]::IsNullOrWhiteSpace($PsHomePath)) { $PsHomePath } else { $PSHOME }
-        $exeName = if ($ed -eq 'Core') { 'pwsh.exe' } else { 'powershell.exe' }
-        if (-not [string]::IsNullOrWhiteSpace($homeDir)) {
-            $candidate = [IO.Path]::Combine($homeDir, $exeName)
-            if ([IO.File]::Exists($candidate)) {
-                return $candidate
+        # Always elevate inbox Windows PowerShell under %SystemRoot% rather than an unverified
+        # $PSHOME\pwsh.exe (which may be user-writable portable/Scoop or an MSIX WindowsApps binary).
+        $winRoot = if (-not [string]::IsNullOrWhiteSpace($WindowsDir)) { $WindowsDir } else { [Environment]::GetFolderPath('Windows') }
+        if ($IsWow64 -and -not [string]::IsNullOrWhiteSpace($winRoot)) {
+            $sysnative = [IO.Path]::Combine($winRoot, 'Sysnative', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
+            if ([IO.File]::Exists($sysnative)) {
+                return $sysnative
             }
         }
-        return [IO.Path]::Combine([Environment]::GetFolderPath('System'), 'WindowsPowerShell', 'v1.0', 'powershell.exe')
+        $sysRoot = if (-not [string]::IsNullOrWhiteSpace($SystemDir)) { $SystemDir } else { [Environment]::GetFolderPath('System') }
+        return [IO.Path]::Combine($sysRoot, 'WindowsPowerShell', 'v1.0', 'powershell.exe')
     }
 
     function New-VmlabElevatedScript {
@@ -832,24 +894,29 @@ param(
             [AllowEmptyString()]
             [string]$User = '',
             [AllowEmptyString()]
+            [string]$UserSid = '',
+            [AllowEmptyString()]
             [string]$Standby = '',
             [switch]$Force,
             [switch]$AllowUnsigned,
+            [Parameter(Mandatory)]
+            [string]$ExpectedScriptHash,
             [string]$ScriptUrl = 'https://raw.githubusercontent.com/nmetulev/vmlab/main/install.ps1'
         )
 
-        [Uri]$uri = $null
         if ([string]::IsNullOrWhiteSpace($ScriptUrl) -or
-            $ScriptUrl -match '%2[efEF]|%5[cC]' -or
-            -not [Uri]::TryCreate($ScriptUrl, [UriKind]::Absolute, [ref]$uri) -or
-            -not $uri.Scheme.Equals('https', [StringComparison]::OrdinalIgnoreCase) -or
-            -not [string]::IsNullOrEmpty($uri.UserInfo) -or
-            -not $uri.IsDefaultPort -or
-            -not [string]::IsNullOrEmpty($uri.Query) -or
-            -not [string]::IsNullOrEmpty($uri.Fragment) -or
-            $uri.IdnHost.ToLowerInvariant() -ne 'raw.githubusercontent.com' -or
-            -not $uri.AbsolutePath.Equals('/nmetulev/vmlab/main/install.ps1', [StringComparison]::OrdinalIgnoreCase)) {
+            -not $ScriptUrl.Equals('https://raw.githubusercontent.com/nmetulev/vmlab/main/install.ps1', [StringComparison]::OrdinalIgnoreCase)) {
             throw "Refusing untrusted installer script URL '$ScriptUrl'."
+        }
+
+        $cleanHash = $ExpectedScriptHash.Trim().ToLowerInvariant()
+        if ($cleanHash -notmatch '^[0-9a-f]{64}$') {
+            throw "Invalid expected installer script SHA-256 hash '$ExpectedScriptHash'."
+        }
+
+        $cleanUserSid = $UserSid.Trim()
+        if ($cleanUserSid -and $cleanUserSid -notmatch '^S-1-[0-9]+(-[0-9]+)+$') {
+            throw "Invalid user SID '$UserSid'."
         }
 
         $quote = {
@@ -860,8 +927,24 @@ param(
             # PowerShell collapses doubled Unicode smart quotes (U+2018..U+201B) inside '...'
             # into ASCII "'", which would corrupt paths containing those characters.
             if ($v -match '[\u2018-\u201B]') {
-                $b64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($v))
-                return "[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('$b64'))"
+                $parts = [System.Collections.Generic.List[string]]::new()
+                $sb = New-Object System.Text.StringBuilder
+                foreach ($ch in $v.ToCharArray()) {
+                    $code = [int]$ch
+                    if ($code -ge 0x2018 -and $code -le 0x201B) {
+                        if ($sb.Length -gt 0) {
+                            $parts.Add("'" + [Management.Automation.Language.CodeGeneration]::EscapeSingleQuotedStringContent($sb.ToString()) + "'")
+                            $null = $sb.Clear()
+                        }
+                        $parts.Add("[char]$code")
+                    } else {
+                        $null = $sb.Append($ch)
+                    }
+                }
+                if ($sb.Length -gt 0) {
+                    $parts.Add("'" + [Management.Automation.Language.CodeGeneration]::EscapeSingleQuotedStringContent($sb.ToString()) + "'")
+                }
+                return '(' + ($parts -join ' + ') + ')'
             }
             return "'" + [Management.Automation.Language.CodeGeneration]::EscapeSingleQuotedStringContent($v) + "'"
         }
@@ -881,12 +964,20 @@ param(
         } else {
             '@{}'
         }
-        $quotedUrl = & $quote $uri.AbsoluteUri
+        $quotedUrl = & $quote 'https://raw.githubusercontent.com/nmetulev/vmlab/main/install.ps1'
+        $sidLine = if ([string]::IsNullOrWhiteSpace($User) -and $cleanUserSid) {
+            "[Environment]::SetEnvironmentVariable('VMLAB_INSTALL_USER_SID', '$cleanUserSid', 'Process')"
+        } else {
+            "[Environment]::SetEnvironmentVariable('VMLAB_INSTALL_USER_SID', `$null, 'Process')"
+        }
 
         return @"
 Set-StrictMode -Version Latest
 `$ErrorActionPreference = 'Stop'
 `$ProgressPreference = 'SilentlyContinue'
+`$__sysMods = [IO.Path]::Combine([Environment]::GetFolderPath('System'), 'WindowsPowerShell', 'v1.0', 'Modules')
+`$__homeMods = [IO.Path]::Combine(`$PSHOME, 'Modules')
+`$env:PSModulePath = if (`$__homeMods -ieq `$__sysMods) { `$__sysMods } else { "`$__homeMods;`$__sysMods" }
 try {
     if (`$PSVersionTable.PSVersion.Major -lt 6) {
         `$__proto = [int][Net.ServicePointManager]::SecurityProtocol
@@ -894,13 +985,80 @@ try {
             [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
         }
     }
-    `$__params = $splatBody
-    `$__code = Invoke-RestMethod -Uri $quotedUrl -UseBasicParsing
-    if ([string]::IsNullOrWhiteSpace([string]`$__code)) {
+    `$__req = [Net.HttpWebRequest][Net.WebRequest]::CreateHttp($quotedUrl)
+    `$__req.Method = 'GET'
+    `$__req.AllowAutoRedirect = `$false
+    `$__req.UserAgent = 'vmlab-installer'
+    `$__resp = `$null
+    `$__code = ''
+    try {
+        try {
+            `$__resp = [Net.HttpWebResponse]`$__req.GetResponse()
+        } catch [Net.WebException] {
+            `$__wr = `$_.Exception.Response
+            if (`$null -ne `$__wr -and `$__wr -is [Net.HttpWebResponse]) {
+                `$__resp = [Net.HttpWebResponse]`$__wr
+            } else {
+                throw ('Failed to download installer script: ' + `$_.Exception.Message)
+            }
+        }
+        `$__sc = [int]`$__resp.StatusCode
+        if (`$__sc -ne 200) {
+            throw ('Installer script download returned unexpected HTTP ' + `$__sc + '.')
+        }
+        `$__st = `$__resp.GetResponseStream()
+        `$__ms = New-Object IO.MemoryStream
+        try {
+            `$__buf = New-Object byte[] 4096
+            `$__tot = 0
+            while ((`$__n = `$__st.Read(`$__buf, 0, `$__buf.Length)) -gt 0) {
+                `$__tot += `$__n
+                if (`$__tot -gt 524288) {
+                    throw 'Downloaded installer script exceeded 524288 bytes.'
+                }
+                `$__ms.Write(`$__buf, 0, `$__n)
+            }
+            `$__code = [Text.Encoding]::UTF8.GetString(`$__ms.ToArray())
+        } finally {
+            `$__ms.Dispose()
+            if (`$null -ne `$__st) { `$__st.Dispose() }
+        }
+    } finally {
+        if (`$null -ne `$__resp) { `$__resp.Dispose() }
+    }
+    if (`$__code.Length -gt 0 -and `$__code[0] -eq [char]0xFEFF) {
+        `$__code = `$__code.Substring(1)
+    }
+    if ([string]::IsNullOrWhiteSpace(`$__code)) {
         throw 'Downloaded empty installer script.'
     }
-    & ([scriptblock]::Create([string]`$__code)) @__params
-    exit 0
+    `$__norm = `$__code.Replace("``r``n", "``n").Replace("``r", "``n")
+    `$__sha = [Security.Cryptography.SHA256]::Create()
+    try {
+        `$__actualHash = [BitConverter]::ToString(`$__sha.ComputeHash([Text.Encoding]::UTF8.GetBytes(`$__norm))).Replace('-', '').ToLowerInvariant()
+    } finally {
+        `$__sha.Dispose()
+    }
+    if (`$__actualHash -ne '$cleanHash') {
+        throw 'Downloaded main/install.ps1 does not match the script you started (for example, a pinned release tag or commit). To run a pinned or reviewed install.ps1, open an Administrator PowerShell terminal and run it directly.'
+    }
+    `$__params = $splatBody
+    [Environment]::SetEnvironmentVariable('VMLAB_INSTALL_ELEVATED', '1', 'Process')
+    [Environment]::SetEnvironmentVariable('VMLAB_INSTALL_OUTCOME', `$null, 'Process')
+    $sidLine
+    try {
+        & ([scriptblock]::Create(`$__code)) @__params
+    } finally {
+        [Environment]::SetEnvironmentVariable('VMLAB_INSTALL_USER_SID', `$null, 'Process')
+    }
+    `$__outcome = [Environment]::GetEnvironmentVariable('VMLAB_INSTALL_OUTCOME', 'Process')
+    if (`$__outcome -eq 'installed') {
+        exit 0
+    }
+    if (`$__outcome -eq 'reboot') {
+        exit 3010
+    }
+    throw 'vmlab.exe was not installed or updated to the expected release.'
 } catch {
     Write-Host ''
     Write-Host ('ERROR: ' + `$_.Exception.Message) -ForegroundColor Red
@@ -918,14 +1076,31 @@ try {
             [Parameter(Mandatory)]
             [string]$FilePath,
             [Parameter(Mandatory)]
-            [string[]]$ArgumentList
+            [string[]]$ArgumentList,
+            [AllowEmptyString()]
+            [string]$WorkingDirectory = ''
         )
 
-        $proc = Start-Process -FilePath $FilePath -Verb RunAs -Wait -PassThru -ArgumentList $ArgumentList
+        # Use ProcessStartInfo directly so Win32Exception (NativeErrorCode 1223 on UAC cancel)
+        # survives across all Windows locales without Start-Process stripping InnerException.
+        $psi = New-Object System.Diagnostics.ProcessStartInfo
+        $psi.FileName = $FilePath
+        $psi.Arguments = ($ArgumentList -join ' ')
+        $psi.UseShellExecute = $true
+        $psi.Verb = 'runas'
+        if (-not [string]::IsNullOrWhiteSpace($WorkingDirectory)) {
+            $psi.WorkingDirectory = $WorkingDirectory
+        }
+        $proc = [System.Diagnostics.Process]::Start($psi)
         if ($null -eq $proc) {
             throw 'Failed to start elevated PowerShell process.'
         }
-        return [int]$proc.ExitCode
+        try {
+            $proc.WaitForExit()
+            return [int]$proc.ExitCode
+        } finally {
+            $proc.Dispose()
+        }
     }
 
     function Invoke-VmlabElevation {
@@ -940,21 +1115,26 @@ try {
             [AllowEmptyString()]
             [string]$User = '',
             [AllowEmptyString()]
+            [string]$UserSid = '',
+            [AllowEmptyString()]
             [string]$Standby = '',
             [switch]$Force,
             [switch]$AllowUnsigned,
+            [Parameter(Mandatory)]
+            [string]$ExpectedScriptHash,
             [string]$ScriptUrl = 'https://raw.githubusercontent.com/nmetulev/vmlab/main/install.ps1'
         )
 
-        $elevatedScript = New-VmlabElevatedScript -Version $Version -Eval:$Eval -Image $Image -Name $Name -User $User -Standby $Standby -Force:$Force -AllowUnsigned:$AllowUnsigned -ScriptUrl $ScriptUrl
+        $elevatedScript = New-VmlabElevatedScript -Version $Version -Eval:$Eval -Image $Image -Name $Name -User $User -UserSid $UserSid -Standby $Standby -Force:$Force -AllowUnsigned:$AllowUnsigned -ExpectedScriptHash $ExpectedScriptHash -ScriptUrl $ScriptUrl
         $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($elevatedScript))
         $psExe = Get-VmlabPowerShellPath
-        $argList = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', $encoded)
+        $sysDir = [Environment]::GetFolderPath('System')
+        $argList = @('-NoProfile', '-EncodedCommand', $encoded)
 
         Write-Host 'Asking for administrator permission...'
         $exitCode = 0
         try {
-            $exitCode = Start-VmlabElevatedProcess -FilePath $psExe -ArgumentList $argList
+            $exitCode = Start-VmlabElevatedProcess -FilePath $psExe -ArgumentList $argList -WorkingDirectory $sysDir
         } catch {
             $isCanceled = $false
             for ($cur = $_.Exception; $null -ne $cur; $cur = $cur.InnerException) {
@@ -963,14 +1143,11 @@ try {
                     break
                 }
                 if ($cur -is [System.ComponentModel.Win32Exception]) {
-                    if ($cur.NativeErrorCode -notin 2, 3) {
+                    if ($cur.NativeErrorCode -eq 1223) {
                         $isCanceled = $true
                     }
                     break
                 }
-            }
-            if (-not $isCanceled -and $_.Exception.Message -match 'canceled by the user|cancelled by the user') {
-                $isCanceled = $true
             }
             if ($isCanceled) {
                 throw 'Administrator permission is required to install vmlab.'
@@ -978,9 +1155,13 @@ try {
             throw
         }
 
-        if ($exitCode -ne 0) {
-            throw "Elevated installer failed (exit code $exitCode)."
+        if ($exitCode -eq 0 -or $exitCode -eq 3010) {
+            return $exitCode
         }
+        if ($exitCode -eq -1073741510) {
+            throw 'Elevated installer window was closed before installation finished.'
+        }
+        throw "Elevated installer failed (exit code $exitCode)."
     }
 
     function Test-VmlabHyperVServicePresent {
@@ -1288,11 +1469,19 @@ try {
     $installDir = Get-VmlabInstallDir
     $installedExePath = [IO.Path]::Combine($installDir, 'vmlab.exe')
     $dataDir = Get-VmlabDataDir
+    $isAdmin = Test-VmlabIsAdmin
+    $callerUserSid = ''
+    if ($isAdmin) {
+        $rawSid = [Environment]::GetEnvironmentVariable('VMLAB_INSTALL_USER_SID', 'Process')
+        [Environment]::SetEnvironmentVariable('VMLAB_INSTALL_USER_SID', $null, 'Process')
+        if (-not [string]::IsNullOrWhiteSpace($rawSid)) {
+            $callerUserSid = $rawSid.Trim()
+        }
+    }
     $resolvedImage = Resolve-VmlabImagePath -Image $Image
-    $setupArgs = @(Get-VmlabSetupArguments -Eval:$Eval -Image $resolvedImage -Name $Name -User $User -Standby $Standby -Force:$Force)
+    $setupArgs = @(Get-VmlabSetupArguments -Eval:$Eval -Image $resolvedImage -Name $Name -User $User -UserSid $callerUserSid -Standby $Standby -Force:$Force)
     $requestedTag = if (-not [string]::IsNullOrWhiteSpace($Version)) { Get-VmlabNormalizedTag -Version $Version } else { '' }
     $rerunCommand = Get-VmlabRerunCommand -Version $requestedTag -Eval:$Eval -Image $resolvedImage -Name $Name -User $User -Standby $Standby -Force:$Force -AllowUnsigned:$AllowUnsigned -Url $scriptUrl
-    $isAdmin = Test-VmlabIsAdmin
     $hasExistingDataDir = if ($isAdmin) {
         Assert-VmlabDataDirTrusted -DataDir $dataDir
     } else {
@@ -1305,21 +1494,23 @@ try {
     }
 
     if (-not $isAdmin) {
-        $effectiveUser = if (-not [string]::IsNullOrWhiteSpace($User)) {
-            $User.Trim()
-        } else {
-            $caller = Get-VmlabCurrentUserName
-            if (-not [string]::IsNullOrWhiteSpace($caller) -and -not ($caller.StartsWith('-') -or $caller -match '[\r\n\t"\x00]')) {
-                $caller.Trim()
-            } else {
-                ''
+        if (-not [string]::IsNullOrWhiteSpace($PSCommandPath)) {
+            throw "Refusing to auto-elevate a local install.ps1 file by fetching main/install.ps1 from GitHub. Open an Administrator PowerShell terminal and run this script directly."
+        }
+        if (-not (Test-VmlabIsInteractive)) {
+            throw "Cannot prompt for UAC in a non-interactive session. Run in an Administrator PowerShell terminal:`n  $rerunCommand"
+        }
+        $elevUserSid = ''
+        if ([string]::IsNullOrWhiteSpace($User)) {
+            $elevUserSid = Get-VmlabCurrentUserSid
+            if ([string]::IsNullOrWhiteSpace($elevUserSid) -or $elevUserSid -notmatch '^S-1-[0-9]+(-[0-9]+)+$') {
+                throw "Could not determine the current Windows user SID. Pass -User <DOMAIN\name> or run in an Administrator PowerShell terminal."
             }
         }
-        $hadVmmsBefore = Test-VmlabHyperVServicePresent
-        Invoke-VmlabElevation -Version $requestedTag -Eval:$Eval -Image $resolvedImage -Name $Name -User $effectiveUser -Standby $Standby -Force:$Force -AllowUnsigned:$AllowUnsigned -ScriptUrl $scriptUrl
+        $expectedScriptHash = Get-VmlabCurrentScriptHash
+        $elevExitCode = Invoke-VmlabElevation -Version $requestedTag -Eval:$Eval -Image $resolvedImage -Name $Name -User $User -UserSid $elevUserSid -Standby $Standby -Force:$Force -AllowUnsigned:$AllowUnsigned -ExpectedScriptHash $expectedScriptHash -ScriptUrl $scriptUrl
 
-        $installedNow = $hadVmmsBefore -and (Test-Path -LiteralPath $installedExePath -PathType Leaf)
-        if (-not $installedNow) {
+        if ($elevExitCode -eq 3010) {
             Write-Host (Get-VmlabNextStepMessage -Installed $false -RerunCommand $rerunCommand)
             return
         }
@@ -1328,7 +1519,7 @@ try {
         if ($null -eq $currentPath) { $currentPath = '' }
         $env:PATH = Add-VmlabPathEntry -CurrentPath $currentPath -Directory $installDir
 
-        Write-Host (Get-VmlabNextStepMessage -Installed $true)
+        Write-Host (Get-VmlabNextStepMessage -Installed $true -Name $Name -Eval:$Eval)
         return
     }
 
@@ -1431,17 +1622,26 @@ try {
         }
     }
 
+    $isElevatedBootstrap = ([Environment]::GetEnvironmentVariable('VMLAB_INSTALL_ELEVATED', 'Process') -eq '1')
     $installedNow = (-not $needsHyperVRestart) -and
                     (Test-Path -LiteralPath $installedExePath -PathType Leaf) -and
                     ((Get-FileHash -LiteralPath $installedExePath -Algorithm SHA256).Hash.ToLowerInvariant() -eq $expectedHash)
     if (-not $installedNow) {
+        if ($isElevatedBootstrap) {
+            $outcome = if ($needsHyperVRestart) { 'reboot' } else { 'not-installed' }
+            [Environment]::SetEnvironmentVariable('VMLAB_INSTALL_OUTCOME', $outcome, 'Process')
+        }
         Write-Host (Get-VmlabNextStepMessage -Installed $false -RerunCommand $rerunCommand)
         return
+    }
+
+    if ($isElevatedBootstrap) {
+        [Environment]::SetEnvironmentVariable('VMLAB_INSTALL_OUTCOME', 'installed', 'Process')
     }
 
     $currentPath = [Environment]::GetEnvironmentVariable('PATH', 'Process')
     if ($null -eq $currentPath) { $currentPath = '' }
     $env:PATH = Add-VmlabPathEntry -CurrentPath $currentPath -Directory $installDir
 
-    Write-Host (Get-VmlabNextStepMessage -Installed $true)
+    Write-Host (Get-VmlabNextStepMessage -Installed $true -Name $Name -Eval:$Eval)
 }
