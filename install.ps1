@@ -564,11 +564,14 @@ param(
     }
 
     function Test-VmlabReparsePointIsLink {
+        [CmdletBinding()]
         param(
             [Parameter(Mandatory)]
             [string]$Path,
             [Parameter(Mandatory)]
-            [IO.FileAttributes]$Attributes
+            [IO.FileAttributes]$Attributes,
+            [AllowEmptyString()]
+            [string]$ReparseQueryOutput
         )
 
         if (($Attributes -band [IO.FileAttributes]::ReparsePoint) -eq 0) {
@@ -579,28 +582,50 @@ param(
             # Fail closed when a reparse point cannot be inspected.
             return $true
         }
-        # PowerShell 7+ (.NET 8+) exposes LinkTarget directly from FindFirstFileW (safe even on Deny ReadData links).
-        $linkTargetProp = $item.PSObject.Properties['LinkTarget']
-        if ($null -ne $linkTargetProp) {
-            return ($null -ne $linkTargetProp.Value)
-        }
-        # Windows PowerShell 5.1: reject explicit SymbolicLink/Junction, and fail closed if a ReparsePoint
-        # directory cannot be enumerated (Deny ReadData hides LinkType in PS 5.1) or a ReparsePoint file
-        # lacks cloud placeholder attributes (OneDrive Files On-Demand: Offline/Pinned/Unpinned/Recall*).
-        $linkTypeProp = $item.PSObject.Properties['LinkType']
-        if ($null -ne $linkTypeProp -and $linkTypeProp.Value -in 'SymbolicLink', 'Junction') {
-            return $true
-        }
-        if (($Attributes -band [IO.FileAttributes]::Directory) -ne 0) {
-            try {
-                $enum = [IO.Directory]::EnumerateFileSystemEntries($Path).GetEnumerator()
-                try { $null = $enum.MoveNext() } finally { $enum.Dispose() }
-                return $false
-            } catch {
+        # PowerShell 7+ (.NET 8+) exposes LinkTarget directly from FindFirstFileW (safe even on
+        # Deny RD/REA links and returns $null for OneDrive Files On-Demand and CompactOS files).
+        if (-not $PSBoundParameters.ContainsKey('ReparseQueryOutput')) {
+            $linkTargetProp = $item.PSObject.Properties['LinkTarget']
+            if ($null -ne $linkTargetProp) {
+                return ($null -ne $linkTargetProp.Value)
+            }
+            $linkTypeProp = $item.PSObject.Properties['LinkType']
+            if ($null -ne $linkTypeProp -and $linkTypeProp.Value -in 'SymbolicLink', 'Junction') {
                 return $true
             }
         }
-        return (([int]$Attributes -band 0x005C1000) -eq 0)
+        # Windows PowerShell 5.1: query the NTFS reparse tag via inbox fsutil.exe without following
+        # the link (works even on Deny RD/REA links and preserves hydrated OneDrive 0x9000*01A and
+        # CompactOS/WOF 0x80000017 files).
+        $text = ''
+        if ($PSBoundParameters.ContainsKey('ReparseQueryOutput')) {
+            $text = $ReparseQueryOutput
+        } else {
+            $fsutil = [IO.Path]::Combine([Environment]::GetFolderPath('System'), 'fsutil.exe')
+            $prevEa = $ErrorActionPreference
+            $ErrorActionPreference = 'Continue'
+            try {
+                $global:LASTEXITCODE = 0
+                $out = @(& $fsutil reparsepoint query $Path 2>&1)
+                $code = $global:LASTEXITCODE
+            } catch {
+                return $true
+            } finally {
+                $ErrorActionPreference = $prevEa
+            }
+            if ($code -ne 0) {
+                return $true
+            }
+            $text = ($out | ForEach-Object { $_.ToString() }) -join "`n"
+        }
+        $m = [regex]::Match($text, '0x([0-9a-fA-F]{8})')
+        if (-not $m.Success) {
+            return $true
+        }
+        $tag = [Convert]::ToUInt32($m.Groups[1].Value, 16)
+        # IsReparseTagNameSurrogate (bit 29 = 0x20000000): true for symlinks (0xA000000C) and
+        # junctions/mount points (0xA0000003); false for OneDrive (0x9000*01A) and CompactOS (0x80000017).
+        return (($tag -band [uint32]0x20000000) -ne 0)
     }
 
     function Resolve-VmlabImagePath {
@@ -1067,6 +1092,9 @@ param(
         if ($cleanPipeOwnerSid -and -not (Test-VmlabUserSid -Sid $cleanPipeOwnerSid)) {
             throw "Invalid pipe owner SID '$PipeOwnerSid'."
         }
+        if ($cleanLogPipe -and -not $cleanPipeOwnerSid) {
+            throw 'PipeOwnerSid is required when LogPipe is specified.'
+        }
 
         $entries = [System.Collections.Generic.List[string]]::new()
         if (-not [string]::IsNullOrWhiteSpace($Version)) { $entries.Add("Version = $(Format-VmlabPowerShellString -Value $Version.Trim())") }
@@ -1096,19 +1124,17 @@ Set-StrictMode -Version Latest
 `$env:PSModulePath = if (`$__homeMods -ieq `$__sysMods) { `$__sysMods } else { "`$__homeMods;`$__sysMods" }
 `$__pipeClient = `$null
 `$__pipeWriter = `$null
-`$__pipeBroken = `$false
+`$script:__pipeBroken = `$false
 if ('$cleanLogPipe') {
     try {
         `$__rights = [IO.Pipes.PipeAccessRights]::WriteData -bor [IO.Pipes.PipeAccessRights]::ReadPermissions
         `$__pipeClient = New-Object System.IO.Pipes.NamedPipeClientStream ('.', '$cleanLogPipe', `$__rights, [IO.Pipes.PipeOptions]::None, [Security.Principal.TokenImpersonationLevel]::Identification, [IO.HandleInheritability]::None)
         `$__pipeClient.Connect(5000)
-        if ('$cleanPipeOwnerSid') {
-            `$__aclExt = 'System.IO.Pipes.PipesAclExtensions' -as [type]
-            `$__sec = if (`$null -ne `$__aclExt) { `$__aclExt::GetAccessControl(`$__pipeClient) } else { `$__pipeClient.GetAccessControl() }
-            `$__owner = `$__sec.GetOwner([Security.Principal.SecurityIdentifier]).Value
-            if (-not `$__owner.Equals('$cleanPipeOwnerSid', [StringComparison]::OrdinalIgnoreCase)) {
-                throw 'Pipe owner mismatch.'
-            }
+        `$__aclExt = 'System.IO.Pipes.PipesAclExtensions' -as [type]
+        `$__sec = if (`$null -ne `$__aclExt) { `$__aclExt::GetAccessControl(`$__pipeClient) } else { `$__pipeClient.GetAccessControl() }
+        `$__owner = `$__sec.GetOwner([Security.Principal.SecurityIdentifier]).Value
+        if (-not `$__owner.Equals('$cleanPipeOwnerSid', [StringComparison]::OrdinalIgnoreCase)) {
+            throw 'Pipe owner mismatch.'
         }
         `$__pipeWriter = New-Object IO.StreamWriter (`$__pipeClient, (New-Object Text.UTF8Encoding `$false))
         `$__pipeWriter.AutoFlush = `$true
@@ -1118,19 +1144,23 @@ if ('$cleanLogPipe') {
         exit 2
     }
 }
+function __WriteVmlabPipeLine {
+    param([string]`$Line)
+    if (`$script:__pipeBroken) { return }
+    try {
+        `$__pipeWriter.WriteLine(`$Line)
+    } catch {
+        `$script:__pipeBroken = `$true
+        `$__bv = Get-Variable -Name '__vmlabBootstrap' -ErrorAction SilentlyContinue
+        if (`$null -ne `$__bv -and `$__bv.Value -is [hashtable]) { `$__bv.Value['PipeBroken'] = `$true }
+    }
+}
 function Write-Host {
     [CmdletBinding(PositionalBinding = `$false)]
     param([Parameter(Position = 0, ValueFromRemainingArguments = `$true)]`$Object, [ConsoleColor]`$ForegroundColor, [ConsoleColor]`$BackgroundColor, [switch]`$NoNewline)
     `$text = (@(`$Object) | ForEach-Object { if (`$null -ne `$_) { `$_.ToString() } }) -join ' '
     if (`$null -ne `$__pipeWriter) {
-        if (`$__pipeBroken) { return }
-        try {
-            `$__pipeWriter.WriteLine(`$text)
-        } catch {
-            `$__pipeBroken = `$true
-            `$__bv = Get-Variable -Name '__vmlabBootstrap' -ErrorAction SilentlyContinue
-            if (`$null -ne `$__bv -and `$__bv.Value -is [hashtable]) { `$__bv.Value['PipeBroken'] = `$true }
-        }
+        __WriteVmlabPipeLine -Line `$text
     } else {
         Microsoft.PowerShell.Utility\Write-Host `$text
     }
@@ -1138,14 +1168,7 @@ function Write-Host {
 function Write-Warning {
     param([Parameter(Position = 0)]`$Message)
     if (`$null -ne `$__pipeWriter) {
-        if (`$__pipeBroken) { return }
-        try {
-            `$__pipeWriter.WriteLine('WARNING: ' + [string]`$Message)
-        } catch {
-            `$__pipeBroken = `$true
-            `$__bv = Get-Variable -Name '__vmlabBootstrap' -ErrorAction SilentlyContinue
-            if (`$null -ne `$__bv -and `$__bv.Value -is [hashtable]) { `$__bv.Value['PipeBroken'] = `$true }
-        }
+        __WriteVmlabPipeLine -Line ('WARNING: ' + [string]`$Message)
     } else {
         Microsoft.PowerShell.Utility\Write-Warning `$Message
     }
@@ -1216,7 +1239,7 @@ try {
         throw 'Downloaded main/install.ps1 does not match the script you started (for example, a pinned release tag or commit). To run a pinned or reviewed install.ps1, open an Administrator PowerShell terminal and run it directly.'
     }
     `$__params = $splatBody
-    `$__vmlabBootstrap = @{ Elevated = `$true; UserSid = '$bootstrapSid'; Outcome = ''; PipeBroken = `$__pipeBroken }
+    `$__vmlabBootstrap = @{ Elevated = `$true; UserSid = '$bootstrapSid'; Outcome = ''; PipeBroken = `$script:__pipeBroken }
     `$__outcome = ''
     try {
         & ([scriptblock]::Create(`$__code)) @__params
@@ -1251,25 +1274,38 @@ exit `$__exitCode
             [AllowEmptyString()]
             [string]$WorkingDirectory = '',
             [AllowEmptyString()]
-            [string]$LogPipe = ''
+            [string]$LogPipe = '',
+            [hashtable]$State = $null
         )
 
         # Use ProcessStartInfo directly so Win32Exception (NativeErrorCode 1223 on UAC cancel)
         # survives across all Windows locales without Start-Process stripping InnerException.
-        # Run hidden and stream progress/errors back over a caller-owned one-way named pipe so
-        # no interactive elevated console window is exposed on the desktop (over-the-shoulder UAC).
+        # Run hidden and stream progress/errors back over a caller-owned one-way named pipe with
+        # an explicit protected PipeSecurity DACL (no Everyone/ANONYMOUS LOGON access).
         $pipe = $null
         $connectTask = $null
         if (-not [string]::IsNullOrWhiteSpace($LogPipe)) {
-            $pipe = New-Object System.IO.Pipes.NamedPipeServerStream (
-                $LogPipe,
-                [IO.Pipes.PipeDirection]::In,
-                1,
-                [IO.Pipes.PipeTransmissionMode]::Byte,
-                [IO.Pipes.PipeOptions]::Asynchronous,
-                4096,
-                4096
-            )
+            $meSid = [Security.Principal.WindowsIdentity]::GetCurrent().User
+            $sysSid = New-Object Security.Principal.SecurityIdentifier ([Security.Principal.WellKnownSidType]::LocalSystemSid, $null)
+            $admSid = New-Object Security.Principal.SecurityIdentifier ([Security.Principal.WellKnownSidType]::BuiltinAdministratorsSid, $null)
+            $pipeSec = New-Object System.IO.Pipes.PipeSecurity
+            $pipeSec.SetOwner($meSid)
+            $pipeSec.SetAccessRuleProtection($true, $false)
+            $pipeSec.AddAccessRule((New-Object System.IO.Pipes.PipeAccessRule ($meSid, [IO.Pipes.PipeAccessRights]::FullControl, [Security.AccessControl.AccessControlType]::Allow)))
+            $pipeSec.AddAccessRule((New-Object System.IO.Pipes.PipeAccessRule ($sysSid, [IO.Pipes.PipeAccessRights]::FullControl, [Security.AccessControl.AccessControlType]::Allow)))
+            $admRights = [IO.Pipes.PipeAccessRights]::WriteData -bor [IO.Pipes.PipeAccessRights]::ReadPermissions -bor [IO.Pipes.PipeAccessRights]::Synchronize
+            $pipeSec.AddAccessRule((New-Object System.IO.Pipes.PipeAccessRule ($admSid, $admRights, [Security.AccessControl.AccessControlType]::Allow)))
+
+            $pipeOpts = [IO.Pipes.PipeOptions]::Asynchronous
+            if ([Enum]::IsDefined([IO.Pipes.PipeOptions], 'FirstPipeInstance')) {
+                $pipeOpts = $pipeOpts -bor [IO.Pipes.PipeOptions]::FirstPipeInstance
+            }
+            $aclType = 'System.IO.Pipes.NamedPipeServerStreamAcl' -as [type]
+            $pipe = if ($null -ne $aclType) {
+                $aclType::Create($LogPipe, [IO.Pipes.PipeDirection]::In, 1, [IO.Pipes.PipeTransmissionMode]::Byte, $pipeOpts, 4096, 4096, $pipeSec)
+            } else {
+                New-Object System.IO.Pipes.NamedPipeServerStream ($LogPipe, [IO.Pipes.PipeDirection]::In, 1, [IO.Pipes.PipeTransmissionMode]::Byte, $pipeOpts, 4096, 4096, $pipeSec)
+            }
             $connectTask = $pipe.WaitForConnectionAsync()
         }
         $proc = $null
@@ -1289,6 +1325,9 @@ exit `$__exitCode
             }
             if ($null -ne $connectTask) {
                 while (-not $connectTask.IsCompleted -and -not $proc.WaitForExit(100)) { }
+                if (-not $connectTask.IsCompleted) {
+                    try { $null = $connectTask.Wait(100) } catch {}
+                }
                 if ($connectTask.Status -eq [Threading.Tasks.TaskStatus]::RanToCompletion) {
                     $reader = New-Object IO.StreamReader ($pipe, [Text.Encoding]::UTF8)
                     try {
@@ -1297,8 +1336,17 @@ exit `$__exitCode
                             while (-not $readTask.Wait(200)) { }
                             $line = $readTask.Result
                             if ($null -eq $line) { break }
-                            Write-Host $line
+                            if ($line.StartsWith('WARNING: ', [StringComparison]::Ordinal)) {
+                                Write-Warning $line.Substring(9)
+                            } elseif ($line.StartsWith('ERROR: ', [StringComparison]::Ordinal)) {
+                                if ($null -ne $State) { $State['LastError'] = $line.Substring(7).Trim() }
+                                Write-Host $line -ForegroundColor Red
+                            } else {
+                                Write-Host $line
+                            }
                         }
+                    } catch [IO.IOException], [AggregateException], [ObjectDisposedException] {
+                        # Pipe read ended or broke; still wait for process exit code below.
                     } finally {
                         $reader.Dispose()
                     }
@@ -1307,7 +1355,14 @@ exit `$__exitCode
             while (-not $proc.WaitForExit(200)) { }
             return [int]$proc.ExitCode
         } finally {
-            if ($null -ne $proc) { $proc.Dispose() }
+            if ($null -ne $proc) {
+                try {
+                    if (-not $proc.HasExited) {
+                        [Console]::Error.WriteLine('Interrupted. Elevated vmlab setup is still finishing in the background; wait for it to finish before running setup again.')
+                    }
+                } catch {}
+                $proc.Dispose()
+            }
             if ($null -ne $pipe) { $pipe.Dispose() }
         }
     }
@@ -1346,9 +1401,10 @@ exit `$__exitCode
         $argList = @('-NoProfile', '-NonInteractive', '-EncodedCommand', $encoded)
 
         Write-Host 'Asking for administrator permission...'
+        $elevState = @{ LastError = '' }
         $exitCode = 0
         try {
-            $exitCode = Start-VmlabElevatedProcess -FilePath $psExe -ArgumentList $argList -WorkingDirectory $sysDir -LogPipe $logPipe
+            $exitCode = Start-VmlabElevatedProcess -FilePath $psExe -ArgumentList $argList -WorkingDirectory $sysDir -LogPipe $logPipe -State $elevState
         } catch {
             $isCanceled = $false
             for ($cur = $_.Exception; $null -ne $cur; $cur = $cur.InnerException) {
@@ -1374,10 +1430,14 @@ exit `$__exitCode
         }
         if ($exitCode -eq 2) {
             $cmdHint = if (-not [string]::IsNullOrWhiteSpace($RerunCommand)) { $RerunCommand } else { "irm $ScriptUrl | iex" }
-            throw "Could not connect to the elevated installer output stream. Open an Administrator PowerShell terminal and run:`n  $cmdHint"
+            throw "Could not connect to the elevated installer output stream. Open an Administrator PowerShell terminal and run:`n  $cmdHint`n(If elevating with a different administrator account, also pass -User <DOMAIN\name>.)"
         }
         if ($exitCode -eq -1073741510) {
             throw 'Elevated installer was interrupted before installation finished.'
+        }
+        $detail = [string]$elevState['LastError']
+        if (-not [string]::IsNullOrWhiteSpace($detail)) {
+            throw "Elevated installer failed (exit code $exitCode): $detail"
         }
         throw "Elevated installer failed (exit code $exitCode)."
     }
@@ -1726,14 +1786,11 @@ exit `$__exitCode
             throw "Cannot prompt for UAC in a non-interactive session. Run in an Administrator PowerShell terminal:`n  $rerunCommand"
         }
         $callerSid = Get-VmlabCurrentUserSid
-        $elevUserSid = ''
-        $pipeOwnerSid = if (Test-VmlabUserSid -Sid $callerSid) { $callerSid } else { '' }
-        if ([string]::IsNullOrWhiteSpace($User)) {
-            if (-not $pipeOwnerSid) {
-                throw "Could not determine the current Windows user SID. Pass -User <DOMAIN\name> or run in an Administrator PowerShell terminal."
-            }
-            $elevUserSid = $pipeOwnerSid
+        if (-not (Test-VmlabUserSid -Sid $callerSid)) {
+            throw "Could not determine the current Windows user SID. Run in an Administrator PowerShell terminal:`n  $rerunCommand"
         }
+        $pipeOwnerSid = $callerSid.Trim()
+        $elevUserSid = if ([string]::IsNullOrWhiteSpace($User)) { $pipeOwnerSid } else { '' }
         $expectedScriptHash = Get-VmlabCurrentScriptHash
         $elevExitCode = Invoke-VmlabElevation -Version $requestedTag -Eval:$Eval -Image $resolvedImage -Name $Name -User $User -UserSid $elevUserSid -PipeOwnerSid $pipeOwnerSid -Standby $Standby -Force:$Force -AllowUnsigned:$AllowUnsigned -ExpectedScriptHash $expectedScriptHash -RerunCommand $rerunCommand -ScriptUrl $scriptUrl
 
@@ -1803,11 +1860,10 @@ exit `$__exitCode
         Write-Host 'Verifying Authenticode signature...'
         Assert-VmlabSignature -FilePath $exePath -AllowUnsigned:$AllowUnsigned
 
+        Write-Host "Running $assetName $($setupArgs -join ' ')..."
         if ($null -ne $bootstrap -and $bootstrap.ContainsKey('PipeBroken') -and [bool]$bootstrap['PipeBroken']) {
             throw 'Installer output pipe closed before setup started.'
         }
-
-        Write-Host "Running $assetName $($setupArgs -join ' ')..."
         # Run with the admin-only staging directory as CWD so bare helper lookups (sc.exe, dism.exe, etc.)
         # in elevated setup can never resolve untrusted binaries from the caller's working directory.
         $sawDism3010 = $false
