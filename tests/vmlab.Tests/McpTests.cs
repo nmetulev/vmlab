@@ -140,18 +140,14 @@ public class McpMessages
         foreach (var verb in new[] { "exec", "exec-admin", "ui", "record-start", "record-stop", "cp-in", "cp-out", "start", "stop", "sleep", "reset", "new" })
             Assert.True(PipeServer.ShouldAcquireVmLock(verb, "vm1"), $"expected lock for {verb}");
 
-        Assert.False(PipeServer.ShouldRecordWorkerAffinity("screenshot"));
-        Assert.True(PipeServer.ShouldRecordWorkerAffinity("exec"));
-        Assert.True(PipeServer.ShouldRecordWorkerAffinity("record-start"));
+        Assert.Null(PipeServer.WorkerAffinityVm("screenshot", "vm1"));
+        Assert.Equal("vm1", PipeServer.WorkerAffinityVm("exec", "vm1"));
+        Assert.Equal("vm1", PipeServer.WorkerAffinityVm("record-start", "vm1"));
 
-        // Screenshot on a second worker must not claim PSSession affinity, while running on an already-warm worker keeps its affinity.
+        // Passing null vmName (screenshot's WorkerAffinityVm) never adds affinity to a worker.
         var coldWorker = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        PipeServer.UpdateWorkerAffinity(coldWorker, "vm1", dropAffinity: false, recordAffinity: false);
+        PipeServer.UpdateWorkerAffinity(coldWorker, PipeServer.WorkerAffinityVm("screenshot", "vm1"), dropAffinity: false);
         Assert.Empty(coldWorker);
-
-        var warmWorker = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "vm1" };
-        PipeServer.UpdateWorkerAffinity(warmWorker, "vm1", dropAffinity: false, recordAffinity: false);
-        Assert.Contains("vm1", warmWorker);
 
         var server = new PipeServer();
         var execEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -178,17 +174,23 @@ public class McpMessages
         Assert.Contains("record --start", busyMsg);
         Assert.False(recTask.IsCompleted);
 
-        // Cancelled waiter does not corrupt or over-release the semaphore.
+        // Non-record-start waiter omits the recording hint, and cancellation does not corrupt or over-release the semaphore.
         using var cts = new CancellationTokenSource();
-        var cancelBusy = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var cancelledWaiter = server.RunWithVmLockAsync("ui", "vm1", _ => { cancelBusy.TrySetResult(); return Task.CompletedTask; }, cts.Token, () => Task.FromResult("never"));
-        await cancelBusy.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var cancelBusy = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var cancelledWaiter = server.RunWithVmLockAsync("ui", "vm1", m => { cancelBusy.TrySetResult(m); return Task.CompletedTask; }, cts.Token, () => Task.FromResult("never"));
+        var uiBusyMsg = await cancelBusy.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Contains("vm1 is busy with another command", uiBusyMsg);
+        Assert.DoesNotContain("record --start", uiBusyMsg);
         cts.Cancel();
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => cancelledWaiter);
 
         releaseExec.TrySetResult();
         Assert.Equal("exec-done", await execTask.WaitAsync(TimeSpan.FromSeconds(5)));
         Assert.Equal("rec-ok", await recTask.WaitAsync(TimeSpan.FromSeconds(5)));
+
+        // A faulted action still releases the per-VM lock so subsequent calls proceed.
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            server.RunWithVmLockAsync<string>("exec", "vm1", _ => Task.CompletedTask, CancellationToken.None, () => throw new InvalidOperationException("boom")));
 
         // Subsequent serialized call still acquires and releases cleanly.
         Assert.Equal("next-ok", await server.RunWithVmLockAsync("exec", "vm1", _ => Task.CompletedTask, CancellationToken.None, () => Task.FromResult("next-ok")));

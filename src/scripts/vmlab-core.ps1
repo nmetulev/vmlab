@@ -2124,6 +2124,8 @@ try {
     }
     'screenshot' {
       $null = Assert-VmRunning $Name $vm
+      $authId = $vm.Id
+      $vmGuid = $authId.ToString('D')
       Add-Type -AssemblyName System.Drawing
       $W = 1920; $H = 1080
       $bytes = $null
@@ -2134,24 +2136,26 @@ try {
           }
           if (-not $script:cimSvc) { throw "Hyper-V management service is unavailable" }
           $cached = $vssds[$Name]
-          $vssd = if ($cached -is [hashtable] -and $cached.Id -eq $vm.Id) { $cached.Vssd } else { $null }
+          $vssd = if ($cached -is [hashtable] -and $cached.Id -eq $authId) { $cached.Vssd } else { $null }
           if (-not $vssd) {
-            $sys = @(Get-CimInstance -Namespace root\virtualization\v2 -ClassName Msvm_ComputerSystem -Filter "ElementName='$Name'" -ErrorAction Stop) | Select-Object -First 1
-            if (-not $sys) { throw "no VM named '$Name'" }
+            $sys = @(Get-CimInstance -Namespace root\virtualization\v2 -ClassName Msvm_ComputerSystem -Filter "Name='$vmGuid'" -ErrorAction Stop) | Select-Object -First 1
+            if (-not $sys -or $sys.Name -ne $vmGuid) { throw "no VM named '$Name'" }
             $vssd = @(Get-CimAssociatedInstance -InputObject $sys -ResultClassName Msvm_VirtualSystemSettingData -ErrorAction Stop | Where-Object VirtualSystemType -eq 'Microsoft:Hyper-V:System:Realized') | Select-Object -First 1
             if (-not $vssd) { throw "could not read display settings for VM '$Name'" }
-            $vssds[$Name] = @{ Id = $vm.Id; Vssd = $vssd }
+            $vssds[$Name] = @{ Id = $authId; Vssd = $vssd }
           }
           $thumb = Invoke-CimMethod -InputObject $script:cimSvc -MethodName GetVirtualSystemThumbnailImage -Arguments @{ TargetSystem = $vssd; WidthPixels = [uint16]$W; HeightPixels = [uint16]$H } -ErrorAction Stop
           $retVal = if ($null -ne $thumb -and $thumb.PSObject.Properties['ReturnValue'] -and $null -ne $thumb.ReturnValue) { [uint32]$thumb.ReturnValue } else { [uint32]0 }
           if ($retVal -ne 0) { throw "Hyper-V screenshot failed for VM '$Name' (code $retVal)" }
-          $bytes = if ($null -ne $thumb -and $null -ne $thumb.ImageData) { [byte[]]$thumb.ImageData } else { $null }
-          if ($null -eq $bytes -or $bytes.Length -eq 0) { throw "VM '$Name' returned an empty screen (is it still booting?)" }
+          if ($null -eq $thumb -or $null -eq $thumb.ImageData) { throw "VM '$Name' returned an empty screen (is it still booting?)" }
+          $bytes = [byte[]]$thumb.ImageData
+          if ($bytes.Length -eq 0) { throw "VM '$Name' returned an empty screen (is it still booting?)" }
           break
         } catch {
           $vssds.Remove($Name); $script:cimSvc = $null
-          $liveVm = Get-VM -Name $Name -ErrorAction SilentlyContinue
-          if (-not $liveVm) { throw "no VM named '$Name'" }
+          $liveVm = Get-VM -Id $authId -ErrorAction SilentlyContinue
+          $isUserVm = if ($liveVm) { if (Get-Command Test-UserVmlabVm -ErrorAction SilentlyContinue) { Test-UserVmlabVm $liveVm } else { $liveVm.Name -notlike 'vmlab-standby-*' } } else { $false }
+          if (-not $liveVm -or -not $isUserVm -or -not (Test-Owner $liveVm.Notes $Owner $Admin -AllowAdmin)) { throw "no VM named '$Name'" }
           $null = Assert-VmRunning $Name $liveVm
           $vm = $liveVm
           if ($try -eq 1) { throw }

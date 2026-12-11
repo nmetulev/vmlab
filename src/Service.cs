@@ -40,13 +40,13 @@ sealed partial class PipeServer : BackgroundService
     internal static bool ShouldScheduleStandbyReplenish(string verb) => verb is "new" or "rm" or "stop" or "sleep" or "image-rm";
     internal static bool ShouldAcquireVmLock(string verb, string? vmName) =>
         vmName is not null && verb is not ("rm" or "screenshot");
-    internal static bool ShouldRecordWorkerAffinity(string verb) => verb != "screenshot";
+    internal static string? WorkerAffinityVm(string verb, string? vmName) => verb == "screenshot" ? null : vmName;
     internal static bool ShouldDropWorkerAffinity(string verb) => verb is "sleep" or "stop" or "rm";
-    internal static void UpdateWorkerAffinity(HashSet<string> knownVms, string? vmName, bool dropAffinity, bool recordAffinity = true)
+    internal static void UpdateWorkerAffinity(HashSet<string> knownVms, string? vmName, bool dropAffinity)
     {
         if (vmName is null || vmName.StartsWith("vmlab-standby-", StringComparison.OrdinalIgnoreCase)) return;
         if (dropAffinity) knownVms.Remove(vmName);
-        else if (recordAffinity) knownVms.Add(vmName);
+        else knownVms.Add(vmName);
     }
     readonly ConcurrentDictionary<string, SemaphoreSlim> _vmLocks = new(StringComparer.OrdinalIgnoreCase);
     readonly ConcurrentDictionary<string, int> _vmGen = new(StringComparer.OrdinalIgnoreCase);
@@ -307,8 +307,8 @@ sealed partial class PipeServer : BackgroundService
                     }
                     // Do not kill the worker on caller disconnect during 'reset' so Restore-VMSnapshot + Notes re-apply cannot be torn.
                     var runCancel = verb == "reset" ? stop : gone;
-                    var res = await RunCoreAsync(args, timeout + 300, progress, runCancel, name,
-                        dropAffinity: ShouldDropWorkerAffinity(verb), recordAffinity: ShouldRecordWorkerAffinity(verb));
+                    var res = await RunCoreAsync(args, timeout + 300, progress, runCancel, WorkerAffinityVm(verb, name),
+                        dropAffinity: ShouldDropWorkerAffinity(verb));
                     // The caller left before the command finished: stop ONLY this job in the VM so recordings keep running.
                     if (gone.IsCancellationRequested && !stop.IsCancellationRequested && verb is "exec" or "exec-admin" or "ui")
                     {
@@ -512,9 +512,9 @@ sealed partial class PipeServer : BackgroundService
         }
     }
 
-    void ReturnWorker(Worker w, string? vmName, bool dropAffinity = false, bool recordAffinity = true)
+    void ReturnWorker(Worker w, string? vmName, bool dropAffinity = false)
     {
-        UpdateWorkerAffinity(w.KnownVms, vmName, dropAffinity, recordAffinity);
+        UpdateWorkerAffinity(w.KnownVms, vmName, dropAffinity);
         lock (_idleLock)
         {
             if (!w.P.HasExited && _idle.Count < 4) { _idle.Add(w); return; }
@@ -524,7 +524,7 @@ sealed partial class PipeServer : BackgroundService
 
     // Runs one request on a warm vmlab-core.ps1 worker and passes its '@progress ' lines to the caller. Ends early if the
     // caller leaves or the time is up; that worker is then stopped, since it may still be busy.
-    async Task<JsonObject> RunCoreAsync(List<string> args, int timeoutSec, Func<string, Task>? progress, CancellationToken cancel, string? vmName = null, bool dropAffinity = false, bool recordAffinity = true)
+    async Task<JsonObject> RunCoreAsync(List<string> args, int timeoutSec, Func<string, Task>? progress, CancellationToken cancel, string? vmName = null, bool dropAffinity = false)
     {
         var result = Path.Combine(_tmp, $"result-{Guid.NewGuid():N}.json");
         var req = new JsonObject { ["Result"] = result };
@@ -570,7 +570,7 @@ sealed partial class PipeServer : BackgroundService
         }
         finally { try { File.Delete(result); } catch { } }
         var affinityVm = vmName ?? parsed?["name"]?.GetValue<string>();
-        if (done && w is not null) ReturnWorker(w, affinityVm, dropAffinity, recordAffinity); else w?.Stop();
+        if (done && w is not null) ReturnWorker(w, affinityVm, dropAffinity); else w?.Stop();
         if (parsed is not null) return parsed;
         return new JsonObject { ["ok"] = false, ["error"] = "vmlab-core failed: " + (w?.Errors() ?? "worker exited") };
     }
