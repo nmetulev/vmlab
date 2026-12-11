@@ -818,10 +818,29 @@ param(
         if ($TrustedOwnerSids -notcontains $ownerSid) {
             throw "$DataDir was not created by an administrator (owner: $ownerSid), so install.ps1 cannot trust it. Delete it, then run install again."
         }
+
+        $configPath = [IO.Path]::Combine($DataDir, 'config.json')
+        $cfgAttrs = [IO.FileAttributes]0
+        try {
+            $cfgAttrs = [IO.File]::GetAttributes($configPath)
+        } catch [IO.FileNotFoundException], [IO.DirectoryNotFoundException] {
+            return $true
+        }
+        if (($cfgAttrs -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+            throw "$configPath is a link (junction or symlink), which vmlab never makes. Delete it, then run install again."
+        }
+        if (($cfgAttrs -band [IO.FileAttributes]::Directory) -ne 0) {
+            throw "$configPath is not a file. Delete it, then run install again."
+        }
+        $cfgOwnerSid = (Get-Acl -LiteralPath $configPath).GetOwner([Security.Principal.SecurityIdentifier]).Value
+        if ($TrustedOwnerSids -notcontains $cfgOwnerSid) {
+            throw "$configPath was not created by an administrator (owner: $cfgOwnerSid), so install.ps1 cannot trust it. Delete it, then run install again."
+        }
         return $true
     }
 
     function Assert-VmlabVersionCompatible {
+        [CmdletBinding()]
         param(
             [Parameter(Mandatory)]
             [string]$Tag,
@@ -831,11 +850,7 @@ param(
             [string]$Name = '',
             [AllowEmptyString()]
             [string]$Standby = '',
-            [string[]]$TrustedOwnerSids = @(
-                'S-1-5-18',
-                'S-1-5-32-544',
-                'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464'
-            ),
+            [string[]]$TrustedOwnerSids,
             [int]$MaxConfigBytes = 1048576
         )
 
@@ -851,38 +866,66 @@ param(
         }
         if ($ver -gt [Version]'0.5.0') { return }
 
-        if (-not (Assert-VmlabDataDirTrusted -DataDir $DataDir -TrustedOwnerSids $TrustedOwnerSids)) { return }
+        $trustParams = @{ DataDir = $DataDir }
+        if ($PSBoundParameters.ContainsKey('TrustedOwnerSids')) {
+            $trustParams['TrustedOwnerSids'] = $TrustedOwnerSids
+        }
+        if (-not (Assert-VmlabDataDirTrusted @trustParams)) { return }
 
         $configPath = [IO.Path]::Combine($DataDir, 'config.json')
-        $cfgAttrs = [IO.FileAttributes]0
+        if (-not [IO.File]::Exists($configPath)) { return }
+
+        # Open config.json once and read at most MaxConfigBytes + 1 bytes from the locked stream.
+        $rawJson = ''
+        $prevTop = if ($global:Error.Count -gt 0) { $global:Error[0] } else { $null }
+        $fs = $null
         try {
-            $cfgAttrs = [IO.File]::GetAttributes($configPath)
-        } catch [IO.FileNotFoundException], [IO.DirectoryNotFoundException] {
-            return
-        }
-        if (($cfgAttrs -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
-            throw "$configPath is a link (junction or symlink), which vmlab never makes. Delete it, then run install again."
-        }
-        if (($cfgAttrs -band [IO.FileAttributes]::Directory) -ne 0) {
-            throw "$configPath is not a file. Delete it, then run install again."
-        }
-        if ((New-Object IO.FileInfo $configPath).Length -gt $MaxConfigBytes) {
-            throw "Cannot verify existing vmlab config at '$configPath' before installing ${Tag}: config.json exceeds $MaxConfigBytes bytes."
+            $fs = [IO.File]::Open($configPath, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+            $ms = New-Object IO.MemoryStream
+            try {
+                $buf = New-Object byte[] 4096
+                $total = 0
+                while (($n = $fs.Read($buf, 0, $buf.Length)) -gt 0) {
+                    $total += $n
+                    if ($total -gt $MaxConfigBytes) {
+                        throw 'OVERSIZED_CONFIG'
+                    }
+                    $ms.Write($buf, 0, $n)
+                }
+                $rawJson = [Text.Encoding]::UTF8.GetString($ms.ToArray())
+                if ($rawJson.Length -gt 0 -and $rawJson[0] -eq [char]0xFEFF) {
+                    $rawJson = $rawJson.Substring(1)
+                }
+            } finally {
+                $ms.Dispose()
+            }
+        } catch {
+            $isOversized = ($_.Exception.Message -eq 'OVERSIZED_CONFIG')
+            while ($global:Error.Count -gt 0 -and -not [object]::ReferenceEquals($global:Error[0], $prevTop)) {
+                $global:Error.RemoveAt(0)
+            }
+            if ($isOversized) {
+                throw "Cannot verify existing vmlab config at '$configPath' before installing ${Tag}: config.json exceeds $MaxConfigBytes bytes."
+            }
+            throw "Cannot verify existing vmlab config at '$configPath' before installing ${Tag}: failed to read or parse config.json."
+        } finally {
+            if ($null -ne $fs) { $fs.Dispose() }
         }
 
         # On PS 7+, parse directly with System.Text.Json.JsonDocument (avoids ConvertFrom-Json pipeline Module Logging).
-        # On PS 5.1, scrub $global:Error on parse failure so JavaScriptSerializer cannot retain raw config.json passwords.
+        # On PS 5.1, scrub $global:Error up to $prevTop (safe even when the ring buffer is full at $MaximumErrorCount).
         $hasImages = $false
         $badAdminImg = ''
         $badAdminUser = ''
-        $errBefore = $global:Error.Count
+        $prevTop = if ($global:Error.Count -gt 0) { $global:Error[0] } else { $null }
         if ($PSVersionTable.PSVersion.Major -ge 6) {
             $doc = $null
             try {
-                $rawJson = [IO.File]::ReadAllText($configPath)
                 $doc = [System.Text.Json.JsonDocument]::Parse($rawJson)
             } catch {
-                while ($global:Error.Count -gt $errBefore) { $global:Error.RemoveAt(0) }
+                while ($global:Error.Count -gt 0 -and -not [object]::ReferenceEquals($global:Error[0], $prevTop)) {
+                    $global:Error.RemoveAt(0)
+                }
                 throw "Cannot verify existing vmlab config at '$configPath' before installing ${Tag}: failed to read or parse config.json."
             }
             try {
@@ -916,11 +959,12 @@ param(
             }
         } else {
             try {
-                $rawJson = [IO.File]::ReadAllText($configPath)
                 Add-Type -AssemblyName System.Web.Extensions
                 $cfg = (New-Object System.Web.Script.Serialization.JavaScriptSerializer).DeserializeObject($rawJson)
             } catch {
-                while ($global:Error.Count -gt $errBefore) { $global:Error.RemoveAt(0) }
+                while ($global:Error.Count -gt 0 -and -not [object]::ReferenceEquals($global:Error[0], $prevTop)) {
+                    $global:Error.RemoveAt(0)
+                }
                 throw "Cannot verify existing vmlab config at '$configPath' before installing ${Tag}: failed to read or parse config.json."
             }
             if ($null -eq $cfg -or -not ($cfg -is [System.Collections.IDictionary])) {
@@ -1084,9 +1128,10 @@ param(
             $requestedTag
         } else {
             Write-Host "Resolving latest release from $repo..."
-            Resolve-VmlabLatestTag -Repo $repo
+            $resolvedTag = Resolve-VmlabLatestTag -Repo $repo
+            Assert-VmlabVersionCompatible -Tag $resolvedTag -DataDir $dataDir -Name $Name -Standby $Standby
+            $resolvedTag
         }
-        Assert-VmlabVersionCompatible -Tag $tag -DataDir $dataDir -Name $Name -Standby $Standby
 
         $assetName = "vmlab-$arch.exe"
         $sumsUrl = "https://github.com/$repo/releases/download/$tag/SHA256SUMS.txt"

@@ -303,6 +303,9 @@ public class InstallScript
                                 case "/err-500":
                                     status = 500; reason = "Internal Server Error";
                                     break;
+                                case "/drop":
+                                    client.Close();
+                                    return;
                                 default:
                                     status = 404; reason = "Not Found";
                                     break;
@@ -372,6 +375,7 @@ $loopErr = try {{ Invoke-VmlabDownload -Url ($base + 'redir-loop') -OutFile (Joi
 $evilErr = try {{ Invoke-VmlabDownload -Url ($base + 'redir-evil') -OutFile (Join-Path $outDir 'evil.bin') -Tag 'v0.5.0'; 'OK' }} catch {{ $_.Exception.Message }}
 $err404 = try {{ Invoke-VmlabDownload -Url ($base + 'err-404') -OutFile (Join-Path $outDir 'e404.bin') -Tag 'v0.5.0'; 'OK' }} catch {{ $_.Exception.Message }}
 $err500 = try {{ Invoke-VmlabDownload -Url ($base + 'err-500') -OutFile (Join-Path $outDir 'e500.bin') -Tag 'v0.5.0'; 'OK' }} catch {{ $_.Exception.Message }}
+$dropErr = try {{ Invoke-VmlabDownload -Url ($base + 'drop') -OutFile (Join-Path $outDir 'drop.bin') -Tag 'v0.5.0'; 'OK' }} catch {{ $_.Exception.Message }}
 
 @{{
     latestTag = $latestTag
@@ -386,6 +390,7 @@ $err500 = try {{ Invoke-VmlabDownload -Url ($base + 'err-500') -OutFile (Join-Pa
     evilErr = $evilErr
     err404 = $err404
     err500 = $err500
+    dropErr = $dropErr
 }} | ConvertTo-Json -Compress
 ";
             var runner = Path.Combine(workRoot, "http-test.ps1");
@@ -406,6 +411,7 @@ $err500 = try {{ Invoke-VmlabDownload -Url ($base + 'err-500') -OutFile (Join-Pa
                 Assert.Contains("untrusted host", res["evilErr"]!.GetValue<string>());
                 Assert.Contains("HTTP 404", res["err404"]!.GetValue<string>());
                 Assert.Contains("HTTP 500", res["err500"]!.GetValue<string>());
+                Assert.Contains($"Failed to download '{prefix}drop'", res["dropErr"]!.GetValue<string>());
             }
         }
         finally
@@ -576,13 +582,20 @@ $err500 = try {{ Invoke-VmlabDownload -Url ($base + 'err-500') -OutFile (Join-Pa
         var hugeDir = Path.Combine(workRoot, "huge");
         var juncTargetDir = Path.Combine(workRoot, "junc-target");
         var juncDir = Path.Combine(workRoot, "junc-data");
+        var fileAsDataDir = Path.Combine(workRoot, "file-as-data");
+        var cfgIsDir = Path.Combine(workRoot, "cfg-is-dir");
+        var cfgIsJuncParent = Path.Combine(workRoot, "cfg-is-junc");
+        var cfgIsJuncPath = Path.Combine(cfgIsJuncParent, "config.json");
+        var missingDir = Path.Combine(workRoot, "does-not-exist");
         var v04Dir = Path.Combine(workRoot, "v04");
         var emptyDir = Path.Combine(workRoot, "empty");
-        foreach (var d in new[] { v05Dir, v05AdminDir, psBaseDir, keysDir, corruptDir, arrayRootDir, hugeDir, juncTargetDir, v04Dir, emptyDir })
+        foreach (var d in new[] { v05Dir, v05AdminDir, psBaseDir, keysDir, corruptDir, arrayRootDir, hugeDir, juncTargetDir, cfgIsDir, Path.Combine(cfgIsDir, "config.json"), cfgIsJuncParent, v04Dir, emptyDir })
             Directory.CreateDirectory(d);
+        File.WriteAllText(fileAsDataDir, "not-a-directory");
 
-        using (var mk = Process.Start(new ProcessStartInfo("cmd.exe", $"/c mklink /J \"{juncDir}\" \"{juncTargetDir}\"") { CreateNoWindow = true, UseShellExecute = false })!)
+        foreach (var (link, target) in new[] { (juncDir, juncTargetDir), (cfgIsJuncPath, juncTargetDir) })
         {
+            using var mk = Process.Start(new ProcessStartInfo("cmd.exe", $"/c mklink /J \"{link}\" \"{target}\"") { CreateNoWindow = true, UseShellExecute = false })!;
             mk.WaitForExit();
             Assert.Equal(0, mk.ExitCode);
         }
@@ -617,12 +630,19 @@ foreach ($fn in 'Assert-VmlabDataDirTrusted','Assert-VmlabVersionCompatible','Ge
     . ([scriptblock]::Create($ast.Find({{ param($a) $a -is [Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq $fn }}, $true).Extent.Text))
 }}
 
-$meSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-$trustMe = @($meSid)
+# Read the actual owner SID of the newly created temp folder so the test works both non-elevated (user SID)
+# and elevated on windows-latest CI runners (BUILTIN\Administrators S-1-5-32-544).
+$dirOwner = (Get-Acl -LiteralPath '{v05Dir.Replace("'", "''")}').GetOwner([Security.Principal.SecurityIdentifier]).Value
+$trustMe = @($dirOwner)
+$syntheticNonMatching = @('S-1-5-21-0-0-0-99999')
 
-# H1: Reject NTFS junction, untrusted owner (with strict default admin SIDs), and oversized config.json.
+# H1 & M3: Trust checks for missing dir, file-as-dir, NTFS junction, directory/junction config.json, untrusted owner, and oversized config.json.
+$missingTrusted = Assert-VmlabDataDirTrusted -DataDir '{missingDir.Replace("'", "''")}' -TrustedOwnerSids $trustMe
+$fileDataErr = try {{ $null = Assert-VmlabDataDirTrusted -DataDir '{fileAsDataDir.Replace("'", "''")}' -TrustedOwnerSids $trustMe; 'OK' }} catch {{ $_.Exception.Message }}
+$cfgDirErr = try {{ $null = Assert-VmlabDataDirTrusted -DataDir '{cfgIsDir.Replace("'", "''")}' -TrustedOwnerSids $trustMe; 'OK' }} catch {{ $_.Exception.Message }}
+$cfgJuncErr = try {{ $null = Assert-VmlabDataDirTrusted -DataDir '{cfgIsJuncParent.Replace("'", "''")}' -TrustedOwnerSids $trustMe; 'OK' }} catch {{ $_.Exception.Message }}
 $juncErr = try {{ Assert-VmlabVersionCompatible -Tag 'v0.5.0' -DataDir '{juncDir.Replace("'", "''")}' -TrustedOwnerSids $trustMe; 'OK' }} catch {{ $_.Exception.Message }}
-$untrustedOwnerErr = try {{ Assert-VmlabVersionCompatible -Tag 'v0.5.0' -DataDir '{v05Dir.Replace("'", "''")}' -TrustedOwnerSids @('S-1-5-18'); 'OK' }} catch {{ $_.Exception.Message }}
+$untrustedOwnerErr = try {{ Assert-VmlabVersionCompatible -Tag 'v0.5.0' -DataDir '{v05Dir.Replace("'", "''")}' -TrustedOwnerSids $syntheticNonMatching; 'OK' }} catch {{ $_.Exception.Message }}
 $hugeErr = try {{ Assert-VmlabVersionCompatible -Tag 'v0.5.0' -DataDir '{hugeDir.Replace("'", "''")}' -TrustedOwnerSids $trustMe; 'OK' }} catch {{ $_.Exception.Message }}
 
 $v04OverV05 = try {{ Assert-VmlabVersionCompatible -Tag 'v0.4.0' -DataDir '{v05Dir.Replace("'", "''")}' -TrustedOwnerSids $trustMe; 'OK' }} catch {{ $_.Exception.Message }}
@@ -643,10 +663,16 @@ $v05OverKeys = try {{ Assert-VmlabVersionCompatible -Tag 'v0.5.0' -DataDir '{key
 $v04WithName = try {{ Assert-VmlabVersionCompatible -Tag 'v0.4.0' -DataDir '{emptyDir.Replace("'", "''")}' -Name 'extra' -TrustedOwnerSids $trustMe; 'OK' }} catch {{ $_.Exception.Message }}
 $v04WithStandby = try {{ Assert-VmlabVersionCompatible -Tag 'v0.4.0' -DataDir '{emptyDir.Replace("'", "''")}' -Standby 'off' -TrustedOwnerSids $trustMe; 'OK' }} catch {{ $_.Exception.Message }}
 $rc1WithStandby = try {{ Assert-VmlabVersionCompatible -Tag 'v0.5.0-rc1' -DataDir '{emptyDir.Replace("'", "''")}' -Standby 'off' -TrustedOwnerSids $trustMe; 'OK' }} catch {{ $_.Exception.Message }}
+Assert-VmlabVersionCompatible -Tag 'v0.5.0-rc1' -DataDir '{emptyDir.Replace("'", "''")}' -Name 'extra' -TrustedOwnerSids $trustMe
 Assert-VmlabVersionCompatible -Tag 'v0.5.0' -DataDir '{emptyDir.Replace("'", "''")}' -Name 'extra' -Standby 'off' -TrustedOwnerSids $trustMe
 
-# M1: Verify malformed config.json leaks zero secret text into thrown error OR $global:Error.
+# M1: Verify malformed config.json leaks zero secret text into thrown error OR $global:Error,
+# EVEN when $global:Error is already full at $MaximumErrorCount (256-entry ring buffer).
 $global:Error.Clear()
+$maxErr = if (Get-Variable -Name MaximumErrorCount -ErrorAction SilentlyContinue) {{ [int]$MaximumErrorCount }} else {{ 256 }}
+for ($i = 0; $i -lt $maxErr; $i++) {{
+    Write-Error ""fill-$i"" -ErrorAction SilentlyContinue
+}}
 $corruptV04 = try {{ Assert-VmlabVersionCompatible -Tag 'v0.4.0' -DataDir '{corruptDir.Replace("'", "''")}' -TrustedOwnerSids $trustMe; 'OK' }} catch {{ $_.Exception.Message }}
 $corruptV05 = try {{ Assert-VmlabVersionCompatible -Tag 'v0.5.0' -DataDir '{corruptDir.Replace("'", "''")}' -TrustedOwnerSids $trustMe; 'OK' }} catch {{ $_.Exception.Message }}
 $globalErrorText = ($global:Error | ForEach-Object {{ $_.ToString() }}) -join ""`n""
@@ -669,6 +695,10 @@ $expectedDataDir = [IO.Path]::Combine([Environment]::GetFolderPath('CommonApplic
 
 @{{
     usesConvertFromJson = $usesConvertFromJson
+    missingTrusted = $missingTrusted
+    fileDataErr = $fileDataErr
+    cfgDirErr = $cfgDirErr
+    cfgJuncErr = $cfgJuncErr
     juncErr = $juncErr
     untrustedOwnerErr = $untrustedOwnerErr
     hugeErr = $hugeErr
@@ -694,7 +724,11 @@ $expectedDataDir = [IO.Path]::Combine([Environment]::GetFolderPath('CommonApplic
                 var res = JsonNode.Parse(RunPsFile(shell, runner))!.AsObject();
                 // M1: install.ps1 must never invoke ConvertFrom-Json (avoids PS 7 Event 4103 Module Logging).
                 Assert.False(res["usesConvertFromJson"]!.GetValue<bool>());
-                // H1: Reject NTFS junction, untrusted owner, and oversized config.json before reading.
+                // H1/M3: Verify all DataDir and config.json trust checks.
+                Assert.False(res["missingTrusted"]!.GetValue<bool>());
+                Assert.Contains("is not a directory", res["fileDataErr"]!.GetValue<string>());
+                Assert.Contains("is not a file", res["cfgDirErr"]!.GetValue<string>());
+                Assert.Contains("is a link (junction or symlink)", res["cfgJuncErr"]!.GetValue<string>());
                 Assert.Contains("is a link (junction or symlink)", res["juncErr"]!.GetValue<string>());
                 Assert.Contains("was not created by an administrator", res["untrustedOwnerErr"]!.GetValue<string>());
                 Assert.Contains("exceeds 1048576 bytes", res["hugeErr"]!.GetValue<string>());
@@ -710,9 +744,8 @@ $expectedDataDir = [IO.Path]::Combine([Environment]::GetFolderPath('CommonApplic
                 Assert.Contains("vmlab-admin", res["v05OverKeys"]!.GetValue<string>());
                 Assert.Contains("does not support -Name", res["v04WithName"]!.GetValue<string>());
                 Assert.Contains("does not support -Standby", res["v04WithStandby"]!.GetValue<string>());
-                // M3: Prerelease v0.5.0-rc1 must reject -Standby.
                 Assert.Contains("does not support -Standby", res["rc1WithStandby"]!.GetValue<string>());
-                // H1/M1: Malformed config.json fails closed and NEVER leaks plaintext VM passwords into error or $global:Error.
+                // H1/M1: Malformed config.json fails closed and NEVER leaks plaintext VM passwords even when $global:Error is full.
                 Assert.Contains("Cannot verify existing vmlab config", res["corruptV04"]!.GetValue<string>());
                 Assert.Contains("Cannot verify existing vmlab config", res["corruptV05"]!.GetValue<string>());
                 Assert.DoesNotContain("SENTINEL-PASSWORD-XYZ", res["corruptV04"]!.GetValue<string>());
@@ -728,6 +761,7 @@ $expectedDataDir = [IO.Path]::Combine([Environment]::GetFolderPath('CommonApplic
         finally
         {
             if (Directory.Exists(juncDir)) Directory.Delete(juncDir, false);
+            if (Directory.Exists(cfgIsJuncPath)) Directory.Delete(cfgIsJuncPath, false);
             if (Directory.Exists(workRoot)) Directory.Delete(workRoot, true);
         }
     }
