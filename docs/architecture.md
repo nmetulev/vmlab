@@ -143,10 +143,16 @@ and migrates its `vmlab-guest` logon task to `conhost.exe --headless` on first c
 with your arguments, passed as JSON so no shell can change them on the way.
 
 `vmlab record --start` uses the same `vmlab-ui.exe`: a short desktop job starts it in the background as a recorder
-of the whole screen, and returns once the first frame is captured. Because the job ends right away, it doesn't hold
-the VM's lock, and `exec` and `ui` commands keep running while it records. `--stop` writes a stop flag in read-only
-`C:\vmlab\cancel\record.stop` that the recorder watches; it finishes the MP4, and vmlab copies it out the same way as
-`cp` (as plain bytes, rejecting reparse points, saved as you). Only one recording per VM runs at a time.
+of the whole screen, and returns once the first frame is captured. Start recording before running `exec` or `ui`:
+`record --start` and `record --stop` use PowerShell Direct and the guest helper, so they wait for the per-VM lock,
+while the recording itself runs detached in the VM so subsequent `exec` and `ui` commands run without waiting. `--stop`
+writes a stop flag in read-only `C:\vmlab\cancel\record.stop` that the recorder watches; it finishes the MP4, and vmlab
+copies it out the same way as `cp` (as plain bytes, rejecting reparse points, saved as you). Only one recording per VM
+runs at a time.
+
+`vmlab screenshot` bypasses the per-VM lock and runs concurrently even while `exec` or `ui` is active on the same VM:
+it reads the display directly through Hyper-V's host-side WMI `GetVirtualSystemThumbnailImage` API without touching
+PowerShell Direct or the guest helper, and does not claim worker PSSession affinity for that VM.
 
 Three more ways to manage a VM: `vmlab sleep` checks free host disk space (requiring VM memory + 5 GB reserve), saves a
 running VM's memory to disk (`Save-VM`, 0 MB RAM / 0% CPU), and evicts cached host sessions/CIM handles so idle VMs keep

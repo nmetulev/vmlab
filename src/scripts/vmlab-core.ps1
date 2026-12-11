@@ -2129,23 +2129,47 @@ try {
       $bytes = $null
       for ($try = 0; $try -lt 2; $try++) {
         try {
-          if (-not $script:cimSvc) { $script:cimSvc = Get-CimInstance -Namespace root\virtualization\v2 -ClassName Msvm_VirtualSystemManagementService }
-          if (-not $vssds[$Name]) {
-            $sys = Get-CimInstance -Namespace root\virtualization\v2 -ClassName Msvm_ComputerSystem -Filter "ElementName='$Name'"
-            $vssds[$Name] = Get-CimAssociatedInstance -InputObject $sys -ResultClassName Msvm_VirtualSystemSettingData | Where-Object VirtualSystemType -eq 'Microsoft:Hyper-V:System:Realized'
+          if (-not $script:cimSvc) {
+            $script:cimSvc = Get-CimInstance -Namespace root\virtualization\v2 -ClassName Msvm_VirtualSystemManagementService -ErrorAction Stop
           }
-          $bytes = [byte[]](Invoke-CimMethod -InputObject $script:cimSvc -MethodName GetVirtualSystemThumbnailImage -Arguments @{ TargetSystem = $vssds[$Name]; WidthPixels = [uint16]$W; HeightPixels = [uint16]$H } -ErrorAction Stop).ImageData
+          if (-not $script:cimSvc) { throw "Hyper-V management service is unavailable" }
+          $cached = $vssds[$Name]
+          $vssd = if ($cached -is [hashtable] -and $cached.Id -eq $vm.Id) { $cached.Vssd } else { $null }
+          if (-not $vssd) {
+            $sys = @(Get-CimInstance -Namespace root\virtualization\v2 -ClassName Msvm_ComputerSystem -Filter "ElementName='$Name'" -ErrorAction Stop) | Select-Object -First 1
+            if (-not $sys) { throw "no VM named '$Name'" }
+            $vssd = @(Get-CimAssociatedInstance -InputObject $sys -ResultClassName Msvm_VirtualSystemSettingData -ErrorAction Stop | Where-Object VirtualSystemType -eq 'Microsoft:Hyper-V:System:Realized') | Select-Object -First 1
+            if (-not $vssd) { throw "could not read display settings for VM '$Name'" }
+            $vssds[$Name] = @{ Id = $vm.Id; Vssd = $vssd }
+          }
+          $thumb = Invoke-CimMethod -InputObject $script:cimSvc -MethodName GetVirtualSystemThumbnailImage -Arguments @{ TargetSystem = $vssd; WidthPixels = [uint16]$W; HeightPixels = [uint16]$H } -ErrorAction Stop
+          $retVal = if ($null -ne $thumb -and $thumb.PSObject.Properties['ReturnValue'] -and $null -ne $thumb.ReturnValue) { [uint32]$thumb.ReturnValue } else { [uint32]0 }
+          if ($retVal -ne 0) { throw "Hyper-V screenshot failed for VM '$Name' (code $retVal)" }
+          $bytes = if ($null -ne $thumb -and $null -ne $thumb.ImageData) { [byte[]]$thumb.ImageData } else { $null }
+          if ($null -eq $bytes -or $bytes.Length -eq 0) { throw "VM '$Name' returned an empty screen (is it still booting?)" }
           break
         } catch {
           $vssds.Remove($Name); $script:cimSvc = $null
+          $liveVm = Get-VM -Name $Name -ErrorAction SilentlyContinue
+          if (-not $liveVm) { throw "no VM named '$Name'" }
+          $null = Assert-VmRunning $Name $liveVm
+          $vm = $liveVm
           if ($try -eq 1) { throw }
         }
       }
-      if ($null -eq $bytes -or $bytes.Length -eq 0) { throw "VM '$Name' returned an empty screen (is it still booting?)" }
-      $bmp  = New-Object System.Drawing.Bitmap $W, $H, ([System.Drawing.Imaging.PixelFormat]::Format16bppRgb565)
-      $d = $bmp.LockBits((New-Object System.Drawing.Rectangle 0, 0, $W, $H), 'WriteOnly', $bmp.PixelFormat)
-      [System.Runtime.InteropServices.Marshal]::Copy($bytes, 0, $d.Scan0, [Math]::Min($bytes.Length, $d.Stride * $H))
-      $bmp.UnlockBits($d); New-Item -ItemType Directory -Force (Split-Path $Dst) | Out-Null; $bmp.Save($Dst); $bmp.Dispose()
+      $bmp = New-Object System.Drawing.Bitmap $W, $H, ([System.Drawing.Imaging.PixelFormat]::Format16bppRgb565)
+      try {
+        $d = $bmp.LockBits((New-Object System.Drawing.Rectangle 0, 0, $W, $H), 'WriteOnly', $bmp.PixelFormat)
+        try {
+          [System.Runtime.InteropServices.Marshal]::Copy($bytes, 0, $d.Scan0, [Math]::Min($bytes.Length, $d.Stride * $H))
+        } finally {
+          $bmp.UnlockBits($d)
+        }
+        New-Item -ItemType Directory -Force (Split-Path $Dst) | Out-Null
+        $bmp.Save($Dst)
+      } finally {
+        $bmp.Dispose()
+      }
       Done @{}
     }
     'rm' {

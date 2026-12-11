@@ -2646,4 +2646,133 @@ public class CoreFunctions
         }
         finally { try { Directory.Delete(dir, true); } catch { } }
     }
+
+    [Fact]
+    public void ScreenshotHandlesConcurrentStopSleepRemoveAndVssdCacheCleanly()
+    {
+        var corePath = Path.Combine(ScriptsDir, "vmlab-core.ps1");
+        var dir = Directory.CreateTempSubdirectory("vmlab-shot-").FullName;
+        try
+        {
+            var rOk1 = Path.Combine(dir, "ok1.json");
+            var rOk2 = Path.Combine(dir, "ok2.json");
+            var rReplaced = Path.Combine(dir, "replaced.json");
+            var rRetryOk = Path.Combine(dir, "retryok.json");
+            var rRemoved = Path.Combine(dir, "removed.json");
+            var rStopped = Path.Combine(dir, "stopped.json");
+            var rSlept = Path.Combine(dir, "slept.json");
+            var png1 = Path.Combine(dir, "shot1.png");
+            var png2 = Path.Combine(dir, "shot2.png");
+
+            var code = $$"""
+                $ErrorActionPreference = 'Stop'
+                $ast = [Management.Automation.Language.Parser]::ParseFile('{{corePath}}', [ref]$null, [ref]$null)
+                foreach ($fn in 'Clear-VmCache','Assert-VmRunning','Test-Owner','Done','Invoke-Request') {
+                  . ([scriptblock]::Create($ast.Find({ param($a) $a -is [Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq $fn }, $true).Extent.Text))
+                }
+                $sessions = @{}; $vmSessionMeta = @{}; $vssds = @{}; $uiDeployed = @{}; $gsiEnabled = @{}; $helperReady = @{}; $noWinRe = @{}; $vmGens = @{}
+                $script:cimSvc = $null
+                $script:sysQueries = 0
+                $script:cimCalls = 0
+                $script:pixelBytes = New-Object byte[] (1920 * 1080 * 2)
+                $script:vmId = [guid]::NewGuid()
+                $script:vmState = 'Running'
+                $script:vmExists = $true
+                $script:mode = 'ok'
+                function Read-Images { $script:cfg = [pscustomobject]@{}; $script:defaultImage = 'default'; $script:imageInfo = @{} }
+                function Get-VM {
+                  param([string]$Name, $ErrorAction)
+                  if (-not $script:vmExists) { return $null }
+                  if ($Name) { [pscustomobject]@{ Name = $Name; Notes = 'vmlab;S-1-5-21-1'; State = $script:vmState; Id = $script:vmId; Uptime = [TimeSpan]::FromMinutes(2) } }
+                  else { @() }
+                }
+                function Get-CimInstance {
+                  param($Namespace, $ClassName, $Filter, $ErrorAction)
+                  if ($ClassName -eq 'Msvm_VirtualSystemManagementService') { return [pscustomobject]@{ Kind = 'svc' } }
+                  if ($ClassName -eq 'Msvm_ComputerSystem') {
+                    $script:sysQueries++
+                    if ($script:mode -eq 'remove-mid') { $script:vmExists = $false; return $null }
+                    return [pscustomobject]@{ Kind = 'sys'; Id = $script:vmId }
+                  }
+                }
+                function Get-CimAssociatedInstance {
+                  param($InputObject, $ResultClassName, $ErrorAction)
+                  [pscustomobject]@{ VirtualSystemType = 'Microsoft:Hyper-V:System:Realized'; ForId = $InputObject.Id }
+                }
+                function Invoke-CimMethod {
+                  param($InputObject, $MethodName, $Arguments, $ErrorAction)
+                  $script:cimCalls++
+                  switch ($script:mode) {
+                    'ok' { return [pscustomobject]@{ ReturnValue = [uint32]0; ImageData = $script:pixelBytes } }
+                    'stale-once' {
+                      $script:mode = 'ok'
+                      return [pscustomobject]@{ ReturnValue = [uint32]32775; ImageData = $null }
+                    }
+                    'stop-mid' {
+                      $script:vmState = 'Off'
+                      return [pscustomobject]@{ ReturnValue = [uint32]32775; ImageData = $null }
+                    }
+                    'sleep-mid' {
+                      $script:vmState = 'Saved'
+                      return [pscustomobject]@{ ReturnValue = [uint32]0; ImageData = $null }
+                    }
+                  }
+                }
+
+                # 1) First screenshot caches VSSD by VM Id; second call reuses it without re-querying Msvm_ComputerSystem.
+                Invoke-Request -Verb 'screenshot' -Name 'vm1' -Dst '{{png1}}' -Owner 'S-1-5-21-1' -Admin 'false' -VmGen 1 -Result '{{rOk1}}'
+                $q1 = $script:sysQueries
+                Invoke-Request -Verb 'screenshot' -Name 'vm1' -Dst '{{png2}}' -Owner 'S-1-5-21-1' -Admin 'false' -VmGen 1 -Result '{{rOk2}}'
+                $q2 = $script:sysQueries
+
+                # 2) Externally replaced VM (new Id, same VmGen) invalidates cached VSSD and re-queries.
+                $script:vmId = [guid]::NewGuid()
+                Invoke-Request -Verb 'screenshot' -Name 'vm1' -Dst '{{png2}}' -Owner 'S-1-5-21-1' -Admin 'false' -VmGen 1 -Result '{{rReplaced}}'
+                $q3 = $script:sysQueries
+
+                # 3) Stale VSSD while VM is still Running clears cache and succeeds on retry.
+                $script:mode = 'stale-once'
+                Invoke-Request -Verb 'screenshot' -Name 'vm1' -Dst '{{png2}}' -Owner 'S-1-5-21-1' -Admin 'false' -VmGen 1 -Result '{{rRetryOk}}'
+                $q4 = $script:sysQueries
+
+                # 4) Concurrent rm mid-screenshot returns clean missing-VM error and clears VSSD cache.
+                $vssds.Remove('vm1')
+                $script:mode = 'remove-mid'
+                Invoke-Request -Verb 'screenshot' -Name 'vm1' -Dst '{{png2}}' -Owner 'S-1-5-21-1' -Admin 'false' -VmGen 1 -Result '{{rRemoved}}'
+                $vssdAfterRm = $vssds.ContainsKey('vm1')
+
+                # 5) Concurrent stop mid-screenshot fails immediately on 1st attempt with clean Off error and clears cache.
+                $script:vmExists = $true; $script:vmState = 'Running'; $script:mode = 'stop-mid'; $script:cimCalls = 0
+                Invoke-Request -Verb 'screenshot' -Name 'vm1' -Dst '{{png2}}' -Owner 'S-1-5-21-1' -Admin 'false' -VmGen 1 -Result '{{rStopped}}'
+                $callsStop = $script:cimCalls; $vssdAfterStop = $vssds.ContainsKey('vm1')
+
+                # 6) Concurrent sleep mid-screenshot fails immediately with clean Saved/sleeping error and clears cache.
+                $script:vmExists = $true; $script:vmState = 'Running'; $script:mode = 'sleep-mid'; $script:cimCalls = 0
+                Invoke-Request -Verb 'screenshot' -Name 'vm1' -Dst '{{png2}}' -Owner 'S-1-5-21-1' -Admin 'false' -VmGen 1 -Result '{{rSlept}}'
+                $callsSleep = $script:cimCalls; $vssdAfterSleep = $vssds.ContainsKey('vm1')
+
+                "q1=$q1;q2=$q2;q3=$q3;q4=$q4;vssdRm=$vssdAfterRm;callsStop=$callsStop;vssdStop=$vssdAfterStop;callsSleep=$callsSleep;vssdSleep=$vssdAfterSleep"
+                """;
+            Assert.Equal("q1=1;q2=1;q3=2;q4=3;vssdRm=False;callsStop=1;vssdStop=False;callsSleep=1;vssdSleep=False", RunPs(code));
+
+            Assert.True(File.Exists(png1) && new FileInfo(png1).Length > 0);
+            Assert.True(System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(rOk1))!["ok"]!.GetValue<bool>());
+            Assert.True(System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(rOk2))!["ok"]!.GetValue<bool>());
+            Assert.True(System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(rReplaced))!["ok"]!.GetValue<bool>());
+            Assert.True(System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(rRetryOk))!["ok"]!.GetValue<bool>());
+
+            var jRm = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(rRemoved))!.AsObject();
+            Assert.False(jRm["ok"]!.GetValue<bool>());
+            Assert.Equal("no VM named 'vm1'", jRm["error"]!.GetValue<string>());
+
+            var jStop = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(rStopped))!.AsObject();
+            Assert.False(jStop["ok"]!.GetValue<bool>());
+            Assert.Contains("vm1 is off", jStop["error"]!.GetValue<string>());
+
+            var jSleep = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(rSlept))!.AsObject();
+            Assert.False(jSleep["ok"]!.GetValue<bool>());
+            Assert.Equal("VM 'vm1' is sleeping; run 'vmlab start vm1' to wake it", jSleep["error"]!.GetValue<string>());
+        }
+        finally { try { Directory.Delete(dir, true); } catch { } }
+    }
 }
