@@ -631,7 +631,23 @@ static partial class Setup
         return list.ToArray();
     }
 
-    internal static string RunPsWithEnv(string script, Dictionary<string, string> env)
+    // Clears inherited PSModulePath when launching PowerShell so powershell.exe does not inherit PowerShell 7's
+    // Core-only module directory (or vice versa), letting each PowerShell host build its own clean default path.
+    internal static ProcessStartInfo SanitizePowerShellEnv(ProcessStartInfo psi)
+    {
+        var name = Path.GetFileName(psi.FileName);
+        if (name.Equals("powershell.exe", StringComparison.OrdinalIgnoreCase)
+            || name.Equals("powershell", StringComparison.OrdinalIgnoreCase)
+            || name.Equals("pwsh.exe", StringComparison.OrdinalIgnoreCase)
+            || name.Equals("pwsh", StringComparison.OrdinalIgnoreCase))
+            psi.Environment.Remove("PSModulePath");
+        return psi;
+    }
+
+    internal static ProcessStartInfo CreateStartInfo(string exe, string args) =>
+        SanitizePowerShellEnv(new ProcessStartInfo(exe, args) { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true });
+
+    internal static ProcessStartInfo CreatePsWithEnvStartInfo(string script, Dictionary<string, string> env)
     {
         var psi = new ProcessStartInfo("powershell.exe") { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true };
         psi.ArgumentList.Add("-NoProfile");
@@ -639,7 +655,12 @@ static partial class Setup
         psi.ArgumentList.Add("-Command");
         psi.ArgumentList.Add(script);
         foreach (var (k, v) in env) psi.Environment[k] = v;
-        using var p = Process.Start(psi)!;
+        return SanitizePowerShellEnv(psi);
+    }
+
+    internal static string RunPsWithEnv(string script, Dictionary<string, string> env)
+    {
+        using var p = Process.Start(CreatePsWithEnvStartInfo(script, env))!;
         var errTask = p.StandardError.ReadToEndAsync();
         var o = p.StandardOutput.ReadToEnd();
         var err = errTask.GetAwaiter().GetResult();
@@ -866,8 +887,7 @@ static partial class Setup
 
     static int Run(string exe, string args, bool check = true, bool echo = false)
     {
-        var psi = new ProcessStartInfo(exe, args) { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true };
-        using var p = Process.Start(psi)!;
+        using var p = Process.Start(CreateStartInfo(exe, args))!;
         p.OutputDataReceived += (_, e) => { if (echo && e.Data is { Length: > 0 }) Console.WriteLine("  " + e.Data); };
         p.ErrorDataReceived += (_, e) => { if (e.Data is { Length: > 0 }) Console.WriteLine("  " + e.Data); };
         p.BeginOutputReadLine(); p.BeginErrorReadLine(); p.WaitForExit();
@@ -877,7 +897,7 @@ static partial class Setup
 
     static string RunOut(string exe, string args)
     {
-        using var p = Process.Start(new ProcessStartInfo(exe, args) { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true })!;
+        using var p = Process.Start(CreateStartInfo(exe, args))!;
         var o = p.StandardOutput.ReadToEnd(); p.WaitForExit(); return o;
     }
 
