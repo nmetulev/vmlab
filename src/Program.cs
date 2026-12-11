@@ -42,8 +42,8 @@ static class Program
                                               create a fresh VM (signed in, desktop ready); prints its name
                                               defaults: the default image, 4 cores, 4 GB (dynamic memory)
                                               --static-memory: pin full RAM   --offline: no network
-          vmlab exec <vm> [--admin] -- 'cmd'  run PowerShell on the VM's desktop; quote the command
-                                              --admin: elevated, no UI   --timeout <sec>: 10-3600, default 600
+          vmlab exec <vm> [--admin] -- 'cmd'  run PowerShell on the VM's Standard User desktop; quote the command
+                                              --admin: elevated (separate admin account, no UI)   --timeout <sec>: 10-3600, default 600
                                               --json: the result as one JSON object (also for ui and cp)
           vmlab exec <vm> --file <script.ps1> run a script file
           vmlab cp <src> <dst>                copy files or folders; prefix the VM side with <vm>:   vmlab cp .\app vm1:C:\app

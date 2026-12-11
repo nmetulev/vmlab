@@ -15,9 +15,9 @@ flowchart TD
     D -- "Hyper-V off" --> E["Turn Hyper-V on;<br/>restart and run setup again"]
     D -- "VMs, no --force" --> X
     D -- ok --> F["Build the base disk from the ISO or VHDX<br/>(--eval: download Microsoft's evaluation<br/>ISO, check its SHA-256)"]
-    F --> G["Add answer file, guest helper,<br/>shell policies, and Default-profile<br/>OneDrive cleanup offline"]
+    F --> G["Add answer file (Standard User vmlab,<br/>admin vmlab-admin), guest helper,<br/>shell policies, and Default-profile<br/>cleanup offline"]
     G --> H["First boot in a build VM<br/>(internet-only rules):<br/>Windows setup + sign-in"]
-    H --> I["Start the guest helper<br/>from a logon task; delete the<br/>answer file; disable noisy services<br/>and exclude helper paths; disk read-only"]
+    H --> I["Start the guest helper from a logon task;<br/>lock down C:\vmlab; delete answer file;<br/>disable noisy services and exclude helper<br/>paths; disk read-only"]
     I --> J["Copy itself to<br/>Program Files\vmlab\vmlab.exe;<br/>swap in the new image"]
     J --> K["Start the 'vmlab' service;<br/>add vmlab to PATH"]
     K --> L["Open a new terminal:<br/>vmlab new"]
@@ -30,21 +30,28 @@ you to restart. A new image means deleting every vmlab VM, so if there are any, 
 Then it builds the **base image**, a disk in `C:\ProgramData\vmlab\images\` named after the image (`--name`, default `default`; an install from vmlab 0.4 keeps its `master.vhdx` as `default`). An ISO's Windows image is applied to a
 new virtual disk; a sysprepped VHDX is copied. With `--eval`, setup first finds the Windows 11 Enterprise evaluation
 ISO on Microsoft's Evaluation Center, downloads it from Microsoft, and checks it against the SHA-256 Microsoft
-publishes; the ISO is deleted once the disk is built, and `vmlab status` counts down its 90 days. Setup adds an answer file so Windows signs in automatically as a
-local `vmlab` account, never locks, uses the image's own language, and uses this PC's time zone (Hyper-V gives VMs a
-clock in that zone). It also adds a small **guest helper** script, writes offline policy registry keys to turn off
-Widgets, GameDVR, and web search, and removes OneDrive auto-start entries from the Default user profile before first
-sign-in.
+publishes; the ISO is deleted once the disk is built, and `vmlab status` counts down its 90 days. Setup adds an answer file
+that creates two local accounts with separate random passwords: Standard User `vmlab` (`Users` group only, signed in
+automatically on the interactive desktop) and local administrator `vmlab-admin` (`Administrators` group, used over
+PowerShell Direct for setup, `exec --admin`, and file transfers). The answer file also uses the image's own language and
+this PC's time zone (Hyper-V gives VMs a clock in that zone). Offline, setup also adds a small **guest helper** script,
+writes policy registry keys to turn off lock screen, Widgets, GameDVR, and web search, disables the screensaver, and
+removes OneDrive auto-start entries from the Default user profile before first sign-in.
 
 Windows then boots once in a temporary VM with a name of its own and the same internet-only rules as every VM. Setup
-switches the guest helper to a logon task, deletes the answer file (it holds the VM password), applies remaining
-best-effort base-image trimming (disabling `WSearch`, `SysMain`, `DiagTrack`, and `UsoSvc` for subsequent boots;
-cleaning any `HKCU` OneDrive Run entries; and adding Windows Defender exclusions for only the admin-owned helper paths
-`C:\vmlab\guest-helper.ps1`, `C:\vmlab\job-worker.ps1`, `C:\vmlab\admin`, and `C:\vmlab\ui`—leaving guest-writable
-`C:\vmlab\outbox` and `C:\vmlab\rec`, `AppXSvc`, `ClipSVC`, Developer Mode, Explorer, UI Automation, and Defender
-real-time protection intact), shuts the VM down, and makes the disk read-only. Finally setup copies itself to `C:\Program Files\vmlab\vmlab.exe` and swaps the new disk
-in, saving it together with its random VM password in `C:\ProgramData\vmlab\config.json` (only SYSTEM and admins can
-read it; setup refuses that folder if another user created it). The old disk is kept until then. Setup starts the
+connects over PowerShell Direct as `vmlab-admin`, disables lock-screen and sleep timeouts, switches the guest helper to
+a logon task running as `vmlab`, locks down `C:\vmlab` ACLs (so Standard User `vmlab` can read `C:\vmlab`, `cancel`,
+`guest-helper.ps1`, `job-worker.ps1`, and `ui`, and write only to `outbox` and `rec`, while `C:\vmlab\admin` is
+strictly `SYSTEM` and `Administrators` only), deletes the answer file (it holds the VM passwords), disables WinRE
+Automatic Repair, applies remaining best-effort base-image trimming (disabling `WSearch`, `SysMain`, `DiagTrack`, and
+`UsoSvc` for subsequent boots; cleaning any `HKCU` OneDrive Run entries; and adding Windows Defender exclusions for only
+the admin-owned helper paths `C:\vmlab\guest-helper.ps1`, `C:\vmlab\job-worker.ps1`, `C:\vmlab\admin`, and
+`C:\vmlab\ui`—leaving guest-writable `C:\vmlab\outbox` and `C:\vmlab\rec`, `AppXSvc`, `ClipSVC`, Developer Mode,
+Explorer, UI Automation, and Defender real-time protection intact), shuts the VM down, and makes the disk read-only.
+Finally setup copies itself to `C:\Program Files\vmlab\vmlab.exe` and swaps the new disk in, saving it together with its
+`adminUser` (`vmlab-admin`, defaulting to `vmlab` for older single-account images) and random admin password in
+`C:\ProgramData\vmlab\config.json` (only SYSTEM and admins can read it; setup refuses that folder if another user
+created it). The old disk is kept until then. Setup starts the
 `vmlab` service and adds vmlab to your PATH. Running setup again without `--image` just updates vmlab and keeps the
 base disk; if nothing changed, it doesn't even restart the service. Each image has its own password, Windows version
 and evaluation date in config.json; rebuilding one image deletes only the VMs made from it, and adding a new one
@@ -106,25 +113,29 @@ second:
   switch's gateway are allowed. Code inside the VM can't undo them. Public addresses your PC routes over a VPN are not
   blocked. `--offline` VMs have no network adapter at all.
 - vmlab-core talks to the VM over **PowerShell Direct**, which goes through Hyper-V itself rather than the network.
-  Copies into the VM use Hyper-V's `Copy-VMFile`, which is also host-to-VM only, so the VM can't use it to reach your PC.
-  Copies out of the VM (and recordings) come back in 4 MB chunks with transient-error retries (and adaptive per-chunk
-  GZip with host-side decompressed size bounds for compressible files, or `Fastest` zip compression for folders) into a
-  staging file the service names. The service then unpacks them as you, after checking that every file name stays inside
-  the folder you copy to. So a VM never decides which file on your PC gets written.
+  Copies into the VM use Hyper-V's `Copy-VMFile` (host-to-VM only, so the VM can't use it to reach your PC) staged
+  through admin-only `C:\vmlab\admin\in\` and written via handle-verified `FILE_FLAG_OPEN_REPARSE_POINT` opens so
+  desktop junctions or symlinks can't redirect privileged writes. Copies out of the VM read with guest administrator
+  privileges (so logs anywhere in the VM can be collected) and come back in 4 MB chunks with transient-error retries
+  (and adaptive per-chunk GZip with host-side decompressed size bounds for compressible files, or `Fastest` zip
+  compression for folders) into a staging file the service names. The service then unpacks them as you, after checking
+  that every file name stays inside the folder you copy to. So a VM never decides which file on your PC gets written.
 
-Inside the VM, the **guest helper** starts when the `vmlab` account signs in (launched under `conhost.exe --headless`
-so Windows 11 doesn't attach its console to Windows Terminal), so it runs on the real desktop where
-UI apps and UI automation work. It listens on a single hardened local named pipe (`\\.\pipe\vmlab-desktop`,
-`FILE_FLAG_FIRST_PIPE_INSTANCE`, max 1 instance, ReadWrite-only user ACL, client-side `TokenImpersonationLevel.Identification`
-+ `GetNamedPipeServerProcessId` verified against admin-only `C:\vmlab\admin\helper.pid`). Desktop `exec` runs each job
-in a **pre-spawned warm spare `powershell.exe` child process** (1 idle spare of `job-worker.ps1`, refilled
+Inside the VM, the **guest helper** starts when the Standard User `vmlab` account signs in (launched under
+`conhost.exe --headless` so Windows 11 doesn't attach its console to Windows Terminal), so it runs on the real desktop
+(not in `Administrators`) where UI apps and UI automation work. It listens on a single hardened local named pipe
+(`\\.\pipe\vmlab-desktop`, `FILE_FLAG_FIRST_PIPE_INSTANCE`, max 1 instance, `SYSTEM` + `Administrators` FullControl and
+signed-in user ReadWrite-only ACL, client-side `TokenImpersonationLevel.Identification` + `GetNamedPipeServerProcessId`
+verified against admin-only `C:\vmlab\admin\helper.pid`). Desktop `exec` (as Standard User `vmlab`) runs each job in a
+**pre-spawned warm spare `powershell.exe` child process** (1 idle spare of `C:\vmlab\job-worker.ps1`, refilled
 asynchronously while a job runs) so desktop commands avoid PowerShell startup on the hot path while keeping idle RAM
-low. Elevated `exec --admin` launches `C:\vmlab\admin\job-worker.ps1` on demand (0 idle admin spares). Both preserve
-full OS-process isolation (`Add-Type`, `[Console]::WriteLine`, `[Environment]::Exit(N)`, default CWD `C:\Windows\System32`). `vmlab ui` and `vmlab record --start` launch `vmlab-ui.exe` directly
-over the pipe, and Ctrl+C uses per-job cancel flags/PIDs so cancelling an `exec` never interrupts a running recording.
-On already-built base images, vmlab auto-upgrades the helper and migrates its `vmlab-guest` logon task to
-`conhost.exe --headless` on first connect, recovering a dead helper via `schtasks /run /tn vmlab-guest` and failing
-fast if it cannot be recovered.
+low. Elevated `exec --admin` (over PowerShell Direct as `vmlab-admin`, or `vmlab` on older single-account base images)
+launches admin-only `C:\vmlab\admin\job-worker.ps1` on demand (0 idle admin spares). Both preserve full OS-process
+isolation (`Add-Type`, `[Console]::WriteLine`, `[Environment]::Exit(N)`, default CWD `C:\Windows\System32`). `vmlab ui`
+and `vmlab record --start` launch `vmlab-ui.exe` directly over the pipe, and Ctrl+C uses per-job cancel flags/PIDs so
+cancelling an `exec` never interrupts a running recording. On already-built base images, vmlab auto-upgrades the helper
+and migrates its `vmlab-guest` logon task to `conhost.exe --headless` on first connect, recovering a dead helper via
+`schtasks /run /tn vmlab-guest` and failing fast if it cannot be recovered.
 
 `vmlab ui` is a desktop job too. vmlab.exe carries a small `vmlab-ui.exe` (built on the UI Automation engine behind
 `winapp ui`), which setup installs next to the scripts. The first `vmlab ui` call on a VM copies it in with
@@ -133,9 +144,9 @@ with your arguments, passed as JSON so no shell can change them on the way.
 
 `vmlab record --start` uses the same `vmlab-ui.exe`: a short desktop job starts it in the background as a recorder
 of the whole screen, and returns once the first frame is captured. Because the job ends right away, it doesn't hold
-the VM's lock, and `exec` and `ui` commands keep running while it records. `--stop` leaves a stop file the recorder
-watches; it finishes the MP4, and vmlab copies it out the same way as `cp` (as plain bytes, saved as you). Only one
-recording per VM runs at a time.
+the VM's lock, and `exec` and `ui` commands keep running while it records. `--stop` writes a stop flag in read-only
+`C:\vmlab\cancel\record.stop` that the recorder watches; it finishes the MP4, and vmlab copies it out the same way as
+`cp` (as plain bytes, rejecting reparse points, saved as you). Only one recording per VM runs at a time.
 
 Three more ways to manage a VM: `vmlab sleep` checks free host disk space (requiring VM memory + 5 GB reserve), saves a
 running VM's memory to disk (`Save-VM`, 0 MB RAM / 0% CPU), and evicts cached host sessions/CIM handles so idle VMs keep

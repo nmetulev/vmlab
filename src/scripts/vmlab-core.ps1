@@ -401,11 +401,15 @@ function Repair-InterruptedReset([int]$TimeoutMs = 0, [int]$TransitionWaitSec = 
   }
 }
 
-# The 'vmlab' account's credentials in a VM (each image has its own password).
+# The VM's admin account name (older single-account images omit adminUser and use 'vmlab').
+function Admin-User($info) {
+  if ($info -and $info.PSObject.Properties['adminUser'] -and -not [string]::IsNullOrWhiteSpace("$($info.adminUser)")) { "$($info.adminUser)".Trim() } else { 'vmlab' }
+}
+# The VM's admin account credentials (each image has its own password).
 function Cred($vmName) {
   $i = Image-Of $vmName
   if (-not $i) { throw "can't tell which image $vmName was made from, so vmlab can't sign in to it" }
-  New-Object PSCredential('vmlab', (ConvertTo-SecureString $imageInfo[$i].password -AsPlainText -Force))
+  New-Object PSCredential((Admin-User $imageInfo[$i]), (ConvertTo-SecureString $imageInfo[$i].password -AsPlainText -Force))
 }
 
 function Done($obj) { $obj.ok = $true; $obj.sec = [math]::Round($sw.Elapsed.TotalSeconds, 1); $obj | ConvertTo-Json -Depth 4 | Set-Content $Result -Encoding UTF8 }
@@ -539,20 +543,26 @@ function Ui-Exe {
 # Copies a file out of the VM as plain bytes into $hostFile (a staging file the service named), keeping 5 GB free.
 # Uses 4 MB chunks (stays well below PSRP CLIXML's ~13 MB cliff to prevent 0x05 errors), bounded retry, and optional
 # adaptive per-chunk GZip with strict host-side decompressed bounds against zip-bombs.
-function Pull-File([string]$vmPath, [string]$hostFile, [switch]$TryCompress) {
+function Pull-File([string]$vmPath, [string]$hostFile, [switch]$TryCompress, [switch]$NoReparsePoint) {
   $chunkSize = 4MB
   $budget = Get-HostFileBudget $hostFile
   $f = [IO.File]::Create($hostFile)
   try {
     $pos = 0L; $written = 0L
+    $init = if ($NoReparsePoint) { $script:GuestClientInit } else { '' }
     while ($true) {
       $res = $null
       for ($try = 0; $try -lt 3; $try++) {
         try {
           $s = Session
-          $res = Invoke-Command -Session $s -ArgumentList $vmPath, $pos, $chunkSize, ([bool]$TryCompress) -ErrorAction Stop -ScriptBlock {
-            param($p, $o, $sz, $tryGz)
-            $fs = [IO.File]::OpenRead($p)
+          $res = Invoke-Command -Session $s -ArgumentList $vmPath, $pos, $chunkSize, ([bool]$TryCompress), $init -ErrorAction Stop -ScriptBlock {
+            param($p, $o, $sz, $tryGz, $guestInit)
+            if ($guestInit) {
+              . ([scriptblock]::Create($guestInit))
+              $fs = [VmlabAdminNet]::OpenFileNoReparse($p, $false)
+            } else {
+              $fs = [IO.File]::OpenRead($p)
+            }
             try {
               $b = New-Object byte[] $sz
               $fs.Position = $o
@@ -584,7 +594,7 @@ function Pull-File([string]$vmPath, [string]$hostFile, [switch]$TryCompress) {
           }
           break
         } catch {
-          if ($try -eq 2) { throw }
+          if ($try -eq 2 -or $_.Exception.Message -like '*refusing to trust reparse point*') { throw }
           if ($sessions[$Name]) { Remove-PSSession $sessions[$Name] -ErrorAction SilentlyContinue; $sessions.Remove($Name); $vmSessionMeta.Remove($Name) }
           Start-Sleep -Milliseconds 150
         }
@@ -679,11 +689,154 @@ using System.Threading.Tasks;
 using Microsoft.Win32.SafeHandles;
 
 public static class VmlabAdminNet {
+    const uint FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000u;
+    const uint SECURITY_SQOS_PRESENT = 0x00100000u;
+    const uint FILE_ATTRIBUTE_REPARSE_POINT = 0x00000400u;
+    const uint FILE_ATTRIBUTE_DIRECTORY = 0x00000010u;
+    const uint FILE_TYPE_DISK = 1u;
+    const int ERROR_ACCESS_DENIED = 5;
+    const int ERROR_ALREADY_EXISTS = 183;
+    const int FileDispositionInfo = 4;
+
     [DllImport("kernel32.dll", SetLastError = true)]
     public static extern bool GetNamedPipeServerProcessId(SafePipeHandle h, out uint pid);
 
     [DllImport("kernel32.dll", SetLastError = true)]
     static extern bool CancelIoEx(SafeHandle hFile, IntPtr lpOverlapped);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern SafeFileHandle CreateFileW(
+        string lpFileName, uint dwDesiredAccess, uint dwShareMode, IntPtr lpSecurityAttributes,
+        uint dwCreationDisposition, uint dwFlagsAndAttributes, IntPtr hTemplateFile);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern uint GetFinalPathNameByHandleW(SafeFileHandle hFile, StringBuilder lpszFilePath, uint cchFilePath, uint dwFlags);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern uint GetLongPathNameW(string lpszShortPath, StringBuilder lpszLongPath, uint cchBuffer);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern uint GetFileType(SafeFileHandle hFile);
+
+    [StructLayout(LayoutKind.Sequential, Pack = 4)]
+    struct BY_HANDLE_FILE_INFORMATION {
+        public uint dwFileAttributes;
+        public long ftCreationTime, ftLastAccessTime, ftLastWriteTime;
+        public uint dwVolumeSerialNumber, nFileSizeHigh, nFileSizeLow, nNumberOfLinks, nFileIndexHigh, nFileIndexLow;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct FILE_DISPOSITION_INFO {
+        public byte DeleteFile;
+    }
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool GetFileInformationByHandle(SafeFileHandle hFile, out BY_HANDLE_FILE_INFORMATION lpFileInformation);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool SetFileInformationByHandle(SafeFileHandle hFile, int FileInformationClass, ref FILE_DISPOSITION_INFO lpFileInformation, uint dwBufferSize);
+
+    static string NormalizePath(string p, bool expandShort) {
+        string full = Path.GetFullPath(p);
+        if (full.StartsWith(@"\\?\")) full = full.Substring(4);
+        if (expandShort) {
+            var sb = new StringBuilder(1024);
+            uint n = GetLongPathNameW(full, sb, (uint)sb.Capacity);
+            if (n >= sb.Capacity) {
+                sb = new StringBuilder((int)n + 1);
+                n = GetLongPathNameW(full, sb, (uint)sb.Capacity);
+            }
+            if (n > 0 && n < sb.Capacity) full = sb.ToString();
+        }
+        return full.TrimEnd('\\');
+    }
+
+    static string VerifyHandleNoReparse(SafeFileHandle h, string expectedPath) {
+        if (GetFileType(h) != FILE_TYPE_DISK)
+            throw new IOException("refusing to trust non-disk file at " + expectedPath);
+        BY_HANDLE_FILE_INFORMATION info;
+        if (!GetFileInformationByHandle(h, out info))
+            throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+        if ((info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
+            throw new IOException("refusing to trust reparse point at " + expectedPath);
+        var sb = new StringBuilder(1024);
+        uint len = GetFinalPathNameByHandleW(h, sb, (uint)sb.Capacity, 0);
+        if (len >= sb.Capacity) {
+            sb = new StringBuilder((int)len + 1);
+            len = GetFinalPathNameByHandleW(h, sb, (uint)sb.Capacity, 0);
+        }
+        if (len == 0) throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+        string actual = NormalizePath(sb.ToString(), false);
+        string expected = NormalizePath(expectedPath, true);
+        if (!string.Equals(actual, expected, StringComparison.OrdinalIgnoreCase))
+            throw new IOException("refusing to trust reparse point at " + expectedPath + " (resolved to " + actual + ")");
+        return actual;
+    }
+
+    public static FileStream OpenFileNoReparse(string path, bool write) {
+        // Open with FILE_FLAG_OPEN_REPARSE_POINT | SECURITY_SQOS_PRESENT + OPEN_ALWAYS (never truncating before
+        // verification), then verify the handle is a non-reparse disk file at the exact expected path. Request DELETE
+        // on write opens so a newly created mismatched file is deleted by handle (no post-close path race).
+        uint flags  = FILE_FLAG_OPEN_REPARSE_POINT | SECURITY_SQOS_PRESENT;
+        uint access = write ? 0x40010000u : 0x80000000u;
+        uint share  = write ? 0u : 0x1u;
+        uint disp   = write ? 4u : 3u;
+        SafeFileHandle h = CreateFileW(path, access, share, IntPtr.Zero, disp, flags, IntPtr.Zero);
+        int openErr = Marshal.GetLastWin32Error();
+        if (h.IsInvalid && write && openErr == ERROR_ACCESS_DENIED) {
+            h = CreateFileW(path, 0x40000000u, share, IntPtr.Zero, 3u, flags, IntPtr.Zero);
+            openErr = Marshal.GetLastWin32Error();
+            if (!h.IsInvalid) openErr = ERROR_ALREADY_EXISTS;
+        }
+        if (h.IsInvalid) throw new System.ComponentModel.Win32Exception(openErr);
+        bool createdNew = write && openErr != ERROR_ALREADY_EXISTS;
+        try {
+            VerifyHandleNoReparse(h, path);
+            var fs = new FileStream(h, write ? FileAccess.Write : FileAccess.Read);
+            if (write) fs.SetLength(0);
+            return fs;
+        } catch {
+            if (createdNew) {
+                var dispInfo = new FILE_DISPOSITION_INFO { DeleteFile = 1 };
+                SetFileInformationByHandle(h, FileDispositionInfo, ref dispInfo, (uint)Marshal.SizeOf(typeof(FILE_DISPOSITION_INFO)));
+            }
+            h.Dispose();
+            throw;
+        }
+    }
+
+    public static bool DeleteFileNoReparse(string path) {
+        // Delete only a verified non-reparse, non-directory disk file at the exact expected path via its opened handle.
+        uint flags = FILE_FLAG_OPEN_REPARSE_POINT | SECURITY_SQOS_PRESENT;
+        SafeFileHandle h = CreateFileW(path, 0x00010000u, 0x7u, IntPtr.Zero, 3u, flags, IntPtr.Zero);
+        if (h.IsInvalid) return false;
+        try {
+            BY_HANDLE_FILE_INFORMATION info;
+            if (!GetFileInformationByHandle(h, out info)) return false;
+            if ((info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) != 0) return false;
+            VerifyHandleNoReparse(h, path);
+            var dispInfo = new FILE_DISPOSITION_INFO { DeleteFile = 1 };
+            return SetFileInformationByHandle(h, FileDispositionInfo, ref dispInfo, (uint)Marshal.SizeOf(typeof(FILE_DISPOSITION_INFO)));
+        } catch {
+            return false;
+        } finally {
+            h.Dispose();
+        }
+    }
+
+    public static string ReadTextBoundedNoReparse(string path, int maxBytes) {
+        using (var fs = OpenFileNoReparse(path, false)) {
+            if (fs.Length > maxBytes) throw new InvalidDataException("file exceeds size limit (" + maxBytes + " bytes): " + path);
+            var buf = new byte[(int)fs.Length];
+            int off = 0;
+            while (off < buf.Length) {
+                int n = fs.Read(buf, off, buf.Length - off);
+                if (n == 0) break;
+                off += n;
+            }
+            return Encoding.UTF8.GetString(buf, 0, off).TrimStart('\uFEFF');
+        }
+    }
 
     public static string ReadLineBounded(PipeStream pipe, int maxBytes, int timeoutMs) {
         var ms = new MemoryStream();
@@ -795,6 +948,32 @@ function Assert-NoReparsePoint([string]$path) {
     }
   }
 }
+function Assert-NoReparsePointInPath([string]$path) {
+  $full = [IO.Path]::GetFullPath($path)
+  $root = [IO.Path]::GetPathRoot($full).TrimEnd('\', '/')
+  $cur = $full.TrimEnd('\', '/')
+  while ($cur -and $cur.Length -gt $root.Length) {
+    Assert-NoReparsePoint $cur
+    $parent = [IO.Path]::GetDirectoryName($cur)
+    if (-not $parent -or $parent -eq $cur) { break }
+    $cur = $parent.TrimEnd('\', '/')
+  }
+}
+function Ensure-GuestDir([string]$path) {
+  # Uses [IO.Directory]::CreateDirectory (not New-Item -ItemType Directory, which throws on drive roots like 'C:\' in PS 5.1).
+  if (-not $path) { return }
+  Assert-NoReparsePointInPath $path
+  $null = [IO.Directory]::CreateDirectory($path)
+  Assert-NoReparsePointInPath $path
+}
+function Clear-RecordingFiles([string]$dir = 'C:\vmlab\rec') {
+  # Delete only known flat non-reparse-point recording files by verified handle (never path-based delete on Users-writable dirs).
+  if (-not (Test-Path -LiteralPath $dir)) { return }
+  if (([IO.File]::GetAttributes($dir) -band [IO.FileAttributes]::ReparsePoint) -ne 0) { return }
+  foreach ($f in 'started', 'recording.mp4', 'result.json', 'result.json.tmp', 'stop') {
+    $null = [VmlabAdminNet]::DeleteFileNoReparse((Join-Path $dir $f))
+  }
+}
 function Set-ProtectedDirAcl([string]$path, [string]$usersRights) {
   $adminSid = New-Object System.Security.Principal.SecurityIdentifier 'S-1-5-32-544'
   $sysSid   = New-Object System.Security.Principal.SecurityIdentifier 'S-1-5-18'
@@ -809,7 +988,14 @@ function Set-ProtectedDirAcl([string]$path, [string]$usersRights) {
   $acl.SetAccessRuleProtection($true, $false)
   $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($sysSid,   [System.Security.AccessControl.FileSystemRights]::FullControl, $inherit, $noProp, $allow)))
   $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($adminSid, [System.Security.AccessControl.FileSystemRights]::FullControl, $inherit, $noProp, $allow)))
-  if ($usersRights) {
+  if ($usersRights -eq 'ModifyChildren') {
+    # Allow Users to traverse and create children in the folder without WriteAttributes/Delete on the folder itself
+    # (blocking in-place FSCTL_SET_REPARSE_POINT mount-point conversion), while granting Modify on subfolders and files.
+    $usrSid = New-Object System.Security.Principal.SecurityIdentifier 'S-1-5-32-545'
+    $dirRights = [System.Security.AccessControl.FileSystemRights]::ReadAndExecute -bor [System.Security.AccessControl.FileSystemRights]::WriteData -bor [System.Security.AccessControl.FileSystemRights]::AppendData
+    $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($usrSid, $dirRights, [System.Security.AccessControl.InheritanceFlags]::None, $noProp, $allow)))
+    $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($usrSid, [System.Security.AccessControl.FileSystemRights]::Modify, $inherit, [System.Security.AccessControl.PropagationFlags]::InheritOnly, $allow)))
+  } elseif ($usersRights) {
     $usrSid = New-Object System.Security.Principal.SecurityIdentifier 'S-1-5-32-545'
     $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($usrSid, [System.Security.AccessControl.FileSystemRights]::$usersRights, $inherit, $noProp, $allow)))
   }
@@ -820,13 +1006,13 @@ function Protect-VmlabTree {
   #   C:\vmlab         -> Users ReadAndExecute (strips inherited Authenticated Users:Modify from C:\)
   #   C:\vmlab\admin   -> SYSTEM + Administrators FullControl only
   #   C:\vmlab\cancel  -> Users ReadAndExecute (guest-helper reads cancel flags; cannot plant symlinks)
-  #   C:\vmlab\outbox  -> Users Modify (desktop job scripts/alive/ver)
-  #   C:\vmlab\rec     -> Users Modify (screen recorder output)
+  #   C:\vmlab\outbox  -> Users create/traverse on folder (no WriteAttributes/Delete) + Modify on children
+  #   C:\vmlab\rec     -> Users create/traverse on folder (no WriteAttributes/Delete) + Modify on children
   Set-ProtectedDirAcl 'C:\vmlab'        'ReadAndExecute'
   Set-ProtectedDirAcl 'C:\vmlab\admin'  ''
   Set-ProtectedDirAcl 'C:\vmlab\cancel' 'ReadAndExecute'
-  Set-ProtectedDirAcl 'C:\vmlab\outbox' 'Modify'
-  Set-ProtectedDirAcl 'C:\vmlab\rec'    'Modify'
+  Set-ProtectedDirAcl 'C:\vmlab\outbox' 'ModifyChildren'
+  Set-ProtectedDirAcl 'C:\vmlab\rec'    'ModifyChildren'
 }
 function Protect-VmlabAdminDir { Protect-VmlabTree }
 function Write-FileFlushed([string]$path, [byte[]]$bytes) {
@@ -1544,6 +1730,8 @@ try {
       Done @{}
     }
     'image-save' {
+      # A VM's disk, merged with its image, becomes a new image. The VM must have been shut down cleanly ('vmlab stop',
+      # not turned off), so Windows has written everything to disk. Its guest accounts and password stay as they are.
       if (-not $NewImage) { throw 'missing image name' }
       if ($imageInfo[$NewImage]) { throw "an image named '$NewImage' already exists" }
       $src = Image-Of $Name
@@ -1578,9 +1766,16 @@ try {
     { $_ -in 'exec', 'ui', 'record-start' } {
       if (-not $JobId) { $JobId = 'job-' + [guid]::NewGuid().ToString('N').Substring(0, 8) }
       if ($Verb -eq 'record-start') {
-        $recState = Invoke-Vm -AllowRetry -ScriptBlock {
+        $recState = Invoke-Vm -AllowRetry -ArgumentList @($script:GuestClientInit) -ScriptBlock {
+          param([string]$init)
+          . ([scriptblock]::Create($init))
+          Protect-VmlabTree
+          if (Test-Path -LiteralPath 'C:\vmlab\cancel\record.stop') {
+            Assert-NoReparsePoint 'C:\vmlab\cancel\record.stop'
+            Remove-Item -LiteralPath 'C:\vmlab\cancel\record.stop' -Force -ErrorAction SilentlyContinue
+          }
           if (@(Get-CimInstance Win32_Process -Filter "Name='vmlab-ui.exe'" | Where-Object CommandLine -match '__record').Count) { 'running' }
-          elseif (Test-Path C:\vmlab\rec\result.json) { 'done' }
+          elseif (Test-Path -LiteralPath 'C:\vmlab\rec\result.json') { 'done' }
         }
         if ($recState -eq 'running') { throw "$Name is already being recorded. Stop it first: vmlab record $Name --stop <file.mp4>" }
         if ($recState -eq 'done') { throw "a finished recording of $Name hasn't been saved yet: vmlab record $Name --stop <file.mp4>" }
@@ -1627,22 +1822,42 @@ try {
       }
     }
     'record-stop' {
-      $res = Invoke-Vm -AllowRetry -ScriptBlock {
+      $res = Invoke-Vm -AllowRetry -ArgumentList @($script:GuestClientInit) -ScriptBlock {
+        param([string]$init)
+        . ([scriptblock]::Create($init))
+        Protect-VmlabTree
         $d = 'C:\vmlab\rec'
+        $stopFile = 'C:\vmlab\cancel\record.stop'
+        $resultFile = "$d\result.json"
         $running = @(Get-CimInstance Win32_Process -Filter "Name='vmlab-ui.exe'" | Where-Object CommandLine -match '__record').Count
-        if (-not $running -and -not (Test-Path "$d\result.json")) { return 'none' }
-        if ($running) { New-Item -ItemType File "$d\stop" -Force | Out-Null }
+        if (-not $running -and -not (Test-Path -LiteralPath $resultFile)) { return 'none' }
+        if ($running) {
+          Assert-NoReparsePoint $stopFile
+          Set-Content -LiteralPath $stopFile -Value '1' -Encoding ASCII
+        }
         $t0 = Get-Date
-        while (-not (Test-Path "$d\result.json") -and ((Get-Date) - $t0).TotalSeconds -lt 120) { Start-Sleep -Milliseconds 200 }
-        if (Test-Path "$d\result.json") { Get-Content "$d\result.json" -Raw } else { 'timeout' }
+        while (-not (Test-Path -LiteralPath $resultFile) -and ((Get-Date) - $t0).TotalSeconds -lt 120) { Start-Sleep -Milliseconds 200 }
+        if (Test-Path -LiteralPath $resultFile) {
+          [VmlabAdminNet]::ReadTextBoundedNoReparse($resultFile, 65536)
+        } else { 'timeout' }
       }
       if ($res -eq 'none') { throw "$Name isn't being recorded. Start a recording first: vmlab record $Name --start" }
       if ($res -eq 'timeout') { throw "the recorder in $Name didn't finish within 2 minutes" }
       $rec = $res | ConvertFrom-Json
       try {
         if (-not $rec.ok) { throw "the recording failed: $($rec.error)" }
-        Pull-File 'C:\vmlab\rec\recording.mp4' $Dst
-      } finally { try { Invoke-Vm -AllowRetry -ScriptBlock { if (Test-Path -LiteralPath 'C:\vmlab\rec') { Get-ChildItem -LiteralPath 'C:\vmlab\rec' -Force -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue } } } catch { } }
+        Pull-File 'C:\vmlab\rec\recording.mp4' $Dst -NoReparsePoint
+      } finally {
+        try {
+          Invoke-Vm -AllowRetry -ArgumentList @($script:GuestClientInit) -ScriptBlock {
+            param([string]$init)
+            . ([scriptblock]::Create($init))
+            Protect-VmlabTree
+            Remove-Item -LiteralPath 'C:\vmlab\cancel\record.stop' -Force -ErrorAction SilentlyContinue
+            Clear-RecordingFiles 'C:\vmlab\rec'
+          }
+        } catch { }
+      }
       Done @{ frames = $rec.frames; fps = $rec.fps; width = $rec.width; height = $rec.height; seconds = $rec.seconds; bytes = $rec.bytes; stopReason = $rec.stopReason }
     }
     'exec-admin' {
@@ -1827,27 +2042,63 @@ try {
     'cp-in' {
       $null = Assert-VmRunning $Name $vm
       Enable-Gsi
+      Invoke-Vm -AllowRetry -ArgumentList @($script:GuestClientInit) -ScriptBlock {
+        param([string]$init)
+        . ([scriptblock]::Create($init))
+        Protect-VmlabTree
+        New-Item -ItemType Directory -Force 'C:\vmlab\admin\in' | Out-Null
+      }
       if (Test-Path -LiteralPath $Src -PathType Container) {
-        $zip = "$Src.zip"; $vmZip = "C:\vmlab\in\$([guid]::NewGuid().ToString('N')).zip"
+        $zip = "$Src.zip"; $vmZip = "C:\vmlab\admin\in\$([guid]::NewGuid().ToString('N')).zip"
         [IO.Compression.ZipFile]::CreateFromDirectory($Src, $zip, [IO.Compression.CompressionLevel]::NoCompression, $false)
         Copy-VMFile -Name $Name -SourcePath $zip -DestinationPath $vmZip -FileSource Host -CreateFullPath -Force
-        Invoke-Vm -AllowRetry -ArgumentList @($vmZip, $Dst) -ScriptBlock {
-          param($z, $d)
+        Invoke-Vm -AllowRetry -ArgumentList @($script:GuestClientInit, $vmZip, $Dst) -ScriptBlock {
+          param([string]$init, $z, $d)
+          . ([scriptblock]::Create($init))
+          Protect-VmlabTree
           Add-Type -AssemblyName System.IO.Compression.FileSystem
-          New-Item -ItemType Directory -Force $d | Out-Null
-          $a = [IO.Compression.ZipFile]::OpenRead($z)
+          $a = $null
           try {
+            Ensure-GuestDir $d
+            $a = [IO.Compression.ZipFile]::OpenRead($z)
             foreach ($e in $a.Entries) {
               $t = Join-Path $d $e.FullName
-              if (-not $e.Name) { New-Item -ItemType Directory -Force $t | Out-Null; continue }
-              New-Item -ItemType Directory -Force (Split-Path $t) | Out-Null
-              [IO.Compression.ZipFileExtensions]::ExtractToFile($e, $t, $true)
+              Assert-NoReparsePointInPath $t
+              if (-not $e.Name) { Ensure-GuestDir $t; continue }
+              Ensure-GuestDir ([IO.Path]::GetDirectoryName($t))
+              $es = $e.Open()
+              try {
+                $fs = [VmlabAdminNet]::OpenFileNoReparse($t, $true)
+                try { $es.CopyTo($fs) } finally { $fs.Dispose() }
+              } finally { $es.Dispose() }
             }
-          } finally { $a.Dispose(); Remove-Item $z -Force }
+          } finally {
+            if ($a) { $a.Dispose() }
+            Remove-Item -LiteralPath $z -Force -ErrorAction SilentlyContinue
+          }
         }
       } else {
-        $target = Invoke-Vm -AllowRetry -ArgumentList @($Dst, (Split-Path $Src -Leaf)) -ScriptBlock { param($d, $leaf) if (Test-Path -LiteralPath $d -PathType Container) { Join-Path $d $leaf } else { $d } }
-        Copy-VMFile -Name $Name -SourcePath $Src -DestinationPath $target -FileSource Host -CreateFullPath -Force
+        # Stage single files into admin-only C:\vmlab\admin\in\ so SYSTEM (Copy-VMFile) never writes into user-writable paths.
+        $vmTmp = "C:\vmlab\admin\in\$([guid]::NewGuid().ToString('N')).bin"
+        Copy-VMFile -Name $Name -SourcePath $Src -DestinationPath $vmTmp -FileSource Host -CreateFullPath -Force
+        Invoke-Vm -AllowRetry -ArgumentList @($script:GuestClientInit, $vmTmp, $Dst, (Split-Path $Src -Leaf)) -ScriptBlock {
+          param([string]$init, $srcTmp, $d, $leaf)
+          . ([scriptblock]::Create($init))
+          Protect-VmlabTree
+          try {
+            Assert-NoReparsePointInPath $d
+            $t = if (Test-Path -LiteralPath $d -PathType Container) { Join-Path $d $leaf } else { $d }
+            Assert-NoReparsePointInPath $t
+            Ensure-GuestDir ([IO.Path]::GetDirectoryName($t))
+            $inFs = [IO.File]::OpenRead($srcTmp)
+            try {
+              $outFs = [VmlabAdminNet]::OpenFileNoReparse($t, $true)
+              try { $inFs.CopyTo($outFs) } finally { $outFs.Dispose() }
+            } finally { $inFs.Dispose() }
+          } finally {
+            Remove-Item -LiteralPath $srcTmp -Force -ErrorAction SilentlyContinue
+          }
+        }
       }
       Done @{}
     }

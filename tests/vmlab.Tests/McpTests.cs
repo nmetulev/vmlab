@@ -118,6 +118,18 @@ public class McpMessages
         // Once completed, subsequent CancelAndWaitAsync returns immediately.
         await tracker.CancelAndWaitAsync(CancellationToken.None);
     }
+
+    [Fact]
+    public void ExecToolsDirectPerUserMsixToVmExecAndMachineWideWorkToVmExecAdmin()
+    {
+        var tools = Mcp.Tools().Select(t => t!.AsObject()).ToDictionary(t => t["name"]!.GetValue<string>());
+        var execDesc = tools["vm_exec"]["description"]!.GetValue<string>();
+        var adminDesc = tools["vm_exec_admin"]["description"]!.GetValue<string>();
+        Assert.Contains("Add-AppxPackage", execDesc);
+        Assert.Contains("Standard User", execDesc);
+        Assert.Contains("vmlab-admin", adminDesc);
+        Assert.Contains("use vm_exec for per-user installs such as MSIX", adminDesc);
+    }
 }
 
 public class McpHostPaths : IDisposable

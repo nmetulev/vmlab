@@ -12,17 +12,58 @@ public class Images
     {
         var c = Config.Parse("""{"allowedSids":["S-1-5-21-1"],"password":"pw1","evalExpires":"2027-03-05"}""");
         var d = Assert.Single(c.Images);
-        Assert.Equal(("default", "master.vhdx", "pw1", "2027-03-05"), (d.Key, d.Value.File, d.Value.Password, d.Value.EvalExpires));
+        Assert.Equal(("default", "master.vhdx", "pw1", "vmlab", "2027-03-05"), (d.Key, d.Value.File, d.Value.Password, d.Value.AdminUser, d.Value.EvalExpires));
         Assert.Equal("default", c.DefaultImage);
     }
 
     [Fact]
     public void NamedImagesRoundTrip()
     {
-        var c = Config.Parse("""{"allowedSids":[],"defaultImage":"w10","images":{"w10":{"file":"w10.vhdx","password":"a","windows":"Windows 10 Enterprise LTSC 2021, 19044.1288"},"default":{"file":"master.vhdx","password":"b"}}}""");
+        var c = Config.Parse("""{"allowedSids":[],"defaultImage":"w10","images":{"w10":{"file":"w10.vhdx","password":"a","adminUser":" vmlab-admin ","windows":"Windows 10 Enterprise LTSC 2021, 19044.1288"},"default":{"file":"master.vhdx","password":"b"},"empty":{"file":"e.vhdx","password":"c","adminUser":""},"nullAu":{"file":"n.vhdx","password":"d","adminUser":null},"ws":{"file":"w.vhdx","password":"e","adminUser":"   "}}}""");
         Assert.Equal("w10", c.DefaultImage);
         Assert.Equal("Windows 10 Enterprise LTSC 2021, 19044.1288", c.Image("W10").Windows);   // names ignore case
+        Assert.Equal("vmlab-admin", c.Image("w10").AdminUser);
+        Assert.Equal("vmlab", c.Image("default").AdminUser);
+        Assert.Equal("vmlab", c.Image("empty").AdminUser);
+        Assert.Equal("vmlab", c.Image("nullAu").AdminUser);
+        Assert.Equal("vmlab", c.Image("ws").AdminUser);
         Assert.Throws<ArgumentException>(() => c.Image("nope"));
+
+        // Directly exercise Config.ToJson() fallback when an in-memory ImageInfo has blank AdminUser.
+        c.Images["blank"] = new ImageInfo { File = "blank.vhdx", Password = "f", AdminUser = "  " };
+        var roundTripped = Config.Parse(c.ToJson());
+        Assert.Equal("vmlab-admin", roundTripped.Image("w10").AdminUser);
+        Assert.Equal("vmlab", roundTripped.Image("default").AdminUser);
+        Assert.Equal("vmlab", roundTripped.Image("blank").AdminUser);
+        Assert.Null(roundTripped.Standby);
+
+        c.Standby = false;
+        Assert.False(Config.Parse(c.ToJson()).Standby);
+    }
+
+    [Fact]
+    public void ImageSavePreservesSourceAdminUser()
+    {
+        var c = new Config();
+        c.Images["modern"] = new ImageInfo { File = "modern.vhdx", Password = "p1", AdminUser = ImageInfo.CurrentAdminUser, Windows = "Win 11" };
+        c.Images["legacy"] = new ImageInfo { File = "legacy.vhdx", Password = "p2", AdminUser = ImageInfo.LegacyAdminUser, Windows = "Win 10" };
+
+        PipeServer.RecordSavedImage(c, "modern", "modern-saved", "modern-saved.vhdx", "S-1-5-21-1");
+        PipeServer.RecordSavedImage(c, "legacy", "legacy-saved", "legacy-saved.vhdx", "S-1-5-21-1");
+
+        Assert.Equal("vmlab-admin", c.Image("modern-saved").AdminUser);
+        Assert.Equal("p1", c.Image("modern-saved").Password);
+        Assert.Equal("vmlab", c.Image("legacy-saved").AdminUser);
+        Assert.Equal("p2", c.Image("legacy-saved").Password);
+    }
+
+    [Fact]
+    public void ImageLineFlagsLegacyAdminDesktopOnly()
+    {
+        var legacy = Cli.ImageLine(new JsonObject { ["name"] = "old", ["default"] = true, ["windows"] = "Win 11", ["sizeGB"] = 18.0, ["vms"] = 0, ["adminUser"] = "vmlab", ["exists"] = true });
+        var modern = Cli.ImageLine(new JsonObject { ["name"] = "new", ["default"] = false, ["windows"] = "Win 11", ["sizeGB"] = 18.0, ["vms"] = 0, ["adminUser"] = "vmlab-admin", ["exists"] = true });
+        Assert.Contains("(legacy admin desktop)", legacy);
+        Assert.DoesNotContain("(legacy admin desktop)", modern);
     }
 
     [Theory]
