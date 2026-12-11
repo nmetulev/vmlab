@@ -209,3 +209,18 @@ admin PID stored under `C:\vmlab\admin\` for `--admin` jobs) so any active scree
 `exec`, `ui` and `cp` can also return one JSON result (`--json`, and MCP's structuredContent): `outcome` says whether
 the command ran (`ok`, `script_failed` with the script's own `exit`) or vmlab couldn't run it (`timeout`, `vm_error`,
 `cancelled`), so a failing test and a broken VM never look the same.
+
+## 4. Build and release
+
+```powershell
+.\build.ps1    # creates dist\vmlab-x64.exe, dist\vmlab-arm64.exe and dist\SHA256SUMS.txt
+dotnet test tests\vmlab.Tests
+```
+
+Release builds use Native AOT, so besides the .NET 10 SDK they need Visual Studio's "Desktop development with C++" with
+the x64 and ARM64 build tools. `dotnet build` alone does not need them.
+
+To release, set the version in `src/Program.cs` and `src/vmlab.csproj`, optionally write release notes in `docs/releases/<tag>.md`, and push a
+tag (`git tag v0.5.0; git push origin v0.5.0`; a tag with a `-`, such as `v0.5.0-rc1`, is published as a prerelease).
+The [release workflow](../.github/workflows/release.yml) tests and builds both binaries, waits for approval on the
+`release` environment, signs the exes with Azure Artifact Signing, and publishes the release with `SHA256SUMS.txt`.
