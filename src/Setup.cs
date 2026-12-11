@@ -252,7 +252,7 @@ static partial class Setup
             }
             if (eval)
             {
-                download = Path.Combine(Paths.Data, "tmp", "setup-eval-" + Guid.NewGuid().ToString("N"));
+                download = Eval.CacheDir;
                 image = Eval.Download(download);
             }
             if (image is not null)
@@ -268,12 +268,12 @@ static partial class Setup
                 File.WriteAllText(pwFile, password);
                 var code = Run("powershell.exe", BuildImageArgs(Path.Combine(work, "build-image.ps1"), image, newImage, pwFile, stagedProvision, provisionName), check: false, echo: true);
                 if (code != 0) { TryDelete(newImage); throw new InvalidOperationException("building the base image failed (see above). Nothing was changed."); }
+                if (download is not null) Eval.ClearCache(download);
             }
         }
         finally
         {
             if (work is not null) try { Directory.Delete(work, true); } catch { }
-            if (download is not null) try { Directory.Delete(download, true); } catch { }
         }
         if (newImage is not null)
         {

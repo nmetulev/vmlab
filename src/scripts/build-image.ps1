@@ -261,6 +261,79 @@ function Invoke-BuildVmProvision([string]$VmName, [pscredential]$Credential, $Pr
     }
   }
 }
+function Mount-IsoImage {
+  param(
+    [Parameter(Mandatory)][string]$ImagePath,
+    [int]$MaxAttempts = 3,
+    [int]$RetryDelaySeconds = 3,
+    [int]$VolumeWaitSeconds = 15
+  )
+  $waitForDriveLetter = {
+    param($diskImg, [int]$seconds)
+    $maxPolls = [Math]::Max(0, $seconds * 2)
+    for ($poll = 0; $poll -le $maxPolls; $poll++) {
+      $vol = $null
+      try { $vol = $diskImg | Get-Volume -ErrorAction SilentlyContinue } catch { }
+      $letter = $vol | Where-Object { $_ -and $_.DriveLetter } | Select-Object -First 1 -ExpandProperty DriveLetter
+      if ($letter) { return [string]$letter }
+      if ($poll -lt $maxPolls) { Start-Sleep -Milliseconds 500 }
+    }
+    return $null
+  }
+
+  for ($attempt = 1; $attempt -le $MaxAttempts; $attempt++) {
+    $iso = $null
+    try {
+      $iso = Mount-DiskImage -ImagePath $ImagePath -StorageType ISO -Access ReadOnly -PassThru -ErrorAction Stop
+    } catch {
+      $err = $_
+      $ex = $err.Exception
+      $inner = if ($ex) { $ex.InnerException } else { $null }
+      $hr = if ($ex) { '0x{0:X8}' -f $ex.HResult } else { '' }
+      $innerHr = if ($inner) { '0x{0:X8}' -f $inner.HResult } else { '' }
+      $msg = if ($ex) { $ex.Message } else { "$err" }
+      $innerMsg = if ($inner) { $inner.Message } else { '' }
+      $diag = "$($err.FullyQualifiedErrorId) $hr $innerHr $msg $innerMsg"
+      $isTimeout = $diag -match '0x80070079|semaphore timeout'
+      $isTransient = $isTimeout -or ($diag -match '0x80070020|0x80070015|sharing violation|being used by another process|device is not ready')
+      if (-not $isTransient) { throw }
+
+      $existing = $null
+      try { $existing = Get-DiskImage -ImagePath $ImagePath -ErrorAction SilentlyContinue } catch { }
+      if ($existing -and $existing.Attached) {
+        $recovered = & $waitForDriveLetter $existing ([Math]::Min($VolumeWaitSeconds, 5))
+        if ($recovered) {
+          Say "ISO attached at ${recovered}: after transient mount error; continuing" | Out-Host
+          return $recovered
+        }
+      }
+
+      try { Dismount-DiskImage -ImagePath $ImagePath -ErrorAction SilentlyContinue | Out-Null } catch { }
+      if ($attempt -lt $MaxAttempts) {
+        $delay = $RetryDelaySeconds * $attempt
+        Say "Mount-DiskImage failed (attempt $attempt of $MaxAttempts): $msg. Retrying in ${delay}s..." | Out-Host
+        Start-Sleep -Seconds $delay
+        continue
+      }
+      if ($isTimeout) {
+        throw "Windows timed out mounting the ISO after $MaxAttempts attempts (0x80070079). Antivirus software scanning a new 7+ GB ISO or a busy Virtual Disk Service often causes this. Wait a minute and run the command again (vmlab setup --eval reuses the verified ISO)."
+      }
+      throw "Failed to mount the ISO after $MaxAttempts attempts: $msg. Wait a minute and run the command again."
+    }
+
+    $dl = & $waitForDriveLetter $iso $VolumeWaitSeconds
+    if ($dl) { return $dl }
+
+    try { Dismount-DiskImage -ImagePath $ImagePath -ErrorAction SilentlyContinue | Out-Null } catch { }
+    if ($attempt -lt $MaxAttempts) {
+      $delay = $RetryDelaySeconds * $attempt
+      Say "Mounted ISO did not receive a drive letter (attempt $attempt of $MaxAttempts). Retrying in ${delay}s..." | Out-Host
+      Start-Sleep -Seconds $delay
+      continue
+    }
+    throw "Mounted the ISO, but Windows did not assign a drive letter within $VolumeWaitSeconds seconds. Run the command again."
+  }
+}
 function Remove-BuildVmAndDisk([guid]$VmId, [string]$DiskPath, [bool]$DeleteDisk) {
   Get-VM -Id $VmId -ErrorAction SilentlyContinue | Where-Object { $_ } | ForEach-Object {
     if ($_.State -ne 'Off') { Stop-VM -VM $_ -TurnOff -Force -ErrorAction SilentlyContinue }
@@ -279,9 +352,8 @@ New-Item -ItemType Directory -Force (Split-Path $Out) | Out-Null
 
 if ($Image -match '\.iso$') {
   Say "Reading $Image"
-  $iso = Mount-DiskImage -ImagePath $Image -PassThru
   try {
-    $dl = ($iso | Get-Volume).DriveLetter
+    $dl = Mount-IsoImage -ImagePath $Image
     $wim = "${dl}:\sources\install.wim"; if (-not (Test-Path $wim)) { $wim = "${dl}:\sources\install.esd" }
     $all = Get-WindowsImage -ImagePath $wim
     $pick = ($all | Where-Object ImageName -match 'Enterprise(?! N)' | Select-Object -First 1), ($all | Where-Object ImageName -match 'Pro(?! N)' | Select-Object -First 1), $all[0] | Where-Object { $_ } | Select-Object -First 1
