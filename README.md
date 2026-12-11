@@ -214,6 +214,23 @@ the engine behind `winapp ui` (pinned to 0.8.0 while it is pre-1.0).
 installed from the Store automatically. Windows won't reinstall the same version over itself, so for a new build either
 remove the old one first (`Get-AppxPackage <Name> | Remove-AppxPackage`) or start from a fresh VM with `vmlab rm` and `vmlab new`.
 
+## Testing notes
+
+- **Developer Mode is on by default** (`AllowDevelopmentWithoutDevLicense = 1`), so loose MSIX registration works out
+  of the box. To test non-Developer-Mode behavior, turn it off live without a reboot:
+  ```powershell
+  vmlab exec <vm> --admin -- "reg add HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\AppModelUnlock /v AllowDevelopmentWithoutDevLicense /t REG_DWORD /d 0 /f"
+  ```
+- **Restart open shells after `vmlab setup`.** Already-open terminals and agent shells do not inherit the updated
+  Machine `PATH` until restarted. Until then, call `C:\Program Files\vmlab\vmlab.exe` directly.
+- **Screen recordings default to `15 fps`.** You can change the rate with `--fps`, up to the VM's software capture
+  limit. Recordings are meant for visual verification, not frame-rate benchmarking.
+- **No GPU inside VMs.** Hyper-V VMs render in software (WARP), so GPU and rendering benchmarks do not reflect real
+  hardware.
+- **VMs share host CPU.** Heavy builds or other work on your PC skew timing measurements inside a VM.
+- **Evaluation desktop watermark.** Windows 11 24H2/25H2 evaluation images keep a `26100` desktop watermark even after
+  servicing to `26300.xxxx`. Run `vmlab new` or `vmlab list` to see the real build number.
+
 ## Good to know
 
 - **Internet only.** VMs reach the internet through your PC, but Hyper-V blocks private addresses (10.x, 172.16-31.x,

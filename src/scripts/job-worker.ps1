@@ -18,5 +18,8 @@ try {
 } catch {
   [Console]::Error.Write(($_ | Out-String -Width 4096))
   exit 1
+} finally {
+  [Console]::Out.Flush()
+  [Console]::Error.Flush()
 }
 exit $LASTEXITCODE
