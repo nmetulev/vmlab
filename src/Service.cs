@@ -38,6 +38,9 @@ sealed partial class PipeServer : BackgroundService
         IsLowRamHost(totalMemoryBytes) && verb is "new" or "start" or "reset";
     internal static bool ShouldBumpVmGen(string verb) => verb is "new" or "start" or "sleep" or "reset" or "stop" or "rm";
     internal static bool ShouldScheduleStandbyReplenish(string verb) => verb is "new" or "rm" or "stop" or "sleep" or "image-rm";
+    internal static bool ShouldAcquireVmLock(string verb, string? vmName) =>
+        vmName is not null && verb is not ("rm" or "screenshot");
+    internal static string? WorkerAffinityVm(string verb, string? vmName) => verb == "screenshot" ? null : vmName;
     internal static bool ShouldDropWorkerAffinity(string verb) => verb is "sleep" or "stop" or "rm";
     internal static void UpdateWorkerAffinity(HashSet<string> knownVms, string? vmName, bool dropAffinity)
     {
@@ -283,45 +286,43 @@ sealed partial class PipeServer : BackgroundService
             if (jobId is not null) args.AddRange(["-JobId", jobId]);
             // Compute standby eligibility before acquiring per-VM lock so config I/O errors can never leak _vmLocks.
             bool standbyEligible = verb == "new" && IsStandbyEligible(req, Config.Load().DefaultImage);
-            // Commands for one VM run one at a time, except rm: deleting a VM stuck in a long command shouldn't wait.
-            var lk = name is null || verb == "rm" ? null : _vmLocks.GetOrAdd(name, _ => new SemaphoreSlim(1, 1));
-            if (lk is not null && !lk.Wait(0))
+            // Commands for one VM run one at a time, except rm (deleting a stuck VM shouldn't wait) and screenshot
+            // (host-side Hyper-V WMI only; never touches PowerShell Direct or the guest helper).
+            JsonObject r = await RunWithVmLockAsync(verb, name, progress, gone, async () =>
             {
-                await progress($"{name} is busy with another command; waiting for it to finish");
-                await lk.WaitAsync(gone);
-            }
-            bool claimedStandbySlot = false;
-            JsonObject r;
-            try
-            {
-                if (verb == "new")
+                bool claimedStandbySlot = false;
+                try
                 {
-                    // Only acquire the standby claim slot for standby-eligible default 'new' requests so cold --offline or
-                    // custom-sized 'new' requests never starve a concurrent default 'new' from claiming the ready standby.
-                    claimedStandbySlot = standbyEligible && _standbyClaimLock.Wait(0);
-                    args.AddRange(["-AllowStandby", claimedStandbySlot ? "true" : "false"]);
+                    if (verb == "new")
+                    {
+                        // Only acquire the standby claim slot for standby-eligible default 'new' requests so cold --offline or
+                        // custom-sized 'new' requests never starve a concurrent default 'new' from claiming the ready standby.
+                        claimedStandbySlot = standbyEligible && _standbyClaimLock.Wait(0);
+                        args.AddRange(["-AllowStandby", claimedStandbySlot ? "true" : "false"]);
+                    }
+                    if (name is not null)
+                    {
+                        int gen = ShouldBumpVmGen(verb) ? _vmGen.AddOrUpdate(name, 1, (_, v) => v + 1) : _vmGen.GetOrAdd(name, 1);
+                        args.AddRange(["-VmGen", gen.ToString()]);
+                    }
+                    // Do not kill the worker on caller disconnect during 'reset' so Restore-VMSnapshot + Notes re-apply cannot be torn.
+                    var runCancel = verb == "reset" ? stop : gone;
+                    var res = await RunCoreAsync(args, timeout + 300, progress, runCancel, WorkerAffinityVm(verb, name),
+                        dropAffinity: ShouldDropWorkerAffinity(verb));
+                    // The caller left before the command finished: stop ONLY this job in the VM so recordings keep running.
+                    if (gone.IsCancellationRequested && !stop.IsCancellationRequested && verb is "exec" or "exec-admin" or "ui")
+                    {
+                        var cancelArgs = new List<string> { "-Verb", "cancel", "-Name", name!, "-Owner", owner, "-Admin", admin ? "true" : "false", "-JobKind", verb == "exec-admin" ? "admin" : "desktop" };
+                        if (jobId is not null) cancelArgs.AddRange(["-JobId", jobId]);
+                        await RunCoreAsync(cancelArgs, 120, null, stop, name);
+                    }
+                    return res;
                 }
-                if (name is not null)
+                finally
                 {
-                    int gen = ShouldBumpVmGen(verb) ? _vmGen.AddOrUpdate(name, 1, (_, v) => v + 1) : _vmGen.GetOrAdd(name, 1);
-                    args.AddRange(["-VmGen", gen.ToString()]);
+                    if (claimedStandbySlot) _standbyClaimLock.Release();
                 }
-                // Do not kill the worker on caller disconnect during 'reset' so Restore-VMSnapshot + Notes re-apply cannot be torn.
-                var runCancel = verb == "reset" ? stop : gone;
-                r = await RunCoreAsync(args, timeout + 300, progress, runCancel, name, dropAffinity: ShouldDropWorkerAffinity(verb));
-                // The caller left before the command finished: stop ONLY this job in the VM so recordings keep running.
-                if (gone.IsCancellationRequested && !stop.IsCancellationRequested && verb is "exec" or "exec-admin" or "ui")
-                {
-                    var cancelArgs = new List<string> { "-Verb", "cancel", "-Name", name!, "-Owner", owner, "-Admin", admin ? "true" : "false", "-JobKind", verb == "exec-admin" ? "admin" : "desktop" };
-                    if (jobId is not null) cancelArgs.AddRange(["-JobId", jobId]);
-                    await RunCoreAsync(cancelArgs, 120, null, stop, name);
-                }
-            }
-            finally
-            {
-                if (claimedStandbySlot) _standbyClaimLock.Release();
-                lk?.Release();
-            }
+            });
             if (r["ok"]?.GetValue<bool>() == true)
             {
                 if (verb == "new" && r["name"]?.GetValue<string>() is { Length: > 0 } createdName)
@@ -489,6 +490,25 @@ sealed partial class PipeServer : BackgroundService
             var w = _idle[pick];
             _idle.RemoveAt(pick);
             return w;
+        }
+    }
+
+    internal async Task<T> RunWithVmLockAsync<T>(string verb, string? vmName, Func<string, Task> progress, CancellationToken cancel, Func<Task<T>> action)
+    {
+        var lk = ShouldAcquireVmLock(verb, vmName) ? _vmLocks.GetOrAdd(vmName!, _ => new SemaphoreSlim(1, 1)) : null;
+        if (lk is not null && !lk.Wait(0))
+        {
+            var hint = verb == "record-start" ? " (call 'record --start' before 'exec' so recording runs in the background)" : "";
+            await progress($"{vmName} is busy with another command; waiting for it to finish{hint}");
+            await lk.WaitAsync(cancel);
+        }
+        try
+        {
+            return await action();
+        }
+        finally
+        {
+            lk?.Release();
         }
     }
 

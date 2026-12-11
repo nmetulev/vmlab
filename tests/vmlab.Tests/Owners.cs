@@ -2646,4 +2646,242 @@ public class CoreFunctions
         }
         finally { try { Directory.Delete(dir, true); } catch { } }
     }
+
+    [Fact]
+    public void ScreenshotHandlesConcurrentStopSleepRemoveAndVssdCacheCleanly()
+    {
+        var corePath = Path.Combine(ScriptsDir, "vmlab-core.ps1");
+        var dir = Directory.CreateTempSubdirectory("vmlab-shot-").FullName;
+        try
+        {
+            var rOk1 = Path.Combine(dir, "ok1.json");
+            var rOk2 = Path.Combine(dir, "ok2.json");
+            var rReplaced = Path.Combine(dir, "replaced.json");
+            var rRetryOk = Path.Combine(dir, "retryok.json");
+            var rRemovedHit = Path.Combine(dir, "removedhit.json");
+            var rStopped = Path.Combine(dir, "stopped.json");
+            var rSlept = Path.Combine(dir, "slept.json");
+            var rC1OtherUser = Path.Combine(dir, "c1other.json");
+            var rC1NonVmlab = Path.Combine(dir, "c1non.json");
+            var rC2Replaced = Path.Combine(dir, "c2replaced.json");
+            var rC2Reassigned = Path.Combine(dir, "c2reassigned.json");
+            var rC2NonVmlab = Path.Combine(dir, "c2non.json");
+            var rPersistErr = Path.Combine(dir, "persisterr.json");
+            var rPersistEmpty = Path.Combine(dir, "persistempty.json");
+            var png1 = Path.Combine(dir, "shot1.png");
+            var png2 = Path.Combine(dir, "shot2.png");
+            var pngBlocked = Path.Combine(dir, "blocked.png");
+
+            var code = $$"""
+                $ErrorActionPreference = 'Stop'
+                $ast = [Management.Automation.Language.Parser]::ParseFile('{{corePath}}', [ref]$null, [ref]$null)
+                foreach ($fn in 'Clear-VmCache','Assert-VmRunning','Test-UserVmlabVm','Test-Owner','Done','Invoke-Request') {
+                  . ([scriptblock]::Create($ast.Find({ param($a) $a -is [Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq $fn }, $true).Extent.Text))
+                }
+                $sessions = @{}; $vmSessionMeta = @{}; $vssds = @{}; $uiDeployed = @{}; $gsiEnabled = @{}; $helperReady = @{}; $noWinRe = @{}; $vmGens = @{}
+                $script:cimSvc = $null
+                $script:sysQueries = 0
+                $script:cimCalls = 0
+                $script:capturedIds = @()
+                $script:lastCimFilter = ''
+                $script:pixelBytes = New-Object byte[] (1920 * 1080 * 2)
+                $script:vmTable = @{}
+                $script:mode = 'ok'
+                $script:nextId = [guid]::Empty
+                $script:nextNotes = ''
+
+                function Set-MockVm([guid]$id, [string]$name, [string]$notes, [string]$state = 'Running') {
+                  $script:vmTable[$id] = [pscustomobject]@{ Id = $id; Name = $name; Notes = $notes; State = $state; Uptime = [TimeSpan]::FromMinutes(2) }
+                }
+                function Read-Images { $script:cfg = [pscustomobject]@{}; $script:defaultImage = 'default'; $script:imageInfo = @{} }
+                function Get-VM {
+                  param([string]$Name, [guid]$Id, $ErrorAction)
+                  if ($PSBoundParameters.ContainsKey('Id')) {
+                    if ($script:vmTable.ContainsKey($Id)) { return $script:vmTable[$Id] }
+                    return $null
+                  }
+                  if ($Name) { return @($script:vmTable.Values | Where-Object { $_.Name -eq $Name }) | Select-Object -First 1 }
+                  @($script:vmTable.Values)
+                }
+                function Get-CimInstance {
+                  param($Namespace, $ClassName, $Filter, $ErrorAction)
+                  if ($ClassName -eq 'Msvm_VirtualSystemManagementService') { return [pscustomobject]@{ Kind = 'svc' } }
+                  if ($ClassName -eq 'Msvm_ComputerSystem') {
+                    $script:sysQueries++
+                    $script:lastCimFilter = "$Filter"
+                    if ($script:mode -eq 'replace-before-cim') {
+                      $script:vmTable.Clear()
+                      Set-MockVm $script:nextId 'vm1' $script:nextNotes 'Running'
+                    }
+                    if ($Filter -notmatch "^Name='([0-9a-fA-F-]+)'$") { throw "expected GUID filter, got: $Filter" }
+                    $wantId = [guid]$Matches[1]
+                    if (-not $script:vmTable.ContainsKey($wantId)) { return $null }
+                    # Hyper-V WMI returns uppercase GUIDs in Msvm_ComputerSystem.Name.
+                    return [pscustomobject]@{ Kind = 'sys'; Name = $wantId.ToString('D').ToUpperInvariant(); Id = $wantId }
+                  }
+                }
+                function Get-CimAssociatedInstance {
+                  param($InputObject, $ResultClassName, $ErrorAction)
+                  [pscustomobject]@{ VirtualSystemType = 'Microsoft:Hyper-V:System:Realized'; ForId = $InputObject.Id }
+                }
+                function Invoke-CimMethod {
+                  param($InputObject, $MethodName, $Arguments, $ErrorAction)
+                  $script:cimCalls++
+                  $targetId = $Arguments['TargetSystem'].ForId
+                  $script:capturedIds += $targetId
+                  switch ($script:mode) {
+                    'ok' { return [pscustomobject]@{ ReturnValue = [uint32]0; ImageData = $script:pixelBytes } }
+                    'stale-once' {
+                      $script:mode = 'ok'
+                      return [pscustomobject]@{ ReturnValue = [uint32]32775; ImageData = $null }
+                    }
+                    'remove-mid' {
+                      $script:vmTable.Clear()
+                      return [pscustomobject]@{ ReturnValue = [uint32]32775; ImageData = $null }
+                    }
+                    'stop-mid' {
+                      $script:vmTable[$targetId].State = 'Off'
+                      return [pscustomobject]@{ ReturnValue = [uint32]32775; ImageData = $null }
+                    }
+                    'sleep-mid' {
+                      $script:vmTable[$targetId].State = 'Saved'
+                      return [pscustomobject]@{ ReturnValue = [uint32]0; ImageData = $null }
+                    }
+                    'replace-during-retry' {
+                      $script:vmTable.Clear()
+                      Set-MockVm $script:nextId 'vm1' $script:nextNotes 'Running'
+                      $script:mode = 'ok'
+                      return [pscustomobject]@{ ReturnValue = [uint32]32775; ImageData = $null }
+                    }
+                    'reassign-during-retry' {
+                      $script:vmTable[$targetId].Notes = $script:nextNotes
+                      $script:mode = 'ok'
+                      return [pscustomobject]@{ ReturnValue = [uint32]32775; ImageData = $null }
+                    }
+                    'persist-err' { return [pscustomobject]@{ ReturnValue = [uint32]32775; ImageData = $null } }
+                    'persist-empty' { return [pscustomobject]@{ ReturnValue = [uint32]0; ImageData = $null } }
+                  }
+                }
+
+                # 1) First screenshot pins CIM query by GUID and caches VSSD by VM Id; second call reuses cache.
+                $idA = [guid]::NewGuid()
+                Set-MockVm $idA 'vm1' 'vmlab;S-1-5-21-1' 'Running'
+                Invoke-Request -Verb 'screenshot' -Name 'vm1' -Dst '{{png1}}' -Owner 'S-1-5-21-1' -Admin 'false' -VmGen 1 -Result '{{rOk1}}'
+                $q1 = $script:sysQueries
+                $filterOk = ($script:lastCimFilter -eq "Name='$($idA.ToString('D'))'")
+                Invoke-Request -Verb 'screenshot' -Name 'vm1' -Dst '{{png2}}' -Owner 'S-1-5-21-1' -Admin 'false' -VmGen 1 -Result '{{rOk2}}'
+                $q2 = $script:sysQueries
+
+                # 2) Externally replaced VM (same owner, new Id, same VmGen) invalidates cached VSSD and re-queries new GUID.
+                $idA2 = [guid]::NewGuid()
+                $script:vmTable.Clear()
+                Set-MockVm $idA2 'vm1' 'vmlab;S-1-5-21-1' 'Running'
+                Invoke-Request -Verb 'screenshot' -Name 'vm1' -Dst '{{png2}}' -Owner 'S-1-5-21-1' -Admin 'false' -VmGen 1 -Result '{{rReplaced}}'
+                $q3 = $script:sysQueries
+                $filter2Ok = ($script:lastCimFilter -eq "Name='$($idA2.ToString('D'))'")
+
+                # 3) Stale VSSD while VM is still Running clears cache and succeeds on retry.
+                $script:mode = 'stale-once'
+                Invoke-Request -Verb 'screenshot' -Name 'vm1' -Dst '{{png2}}' -Owner 'S-1-5-21-1' -Admin 'false' -VmGen 1 -Result '{{rRetryOk}}'
+                $q4 = $script:sysQueries
+
+                # 4) M1: Concurrent rm on a CACHE-HIT ($vssds['vm1'] already populated!) evicts cached VSSD and returns clean error.
+                $hadCacheBeforeRm = $vssds.ContainsKey('vm1')
+                $script:mode = 'remove-mid'; $script:cimCalls = 0
+                Invoke-Request -Verb 'screenshot' -Name 'vm1' -Dst '{{pngBlocked}}' -Owner 'S-1-5-21-1' -Admin 'false' -VmGen 1 -Result '{{rRemovedHit}}'
+                $callsRm = $script:cimCalls; $vssdAfterRm = $vssds.ContainsKey('vm1')
+
+                # 5) Concurrent stop mid-screenshot fails immediately on 1st attempt with clean Off error and clears cache.
+                $script:vmTable.Clear(); Set-MockVm $idA2 'vm1' 'vmlab;S-1-5-21-1' 'Running'
+                $script:mode = 'stop-mid'; $script:cimCalls = 0
+                Invoke-Request -Verb 'screenshot' -Name 'vm1' -Dst '{{pngBlocked}}' -Owner 'S-1-5-21-1' -Admin 'false' -VmGen 1 -Result '{{rStopped}}'
+                $callsStop = $script:cimCalls; $vssdAfterStop = $vssds.ContainsKey('vm1')
+
+                # 6) Concurrent sleep mid-screenshot fails immediately with clean Saved/sleeping error and clears cache.
+                $script:vmTable[$idA2].State = 'Running'
+                $script:mode = 'sleep-mid'; $script:cimCalls = 0
+                Invoke-Request -Verb 'screenshot' -Name 'vm1' -Dst '{{pngBlocked}}' -Owner 'S-1-5-21-1' -Admin 'false' -VmGen 1 -Result '{{rSlept}}'
+                $callsSleep = $script:cimCalls; $vssdAfterSleep = $vssds.ContainsKey('vm1')
+
+                # 7) C1/H2: Mid-request VM replacement by User B before CIM lookup is rejected (no capture, no cache entry).
+                $idB = [guid]::NewGuid()
+                $script:vmTable.Clear(); Set-MockVm $idA 'vm1' 'vmlab;S-1-5-21-1' 'Running'
+                $script:nextId = $idB; $script:nextNotes = 'vmlab;S-1-5-21-2'; $script:mode = 'replace-before-cim'; $script:cimCalls = 0
+                Invoke-Request -Verb 'screenshot' -Name 'vm1' -Dst '{{pngBlocked}}' -Owner 'S-1-5-21-1' -Admin 'false' -VmGen 1 -Result '{{rC1OtherUser}}'
+                $c1OtherCalls = $script:cimCalls; $c1OtherCache = $vssds.ContainsKey('vm1')
+
+                # 8) C1/H2: Mid-request replacement by a non-vmlab VM before CIM lookup is rejected.
+                $idNon = [guid]::NewGuid()
+                $script:vmTable.Clear(); Set-MockVm $idA 'vm1' 'vmlab;S-1-5-21-1' 'Running'
+                $script:nextId = $idNon; $script:nextNotes = ''; $script:mode = 'replace-before-cim'; $script:cimCalls = 0
+                Invoke-Request -Verb 'screenshot' -Name 'vm1' -Dst '{{pngBlocked}}' -Owner 'S-1-5-21-1' -Admin 'false' -VmGen 1 -Result '{{rC1NonVmlab}}'
+                $c1NonCalls = $script:cimCalls; $c1NonCache = $vssds.ContainsKey('vm1')
+
+                # 9) C2/H2: Mid-request replacement by User B during retry catch does NOT rebind by display name.
+                $script:vmTable.Clear(); Set-MockVm $idA 'vm1' 'vmlab;S-1-5-21-1' 'Running'
+                $script:nextId = $idB; $script:nextNotes = 'vmlab;S-1-5-21-2'; $script:mode = 'replace-during-retry'; $script:cimCalls = 0
+                Invoke-Request -Verb 'screenshot' -Name 'vm1' -Dst '{{pngBlocked}}' -Owner 'S-1-5-21-1' -Admin 'false' -VmGen 1 -Result '{{rC2Replaced}}'
+                $c2RepCalls = $script:cimCalls; $c2RepCache = $vssds.ContainsKey('vm1')
+
+                # 10) C2/H2: Same GUID reassigned to another user mid-retry is rejected by Test-Owner.
+                $script:vmTable.Clear(); Set-MockVm $idA 'vm1' 'vmlab;S-1-5-21-1' 'Running'
+                $script:nextNotes = 'vmlab;S-1-5-21-2'; $script:mode = 'reassign-during-retry'; $script:cimCalls = 0
+                Invoke-Request -Verb 'screenshot' -Name 'vm1' -Dst '{{pngBlocked}}' -Owner 'S-1-5-21-1' -Admin 'false' -VmGen 1 -Result '{{rC2Reassigned}}'
+                $c2ReaCalls = $script:cimCalls; $c2ReaCache = $vssds.ContainsKey('vm1')
+
+                # 11) C2/H2: Same GUID stripped of vmlab Notes mid-retry is rejected by Test-UserVmlabVm.
+                $script:vmTable.Clear(); Set-MockVm $idA 'vm1' 'vmlab;S-1-5-21-1' 'Running'
+                $script:nextNotes = ''; $script:mode = 'reassign-during-retry'; $script:cimCalls = 0
+                Invoke-Request -Verb 'screenshot' -Name 'vm1' -Dst '{{pngBlocked}}' -Owner 'S-1-5-21-1' -Admin 'false' -VmGen 1 -Result '{{rC2NonVmlab}}'
+                $c2NonCalls = $script:cimCalls
+
+                # 12) M1: Retry exhaustion ($try -eq 1) while VM stays Running for persistent ReturnValue != 0 and empty ImageData.
+                $script:vmTable.Clear(); Set-MockVm $idA 'vm1' 'vmlab;S-1-5-21-1' 'Running'
+                $script:mode = 'persist-err'; $script:cimCalls = 0
+                Invoke-Request -Verb 'screenshot' -Name 'vm1' -Dst '{{pngBlocked}}' -Owner 'S-1-5-21-1' -Admin 'false' -VmGen 1 -Result '{{rPersistErr}}'
+                $callsPersistErr = $script:cimCalls; $vssdPersistErr = $vssds.ContainsKey('vm1')
+
+                $script:mode = 'persist-empty'; $script:cimCalls = 0
+                Invoke-Request -Verb 'screenshot' -Name 'vm1' -Dst '{{pngBlocked}}' -Owner 'S-1-5-21-1' -Admin 'false' -VmGen 1 -Result '{{rPersistEmpty}}'
+                $callsPersistEmpty = $script:cimCalls; $vssdPersistEmpty = $vssds.ContainsKey('vm1')
+
+                $capturedOther = ($script:capturedIds -contains $idB) -or ($script:capturedIds -contains $idNon)
+                "q1=$q1;q2=$q2;q3=$q3;q4=$q4;f1=$filterOk;f2=$filter2Ok;hitRm=$hadCacheBeforeRm;callsRm=$callsRm;vssdRm=$vssdAfterRm;callsStop=$callsStop;vssdStop=$vssdAfterStop;callsSleep=$callsSleep;vssdSleep=$vssdAfterSleep;c1O=$c1OtherCalls/$c1OtherCache;c1N=$c1NonCalls/$c1NonCache;c2Rep=$c2RepCalls/$c2RepCache;c2Rea=$c2ReaCalls/$c2ReaCache;c2N=$c2NonCalls;pErr=$callsPersistErr/$vssdPersistErr;pEmp=$callsPersistEmpty/$vssdPersistEmpty;capOther=$capturedOther"
+                """;
+            Assert.Equal(
+                "q1=1;q2=1;q3=2;q4=3;f1=True;f2=True;hitRm=True;callsRm=1;vssdRm=False;callsStop=1;vssdStop=False;callsSleep=1;vssdSleep=False;c1O=0/False;c1N=0/False;c2Rep=1/False;c2Rea=1/False;c2N=1;pErr=2/False;pEmp=2/False;capOther=False",
+                RunPs(code));
+
+            Assert.True(File.Exists(png1) && new FileInfo(png1).Length > 0);
+            Assert.False(File.Exists(pngBlocked));
+            Assert.True(System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(rOk1))!["ok"]!.GetValue<bool>());
+            Assert.True(System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(rOk2))!["ok"]!.GetValue<bool>());
+            Assert.True(System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(rReplaced))!["ok"]!.GetValue<bool>());
+            Assert.True(System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(rRetryOk))!["ok"]!.GetValue<bool>());
+
+            foreach (var p in new[] { rRemovedHit, rC1OtherUser, rC1NonVmlab, rC2Replaced, rC2Reassigned, rC2NonVmlab })
+            {
+                var j = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(p))!.AsObject();
+                Assert.False(j["ok"]!.GetValue<bool>(), p);
+                Assert.Equal("no VM named 'vm1'", j["error"]!.GetValue<string>());
+            }
+
+            var jStop = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(rStopped))!.AsObject();
+            Assert.False(jStop["ok"]!.GetValue<bool>());
+            Assert.Contains("vm1 is off", jStop["error"]!.GetValue<string>());
+
+            var jSleep = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(rSlept))!.AsObject();
+            Assert.False(jSleep["ok"]!.GetValue<bool>());
+            Assert.Equal("VM 'vm1' is sleeping; run 'vmlab start vm1' to wake it", jSleep["error"]!.GetValue<string>());
+
+            var jPErr = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(rPersistErr))!.AsObject();
+            Assert.False(jPErr["ok"]!.GetValue<bool>());
+            Assert.Equal("Hyper-V screenshot failed for VM 'vm1' (code 32775)", jPErr["error"]!.GetValue<string>());
+
+            var jPEmp = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(rPersistEmpty))!.AsObject();
+            Assert.False(jPEmp["ok"]!.GetValue<bool>());
+            Assert.Equal("VM 'vm1' returned an empty screen (is it still booting?)", jPEmp["error"]!.GetValue<string>());
+        }
+        finally { try { Directory.Delete(dir, true); } catch { } }
+    }
 }

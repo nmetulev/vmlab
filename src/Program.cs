@@ -59,8 +59,8 @@ static class Program
           vmlab ui <vm> <command> ...         drive app UI in the VM, like 'winapp ui': list-windows, inspect,
                                               search, invoke, set-value, get-value, click, send-keys, wait-for
                                               vmlab ui vm1 set-value Name Ada -a MyApp   (vmlab ui vm1 --help: more)
-          vmlab screenshot <vm> <file.png>    screenshot of the VM's screen
-          vmlab record <vm> --start           record the VM's screen to MP4 while you keep running commands
+          vmlab screenshot <vm> <file.png>    screenshot of the VM's screen (works even while exec is running)
+          vmlab record <vm> --start           start recording the VM's screen to MP4 in the background (call before exec/ui)
                                               [--fps <n>] [--max-edge <px>] [--cursor] [--duration-sec <n>]
           vmlab record <vm> --stop <file.mp4> stop and save the recording
           vmlab open <vm>                     open the VM's window (needs Hyper-V Administrators)

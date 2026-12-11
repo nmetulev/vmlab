@@ -98,11 +98,11 @@ static class Cli
                     if (p.StopDst is not null)
                     {
                         Console.Error.WriteLine($"Stopping the recording of {p.Vm}...");
-                        var r = Client.Check(await Client.Call(p.Req));
+                        var r = Client.Check(await Client.Call(p.Req, progress: m => Console.Error.WriteLine(m + "...")));
                         Console.WriteLine(RecordSummary(r, p.StopDst));
                         return 0;
                     }
-                    Client.Check(await Client.Call(p.Req));
+                    Client.Check(await Client.Call(p.Req, progress: m => Console.Error.WriteLine(m + "...")));
                     var auto = p.Req["durationSec"]?.GetValue<int>() is > 0 and var d ? $"; it stops by itself after {d} s" : "";
                     Console.WriteLine($"Recording {p.Vm}'s screen{auto}. Save it with: vmlab record {p.Vm} --stop <file.mp4>");
                     return 0;

@@ -130,6 +130,75 @@ public class McpMessages
         Assert.Contains("vmlab-admin", adminDesc);
         Assert.Contains("use vm_exec for per-user installs such as MSIX", adminDesc);
     }
+
+    [Fact]
+    public async Task ScreenshotBypassesPerVmLockAndPreservesWorkerAffinity()
+    {
+        Assert.False(PipeServer.ShouldAcquireVmLock("screenshot", "vm1"));
+        Assert.False(PipeServer.ShouldAcquireVmLock("rm", "vm1"));
+        Assert.False(PipeServer.ShouldAcquireVmLock("list", null));
+        foreach (var verb in new[] { "exec", "exec-admin", "ui", "record-start", "record-stop", "cp-in", "cp-out", "start", "stop", "sleep", "reset", "new" })
+            Assert.True(PipeServer.ShouldAcquireVmLock(verb, "vm1"), $"expected lock for {verb}");
+
+        Assert.Null(PipeServer.WorkerAffinityVm("screenshot", "vm1"));
+        Assert.Equal("vm1", PipeServer.WorkerAffinityVm("exec", "vm1"));
+        Assert.Equal("vm1", PipeServer.WorkerAffinityVm("record-start", "vm1"));
+
+        // Passing null vmName (screenshot's WorkerAffinityVm) never adds affinity to a worker.
+        var coldWorker = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        PipeServer.UpdateWorkerAffinity(coldWorker, PipeServer.WorkerAffinityVm("screenshot", "vm1"), dropAffinity: false);
+        Assert.Empty(coldWorker);
+
+        var server = new PipeServer();
+        var execEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseExec = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var execTask = server.RunWithVmLockAsync("exec", "vm1", _ => Task.CompletedTask, CancellationToken.None, async () =>
+        {
+            execEntered.TrySetResult();
+            await releaseExec.Task;
+            return "exec-done";
+        });
+        await execEntered.Task;
+
+        // Concurrent screenshot runs immediately without waiting on exec or emitting a busy progress message.
+        var shotProgress = new List<string>();
+        var shotResult = await server.RunWithVmLockAsync("screenshot", "vm1", m => { shotProgress.Add(m); return Task.CompletedTask; }, CancellationToken.None, () => Task.FromResult("shot-ok"));
+        Assert.Equal("shot-ok", shotResult);
+        Assert.Empty(shotProgress);
+        Assert.False(execTask.IsCompleted);
+
+        // record-start stays serialized behind exec and emits the guidance hint.
+        var recBusy = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var recTask = server.RunWithVmLockAsync("record-start", "vm1", m => { recBusy.TrySetResult(m); return Task.CompletedTask; }, CancellationToken.None, () => Task.FromResult("rec-ok"));
+        var busyMsg = await recBusy.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Contains("record --start", busyMsg);
+        Assert.False(recTask.IsCompleted);
+
+        // Non-record-start waiter omits the recording hint, and cancellation does not corrupt or over-release the semaphore.
+        using var cts = new CancellationTokenSource();
+        var cancelBusy = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var cancelledWaiter = server.RunWithVmLockAsync("ui", "vm1", m => { cancelBusy.TrySetResult(m); return Task.CompletedTask; }, cts.Token, () => Task.FromResult("never"));
+        var uiBusyMsg = await cancelBusy.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Contains("vm1 is busy with another command", uiBusyMsg);
+        Assert.DoesNotContain("record --start", uiBusyMsg);
+        cts.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => cancelledWaiter);
+
+        releaseExec.TrySetResult();
+        Assert.Equal("exec-done", await execTask.WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.Equal("rec-ok", await recTask.WaitAsync(TimeSpan.FromSeconds(5)));
+
+        // A faulted action still releases the per-VM lock so subsequent calls proceed.
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            server.RunWithVmLockAsync<string>("exec", "vm1", _ => Task.CompletedTask, CancellationToken.None, () => throw new InvalidOperationException("boom")));
+
+        // Subsequent serialized call still acquires and releases cleanly.
+        Assert.Equal("next-ok", await server.RunWithVmLockAsync("exec", "vm1", _ => Task.CompletedTask, CancellationToken.None, () => Task.FromResult("next-ok")));
+
+        // MCP vm_record description tells callers to start recording before vm_exec/vm_ui.
+        var vmRecord = Mcp.Tools().Select(t => t!.AsObject()).First(t => t["name"]?.GetValue<string>() == "vm_record");
+        Assert.Contains("before vm_exec", vmRecord["description"]!.GetValue<string>());
+    }
 }
 
 public class McpHostPaths : IDisposable

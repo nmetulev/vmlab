@@ -78,8 +78,8 @@ since October 2024. This is a practical guide, not legal advice; your license te
 | `vmlab exec <vm> --file script.ps1` | Run a script file. |
 | `vmlab cp <src> <dst>` | Copy files or folders. Mark the VM side as `<vm>:<path>`. A folder's contents go into `<dst>`, so copying again updates it. |
 | `vmlab ui <vm> <command> ...` | Drive app UI on the VM's desktop, the way `winapp ui` does: `list-windows`, `inspect`, `search`, `invoke`, `set-value`, `get-value`, `click`, `send-keys`, `wait-for`. See [Test a Windows app](#test-a-windows-app). |
-| `vmlab screenshot <vm> screen.png` | Take a screenshot of the VM. |
-| `vmlab record <vm> --start` / `--stop out.mp4` | Record the VM's whole screen to MP4 while you keep running commands. `--fps <n>` (default 15), `--max-edge <px>`, `--cursor`, `--duration-sec <n>`. |
+| `vmlab screenshot <vm> screen.png` | Take a screenshot of the VM (works even while `exec` or `ui` is running on the same VM). |
+| `vmlab record <vm> --start` / `--stop out.mp4` | Record the VM's whole screen to MP4 in the background. Call `--start` before `exec`/`ui` (starting and stopping wait for any running command, while the recording itself runs detached); `--fps <n>` (default 15), `--max-edge <px>`, `--cursor`, `--duration-sec <n>`. |
 | `vmlab rm <vm>...` | Delete VMs. `vmlab rm --all` deletes all of your VMs. |
 | `vmlab list [--json]` | List your VMs, with their cores, assigned/max memory, image and Windows build (`--json` outputs the JSON array including `memGB`, `memAssignedMB`, and `dynamicMemory`). |
 | `vmlab sleep <vm>` | Save a running VM's memory to disk (0 MB RAM, 0% CPU) while keeping its full desktop state. Wake it in ~8–10 s with `vmlab start <vm>`. |
