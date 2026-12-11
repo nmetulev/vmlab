@@ -8,10 +8,7 @@ static class Program
 
     static async Task<int> Main(string[] args)
     {
-        var cmd = args.Length > 0 ? args[0].ToLowerInvariant() : "help";
-        // '--help' anywhere before '--' shows help and runs nothing (after '--' it belongs to the command run in the VM).
-        // For exec, the command can start without '--', so exec looks for '--help' among its own options itself.
-        if ((cmd is "exec" or "ui" ? args.Take(2) : args.TakeWhile(x => x != "--")).Any(x => x is "-h" or "--help" or "/?")) cmd = "help";
+        var cmd = ShouldShowHelp(args) ? "help" : args[0].ToLowerInvariant();
         if (cmd is "setup" or "uninstall") Setup.RedirectIfLogging(args);
         try
         {
@@ -32,6 +29,45 @@ static class Program
             return 1;
         }
     }
+
+    // '--help' anywhere before '--' shows help and runs nothing (after '--' it belongs to the command run in the VM).
+    // For exec, the command can also start without '--' after <vm>, and for ui everything after <vm> belongs to vmlab-ui.
+    internal static bool ShouldShowHelp(string[] args)
+    {
+        if (args.Length == 0) return true;
+        var cmd = args[0].ToLowerInvariant();
+        if (cmd == "help" || IsHelpFlag(cmd)) return true;
+        if (cmd == "exec")
+        {
+            bool sawVm = false;
+            for (int i = 1; i < args.Length; i++)
+            {
+                var a = args[i];
+                if (a == "--") return false;
+                if (IsHelpFlag(a)) return true;
+                if (a is "--admin" or "--json") continue;
+                if (a is "--timeout" or "--file") { i++; continue; }
+                if (!sawVm && !a.StartsWith('-')) { sawVm = true; continue; }
+                return false;
+            }
+            return false;
+        }
+        if (cmd == "ui")
+        {
+            for (int i = 1; i < args.Length; i++)
+            {
+                var a = args[i];
+                if (a == "--") return false;
+                if (IsHelpFlag(a)) return true;
+                if (a.StartsWith('-')) continue;
+                return false;
+            }
+            return false;
+        }
+        return args.TakeWhile(x => x != "--").Any(IsHelpFlag);
+    }
+
+    static bool IsHelpFlag(string s) => s is "-h" or "--help" or "/?";
 
     static int Print(string s) { Console.WriteLine(s); return 0; }
 
