@@ -11,12 +11,16 @@ static class Ps
     public static string Run(string script, string function, string call) =>
         Run(script, new[] { function }, call);
 
-    public static string Run(string script, string[] functions, string call)
+    public static string Run(string script, string[] functions, string call) =>
+        RunFile(Path.Combine(Scripts, script), functions, call);
+
+    internal static string RunFile(string fullPath, string[] functions, string call, bool strict = false)
     {
-        var path = Path.Combine(Scripts, script).Replace("'", "''");
+        var path = fullPath.Replace("'", "''");
         var defs = string.Join(" ", functions.Select(f =>
             $". ([scriptblock]::Create($ast.Find({{ param($a) $a -is [Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq '{f}' }}, $true).Extent.Text));"));
-        var code = $"$ErrorActionPreference = 'Stop'; $ast = [Management.Automation.Language.Parser]::ParseFile('{path}', [ref]$null, [ref]$null); {defs} {call}";
+        var prefix = strict ? "Set-StrictMode -Version Latest; " : "";
+        var code = $"{prefix}$ErrorActionPreference = 'Stop'; $ast = [Management.Automation.Language.Parser]::ParseFile('{path}', [ref]$null, [ref]$null); {defs} {call}";
         return RunCode(code);
     }
 
