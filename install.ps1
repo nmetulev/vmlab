@@ -564,9 +564,11 @@ param(
     }
 
     function Resolve-VmlabImagePath {
+        [CmdletBinding()]
         param(
             [AllowEmptyString()]
-            [string]$Image = ''
+            [string]$Image = '',
+            [IO.DriveType]$DriveType
         )
 
         if ([string]::IsNullOrWhiteSpace($Image)) {
@@ -580,10 +582,51 @@ param(
         $provider = $null
         $drive = $null
         $resolved = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($trimmed, [ref]$provider, [ref]$drive)
-        if ($null -eq $provider -or $provider.Name -ne 'FileSystem' -or $resolved.StartsWith('\\', [StringComparison]::Ordinal) -or $resolved.StartsWith('//', [StringComparison]::Ordinal)) {
+        if ($null -eq $provider -or $provider.Name -ne 'FileSystem' -or $resolved -notmatch '^[A-Za-z]:[\\/]') {
             throw "Image path must be a local filesystem path: '$Image'."
         }
-        if (-not [IO.File]::Exists($resolved)) {
+
+        $driveLetter = $resolved.Substring(0, 1)
+        $actualDriveType = if ($PSBoundParameters.ContainsKey('DriveType')) {
+            $DriveType
+        } else {
+            try { (New-Object IO.DriveInfo ($driveLetter)).DriveType } catch { [IO.DriveType]::Unknown }
+        }
+        if ($actualDriveType -eq [IO.DriveType]::Network) {
+            throw "Image path cannot be on a network drive: '$Image'. Copy the image to a local drive first."
+        }
+
+        # Reject symlinks/junctions on ancestor directories and the file itself before checking
+        # existence so a local link cannot redirect an elevated process to a remote UNC share,
+        # while still allowing OneDrive Files On-Demand and CompactOS files (LinkType is null).
+        $root = [IO.Path]::GetPathRoot($resolved).TrimEnd('\', '/')
+        $cur = [IO.Path]::GetDirectoryName($resolved)
+        while (-not [string]::IsNullOrEmpty($cur) -and $cur.TrimEnd('\', '/').Length -gt $root.Length) {
+            if ([IO.Directory]::Exists($cur)) {
+                $dirAttrs = [IO.File]::GetAttributes($cur)
+                if (($dirAttrs -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+                    $dirLt = (Get-Item -LiteralPath $cur -Force -ErrorAction SilentlyContinue).LinkType
+                    if ($dirLt -in 'SymbolicLink', 'Junction') {
+                        throw "Image path cannot go through a link ($cur): '$Image'."
+                    }
+                }
+            }
+            $cur = [IO.Path]::GetDirectoryName($cur)
+        }
+
+        $fileAttrs = [IO.FileAttributes]0
+        try {
+            $fileAttrs = [IO.File]::GetAttributes($resolved)
+        } catch [IO.FileNotFoundException], [IO.DirectoryNotFoundException] {
+            throw "Image file not found: '$resolved'."
+        }
+        if (($fileAttrs -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+            $fileLt = (Get-Item -LiteralPath $resolved -Force -ErrorAction SilentlyContinue).LinkType
+            if ($fileLt -in 'SymbolicLink', 'Junction') {
+                throw "Image path cannot use a link: '$Image'."
+            }
+        }
+        if (($fileAttrs -band [IO.FileAttributes]::Directory) -ne 0 -or -not [IO.File]::Exists($resolved)) {
             throw "Image file not found: '$resolved'."
         }
         return $resolved
@@ -609,6 +652,30 @@ param(
             }
             throw "First-time install on Arm64 needs a Windows Arm64 ISO or VHDX. Run:`n  & ([scriptblock]::Create((irm $ScriptUrl))) -Image <path-to-windows-arm64.iso>`n(For upgrades on a PC that already has vmlab, bare 'irm $ScriptUrl | iex' works without flags.)"
         }
+    }
+
+    function Test-VmlabUserSid {
+        param(
+            [AllowEmptyString()]
+            [string]$Sid = ''
+        )
+
+        $trimmed = $Sid.Trim()
+        if ([string]::IsNullOrWhiteSpace($trimmed)) { return $false }
+        # Validate 32-bit subauthorities via .NET SecurityIdentifier, then restrict to individual
+        # local/AD user SIDs (RID 500 or >= 1000, excluding domain group RIDs 512-999) and
+        # 4-subauthority Entra ID user SIDs (S-1-12-1-a-b-c-d).
+        try {
+            $parsed = New-Object System.Security.Principal.SecurityIdentifier ($trimmed)
+            if (-not $parsed.Value.Equals($trimmed, [StringComparison]::OrdinalIgnoreCase)) { return $false }
+        } catch {
+            return $false
+        }
+        if ($trimmed -match '^S-1-5-21-[0-9]+-[0-9]+-[0-9]+-([0-9]+)$') {
+            $rid = [uint32]$Matches[1]
+            return ($rid -eq 500 -or $rid -ge 1000)
+        }
+        return ($trimmed -match '^S-1-12-1-[0-9]+-[0-9]+-[0-9]+-[0-9]+$')
     }
 
     function Get-VmlabSetupArguments {
@@ -647,8 +714,7 @@ param(
 
         $cleanUserSid = $UserSid.Trim()
         if (-not $cleanUser -and $cleanUserSid) {
-            # Accept individual local/AD domain (S-1-5-21-...) and Entra ID (S-1-12-1-...) user SIDs only.
-            if ($cleanUserSid -notmatch '^S-1-(5-21|12-1)(-[0-9]+){4}$') {
+            if (-not (Test-VmlabUserSid -Sid $cleanUserSid)) {
                 throw "Invalid user SID '$UserSid'."
             }
         }
@@ -849,7 +915,7 @@ param(
 
         if (-not $UserInteractive) { return $false }
         foreach ($arg in @($CommandLineArgs)) {
-            if ($arg -match '^[-/]noni(?:n(?:t(?:e(?:r(?:a(?:c(?:t(?:i(?:v(?:e)?)?)?)?)?)?)?)?)?)?$') {
+            if ($arg -match '^(?:--|[-/])noni(?:n(?:t(?:e(?:r(?:a(?:c(?:t(?:i(?:v(?:e)?)?)?)?)?)?)?)?)?)?$') {
                 return $false
             }
         }
@@ -934,6 +1000,8 @@ param(
             [switch]$AllowUnsigned,
             [Parameter(Mandatory)]
             [string]$ExpectedScriptHash,
+            [AllowEmptyString()]
+            [string]$LogPipe = '',
             [string]$ScriptUrl = 'https://raw.githubusercontent.com/nmetulev/vmlab/main/install.ps1'
         )
 
@@ -948,8 +1016,13 @@ param(
         }
 
         $cleanUserSid = $UserSid.Trim()
-        if ($cleanUserSid -and $cleanUserSid -notmatch '^S-1-(5-21|12-1)(-[0-9]+){4}$') {
+        if ($cleanUserSid -and -not (Test-VmlabUserSid -Sid $cleanUserSid)) {
             throw "Invalid user SID '$UserSid'."
+        }
+
+        $cleanLogPipe = $LogPipe.Trim()
+        if ($cleanLogPipe -and $cleanLogPipe -notmatch '^vmlab-install-[0-9a-f]{32}$') {
+            throw "Invalid log pipe name '$LogPipe'."
         }
 
         $entries = [System.Collections.Generic.List[string]]::new()
@@ -971,12 +1044,47 @@ param(
         $bootstrapSid = if ([string]::IsNullOrWhiteSpace($User) -and $cleanUserSid) { $cleanUserSid } else { '' }
 
         return @"
+try { if (`$null -ne `$Host -and `$null -ne `$Host.Runspace -and `$null -ne `$Host.Runspace.Debugger) { `$Host.Runspace.Debugger.SetDebugMode([Management.Automation.DebugModes]::None) }; `$Host.DebuggerEnabled = `$false } catch {}
 Set-StrictMode -Version Latest
 `$ErrorActionPreference = 'Stop'
 `$ProgressPreference = 'SilentlyContinue'
 `$__sysMods = [IO.Path]::Combine([Environment]::GetFolderPath('System'), 'WindowsPowerShell', 'v1.0', 'Modules')
 `$__homeMods = [IO.Path]::Combine(`$PSHOME, 'Modules')
 `$env:PSModulePath = if (`$__homeMods -ieq `$__sysMods) { `$__sysMods } else { "`$__homeMods;`$__sysMods" }
+`$__pipeClient = `$null
+`$__pipeWriter = `$null
+if ('$cleanLogPipe') {
+    try {
+        `$__pipeClient = New-Object System.IO.Pipes.NamedPipeClientStream ('.', '$cleanLogPipe', [IO.Pipes.PipeDirection]::Out, [IO.Pipes.PipeOptions]::None, [Security.Principal.TokenImpersonationLevel]::Identification)
+        `$__pipeClient.Connect(5000)
+        `$__pipeWriter = New-Object IO.StreamWriter (`$__pipeClient, (New-Object Text.UTF8Encoding `$false))
+        `$__pipeWriter.AutoFlush = `$true
+    } catch {
+        if (`$null -ne `$__pipeWriter) { try { `$__pipeWriter.Dispose() } catch {} }
+        if (`$null -ne `$__pipeClient) { try { `$__pipeClient.Dispose() } catch {} }
+        `$__pipeWriter = `$null
+        `$__pipeClient = `$null
+    }
+}
+function Write-Host {
+    [CmdletBinding(PositionalBinding = `$false)]
+    param([Parameter(Position = 0, ValueFromRemainingArguments = `$true)]`$Object, [ConsoleColor]`$ForegroundColor, [ConsoleColor]`$BackgroundColor, [switch]`$NoNewline)
+    `$text = (@(`$Object) | ForEach-Object { if (`$null -ne `$_) { `$_.ToString() } }) -join ' '
+    if (`$null -ne `$__pipeWriter) {
+        try { `$__pipeWriter.WriteLine(`$text) } catch {}
+    } else {
+        Microsoft.PowerShell.Utility\Write-Host `$text
+    }
+}
+function Write-Warning {
+    param([Parameter(Position = 0)]`$Message)
+    if (`$null -ne `$__pipeWriter) {
+        try { `$__pipeWriter.WriteLine('WARNING: ' + [string]`$Message) } catch {}
+    } else {
+        Microsoft.PowerShell.Utility\Write-Warning `$Message
+    }
+}
+`$__exitCode = 1
 try {
     if (`$PSVersionTable.PSVersion.Major -lt 6) {
         `$__proto = [int][Net.ServicePointManager]::SecurityProtocol
@@ -1051,21 +1159,20 @@ try {
         `$__vmlabBootstrap = `$null
     }
     if (`$__outcome -eq 'installed') {
-        exit 0
+        `$__exitCode = 0
+    } elseif (`$__outcome -eq 'reboot') {
+        `$__exitCode = 3010
+    } else {
+        throw 'vmlab.exe was not installed or updated to the expected release.'
     }
-    if (`$__outcome -eq 'reboot') {
-        exit 3010
-    }
-    throw 'vmlab.exe was not installed or updated to the expected release.'
 } catch {
-    Write-Host ''
-    Write-Host ('ERROR: ' + `$_.Exception.Message) -ForegroundColor Red
-    Write-Host ''
-    if ([Environment]::UserInteractive -and -not [Console]::IsInputRedirected -and -not [Console]::IsOutputRedirected) {
-        try { `$null = Read-Host 'Press Enter to close this window' } catch {}
-    }
-    exit 1
+    Write-Host ('ERROR: ' + `$_.Exception.Message)
+    `$__exitCode = 1
+} finally {
+    if (`$null -ne `$__pipeWriter) { try { `$__pipeWriter.Dispose() } catch {} }
+    if (`$null -ne `$__pipeClient) { try { `$__pipeClient.Dispose() } catch {} }
 }
+exit `$__exitCode
 "@
     }
 
@@ -1076,28 +1183,62 @@ try {
             [Parameter(Mandatory)]
             [string[]]$ArgumentList,
             [AllowEmptyString()]
-            [string]$WorkingDirectory = ''
+            [string]$WorkingDirectory = '',
+            [AllowEmptyString()]
+            [string]$LogPipe = ''
         )
 
         # Use ProcessStartInfo directly so Win32Exception (NativeErrorCode 1223 on UAC cancel)
         # survives across all Windows locales without Start-Process stripping InnerException.
-        $psi = New-Object System.Diagnostics.ProcessStartInfo
-        $psi.FileName = $FilePath
-        $psi.Arguments = ($ArgumentList -join ' ')
-        $psi.UseShellExecute = $true
-        $psi.Verb = 'runas'
-        if (-not [string]::IsNullOrWhiteSpace($WorkingDirectory)) {
-            $psi.WorkingDirectory = $WorkingDirectory
+        # Run hidden and stream progress/errors back over a caller-owned one-way named pipe so
+        # no interactive elevated console window is exposed on the desktop (over-the-shoulder UAC).
+        $pipe = $null
+        $connectTask = $null
+        if (-not [string]::IsNullOrWhiteSpace($LogPipe)) {
+            $pipe = New-Object System.IO.Pipes.NamedPipeServerStream (
+                $LogPipe,
+                [IO.Pipes.PipeDirection]::In,
+                1,
+                [IO.Pipes.PipeTransmissionMode]::Byte,
+                [IO.Pipes.PipeOptions]::Asynchronous,
+                4096,
+                4096
+            )
+            $connectTask = $pipe.WaitForConnectionAsync()
         }
-        $proc = [System.Diagnostics.Process]::Start($psi)
-        if ($null -eq $proc) {
-            throw 'Failed to start elevated PowerShell process.'
-        }
+        $proc = $null
         try {
+            $psi = New-Object System.Diagnostics.ProcessStartInfo
+            $psi.FileName = $FilePath
+            $psi.Arguments = ($ArgumentList -join ' ')
+            $psi.UseShellExecute = $true
+            $psi.Verb = 'runas'
+            $psi.WindowStyle = [System.Diagnostics.ProcessWindowStyle]::Hidden
+            if (-not [string]::IsNullOrWhiteSpace($WorkingDirectory)) {
+                $psi.WorkingDirectory = $WorkingDirectory
+            }
+            $proc = [System.Diagnostics.Process]::Start($psi)
+            if ($null -eq $proc) {
+                throw 'Failed to start elevated PowerShell process.'
+            }
+            if ($null -ne $connectTask) {
+                while (-not $connectTask.IsCompleted -and -not $proc.WaitForExit(100)) { }
+                if ($connectTask.Status -eq [Threading.Tasks.TaskStatus]::RanToCompletion) {
+                    $reader = New-Object IO.StreamReader ($pipe, [Text.Encoding]::UTF8)
+                    try {
+                        while ($null -ne ($line = $reader.ReadLine())) {
+                            Write-Host $line
+                        }
+                    } finally {
+                        $reader.Dispose()
+                    }
+                }
+            }
             $proc.WaitForExit()
             return [int]$proc.ExitCode
         } finally {
-            $proc.Dispose()
+            if ($null -ne $proc) { $proc.Dispose() }
+            if ($null -ne $pipe) { $pipe.Dispose() }
         }
     }
 
@@ -1123,16 +1264,17 @@ try {
             [string]$ScriptUrl = 'https://raw.githubusercontent.com/nmetulev/vmlab/main/install.ps1'
         )
 
-        $elevatedScript = New-VmlabElevatedScript -Version $Version -Eval:$Eval -Image $Image -Name $Name -User $User -UserSid $UserSid -Standby $Standby -Force:$Force -AllowUnsigned:$AllowUnsigned -ExpectedScriptHash $ExpectedScriptHash -ScriptUrl $ScriptUrl
+        $logPipe = 'vmlab-install-' + [guid]::NewGuid().ToString('N')
+        $elevatedScript = New-VmlabElevatedScript -Version $Version -Eval:$Eval -Image $Image -Name $Name -User $User -UserSid $UserSid -Standby $Standby -Force:$Force -AllowUnsigned:$AllowUnsigned -ExpectedScriptHash $ExpectedScriptHash -LogPipe $logPipe -ScriptUrl $ScriptUrl
         $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($elevatedScript))
         $psExe = Get-VmlabPowerShellPath
         $sysDir = [Environment]::GetFolderPath('System')
-        $argList = @('-NoProfile', '-EncodedCommand', $encoded)
+        $argList = @('-NoProfile', '-NonInteractive', '-EncodedCommand', $encoded)
 
         Write-Host 'Asking for administrator permission...'
         $exitCode = 0
         try {
-            $exitCode = Start-VmlabElevatedProcess -FilePath $psExe -ArgumentList $argList -WorkingDirectory $sysDir
+            $exitCode = Start-VmlabElevatedProcess -FilePath $psExe -ArgumentList $argList -WorkingDirectory $sysDir -LogPipe $logPipe
         } catch {
             $isCanceled = $false
             for ($cur = $_.Exception; $null -ne $cur; $cur = $cur.InnerException) {
@@ -1157,7 +1299,7 @@ try {
             return $exitCode
         }
         if ($exitCode -eq -1073741510) {
-            throw 'Elevated installer window was closed before installation finished.'
+            throw 'Elevated installer was interrupted before installation finished.'
         }
         throw "Elevated installer failed (exit code $exitCode)."
     }
@@ -1508,7 +1650,7 @@ try {
         $elevUserSid = ''
         if ([string]::IsNullOrWhiteSpace($User)) {
             $elevUserSid = Get-VmlabCurrentUserSid
-            if ([string]::IsNullOrWhiteSpace($elevUserSid) -or $elevUserSid -notmatch '^S-1-(5-21|12-1)(-[0-9]+){4}$') {
+            if (-not (Test-VmlabUserSid -Sid $elevUserSid)) {
                 throw "Could not determine the current Windows user SID. Pass -User <DOMAIN\name> or run in an Administrator PowerShell terminal."
             }
         }
@@ -1633,6 +1775,7 @@ try {
     if (-not $installedNow) {
         if ($null -ne $bootstrap) {
             $bootstrap['Outcome'] = if ($needsHyperVRestart) { 'reboot' } else { 'not-installed' }
+            return
         }
         Write-Host (Get-VmlabNextStepMessage -Installed $false -RerunCommand $rerunCommand)
         return
@@ -1640,6 +1783,7 @@ try {
 
     if ($null -ne $bootstrap) {
         $bootstrap['Outcome'] = 'installed'
+        return
     }
 
     $currentPath = [Environment]::GetEnvironmentVariable('PATH', 'Process')

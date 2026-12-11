@@ -769,11 +769,22 @@ $expectedDataDir = [IO.Path]::Combine([Environment]::GetFolderPath('CommonApplic
     [Fact]
     public void PreconditionsAndImagePathResolutionEnforceArchFilesystemProviderAndHomeExpansion()
     {
-        var tempImg = Path.Combine(Path.GetTempPath(), $"vmlab-img-{Guid.NewGuid():N}.iso");
+        var workRoot = Path.Combine(Path.GetTempPath(), $"vmlab-img-{Guid.NewGuid():N}");
+        var realDir = Path.Combine(workRoot, "real");
+        var juncDir = Path.Combine(workRoot, "junc");
+        Directory.CreateDirectory(realDir);
+        var tempImg = Path.Combine(realDir, "win.iso");
         try
         {
             File.WriteAllText(tempImg, "dummy");
+            using (var mk = Process.Start(new ProcessStartInfo("cmd.exe", $"/c mklink /J \"{juncDir}\" \"{realDir}\"") { CreateNoWindow = true, UseShellExecute = false })!)
+            {
+                mk.WaitForExit();
+                Assert.Equal(0, mk.ExitCode);
+            }
             var escaped = tempImg.Replace("'", "''");
+            var juncImgEsc = Path.Combine(juncDir, "win.iso").Replace("'", "''");
+            var realDirEsc = realDir.Replace("'", "''");
             var res = JsonNode.Parse(RunInstallFunctions(new[] { "Assert-VmlabInstallPreconditions", "Resolve-VmlabImagePath" },
                 "$armEval = try { Assert-VmlabInstallPreconditions -Arch 'arm64' -Eval; 'OK' } catch { $_.Exception.Message }; " +
                 "$freshX64 = try { Assert-VmlabInstallPreconditions -Arch 'x64' -HasExistingInstall $false; 'OK' } catch { $_.Exception.Message }; " +
@@ -784,8 +795,11 @@ $expectedDataDir = [IO.Path]::Combine([Environment]::GetFolderPath('CommonApplic
                 "$envErr = try { Push-Location Env:\\; try { $null = Resolve-VmlabImagePath -Image 'Env:\\PATH'; 'OK' } finally { Pop-Location } } catch { $_.Exception.Message }; " +
                 "$uncErr = try { $null = Resolve-VmlabImagePath -Image '\\\\server\\share\\win.iso'; 'OK' } catch { $_.Exception.Message }; " +
                 "$uncFwdErr = try { $null = Resolve-VmlabImagePath -Image '//server/share/win.iso'; 'OK' } catch { $_.Exception.Message }; " +
+                $"$netDriveErr = try {{ $null = Resolve-VmlabImagePath -Image '{escaped}' -DriveType ([IO.DriveType]::Network); 'OK' }} catch {{ $_.Exception.Message }}; " +
+                $"$juncErr = try {{ $null = Resolve-VmlabImagePath -Image '{juncImgEsc}'; 'OK' }} catch {{ $_.Exception.Message }}; " +
+                $"$dirErr = try {{ $null = Resolve-VmlabImagePath -Image '{realDirEsc}'; 'OK' }} catch {{ $_.Exception.Message }}; " +
                 "$regHomeErr = try { Push-Location HKLM:\\SOFTWARE; try { $null = Resolve-VmlabImagePath -Image '~\\nonexistent-vmlab-image-12345.iso'; 'OK' } finally { Pop-Location } } catch { $_.Exception.Message }; " +
-                "@{ armEval = $armEval; freshX64 = $freshX64; freshArm = $freshArm; resolved = $resolved; envErr = $envErr; uncErr = $uncErr; uncFwdErr = $uncFwdErr; regHomeErr = $regHomeErr } | ConvertTo-Json -Compress"))!.AsObject();
+                "@{ armEval = $armEval; freshX64 = $freshX64; freshArm = $freshArm; resolved = $resolved; envErr = $envErr; uncErr = $uncErr; uncFwdErr = $uncFwdErr; netDriveErr = $netDriveErr; juncErr = $juncErr; dirErr = $dirErr; regHomeErr = $regHomeErr } | ConvertTo-Json -Compress"))!.AsObject();
 
             Assert.Contains("only available for x64", res["armEval"]!.GetValue<string>());
             Assert.Contains("-Eval", res["freshX64"]!.GetValue<string>());
@@ -798,23 +812,28 @@ $expectedDataDir = [IO.Path]::Combine([Environment]::GetFolderPath('CommonApplic
             Assert.Contains("local filesystem path", res["envErr"]!.GetValue<string>());
             Assert.Contains("local filesystem path", res["uncErr"]!.GetValue<string>());
             Assert.Contains("local filesystem path", res["uncFwdErr"]!.GetValue<string>());
+            Assert.Contains("network drive", res["netDriveErr"]!.GetValue<string>());
+            Assert.Contains("cannot go through a link", res["juncErr"]!.GetValue<string>());
+            Assert.Contains("Image file not found", res["dirErr"]!.GetValue<string>());
             Assert.Contains("Image file not found", res["regHomeErr"]!.GetValue<string>());
             Assert.DoesNotContain("~", res["regHomeErr"]!.GetValue<string>());
         }
         finally
         {
-            if (File.Exists(tempImg)) File.Delete(tempImg);
+            if (Directory.Exists(juncDir)) Directory.Delete(juncDir, false);
+            if (Directory.Exists(workRoot)) Directory.Delete(workRoot, true);
         }
     }
 
     [Fact]
     public void SetupArgumentsForwardSupportedFlagsAndRejectNameOrUserInjection()
     {
-        var res = JsonNode.Parse(RunInstallFunction("Get-VmlabSetupArguments",
+        var res = JsonNode.Parse(RunInstallFunctions(new[] { "Test-VmlabUserSid", "Get-VmlabSetupArguments" },
             "$bare = @(Get-VmlabSetupArguments); " +
             "$evalArgs = @(Get-VmlabSetupArguments -Eval -Name 'win11-eval' -User 'CORP\\alice' -Standby ON -Force); " +
             "$sidArgs = @(Get-VmlabSetupArguments -Eval -UserSid 'S-1-12-1-123-456-789-1001'); " +
             "$localSidArgs = @(Get-VmlabSetupArguments -Eval -UserSid 'S-1-5-21-100-200-300-1001'); " +
+            "$adminRidArgs = @(Get-VmlabSetupArguments -Eval -UserSid 'S-1-5-21-100-200-300-500'); " +
             "$userWinsOverSid = @(Get-VmlabSetupArguments -Eval -User 'CORP\\alice' -UserSid 'S-1-5-21-1-2-3-1001'); " +
             "$imgArgs = @(Get-VmlabSetupArguments -Image 'C:\\My Images\\win11.iso' -Name 'custom' -Standby false); " +
             "$trueArgs = @(Get-VmlabSetupArguments -Eval -Standby True); " +
@@ -823,9 +842,9 @@ $expectedDataDir = [IO.Path]::Combine([Environment]::GetFolderPath('CommonApplic
             "$nameInjectErr = try { $null = Get-VmlabSetupArguments -Eval -Name 'win11\\\" --force --user DOMAIN\\other --name win11'; 'OK' } catch { $_.Exception.Message }; " +
             "$userDashErr = try { $null = Get-VmlabSetupArguments -Eval -User '--force'; 'OK' } catch { $_.Exception.Message }; " +
             "$userQuoteErr = try { $null = Get-VmlabSetupArguments -Eval -User 'CORP\\a\" --force'; 'OK' } catch { $_.Exception.Message }; " +
-            "$badSidErrs = @('S-1-5-21-1 --force', 'S-1-1-0', 'S-1-5-11', 'S-1-5-32-545', 'S-1-5-18' | ForEach-Object { try { $null = Get-VmlabSetupArguments -Eval -UserSid $_; 'OK' } catch { $_.Exception.Message } }); " +
+            "$badSidErrs = @('S-1-5-21-1 --force', 'S-1-1-0', 'S-1-5-11', 'S-1-5-32-545', 'S-1-5-18', 'S-1-5-21-1-2-3-512', 'S-1-5-21-1-2-3-513', 'S-1-5-21-1-2-3-999', 'S-1-5-21-1-2-3-4294967296' | ForEach-Object { try { $null = Get-VmlabSetupArguments -Eval -UserSid $_; 'OK' } catch { $_.Exception.Message } }); " +
             "$badStandbyErr = try { $null = Get-VmlabSetupArguments -Standby maybe; 'OK' } catch { $_.Exception.Message }; " +
-            "@{ bare = $bare; evalArgs = $evalArgs; sidArgs = $sidArgs; localSidArgs = $localSidArgs; userWinsOverSid = $userWinsOverSid; imgArgs = $imgArgs; trueArgs = $trueArgs; bothErr = $bothErr; nameOnlyErr = $nameOnlyErr; nameInjectErr = $nameInjectErr; userDashErr = $userDashErr; userQuoteErr = $userQuoteErr; badSidErrs = $badSidErrs; badStandbyErr = $badStandbyErr } | ConvertTo-Json -Depth 4 -Compress"))!.AsObject();
+            "@{ bare = $bare; evalArgs = $evalArgs; sidArgs = $sidArgs; localSidArgs = $localSidArgs; adminRidArgs = $adminRidArgs; userWinsOverSid = $userWinsOverSid; imgArgs = $imgArgs; trueArgs = $trueArgs; bothErr = $bothErr; nameOnlyErr = $nameOnlyErr; nameInjectErr = $nameInjectErr; userDashErr = $userDashErr; userQuoteErr = $userQuoteErr; badSidErrs = $badSidErrs; badStandbyErr = $badStandbyErr } | ConvertTo-Json -Depth 4 -Compress"))!.AsObject();
 
         Assert.Equal(new[] { "setup" }, res["bare"]!.AsArray().Select(n => n!.GetValue<string>()));
         Assert.Equal(new[] { "setup", "--eval", "--name", "win11-eval", "--user", @"CORP\alice", "--standby", "on", "--force" },
@@ -834,6 +853,8 @@ $expectedDataDir = [IO.Path]::Combine([Environment]::GetFolderPath('CommonApplic
             res["sidArgs"]!.AsArray().Select(n => n!.GetValue<string>()));
         Assert.Equal(new[] { "setup", "--eval", "--user-sid", "S-1-5-21-100-200-300-1001" },
             res["localSidArgs"]!.AsArray().Select(n => n!.GetValue<string>()));
+        Assert.Equal(new[] { "setup", "--eval", "--user-sid", "S-1-5-21-100-200-300-500" },
+            res["adminRidArgs"]!.AsArray().Select(n => n!.GetValue<string>()));
         Assert.Equal(new[] { "setup", "--eval", "--user", @"CORP\alice" },
             res["userWinsOverSid"]!.AsArray().Select(n => n!.GetValue<string>()));
         Assert.Equal(new[] { "setup", "--image", @"C:\My Images\win11.iso", "--name", "custom", "--standby", "off" },
@@ -1033,7 +1054,7 @@ $replacements = @(
     @{{ Name = 'Test-VmlabIsAdmin'; Body = 'function Test-VmlabIsAdmin {{ return $script:mockIsAdmin }}' }},
     @{{ Name = 'Test-VmlabIsInteractive'; Body = 'function Test-VmlabIsInteractive {{ return $true }}' }},
     @{{ Name = 'Get-VmlabCurrentUserSid'; Body = 'function Get-VmlabCurrentUserSid {{ return $script:mockCallerSid }}' }},
-    @{{ Name = 'Start-VmlabElevatedProcess'; Body = 'function Start-VmlabElevatedProcess {{ param([string]$FilePath, [string[]]$ArgumentList, [string]$WorkingDirectory = '''') $script:elevCalls++; $script:lastElevFile = $FilePath; $script:lastElevArgs = $ArgumentList; $script:lastElevWorkDir = $WorkingDirectory; if ($script:elevCreateExe) {{ [void][IO.Directory]::CreateDirectory((Split-Path $script:elevCreateExe)); [IO.File]::WriteAllText($script:elevCreateExe, ''installed'') }}; return $script:elevExitCode }}' }},
+    @{{ Name = 'Start-VmlabElevatedProcess'; Body = 'function Start-VmlabElevatedProcess {{ param([string]$FilePath, [string[]]$ArgumentList, [string]$WorkingDirectory = '''', [string]$LogPipe = '''') $script:elevCalls++; $script:lastElevFile = $FilePath; $script:lastElevArgs = $ArgumentList; $script:lastElevWorkDir = $WorkingDirectory; $script:lastElevPipe = $LogPipe; if ($script:elevCreateExe) {{ [void][IO.Directory]::CreateDirectory((Split-Path $script:elevCreateExe)); [IO.File]::WriteAllText($script:elevCreateExe, ''installed'') }}; return $script:elevExitCode }}' }},
     @{{ Name = 'Test-VmlabHyperVServicePresent'; Body = 'function Test-VmlabHyperVServicePresent {{ return $script:mockHasVmms }}' }},
     @{{ Name = 'Get-VmlabDataDir'; Body = 'function Get-VmlabDataDir {{ return $script:mockDataDir }}' }},
     @{{ Name = 'Assert-VmlabDataDirTrusted'; Body = 'function Assert-VmlabDataDirTrusted {{ param([string]$DataDir, [string[]]$TrustedOwnerSids = @()) try {{ $a = [IO.File]::GetAttributes($DataDir) }} catch [IO.FileNotFoundException], [IO.DirectoryNotFoundException] {{ return $false }}; if (($a -band [IO.FileAttributes]::ReparsePoint) -ne 0) {{ throw ""$DataDir is a link (junction or symlink)"" }}; return (($a -band [IO.FileAttributes]::Directory) -ne 0) }}' }},
@@ -1636,7 +1657,11 @@ try {{
         string okScriptBody =
             "param([string]$Version='', [switch]$Eval, [string]$Image='', [string]$Name='', [string]$User='', [string]$Standby='', [switch]$Force, [switch]$AllowUnsigned)\n" +
             "$b = (Get-Variable -Name '__vmlabBootstrap' -ErrorAction SilentlyContinue).Value\n" +
-            "$json = @{ Version = $Version; Eval = [bool]$Eval; Image = $Image; Name = $Name; User = $User; UserSid = [string]$b['UserSid']; Standby = $Standby; Force = [bool]$Force; AllowUnsigned = [bool]$AllowUnsigned; PsModulePath = $env:PSModulePath; TlsProto = [int][Net.ServicePointManager]::SecurityProtocol } | ConvertTo-Json -Compress\n" +
+            "Write-Host 'PIPE_PROGRESS_LINE'\n" +
+            "Write-Warning 'PIPE_WARNING_LINE'\n" +
+            "$dbgMode = if ($null -ne $Host -and $null -ne $Host.Runspace -and $null -ne $Host.Runspace.Debugger) { [string]$Host.Runspace.Debugger.DebugMode } else { '' }\n" +
+            "$dbgEnabled = if ($null -ne $Host) { [bool]$Host.DebuggerEnabled } else { $false }\n" +
+            "$json = @{ Version = $Version; Eval = [bool]$Eval; Image = $Image; Name = $Name; User = $User; UserSid = [string]$b['UserSid']; Standby = $Standby; Force = [bool]$Force; AllowUnsigned = [bool]$AllowUnsigned; PsModulePath = $env:PSModulePath; TlsProto = [int][Net.ServicePointManager]::SecurityProtocol; DebuggerEnabled = $dbgEnabled; DebugMode = $dbgMode } | ConvertTo-Json -Compress\n" +
             $"[IO.File]::WriteAllText('{rtEsc}', $json, (New-Object Text.UTF8Encoding $false))\n" +
             "$b['Outcome'] = 'installed'\n";
         string okScriptHash = Sha256Norm(okScriptBody);
@@ -1795,11 +1820,13 @@ $rtFileAscii = '{rtEscAscii}'
 $raw = [IO.File]::ReadAllText('{scriptEsc}')
 $ast = [Management.Automation.Language.Parser]::ParseInput($raw, [ref]$null, [ref]$null)
 
-# 1. Unit-test Format-VmlabPowerShellString, Get-VmlabPowerShellPath (H2), Test-VmlabIsInteractive (M1),
-# Get-VmlabTextSha256 (M2), and New-VmlabElevatedScript negative/empty cases (H1, M2, M5).
-foreach ($fn in 'Format-VmlabPowerShellString', 'Get-VmlabPowerShellPath', 'Test-VmlabIsInteractive', 'Get-VmlabTextSha256', 'New-VmlabElevatedScript') {{
+# 1. Unit-test Format-VmlabPowerShellString, Test-VmlabUserSid (L2), Get-VmlabPowerShellPath (H2),
+# Test-VmlabIsInteractive (M1, L1), Get-VmlabTextSha256 (M2), and New-VmlabElevatedScript negative/empty cases.
+foreach ($fn in 'Format-VmlabPowerShellString', 'Test-VmlabUserSid', 'Get-VmlabPowerShellPath', 'Test-VmlabIsInteractive', 'Get-VmlabTextSha256', 'New-VmlabElevatedScript') {{
     . ([scriptblock]::Create($ast.Find({{ param($a) $a -is [Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq $fn }}, $true).Extent.Text))
 }}
+
+$startElevatedSrc = $ast.Find({{ param($a) $a -is [Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq 'Start-VmlabElevatedProcess' }}, $true).Extent.Text
 
 $psPathSystem = Get-VmlabPowerShellPath -SystemDir $fakeSys
 $psPathDefault = Get-VmlabPowerShellPath
@@ -1807,6 +1834,8 @@ $interactiveTrue = Test-VmlabIsInteractive -UserInteractive $true -CommandLineAr
 $interactiveNoDesktop = Test-VmlabIsInteractive -UserInteractive $false -CommandLineArgs @('powershell.exe') -HostName 'ConsoleHost' -IsInputRedirected $false
 $interactiveNonI = Test-VmlabIsInteractive -UserInteractive $true -CommandLineArgs @('powershell.exe', '-NonI') -HostName 'ConsoleHost' -IsInputRedirected $false
 $interactiveNonInteractive = Test-VmlabIsInteractive -UserInteractive $true -CommandLineArgs @('pwsh.exe', '-NonInteractive') -HostName 'ConsoleHost' -IsInputRedirected $false
+$interactiveDblDashNonI = Test-VmlabIsInteractive -UserInteractive $true -CommandLineArgs @('pwsh.exe', '--noni') -HostName 'ConsoleHost' -IsInputRedirected $false
+$interactiveDblDashNonInteractive = Test-VmlabIsInteractive -UserInteractive $true -CommandLineArgs @('pwsh.exe', '--noninteractive') -HostName 'ConsoleHost' -IsInputRedirected $false
 $interactiveRedirected = Test-VmlabIsInteractive -UserInteractive $true -CommandLineArgs @('powershell.exe') -HostName 'ConsoleHost' -IsInputRedirected $true
 $realNonInteractiveResult = Test-VmlabIsInteractive
 
@@ -1833,7 +1862,8 @@ $badCtrlErrs = @(
     $(try {{ $null = New-VmlabElevatedScript -Image (""a"" + [char]0 + ""b"") -ExpectedScriptHash $okScriptHash; 'OK' }} catch {{ $_.Exception.Message }})
 )
 $badHashErr = try {{ $null = New-VmlabElevatedScript -Eval -ExpectedScriptHash 'not-a-hash'; 'OK' }} catch {{ $_.Exception.Message }}
-$badSidErrs = @('bad-sid', 'S-1-1-0', 'S-1-5-11', 'S-1-5-32-545', 'S-1-5-18' | ForEach-Object {{ try {{ $null = New-VmlabElevatedScript -Eval -UserSid $_ -ExpectedScriptHash $okScriptHash; 'OK' }} catch {{ $_.Exception.Message }} }})
+$badSidErrs = @('bad-sid', 'S-1-1-0', 'S-1-5-11', 'S-1-5-32-545', 'S-1-5-18', 'S-1-5-21-1-2-3-512', 'S-1-5-21-1-2-3-513', 'S-1-5-21-1-2-3-4294967296' | ForEach-Object {{ try {{ $null = New-VmlabElevatedScript -Eval -UserSid $_ -ExpectedScriptHash $okScriptHash; 'OK' }} catch {{ $_.Exception.Message }} }})
+$badPipeErr = try {{ $null = New-VmlabElevatedScript -Eval -ExpectedScriptHash $okScriptHash -LogPipe 'not-a-valid-pipe'; 'OK' }} catch {{ $_.Exception.Message }}
 $emptySplatScript = New-VmlabElevatedScript -ExpectedScriptHash $okScriptHash
 
 # Helper to execute an actual -EncodedCommand payload in the current shell is run from C# below.
@@ -1850,7 +1880,7 @@ $replacements = @(
     @{{ Name = 'Resolve-VmlabLatestTag'; Body = 'function Resolve-VmlabLatestTag {{ $script:netCalls++; return ''v0.6.0'' }}' }},
     @{{ Name = 'Invoke-VmlabDownload'; Body = 'function Invoke-VmlabDownload {{ $script:netCalls++; throw ''should not download when non-admin'' }}' }},
     @{{ Name = 'New-VmlabStagingDir'; Body = 'function New-VmlabStagingDir {{ $script:stageCalls++; throw ''should not stage when non-admin'' }}' }},
-    @{{ Name = 'Start-VmlabElevatedProcess'; Body = 'function Start-VmlabElevatedProcess {{ param([string]$FilePath, [string[]]$ArgumentList, [string]$WorkingDirectory = '''') $script:elevCalls++; $script:lastFile = $FilePath; $script:lastArgs = $ArgumentList; $script:lastWorkDir = $WorkingDirectory; if ($null -ne $script:elevAction) {{ return (& $script:elevAction $FilePath $ArgumentList $WorkingDirectory) }}; return 0 }}' }}
+    @{{ Name = 'Start-VmlabElevatedProcess'; Body = 'function Start-VmlabElevatedProcess {{ param([string]$FilePath, [string[]]$ArgumentList, [string]$WorkingDirectory = '''', [string]$LogPipe = '''') $script:elevCalls++; $script:lastFile = $FilePath; $script:lastArgs = $ArgumentList; $script:lastWorkDir = $WorkingDirectory; $script:lastLogPipe = $LogPipe; if ($null -ne $script:elevAction) {{ return (& $script:elevAction $FilePath $ArgumentList $WorkingDirectory) }}; return 0 }}' }}
 )
 $nodes = @($replacements | ForEach-Object {{
     $n = $_
@@ -1879,6 +1909,7 @@ $script:elevCalls = 0
 $script:lastFile = ''
 $script:lastArgs = @()
 $script:lastWorkDir = ''
+$script:lastLogPipe = ''
 $script:elevAction = $null
 
 $origPf = $env:ProgramW6432
@@ -1947,15 +1978,17 @@ try {{
     $bFile = $script:lastFile
     $bArgs = $script:lastArgs
     $bWorkDir = $script:lastWorkDir
+    $bLogPipe = $script:lastLogPipe
     $bPath = $env:PATH
     $bHostLog = ($script:hostLog -join ""`n"")
 
-    $decodedB = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($bArgs[2]))
+    $decodedB = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($bArgs[3]))
     $parseErrsB = $null
     $null = [Management.Automation.Language.Parser]::ParseInput($decodedB, [ref]$null, [ref]$parseErrsB)
 
-    # Generate bootstrap scripts for C# to run via real -NoProfile -EncodedCommand against the loopback server.
-    $rtScriptForOk = New-VmlabElevatedScript -Version 'v0.6.0' -Image $trickyIso -Name 'win_11-test' -UserSid 'S-1-12-1-123-456-789-1001' -Standby 'OFF' -Force -AllowUnsigned -ExpectedScriptHash $okScriptHash
+    # Generate bootstrap scripts for C# to run via real -NoProfile -NonInteractive -EncodedCommand against the loopback server.
+    $testPipeName = 'vmlab-install-' + [guid]::NewGuid().ToString('N')
+    $rtScriptForOk = New-VmlabElevatedScript -Version 'v0.6.0' -Image $trickyIso -Name 'win_11-test' -UserSid 'S-1-12-1-123-456-789-1001' -Standby 'OFF' -Force -AllowUnsigned -ExpectedScriptHash $okScriptHash -LogPipe $testPipeName
     $rtScriptAscii = New-VmlabElevatedScript -Image $trickyAsciiIso -User ""AzureAD\Alice O'Brien"" -ExpectedScriptHash $asciiScriptHash
     $rtScriptEvalOk = New-VmlabElevatedScript -Eval -ExpectedScriptHash $okScriptHash
     $rtScriptReboot = New-VmlabElevatedScript -Eval -ExpectedScriptHash $rebootScriptHash
@@ -1972,7 +2005,7 @@ try {{
     }} finally {{
         Pop-Location
     }}
-    $decodedC = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($script:lastArgs[2]))
+    $decodedC = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($script:lastArgs[3]))
 
     # D. Non-admin -Version v0.5.0 upgrade with existing DataDir exercises -SkipConfigCheck:$true without calling Assert-VmlabDataDirTrusted (M5).
     $pfD = Join-Path $work 'pfD'
@@ -2028,7 +2061,7 @@ try {{
     $script:elevAction = {{ param($fp, $al, $wd) return 1 }}
     $staleUpgradeErr = try {{ $testScript | Invoke-Expression; 'OK' }} catch {{ $_.Exception.Message }}
     $staleUpgradePath = $env:PATH
-    $decodedIex = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($script:lastArgs[2]))
+    $decodedIex = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($script:lastArgs[3]))
 
     $script:elevAction = {{ param($fp, $al, $wd) return -1073741510 }}
     $closedWindowErr = try {{ & ([scriptblock]::Create($testScript)) -Eval; 'OK' }} catch {{ $_.Exception.Message }}
@@ -2041,12 +2074,15 @@ try {{
     $hvRebootMsg = ($script:hostLog -join ""`n"")
 
     @{{
+        startElevatedSrc = $startElevatedSrc
         psPathSystem = $psPathSystem
         psPathDefault = $psPathDefault
         interactiveTrue = $interactiveTrue
         interactiveNoDesktop = $interactiveNoDesktop
         interactiveNonI = $interactiveNonI
         interactiveNonInteractive = $interactiveNonInteractive
+        interactiveDblDashNonI = $interactiveDblDashNonI
+        interactiveDblDashNonInteractive = $interactiveDblDashNonInteractive
         interactiveRedirected = $interactiveRedirected
         realNonInteractiveResult = $realNonInteractiveResult
         hashLf = $hashLf
@@ -2058,6 +2094,7 @@ try {{
         badCtrlErrs = $badCtrlErrs
         badHashErr = $badHashErr
         badSidErrs = $badSidErrs
+        badPipeErr = $badPipeErr
         emptySplatScript = $emptySplatScript
         armEvalErr = $armEvalErr
         bothErr = $bothErr
@@ -2081,8 +2118,10 @@ try {{
         bStageCalls = $bStageCalls
         bFile = $bFile
         bArgsCount = $bArgs.Count
-        bArgsPrefix = @($bArgs[0..1])
+        bArgsPrefix = @($bArgs[0..2])
         bWorkDir = $bWorkDir
+        bLogPipe = $bLogPipe
+        testPipeName = $testPipeName
         bPath = $bPath
         bHostLog = $bHostLog
         parseErrCountB = $parseErrsB.Count
@@ -2147,9 +2186,14 @@ try {{
                 Assert.False(res["interactiveNoDesktop"]!.GetValue<bool>());
                 Assert.False(res["interactiveNonI"]!.GetValue<bool>());
                 Assert.False(res["interactiveNonInteractive"]!.GetValue<bool>());
+                Assert.False(res["interactiveDblDashNonI"]!.GetValue<bool>());
+                Assert.False(res["interactiveDblDashNonInteractive"]!.GetValue<bool>());
                 Assert.False(res["interactiveRedirected"]!.GetValue<bool>());
                 // RunPsFile launches with -NonInteractive, so real Test-VmlabIsInteractive must return false (M1).
                 Assert.False(res["realNonInteractiveResult"]!.GetValue<bool>());
+                // H1: Start-VmlabElevatedProcess launches hidden with one-way named-pipe log streaming.
+                Assert.Contains("ProcessWindowStyle]::Hidden", res["startElevatedSrc"]!.GetValue<string>());
+                Assert.Contains("NamedPipeServerStream", res["startElevatedSrc"]!.GetValue<string>());
 
                 var expectedLineHash = Sha256Norm("line1\nline2");
                 Assert.Equal(expectedLineHash, res["hashLf"]!.GetValue<string>());
@@ -2164,6 +2208,7 @@ try {{
                 Assert.Contains("Invalid expected installer script SHA-256 hash", res["badHashErr"]!.GetValue<string>());
                 foreach (var err in res["badSidErrs"]!.AsArray())
                     Assert.Contains("Invalid user SID", err!.GetValue<string>());
+                Assert.Contains("Invalid log pipe name", res["badPipeErr"]!.GetValue<string>());
                 Assert.Contains("$__params = @{}", res["emptySplatScript"]!.GetValue<string>());
 
                 // A. Pre-elevation validation, local file refusal (H4), non-interactive refusal (M1), SID fail-closed (H1), loop guard (L3)
@@ -2196,12 +2241,17 @@ try {{
                 Assert.Equal(0, res["bStageCalls"]!.GetValue<int>());
                 Assert.Equal(Path.Combine(expectedSysDir, "WindowsPowerShell", "v1.0", "powershell.exe"), res["bFile"]!.GetValue<string>());
                 Assert.Equal(expectedSysDir, res["bWorkDir"]!.GetValue<string>());
-                Assert.Equal(3, res["bArgsCount"]!.GetValue<int>());
-                Assert.Equal(new[] { "-NoProfile", "-EncodedCommand" },
+                Assert.Matches("^vmlab-install-[0-9a-f]{32}$", res["bLogPipe"]!.GetValue<string>());
+                Assert.Equal(4, res["bArgsCount"]!.GetValue<int>());
+                Assert.Equal(new[] { "-NoProfile", "-NonInteractive", "-EncodedCommand" },
                     res["bArgsPrefix"]!.AsArray().Select(n => n!.GetValue<string>()));
                 Assert.Equal(0, res["parseErrCountB"]!.GetValue<int>());
                 Assert.Contains("https://raw.githubusercontent.com/nmetulev/vmlab/main/install.ps1", decodedBText);
                 Assert.Contains("AllowAutoRedirect = $false", decodedBText);
+                Assert.Contains("SetDebugMode([Management.Automation.DebugModes]::None)", decodedBText);
+                Assert.Contains("$Host.DebuggerEnabled = $false", decodedBText);
+                Assert.Contains("TokenImpersonationLevel]::Identification", decodedBText);
+                Assert.DoesNotContain("Read-Host", decodedBText);
                 Assert.Contains($"$__actualHash -ne '{expectedTestHash}'", decodedBText);
                 Assert.Contains($"$__actualHash -ne '{expectedTestHash}'", decodedIexText);
                 Assert.Contains("$__vmlabBootstrap = @{ Elevated = $true; UserSid = 'S-1-12-1-123-456-789-1001'; Outcome = '' }", decodedBText);
@@ -2220,39 +2270,70 @@ try {{
                     Assert.DoesNotContain("ErrorRecord", stderr, StringComparison.OrdinalIgnoreCase);
                 }
 
-                // M3: Run full bootstrap payloads using real -NoProfile -EncodedCommand (works even under Restricted policy).
-                async Task<(int ExitCode, string StdOut, string StdErr)> RunBootstrapEncodedAsync(string scriptText, string loopbackPath, bool seedAmbientSid = false)
+                // M3 + H1: Run full bootstrap payloads using real -NoProfile -NonInteractive -EncodedCommand (works even under Restricted policy).
+                async Task<(int ExitCode, string StdOut, string StdErr, string PipeOut)> RunBootstrapEncodedAsync(string scriptText, string loopbackPath, bool seedAmbientSid = false, string? pipeName = null)
                 {
                     var swapped = scriptText.Replace("https://raw.githubusercontent.com/nmetulev/vmlab/main/install.ps1", prefix + loopbackPath);
                     var enc = Convert.ToBase64String(Encoding.Unicode.GetBytes(swapped));
-                    var psi = new ProcessStartInfo(shell)
+                    System.IO.Pipes.NamedPipeServerStream? pipeSrv = null;
+                    Task<string>? pipeReadTask = null;
+                    if (!string.IsNullOrEmpty(pipeName))
                     {
-                        RedirectStandardInput = true,
-                        RedirectStandardOutput = true,
-                        RedirectStandardError = true,
-                        UseShellExecute = false
-                    };
-                    psi.ArgumentList.Add("-NoProfile");
-                    psi.ArgumentList.Add("-EncodedCommand");
-                    psi.ArgumentList.Add(enc);
-                    var existingMod = Environment.GetEnvironmentVariable("PSModulePath") ?? "";
-                    psi.Environment["PSModulePath"] = poisonedMods + ";" + existingMod;
-                    if (seedAmbientSid)
-                        psi.Environment["VMLAB_INSTALL_USER_SID"] = "S-1-1-0";
-                    using var p = Process.Start(psi)!;
-                    p.StandardInput.Close();
-                    var outTask = p.StandardOutput.ReadToEndAsync();
-                    var errTask = p.StandardError.ReadToEndAsync();
-                    await p.WaitForExitAsync();
-                    return (p.ExitCode, await outTask, await errTask);
+                        pipeSrv = new System.IO.Pipes.NamedPipeServerStream(
+                            pipeName,
+                            System.IO.Pipes.PipeDirection.In,
+                            1,
+                            System.IO.Pipes.PipeTransmissionMode.Byte,
+                            System.IO.Pipes.PipeOptions.Asynchronous,
+                            4096,
+                            4096);
+                        pipeReadTask = Task.Run(async () =>
+                        {
+                            await pipeSrv.WaitForConnectionAsync();
+                            using var sr = new StreamReader(pipeSrv, Encoding.UTF8);
+                            return await sr.ReadToEndAsync();
+                        });
+                    }
+                    try
+                    {
+                        var psi = new ProcessStartInfo(shell)
+                        {
+                            RedirectStandardInput = true,
+                            RedirectStandardOutput = true,
+                            RedirectStandardError = true,
+                            UseShellExecute = false
+                        };
+                        psi.ArgumentList.Add("-NoProfile");
+                        psi.ArgumentList.Add("-NonInteractive");
+                        psi.ArgumentList.Add("-EncodedCommand");
+                        psi.ArgumentList.Add(enc);
+                        var existingMod = Environment.GetEnvironmentVariable("PSModulePath") ?? "";
+                        psi.Environment["PSModulePath"] = poisonedMods + ";" + existingMod;
+                        if (seedAmbientSid)
+                            psi.Environment["VMLAB_INSTALL_USER_SID"] = "S-1-1-0";
+                        using var p = Process.Start(psi)!;
+                        p.StandardInput.Close();
+                        var outTask = p.StandardOutput.ReadToEndAsync();
+                        var errTask = p.StandardError.ReadToEndAsync();
+                        await p.WaitForExitAsync();
+                        var pipeOut = pipeReadTask is not null ? await pipeReadTask : "";
+                        return (p.ExitCode, await outTask, await errTask, pipeOut);
+                    }
+                    finally
+                    {
+                        pipeSrv?.Dispose();
+                    }
                 }
 
                 bool isDesktopShell = shell.EndsWith("powershell.exe", StringComparison.OrdinalIgnoreCase);
 
-                // Real -NoProfile -EncodedCommand loopback execution: PSModulePath pinned, special chars + in-memory SID round-trip cleanly, zero errors
-                var rtRes = await RunBootstrapEncodedAsync(res["rtScriptForOk"]!.GetValue<string>(), "ok");
-                Assert.Equal(0, rtRes.ExitCode);
+                // Real -NoProfile -NonInteractive -EncodedCommand loopback execution:
+                // debugger disabled (H1), one-way pipe streams Write-Host + Write-Warning (H1), PSModulePath pinned, special chars + SID round-trip cleanly
+                var rtRes = await RunBootstrapEncodedAsync(res["rtScriptForOk"]!.GetValue<string>(), "ok", pipeName: res["testPipeName"]!.GetValue<string>());
+                Assert.True(rtRes.ExitCode == 0, $"exit={rtRes.ExitCode} pipe=[{rtRes.PipeOut}] out=[{rtRes.StdOut}] err=[{rtRes.StdErr}]");
                 AssertNoStdErrErrors(rtRes.StdErr);
+                Assert.Contains("PIPE_PROGRESS_LINE", rtRes.PipeOut);
+                Assert.Contains("WARNING: PIPE_WARNING_LINE", rtRes.PipeOut);
                 Assert.Contains("[char]8217", decodedBText);
                 Assert.DoesNotContain("FromBase64String", decodedBText);
                 var rt = JsonNode.Parse(File.ReadAllText(rtFile))!.AsObject();
@@ -2266,6 +2347,8 @@ try {{
                 Assert.True(rt["Force"]!.GetValue<bool>());
                 Assert.True(rt["AllowUnsigned"]!.GetValue<bool>());
                 Assert.DoesNotContain(poisonedMods, rt["PsModulePath"]!.GetValue<string>(), StringComparison.OrdinalIgnoreCase);
+                Assert.False(rt["DebuggerEnabled"]!.GetValue<bool>());
+                Assert.Equal("None", rt["DebugMode"]!.GetValue<string>());
 
                 // Behavioral PS 5.1 TLS 1.2 upgrade check on the bootstrap TLS guard (without raw-IP download cradle prefix in -EncodedCommand).
                 if (isDesktopShell)
@@ -2380,7 +2463,7 @@ try {{
                 Assert.Equal(@"C:\Windows\System32", res["nonZeroPath"]!.GetValue<string>());
                 Assert.Contains("Elevated installer failed (exit code 1).", res["staleUpgradeErr"]!.GetValue<string>());
                 Assert.Equal(@"C:\Windows\System32", res["staleUpgradePath"]!.GetValue<string>());
-                Assert.Equal("Elevated installer window was closed before installation finished.", res["closedWindowErr"]!.GetValue<string>());
+                Assert.Equal("Elevated installer was interrupted before installation finished.", res["closedWindowErr"]!.GetValue<string>());
                 Assert.Equal(@"C:\Windows\System32", res["closedWindowPath"]!.GetValue<string>());
                 Assert.Equal(@"C:\Windows\System32", res["hvRebootPath"]!.GetValue<string>());
                 Assert.Contains("After restarting", res["hvRebootMsg"]!.GetValue<string>());
