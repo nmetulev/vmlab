@@ -1,0 +1,1478 @@
+using System.Diagnostics;
+using System.Net;
+using System.Net.Sockets;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json.Nodes;
+using Xunit;
+
+namespace Vmlab.Tests;
+
+// Offline unit, loopback HTTP, and end-to-end regression tests for root install.ps1.
+public class InstallScript
+{
+    static readonly string RepoRoot = Path.GetFullPath(Path.Combine(Ps.Scripts, "..", ".."));
+    static readonly string ScriptPath = Path.Combine(RepoRoot, "install.ps1");
+
+    static string RunInstallFunctions(string[] functions, string call) =>
+        Ps.RunFile(ScriptPath, functions, call, strict: true);
+
+    static string RunInstallFunction(string function, string call) =>
+        Ps.RunFile(ScriptPath, new[] { function }, call, strict: true);
+
+    static string? FindOnPath(string exe) =>
+        (Environment.GetEnvironmentVariable("PATH") ?? "")
+            .Split(';', StringSplitOptions.RemoveEmptyEntries)
+            .Select(d => Path.Combine(d.Trim().Trim('"'), exe))
+            .FirstOrDefault(File.Exists);
+
+    static List<string> AvailableShells()
+    {
+        var shells = new List<string> { "powershell.exe" };
+        if (FindOnPath("pwsh.exe") is { } pwshExe) shells.Add(pwshExe);
+        return shells;
+    }
+
+    static string RunPsFile(string shell, string filePath)
+    {
+        var psi = new ProcessStartInfo(shell) { RedirectStandardOutput = true, RedirectStandardError = true };
+        foreach (var arg in new[] { "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", filePath })
+            psi.ArgumentList.Add(arg);
+        psi.Environment.Remove("PSModulePath");
+        using var proc = Process.Start(psi)!;
+        var stdout = proc.StandardOutput.ReadToEnd();
+        var stderr = proc.StandardError.ReadToEnd();
+        proc.WaitForExit();
+        Assert.True(proc.ExitCode == 0 && stderr.Length == 0, $"shell={shell} exit={proc.ExitCode} err={stderr} out={stdout}");
+        return stdout.Trim();
+    }
+
+    [Fact]
+    public void InstallScriptParsesCleanlyAndDeclaresNonPositionalParametersAndHelp()
+    {
+        var path = ScriptPath.Replace("'", "''");
+        var res = JsonNode.Parse(Ps.RunCode(
+            $"$errs = $null; $ast = [Management.Automation.Language.Parser]::ParseFile('{path}', [ref]$null, [ref]$errs); " +
+            "$cmds = @($ast.FindAll({ param($a) $a -is [Management.Automation.Language.CommandAst] }, $true)); " +
+            "$paramNames = @($ast.ParamBlock.Parameters | ForEach-Object { $_.Name.VariablePath.UserPath }); " +
+            "$hasValidateSet = [bool]($ast.ParamBlock.Parameters | ForEach-Object { $_.Attributes } | Where-Object { $_.TypeName.Name -eq 'ValidateSet' }); " +
+            "$cmdInfo = Get-Command -Name '" + path + "'; " +
+            "$versionPos = $cmdInfo.Parameters['Version'].Attributes | Where-Object { $_ -is [System.Management.Automation.ParameterAttribute] } | ForEach-Object { $_.Position } | Select-Object -First 1; " +
+            "$posErr = try { & ([scriptblock]::Create([IO.File]::ReadAllText('" + path + "'))) --eval; 'OK' } catch { $_.Exception.Message }; " +
+            "$strictMode = $cmds | Where-Object { $_.GetCommandName() -eq 'Set-StrictMode' } | Select-Object -First 1; " +
+            "$hasErrorActionStop = [bool]($ast.FindAll({ param($a) $a -is [Management.Automation.Language.AssignmentStatementAst] -and $a.Left.Extent.Text -eq '$ErrorActionPreference' -and $a.Right.Extent.Text -eq \"'Stop'\" }, $true)); " +
+            "$help = $ast.GetHelpContent(); " +
+            "$documentedParams = @($help.Parameters.Keys); " +
+            "@{ " +
+            "  parseErrors = $errs.Count; " +
+            "  paramNames = $paramNames; " +
+            "  hasValidateSet = $hasValidateSet; " +
+            "  versionPos = $versionPos; " +
+            "  posErr = $posErr; " +
+            "  hasStrictMode = ($null -ne $strictMode); " +
+            "  hasErrorActionStop = $hasErrorActionStop; " +
+            "  documentedParams = $documentedParams; " +
+            "  exampleCount = @($help.Examples).Count " +
+            "} | ConvertTo-Json -Compress"))!.AsObject();
+
+        Assert.Equal(0, res["parseErrors"]!.GetValue<int>());
+        var paramNames = res["paramNames"]!.AsArray().Select(n => n!.GetValue<string>()).ToArray();
+        Assert.Equal(new[] { "Version", "Eval", "Image", "Name", "User", "Standby", "Force", "AllowUnsigned" }, paramNames);
+        // Windows PowerShell 5.1 rejects [ValidateSet] on unbound params when executed via `irm ... | iex`.
+        Assert.False(res["hasValidateSet"]!.GetValue<bool>());
+        Assert.Contains("positional parameter", res["posErr"]!.GetValue<string>(), StringComparison.OrdinalIgnoreCase);
+        Assert.True(res["hasStrictMode"]!.GetValue<bool>());
+        Assert.True(res["hasErrorActionStop"]!.GetValue<bool>());
+        var documented = new HashSet<string>(res["documentedParams"]!.AsArray().Select(n => n!.GetValue<string>()), StringComparer.OrdinalIgnoreCase);
+        foreach (var p in paramNames) Assert.Contains(p, documented);
+        Assert.True(res["exampleCount"]!.GetValue<int>() >= 4);
+
+        if (FindOnPath("pwsh.exe") is { } pwshPath)
+        {
+            var psi = new ProcessStartInfo(pwshPath) { RedirectStandardOutput = true, RedirectStandardError = true };
+            foreach (var arg in new[] { "-NoProfile", "-NonInteractive", "-Command", $"$e=$null; $null=[Management.Automation.Language.Parser]::ParseFile('{path}',[ref]$null,[ref]$e); $e.Count" })
+                psi.ArgumentList.Add(arg);
+            using var proc = Process.Start(psi)!;
+            var stdout = proc.StandardOutput.ReadToEnd().Trim();
+            var stderr = proc.StandardError.ReadToEnd();
+            proc.WaitForExit();
+            Assert.True(proc.ExitCode == 0 && stderr.Length == 0, stderr);
+            Assert.Equal("0", stdout);
+        }
+    }
+
+    [Fact]
+    public void ArchDetectionPrefersNativeRegistryAndArchitew6432AndRejectsUnsupported()
+    {
+        var res = JsonNode.Parse(RunInstallFunction("Get-VmlabArch",
+            "$validCases = @(" +
+            "  @{ reg='ARM64'; os='X64'; wow=''; proc='AMD64'; exp='arm64' }," +
+            "  @{ reg='AMD64'; os='X86'; wow=''; proc='x86'; exp='x64' }," +
+            "  @{ reg=''; os='X64'; wow=''; proc=''; exp='x64' }," +
+            "  @{ reg=''; os='Arm64'; wow=''; proc=''; exp='arm64' }," +
+            "  @{ reg=''; os=''; wow='AMD64'; proc='x86'; exp='x64' }," +
+            "  @{ reg=''; os=''; wow='ARM64'; proc='x86'; exp='arm64' }," +
+            "  @{ reg=''; os='X86'; wow='AMD64'; proc='x86'; exp='x64' }," +
+            "  @{ reg=''; os='X86'; wow='ARM64'; proc='x86'; exp='arm64' }," +
+            "  @{ reg=''; os='X64'; wow='ARM64'; proc='AMD64'; exp='arm64' }," +
+            "  @{ reg=''; os=''; wow=''; proc='AMD64'; exp='x64' }," +
+            "  @{ reg=''; os=''; wow=''; proc='ARM64'; exp='arm64' }" +
+            "); " +
+            "$valid = @($validCases | ForEach-Object { @{ exp = $_.exp; actual = (Get-VmlabArch -RegistryArchitecture $_.reg -OsArchitecture $_.os -ProcessorArchitew6432 $_.wow -ProcessorArchitecture $_.proc) } }); " +
+            "$badCases = @(@{ reg=''; os='X86'; wow=''; proc='' }, @{ reg=''; os='Arm'; wow=''; proc='' }, @{ reg=''; os=''; wow=''; proc='x86' }, @{ reg=''; os=''; wow=''; proc='' }); " +
+            "$bad = @($badCases | ForEach-Object { $e = try { $null = Get-VmlabArch -RegistryArchitecture $_.reg -OsArchitecture $_.os -ProcessorArchitew6432 $_.wow -ProcessorArchitecture $_.proc; 'OK' } catch { $_.Exception.Message }; $e }); " +
+            "@{ valid = $valid; bad = $bad } | ConvertTo-Json -Depth 4 -Compress"))!.AsObject();
+
+        foreach (var item in res["valid"]!.AsArray())
+            Assert.Equal(item!["exp"]!.GetValue<string>(), item["actual"]!.GetValue<string>());
+        foreach (var err in res["bad"]!.AsArray())
+            Assert.Contains("Unsupported Windows CPU architecture", err!.GetValue<string>());
+    }
+
+    [Fact]
+    public void NormalizedTagHandlesCasePrefixesAndRejectsInvalidVersions()
+    {
+        var res = JsonNode.Parse(RunInstallFunction("Get-VmlabNormalizedTag",
+            "$valid = @('v0.5.0','V0.5.0','0.5.0','v0.5.0-rc1' | ForEach-Object { Get-VmlabNormalizedTag -Version $_ }); " +
+            "$bad = @('','../other/repo','v0.5.0?foo=bar','latest','v1.0' | ForEach-Object { try { $null = Get-VmlabNormalizedTag -Version $_; 'OK' } catch { $_.Exception.Message } }); " +
+            "@{ valid = $valid; bad = $bad } | ConvertTo-Json -Compress"))!.AsObject();
+
+        Assert.Equal(new[] { "v0.5.0", "v0.5.0", "v0.5.0", "v0.5.0-rc1" },
+            res["valid"]!.AsArray().Select(n => n!.GetValue<string>()));
+        foreach (var err in res["bad"]!.AsArray())
+            Assert.Contains("Invalid version", err!.GetValue<string>());
+    }
+
+    [Fact]
+    public void ReleaseUrlValidationEnforcesExactInitialGitHubAndRedirectCdnRules()
+    {
+        var res = JsonNode.Parse(RunInstallFunctions(new[] { "Get-VmlabNormalizedTag", "Assert-VmlabReleaseUrl" },
+            "$okCases = @(" +
+            "  @{ url='https://github.com/nmetulev/vmlab/releases/download/v0.5.0/vmlab-x64.exe'; tag='v0.5.0'; asset='vmlab-x64.exe'; cdn=$false }," +
+            "  @{ url='https://github.com/nmetulev/vmlab/releases/download/v0.5.0/SHA256SUMS.txt'; tag='v0.5.0'; asset='SHA256SUMS.txt'; cdn=$false }," +
+            "  @{ url='https://objects.githubusercontent.com/github-production-release-asset-2e65be/12345/vmlab-x64.exe'; tag='v0.5.0'; asset='vmlab-x64.exe'; cdn=$true }," +
+            "  @{ url='https://release-assets.githubusercontent.com/github-production-release-asset/12345/vmlab-arm64.exe'; tag='v0.5.0'; asset='vmlab-arm64.exe'; cdn=$true }" +
+            "); " +
+            "$ok = @($okCases | ForEach-Object { Assert-VmlabReleaseUrl -Url $_.url -Tag $_.tag -AssetName $_.asset -AllowCdn:$_.cdn; 'OK' }); " +
+            "$badCases = @(" +
+            "  @{ url='http://github.com/nmetulev/vmlab/releases/download/v0.5.0/vmlab-x64.exe'; tag='v0.5.0'; asset='vmlab-x64.exe'; cdn=$false; exp='non-HTTPS' }," +
+            "  @{ url='https://objects.githubusercontent.com/arbitrary/path'; tag='v0.5.0'; asset='vmlab-x64.exe'; cdn=$false; exp='untrusted host' }," +
+            "  @{ url='https://release-assets.githubusercontent.com/arbitrary/path'; tag='v0.5.0'; asset='vmlab-x64.exe'; cdn=$false; exp='untrusted host' }," +
+            "  @{ url='https://evil.example/vmlab-x64.exe'; tag='v0.5.0'; asset='vmlab-x64.exe'; cdn=$true; exp='untrusted host' }," +
+            "  @{ url='https://evilgithub.com/nmetulev/vmlab/releases/download/v0.5.0/vmlab-x64.exe'; tag='v0.5.0'; asset='vmlab-x64.exe'; cdn=$true; exp='untrusted host' }," +
+            "  @{ url='https://github.com.evil.example/nmetulev/vmlab/releases/download/v0.5.0/vmlab-x64.exe'; tag='v0.5.0'; asset='vmlab-x64.exe'; cdn=$true; exp='untrusted host' }," +
+            "  @{ url='https://raw.githubusercontent.com/nmetulev/vmlab/main/install.ps1'; tag='v0.5.0'; asset='vmlab-x64.exe'; cdn=$true; exp='untrusted host' }," +
+            "  @{ url='https://user:pass@github.com/nmetulev/vmlab/releases/download/v0.5.0/vmlab-x64.exe'; tag='v0.5.0'; asset='vmlab-x64.exe'; cdn=$true; exp='embedded credentials' }," +
+            "  @{ url='https://github.com:8443/nmetulev/vmlab/releases/download/v0.5.0/vmlab-x64.exe'; tag='v0.5.0'; asset='vmlab-x64.exe'; cdn=$true; exp='non-default port' }," +
+            "  @{ url='https://github.com/other/repo/releases/download/v0.5.0/vmlab-x64.exe'; tag='v0.5.0'; asset='vmlab-x64.exe'; cdn=$false; exp='outside' }," +
+            "  @{ url='https://github.com/nmetulev/vmlab/releases/download/v0.4.0/vmlab-x64.exe'; tag='v0.5.0'; asset='vmlab-x64.exe'; cdn=$false; exp='outside' }," +
+            "  @{ url='https://github.com/nmetulev/vmlab/releases/download/v0.5.0/other.exe'; tag='v0.5.0'; asset='vmlab-x64.exe'; cdn=$false; exp='outside' }," +
+            "  @{ url='https://github.com/nmetulev/vmlab/releases/download/v0.5.0/%2e%2e/v0.4.0/vmlab-x64.exe'; tag='v0.5.0'; asset='vmlab-x64.exe'; cdn=$false; exp='encoded path' }," +
+            "  @{ url='https://github.com/nmetulev/vmlab/releases/download/v0.5.0/vmlab-x64.exe%2fextra'; tag='v0.5.0'; asset='vmlab-x64.exe'; cdn=$false; exp='encoded path' }," +
+            "  @{ url='https://github.com/nmetulev/vmlab/releases/download/../../../../other/repo/vmlab-x64.exe'; tag='v0.5.0'; asset='vmlab-x64.exe'; cdn=$false; exp='outside' }," +
+            "  @{ url='https://github.com/nmetulev/vmlab/releases/download/v0.5.0/vmlab-x64.exe'; tag='../bad'; asset='vmlab-x64.exe'; cdn=$false; exp='Invalid version' }," +
+            "  @{ url='not-a-url'; tag='v0.5.0'; asset='vmlab-x64.exe'; cdn=$false; exp='Invalid download URL' }" +
+            "); " +
+            "$bad = @($badCases | ForEach-Object { $e = try { Assert-VmlabReleaseUrl -Url $_.url -Tag $_.tag -AssetName $_.asset -AllowCdn:$_.cdn; 'OK' } catch { $_.Exception.Message }; @{ exp = $_.exp; err = $e } }); " +
+            "@{ ok = $ok; bad = $bad } | ConvertTo-Json -Depth 4 -Compress"))!.AsObject();
+
+        Assert.All(res["ok"]!.AsArray(), n => Assert.Equal("OK", n!.GetValue<string>()));
+        foreach (var item in res["bad"]!.AsArray())
+            Assert.Contains(item!["exp"]!.GetValue<string>(), item["err"]!.GetValue<string>(), StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void RedirectAndLatestTagLocationParsingEnforceHostSchemeAndTagRules()
+    {
+        var res = JsonNode.Parse(RunInstallFunctions(
+            new[] { "Get-VmlabNormalizedTag", "Assert-VmlabReleaseUrl", "Resolve-VmlabRedirectUrl", "Get-VmlabTagFromLatestLocation" },
+            "$cur = 'https://github.com/nmetulev/vmlab/releases/download/v0.5.0/vmlab-x64.exe'; " +
+            "$okCdn = Resolve-VmlabRedirectUrl -CurrentUrl $cur -Location 'https://release-assets.githubusercontent.com/github-production-release-asset/12345/vmlab-x64.exe?sig=abc' -Tag 'v0.5.0' -AssetName 'vmlab-x64.exe'; " +
+            "$httpErr = try { $null = Resolve-VmlabRedirectUrl -CurrentUrl $cur -Location 'http://objects.githubusercontent.com/x' -Tag 'v0.5.0' -AssetName 'vmlab-x64.exe'; 'OK' } catch { $_.Exception.Message }; " +
+            "$evilErr = try { $null = Resolve-VmlabRedirectUrl -CurrentUrl $cur -Location 'https://evil.example/vmlab-x64.exe' -Tag 'v0.5.0' -AssetName 'vmlab-x64.exe'; 'OK' } catch { $_.Exception.Message }; " +
+            "$crossTagErr = try { $null = Resolve-VmlabRedirectUrl -CurrentUrl $cur -Location '/nmetulev/vmlab/releases/download/v0.4.0/vmlab-x64.exe' -Tag 'v0.5.0' -AssetName 'vmlab-x64.exe'; 'OK' } catch { $_.Exception.Message }; " +
+            "$emptyErr = try { $null = Resolve-VmlabRedirectUrl -CurrentUrl $cur -Location '' -Tag 'v0.5.0' -AssetName 'vmlab-x64.exe'; 'OK' } catch { $_.Exception.Message }; " +
+            "$latestOk = Get-VmlabTagFromLatestLocation -LatestUrl 'https://github.com/nmetulev/vmlab/releases/latest' -Location 'https://github.com/nmetulev/vmlab/releases/tag/v0.5.0'; " +
+            "$latestRelOk = Get-VmlabTagFromLatestLocation -LatestUrl 'https://github.com/nmetulev/vmlab/releases/latest' -Location '/nmetulev/vmlab/releases/tag/v0.5.1-rc1'; " +
+            "$latestEvil = try { $null = Get-VmlabTagFromLatestLocation -LatestUrl 'https://github.com/nmetulev/vmlab/releases/latest' -Location 'https://evil.example/nmetulev/vmlab/releases/tag/v0.5.0'; 'OK' } catch { $_.Exception.Message }; " +
+            "$latestWrongRepo = try { $null = Get-VmlabTagFromLatestLocation -LatestUrl 'https://github.com/nmetulev/vmlab/releases/latest' -Location 'https://github.com/other/repo/releases/tag/v0.5.0'; 'OK' } catch { $_.Exception.Message }; " +
+            "@{ okCdn = $okCdn; httpErr = $httpErr; evilErr = $evilErr; crossTagErr = $crossTagErr; emptyErr = $emptyErr; latestOk = $latestOk; latestRelOk = $latestRelOk; latestEvil = $latestEvil; latestWrongRepo = $latestWrongRepo } | ConvertTo-Json -Compress"))!.AsObject();
+
+        Assert.StartsWith("https://release-assets.githubusercontent.com/", res["okCdn"]!.GetValue<string>());
+        Assert.Contains("non-HTTPS", res["httpErr"]!.GetValue<string>());
+        Assert.Contains("untrusted host", res["evilErr"]!.GetValue<string>());
+        Assert.Contains("outside", res["crossTagErr"]!.GetValue<string>());
+        Assert.Contains("Location header", res["emptyErr"]!.GetValue<string>());
+        Assert.Equal("v0.5.0", res["latestOk"]!.GetValue<string>());
+        Assert.Equal("v0.5.1-rc1", res["latestRelOk"]!.GetValue<string>());
+        Assert.Contains("untrusted release redirect", res["latestEvil"]!.GetValue<string>());
+        Assert.Contains("Unexpected release redirect path", res["latestWrongRepo"]!.GetValue<string>());
+    }
+
+    [Fact]
+    public async Task LoopbackHttpTestsExerciseRealInvokeVmlabDownloadAndLatestTagInPs51AndPs7()
+    {
+        // Hermetic pure-managed TcpListener HTTP/1.1 loopback server testing real Invoke-VmlabDownload and
+        // Resolve-VmlabLatestTag across both Windows PowerShell 5.1 and PowerShell 7 without hitting GitHub.
+        var tcp = new TcpListener(IPAddress.Loopback, 0);
+        tcp.Start();
+        int port = ((IPEndPoint)tcp.LocalEndpoint).Port;
+        var prefix = $"http://127.0.0.1:{port}/";
+        var workRoot = Path.Combine(Path.GetTempPath(), $"vmlab-http-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(workRoot);
+        using var cts = new CancellationTokenSource();
+
+        var serverTask = Task.Run(async () =>
+        {
+            while (!cts.IsCancellationRequested)
+            {
+                TcpClient client;
+                try { client = await tcp.AcceptTcpClientAsync(cts.Token); }
+                catch { break; }
+
+                _ = Task.Run(async () =>
+                {
+                    using (client)
+                    {
+                        try
+                        {
+                            using var stream = client.GetStream();
+                            var reqBuf = new byte[4096];
+                            int total = 0;
+                            while (total < reqBuf.Length)
+                            {
+                                int n = await stream.ReadAsync(reqBuf.AsMemory(total, reqBuf.Length - total), cts.Token);
+                                if (n <= 0) break;
+                                total += n;
+                                if (Encoding.ASCII.GetString(reqBuf, 0, total).Contains("\r\n\r\n", StringComparison.Ordinal)) break;
+                            }
+                            var firstLine = Encoding.ASCII.GetString(reqBuf, 0, total).Split("\r\n")[0];
+                            var parts = firstLine.Split(' ');
+                            var method = parts.Length > 0 ? parts[0] : "GET";
+                            var reqPath = parts.Length > 1 ? parts[1] : "/";
+
+                            int status;
+                            string reason;
+                            string? location = null;
+                            byte[] body = [];
+                            switch (reqPath)
+                            {
+                                case "/releases/latest":
+                                    status = 302; reason = "Found";
+                                    location = "https://github.com/nmetulev/vmlab/releases/tag/v0.5.0";
+                                    break;
+                                case "/releases/latest-404":
+                                    status = 404; reason = "Not Found";
+                                    break;
+                                case "/ok-bin":
+                                    status = 200; reason = "OK";
+                                    body = "VMLAB-BINARY-PAYLOAD"u8.ToArray();
+                                    break;
+                                case "/ok-bom":
+                                    status = 200; reason = "OK";
+                                    body = new byte[] { 0xEF, 0xBB, 0xBF }.Concat("abc  vmlab-x64.exe\n"u8.ToArray()).ToArray();
+                                    break;
+                                case "/huge-sums":
+                                    status = 200; reason = "OK";
+                                    body = new byte[70 * 1024];
+                                    Array.Fill(body, (byte)'a');
+                                    break;
+                                case "/redir-302":
+                                    status = 302; reason = "Found";
+                                    location = $"{prefix}ok-bin";
+                                    break;
+                                case "/redir-307":
+                                    status = 307; reason = "Temporary Redirect";
+                                    location = $"{prefix}redir-308";
+                                    break;
+                                case "/redir-308":
+                                    status = 308; reason = "Permanent Redirect";
+                                    location = $"{prefix}ok-bin";
+                                    break;
+                                case "/redir-loop":
+                                    status = 302; reason = "Found";
+                                    location = $"{prefix}redir-loop";
+                                    break;
+                                case "/redir-evil":
+                                    status = 302; reason = "Found";
+                                    location = "https://evil.example/vmlab-x64.exe";
+                                    break;
+                                case "/err-404":
+                                    status = 404; reason = "Not Found";
+                                    break;
+                                case "/err-500":
+                                    status = 500; reason = "Internal Server Error";
+                                    break;
+                                case "/drop":
+                                    client.Close();
+                                    return;
+                                default:
+                                    status = 404; reason = "Not Found";
+                                    break;
+                            }
+
+                            var hdr = new StringBuilder();
+                            hdr.Append($"HTTP/1.1 {status} {reason}\r\n");
+                            if (location is not null) hdr.Append($"Location: {location}\r\n");
+                            hdr.Append($"Content-Length: {body.Length}\r\n");
+                            hdr.Append("Connection: close\r\n\r\n");
+                            var hdrBytes = Encoding.ASCII.GetBytes(hdr.ToString());
+                            await stream.WriteAsync(hdrBytes, cts.Token);
+                            if (method != "HEAD" && body.Length > 0)
+                                await stream.WriteAsync(body, cts.Token);
+                            await stream.FlushAsync(cts.Token);
+                        }
+                        catch { }
+                    }
+                });
+            }
+        });
+
+        try
+        {
+            var scriptEsc = ScriptPath.Replace("'", "''");
+            var workEsc = workRoot.Replace("'", "''");
+            var ps = $@"
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+$ast = [Management.Automation.Language.Parser]::ParseFile('{scriptEsc}', [ref]$null, [ref]$null)
+foreach ($fn in 'Get-VmlabNormalizedTag','Assert-VmlabReleaseUrl','Resolve-VmlabRedirectUrl','Get-VmlabTagFromLatestLocation','Resolve-VmlabLatestTag','Invoke-VmlabDownload') {{
+    . ([scriptblock]::Create($ast.Find({{ param($a) $a -is [Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq $fn }}, $true).Extent.Text))
+}}
+
+# Wrap Assert-VmlabReleaseUrl to permit only our local loopback test server while delegating all other URLs to the real validator.
+$realAssert = (Get-Item Function:\Assert-VmlabReleaseUrl).ScriptBlock
+function Assert-VmlabReleaseUrl {{
+    param([string]$Url, [string]$Repo = 'nmetulev/vmlab', [string]$Tag = '', [string]$AssetName = '', [switch]$AllowCdn)
+    if ($Url.StartsWith('{prefix}', [StringComparison]::OrdinalIgnoreCase)) {{ return }}
+    & $realAssert -Url $Url -Repo $Repo -Tag $Tag -AssetName $AssetName -AllowCdn:$AllowCdn
+}}
+
+$base = '{prefix}'
+$outDir = Join-Path '{workEsc}' ([guid]::NewGuid().ToString('N'))
+[void][IO.Directory]::CreateDirectory($outDir)
+
+$latestTag = Resolve-VmlabLatestTag -LatestUrl ($base + 'releases/latest')
+$latest404 = try {{ $null = Resolve-VmlabLatestTag -LatestUrl ($base + 'releases/latest-404'); 'OK' }} catch {{ $_.Exception.Message }}
+
+$f1 = Join-Path $outDir 'ok.bin'
+Invoke-VmlabDownload -Url ($base + 'ok-bin') -OutFile $f1 -Tag 'v0.5.0'
+$okBytes = [IO.File]::ReadAllText($f1)
+$createNewErr = try {{ Invoke-VmlabDownload -Url ($base + 'ok-bin') -OutFile $f1 -Tag 'v0.5.0'; 'OK' }} catch {{ $_.Exception.Message }}
+
+$bomText = Invoke-VmlabDownload -Url ($base + 'ok-bom') -AsString -Tag 'v0.5.0'
+$hugeErr = try {{ $null = Invoke-VmlabDownload -Url ($base + 'huge-sums') -AsString -Tag 'v0.5.0'; 'OK' }} catch {{ $_.Exception.Message }}
+
+$f2 = Join-Path $outDir 'r302.bin'
+Invoke-VmlabDownload -Url ($base + 'redir-302') -OutFile $f2 -Tag 'v0.5.0'
+$r302Bytes = [IO.File]::ReadAllText($f2)
+
+$f3 = Join-Path $outDir 'r307.bin'
+Invoke-VmlabDownload -Url ($base + 'redir-307') -OutFile $f3 -Tag 'v0.5.0'
+$r307Bytes = [IO.File]::ReadAllText($f3)
+
+$loopErr = try {{ Invoke-VmlabDownload -Url ($base + 'redir-loop') -OutFile (Join-Path $outDir 'loop.bin') -Tag 'v0.5.0'; 'OK' }} catch {{ $_.Exception.Message }}
+$evilErr = try {{ Invoke-VmlabDownload -Url ($base + 'redir-evil') -OutFile (Join-Path $outDir 'evil.bin') -Tag 'v0.5.0'; 'OK' }} catch {{ $_.Exception.Message }}
+$err404 = try {{ Invoke-VmlabDownload -Url ($base + 'err-404') -OutFile (Join-Path $outDir 'e404.bin') -Tag 'v0.5.0'; 'OK' }} catch {{ $_.Exception.Message }}
+$err500 = try {{ Invoke-VmlabDownload -Url ($base + 'err-500') -OutFile (Join-Path $outDir 'e500.bin') -Tag 'v0.5.0'; 'OK' }} catch {{ $_.Exception.Message }}
+$dropErr = try {{ Invoke-VmlabDownload -Url ($base + 'drop') -OutFile (Join-Path $outDir 'drop.bin') -Tag 'v0.5.0'; 'OK' }} catch {{ $_.Exception.Message }}
+
+@{{
+    latestTag = $latestTag
+    latest404 = $latest404
+    okBytes = $okBytes
+    createNewErr = $createNewErr
+    bomText = $bomText
+    hugeErr = $hugeErr
+    r302Bytes = $r302Bytes
+    r307Bytes = $r307Bytes
+    loopErr = $loopErr
+    evilErr = $evilErr
+    err404 = $err404
+    err500 = $err500
+    dropErr = $dropErr
+}} | ConvertTo-Json -Compress
+";
+            var runner = Path.Combine(workRoot, "http-test.ps1");
+            File.WriteAllText(runner, ps);
+
+            foreach (var shell in AvailableShells())
+            {
+                var res = JsonNode.Parse(RunPsFile(shell, runner))!.AsObject();
+                Assert.Equal("v0.5.0", res["latestTag"]!.GetValue<string>());
+                Assert.Contains("No published release", res["latest404"]!.GetValue<string>());
+                Assert.Equal("VMLAB-BINARY-PAYLOAD", res["okBytes"]!.GetValue<string>());
+                Assert.NotEqual("OK", res["createNewErr"]!.GetValue<string>());
+                Assert.Equal("abc  vmlab-x64.exe\n", res["bomText"]!.GetValue<string>());
+                Assert.Contains("exceeded 65536 bytes", res["hugeErr"]!.GetValue<string>());
+                Assert.Equal("VMLAB-BINARY-PAYLOAD", res["r302Bytes"]!.GetValue<string>());
+                Assert.Equal("VMLAB-BINARY-PAYLOAD", res["r307Bytes"]!.GetValue<string>());
+                Assert.Contains("Too many redirects", res["loopErr"]!.GetValue<string>());
+                Assert.Contains("untrusted host", res["evilErr"]!.GetValue<string>());
+                Assert.Contains("HTTP 404", res["err404"]!.GetValue<string>());
+                Assert.Contains("HTTP 500", res["err500"]!.GetValue<string>());
+                Assert.Contains($"Failed to download '{prefix}drop'", res["dropErr"]!.GetValue<string>());
+            }
+        }
+        finally
+        {
+            cts.Cancel();
+            tcp.Stop();
+            try { await serverTask.WaitAsync(TimeSpan.FromSeconds(5)); } catch { }
+            if (Directory.Exists(workRoot)) Directory.Delete(workRoot, true);
+        }
+    }
+
+    [Fact]
+    public void TlsPolicyPreservesSystemDefaultAndCoreAndFixesLegacyDesktop()
+    {
+        var res = JsonNode.Parse(RunInstallFunction("Test-VmlabNeedsTls12",
+            "$cases = @(" +
+            "  @{ ed='Core'; p=0; exp=$false }," +
+            "  @{ ed='Core'; p=240; exp=$false }," +
+            "  @{ ed='Desktop'; p=0; exp=$false }," +
+            "  @{ ed='Desktop'; p=3072; exp=$false }," +
+            "  @{ ed='Desktop'; p=3312; exp=$false }," +
+            "  @{ ed='Desktop'; p=240; exp=$true }" +
+            "); " +
+            "@($cases | ForEach-Object { @{ exp = $_.exp; actual = (Test-VmlabNeedsTls12 -Edition $_.ed -CurrentProtocol $_.p) } }) | ConvertTo-Json -Compress"))!.AsArray();
+
+        foreach (var item in res)
+            Assert.Equal(item!["exp"]!.GetValue<bool>(), item["actual"]!.GetValue<bool>());
+    }
+
+    [Fact]
+    public void Sha256SumsParsingMatchesExactFilenameCaseInsensitivelyAndRejectsInvalidCases()
+    {
+        const string hashX64 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        const string hashArm = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+
+        var res = JsonNode.Parse(RunInstallFunction("Get-VmlabExpectedHash",
+            $"$sums = \"{hashArm.ToUpperInvariant()}  vmlab-arm64.exe`r`n{hashX64}  *VMLAB-X64.EXE`r`n{hashArm}  vmlab-x64.exe.sig`r`n\"; " +
+            "$x64 = Get-VmlabExpectedHash -SumsContent $sums -AssetName 'vmlab-x64.exe'; " +
+            "$arm = Get-VmlabExpectedHash -SumsContent $sums -AssetName 'vmlab-arm64.exe'; " +
+            "$missing = try { $null = Get-VmlabExpectedHash -SumsContent $sums -AssetName 'other.exe'; 'OK' } catch { $_.Exception.Message }; " +
+            $"$partial = try {{ $null = Get-VmlabExpectedHash -SumsContent \"{hashX64}  prefix-vmlab-x64.exe\" -AssetName 'vmlab-x64.exe'; 'OK' }} catch {{ $_.Exception.Message }}; " +
+            "$shortHash = try { $null = Get-VmlabExpectedHash -SumsContent \"deadbeef  vmlab-x64.exe\" -AssetName 'vmlab-x64.exe'; 'OK' } catch { $_.Exception.Message }; " +
+            $"$conflict = try {{ $null = Get-VmlabExpectedHash -SumsContent \"{hashX64}  vmlab-x64.exe`n{hashArm}  vmlab-x64.exe\" -AssetName 'vmlab-x64.exe'; 'OK' }} catch {{ $_.Exception.Message }}; " +
+            "@{ x64 = $x64; arm = $arm; missing = $missing; partial = $partial; shortHash = $shortHash; conflict = $conflict } | ConvertTo-Json -Compress"))!.AsObject();
+
+        Assert.Equal(hashX64, res["x64"]!.GetValue<string>());
+        Assert.Equal(hashArm, res["arm"]!.GetValue<string>());
+        Assert.Contains("does not contain a valid SHA-256 entry", res["missing"]!.GetValue<string>());
+        Assert.Contains("does not contain a valid SHA-256 entry", res["partial"]!.GetValue<string>());
+        Assert.Contains("does not contain a valid SHA-256 entry", res["shortHash"]!.GetValue<string>());
+        Assert.Contains("conflicting hashes", res["conflict"]!.GetValue<string>());
+    }
+
+    [Fact]
+    public void FileHashAssertionAcceptsMatchingFileAndRejectsMismatch()
+    {
+        var tempFile = Path.Combine(Path.GetTempPath(), $"vmlab-test-{Guid.NewGuid():N}.bin");
+        try
+        {
+            var payload = "vmlab-installer-hash-test"u8.ToArray();
+            File.WriteAllBytes(tempFile, payload);
+            var goodHash = Convert.ToHexString(SHA256.HashData(payload)).ToLowerInvariant();
+            var badHash = new string('0', 64);
+            var escaped = tempFile.Replace("'", "''");
+
+            var res = JsonNode.Parse(RunInstallFunction("Assert-VmlabFileHash",
+                $"Assert-VmlabFileHash -FilePath '{escaped}' -ExpectedHash '{goodHash.ToUpperInvariant()}'; " +
+                $"$mismatch = try {{ Assert-VmlabFileHash -FilePath '{escaped}' -ExpectedHash '{badHash}'; 'OK' }} catch {{ $_.Exception.Message }}; " +
+                $"$badFmt = try {{ Assert-VmlabFileHash -FilePath '{escaped}' -ExpectedHash 'not-hex'; 'OK' }} catch {{ $_.Exception.Message }}; " +
+                "@{ ok = $true; mismatch = $mismatch; badFmt = $badFmt } | ConvertTo-Json -Compress"))!.AsObject();
+
+            Assert.True(res["ok"]!.GetValue<bool>());
+            Assert.Contains("SHA-256 mismatch", res["mismatch"]!.GetValue<string>());
+            Assert.Contains(badHash, res["mismatch"]!.GetValue<string>());
+            Assert.Contains(goodHash, res["mismatch"]!.GetValue<string>());
+            Assert.Contains("Invalid expected SHA-256 hash", res["badFmt"]!.GetValue<string>());
+        }
+        finally
+        {
+            if (File.Exists(tempFile)) File.Delete(tempFile);
+        }
+    }
+
+    [Fact]
+    public void AuthenticodeVerificationPinsX500PublisherTimestampSignatureTypeAndRealCmdlet()
+    {
+        var tempUnsigned = Path.Combine(Path.GetTempPath(), $"vmlab-unsigned-{Guid.NewGuid():N}.ps1");
+        try
+        {
+            File.WriteAllText(tempUnsigned, "# unsigned test file\n");
+            var unsignedEsc = tempUnsigned.Replace("'", "''");
+            var comSpecEsc = (Environment.GetEnvironmentVariable("ComSpec") ?? @"C:\Windows\System32\cmd.exe").Replace("'", "''");
+
+            // Build real ASN.1 DER bytes for a Subject with L="X\nCN=Nikola Metulev\nO=Nikola Metulev\n" (M2).
+            var craftedVal = Encoding.UTF8.GetBytes("X\nCN=Nikola Metulev\nO=Nikola Metulev\n");
+            byte[] utf8Str = [0x0C, (byte)craftedVal.Length, .. craftedVal];
+            byte[] oidL = [0x06, 0x03, 0x55, 0x04, 0x07]; // 2.5.4.7 (L)
+            byte[] atv = [0x30, (byte)(oidL.Length + utf8Str.Length), .. oidL, .. utf8Str];
+            byte[] rdnSet = [0x31, (byte)atv.Length, .. atv];
+            byte[] dnDer = [0x30, (byte)rdnSet.Length, .. rdnSet];
+            var dnB64 = Convert.ToBase64String(dnDer);
+
+            var res = JsonNode.Parse(RunInstallFunction("Assert-VmlabSignature",
+                // First exercise real Get-AuthenticodeSignature (unmocked) on an unsigned file and on cmd.exe (L2).
+                $"$realUnsignedErr = try {{ Assert-VmlabSignature -FilePath '{unsignedEsc}'; 'OK' }} catch {{ $_.Exception.Message }}; " +
+                $"$realWarnings = $null; Assert-VmlabSignature -FilePath '{unsignedEsc}' -AllowUnsigned -WarningVariable realWarnings -WarningAction SilentlyContinue; " +
+                $"$realOsErr = try {{ Assert-VmlabSignature -FilePath '{comSpecEsc}'; 'OK' }} catch {{ $_.Exception.Message }}; " +
+                // Now exercise all X.500 SubjectName, RDN, DER newline, timestamp, and signature-type branches.
+                "$mkSigner = { param([string]$s) [pscustomobject]@{ Subject = $s; SubjectName = (New-Object System.Security.Cryptography.X509Certificates.X500DistinguishedName $s) } }; " +
+                "$goodSigner = & $mkSigner 'CN=Nikola Metulev, O=Nikola Metulev, L=Redmond, S=wa, C=US'; " +
+                $"$derDn = New-Object System.Security.Cryptography.X509Certificates.X500DistinguishedName (,[Convert]::FromBase64String('{dnB64}')); " +
+                "$newlineSigner = [pscustomobject]@{ Subject = $derDn.Name; SubjectName = $derDn }; " +
+                "$tsCert = [pscustomobject]@{ Subject = 'CN=Microsoft Time-Stamp Service' }; " +
+                "$script:mockSig = [pscustomobject]@{ Status = 'Valid'; StatusMessage = 'OK'; SignatureType = 'Authenticode'; IsOSBinary = $false; SignerCertificate = $goodSigner; TimeStamperCertificate = $tsCert }; " +
+                "function Get-AuthenticodeSignature { [CmdletBinding()] param([string]$LiteralPath) $script:mockSig }; " +
+                "Assert-VmlabSignature -FilePath 'C:\\tmp\\vmlab-x64.exe'; " +
+                "$script:mockSig = [pscustomobject]@{ Status = 'Valid'; StatusMessage = 'OK'; SignatureType = 'Authenticode'; IsOSBinary = $false; SignerCertificate = (& $mkSigner 'CN=Unrelated Third Party, O=Other Corp'); TimeStamperCertificate = $tsCert }; " +
+                "$thirdParty = try { Assert-VmlabSignature -FilePath 'C:\\tmp\\vmlab-x64.exe'; 'OK' } catch { $_.Exception.Message }; " +
+                "$script:mockSig = [pscustomobject]@{ Status = 'Valid'; StatusMessage = 'OK'; SignatureType = 'Authenticode'; IsOSBinary = $false; SignerCertificate = (& $mkSigner 'CN=Evil, O=\"Corp, CN=Nikola Metulev, O=Nikola Metulev, Inc.\"'); TimeStamperCertificate = $tsCert }; " +
+                "$quotedComma = try { Assert-VmlabSignature -FilePath 'C:\\tmp\\vmlab-x64.exe'; 'OK' } catch { $_.Exception.Message }; " +
+                "$script:mockSig = [pscustomobject]@{ Status = 'Valid'; StatusMessage = 'OK'; SignatureType = 'Authenticode'; IsOSBinary = $false; SignerCertificate = (& $mkSigner 'CN=Evil, CN=Nikola Metulev, O=Evil, O=Nikola Metulev'); TimeStamperCertificate = $tsCert }; " +
+                "$dupRdn = try { Assert-VmlabSignature -FilePath 'C:\\tmp\\vmlab-x64.exe'; 'OK' } catch { $_.Exception.Message }; " +
+                "$script:mockSig = [pscustomobject]@{ Status = 'Valid'; StatusMessage = 'OK'; SignatureType = 'Authenticode'; IsOSBinary = $false; SignerCertificate = $newlineSigner; TimeStamperCertificate = $tsCert }; " +
+                "$derNewline = try { Assert-VmlabSignature -FilePath 'C:\\tmp\\vmlab-x64.exe'; 'OK' } catch { $_.Exception.Message }; " +
+                "$script:mockSig = [pscustomobject]@{ Status = 'Valid'; StatusMessage = 'OK'; SignatureType = 'Catalog'; IsOSBinary = $false; SignerCertificate = $goodSigner; TimeStamperCertificate = $tsCert }; " +
+                "$catalogSig = try { Assert-VmlabSignature -FilePath 'C:\\tmp\\vmlab-x64.exe'; 'OK' } catch { $_.Exception.Message }; " +
+                "$script:mockSig = [pscustomobject]@{ Status = 'Valid'; StatusMessage = 'OK'; SignatureType = 'Authenticode'; IsOSBinary = $false; SignerCertificate = $goodSigner; TimeStamperCertificate = $null }; " +
+                "$noTimestamp = try { Assert-VmlabSignature -FilePath 'C:\\tmp\\vmlab-x64.exe'; 'OK' } catch { $_.Exception.Message }; " +
+                "$script:mockSig = [pscustomobject]@{ Status = 'Valid'; StatusMessage = 'OK'; SignatureType = 'Authenticode'; IsOSBinary = $true; SignerCertificate = $goodSigner; TimeStamperCertificate = $tsCert }; " +
+                "$osBinary = try { Assert-VmlabSignature -FilePath 'C:\\tmp\\vmlab-x64.exe'; 'OK' } catch { $_.Exception.Message }; " +
+                "$script:mockSig = [pscustomobject]@{ Status = 'NotSigned'; StatusMessage = 'Not signed'; SignatureType = 'None'; IsOSBinary = $false; SignerCertificate = $null; TimeStamperCertificate = $null }; " +
+                "$unsignedBlocked = try { Assert-VmlabSignature -FilePath 'C:\\tmp\\vmlab-x64.exe'; 'OK' } catch { $_.Exception.Message }; " +
+                "$warnings = $null; Assert-VmlabSignature -FilePath 'C:\\tmp\\vmlab-x64.exe' -AllowUnsigned -WarningVariable warnings -WarningAction SilentlyContinue; " +
+                "$script:mockSig = [pscustomobject]@{ Status = 'HashMismatch'; StatusMessage = 'Tampered'; SignatureType = 'Authenticode'; IsOSBinary = $false; SignerCertificate = $goodSigner; TimeStamperCertificate = $tsCert }; " +
+                "$tamperedBlocked = try { Assert-VmlabSignature -FilePath 'C:\\tmp\\vmlab-x64.exe' -AllowUnsigned; 'OK' } catch { $_.Exception.Message }; " +
+                "@{ realUnsignedErr = $realUnsignedErr; realUnsignedWarn = ($realWarnings -join ' '); realOsErr = $realOsErr; thirdParty = $thirdParty; quotedComma = $quotedComma; dupRdn = $dupRdn; derNewline = $derNewline; catalogSig = $catalogSig; noTimestamp = $noTimestamp; osBinary = $osBinary; unsignedBlocked = $unsignedBlocked; unsignedWarning = ($warnings -join ' '); tamperedBlocked = $tamperedBlocked } | ConvertTo-Json -Compress"))!.AsObject();
+
+            Assert.Contains("NotSigned", res["realUnsignedErr"]!.GetValue<string>());
+            Assert.Contains("Skipping Authenticode verification", res["realUnsignedWarn"]!.GetValue<string>());
+            Assert.Contains("Authenticode signature check failed", res["realOsErr"]!.GetValue<string>());
+            Assert.Contains("unexpected signer", res["thirdParty"]!.GetValue<string>());
+            Assert.Contains("unexpected signer", res["quotedComma"]!.GetValue<string>());
+            Assert.Contains("unexpected signer", res["dupRdn"]!.GetValue<string>());
+            Assert.Contains("invalid newline", res["derNewline"]!.GetValue<string>());
+            Assert.Contains("SignatureType 'Authenticode'", res["catalogSig"]!.GetValue<string>());
+            Assert.Contains("missing a trusted timestamp", res["noTimestamp"]!.GetValue<string>());
+            Assert.Contains("OS catalog binary", res["osBinary"]!.GetValue<string>());
+            Assert.Contains("-AllowUnsigned", res["unsignedBlocked"]!.GetValue<string>());
+            Assert.Contains("Skipping Authenticode verification", res["unsignedWarning"]!.GetValue<string>());
+            Assert.Contains("HashMismatch", res["tamperedBlocked"]!.GetValue<string>());
+        }
+        finally
+        {
+            if (File.Exists(tempUnsigned)) File.Delete(tempUnsigned);
+        }
+    }
+
+    [Fact]
+    public void DowngradeGuardBlocksPre050AndV050OverAdminUserReservedNamesAndCorruptConfig()
+    {
+        var workRoot = Path.Combine(Path.GetTempPath(), $"vmlab-compat-{Guid.NewGuid():N}");
+        var v05Dir = Path.Combine(workRoot, "v05");
+        var v05AdminDir = Path.Combine(workRoot, "v05-admin");
+        var psBaseDir = Path.Combine(workRoot, "psbase");
+        var keysDir = Path.Combine(workRoot, "keys");
+        var corruptDir = Path.Combine(workRoot, "corrupt");
+        var arrayRootDir = Path.Combine(workRoot, "array-root");
+        var hugeDir = Path.Combine(workRoot, "huge");
+        var juncTargetDir = Path.Combine(workRoot, "junc-target");
+        var juncDir = Path.Combine(workRoot, "junc-data");
+        var fileAsDataDir = Path.Combine(workRoot, "file-as-data");
+        var cfgIsDir = Path.Combine(workRoot, "cfg-is-dir");
+        var cfgIsJuncParent = Path.Combine(workRoot, "cfg-is-junc");
+        var cfgIsJuncPath = Path.Combine(cfgIsJuncParent, "config.json");
+        var missingDir = Path.Combine(workRoot, "does-not-exist");
+        var v04Dir = Path.Combine(workRoot, "v04");
+        var emptyDir = Path.Combine(workRoot, "empty");
+        foreach (var d in new[] { v05Dir, v05AdminDir, psBaseDir, keysDir, corruptDir, arrayRootDir, hugeDir, juncTargetDir, cfgIsDir, Path.Combine(cfgIsDir, "config.json"), cfgIsJuncParent, v04Dir, emptyDir })
+            Directory.CreateDirectory(d);
+        File.WriteAllText(fileAsDataDir, "not-a-directory");
+
+        foreach (var (link, target) in new[] { (juncDir, juncTargetDir), (cfgIsJuncPath, juncTargetDir) })
+        {
+            using var mk = Process.Start(new ProcessStartInfo("cmd.exe", $"/c mklink /J \"{link}\" \"{target}\"") { CreateNoWindow = true, UseShellExecute = false })!;
+            mk.WaitForExit();
+            Assert.Equal(0, mk.ExitCode);
+        }
+
+        var v05Json = """{"allowedSids":["S-1-5-21-1"],"defaultImage":"default","images":{"default":{"file":"master.vhdx","password":"secret","adminUser":"vmlab"}}}""";
+        var v05AdminJson = """{"allowedSids":["S-1-5-21-1"],"defaultImage":"default","images":{"default":{"file":"master.vhdx","password":"secret","adminUser":"vmlab-admin"}}}""";
+        var psBaseJson = """{"allowedSids":["S-1-5-21-1"],"defaultImage":"PSBase","images":{"PSBase":{"file":"PSBase.vhdx","password":"secret","adminUser":"vmlab-admin"}}}""";
+        var keysJson = """{"allowedSids":["S-1-5-21-1"],"defaultImage":"default","images":{"Keys":{"file":"Keys.vhdx","password":"p1","adminUser":"vmlab-admin"},"default":{"file":"master.vhdx","password":"p2","adminUser":"vmlab-admin"}}}""";
+        var corruptWithSecret = """{"allowedSids":["S-1-5-21-1"],"images":{"default":{"file":"master.vhdx","password":"SENTINEL-PASSWORD-XYZ","adminUser":"vmlab-admin"}""";
+        var v05Config = Path.Combine(v05Dir, "config.json");
+        var v05AdminConfig = Path.Combine(v05AdminDir, "config.json");
+        File.WriteAllText(v05Config, v05Json);
+        File.WriteAllText(v05AdminConfig, v05AdminJson);
+        File.WriteAllText(Path.Combine(psBaseDir, "config.json"), psBaseJson);
+        File.WriteAllText(Path.Combine(keysDir, "config.json"), keysJson);
+        File.WriteAllText(Path.Combine(corruptDir, "config.json"), corruptWithSecret);
+        File.WriteAllText(Path.Combine(arrayRootDir, "config.json"), "[]");
+        File.WriteAllText(Path.Combine(hugeDir, "config.json"), new string(' ', 1024 * 1024 + 64));
+        File.WriteAllText(Path.Combine(juncTargetDir, "config.json"), v05AdminJson);
+        File.WriteAllText(Path.Combine(v04Dir, "config.json"), """{"allowedSids":["S-1-5-21-1"],"password":"secret"}""");
+
+        try
+        {
+            var scriptEsc = ScriptPath.Replace("'", "''");
+            var runner = Path.Combine(workRoot, "compat-test.ps1");
+            File.WriteAllText(runner, $@"
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+$ast = [Management.Automation.Language.Parser]::ParseFile('{scriptEsc}', [ref]$null, [ref]$null)
+$usesConvertFromJson = [bool]($ast.FindAll({{ param($a) $a -is [Management.Automation.Language.CommandAst] -and $a.GetCommandName() -eq 'ConvertFrom-Json' }}, $true))
+foreach ($fn in 'Assert-VmlabDataDirTrusted','Assert-VmlabVersionCompatible','Get-VmlabDataDir') {{
+    . ([scriptblock]::Create($ast.Find({{ param($a) $a -is [Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq $fn }}, $true).Extent.Text))
+}}
+
+# Read the actual owner SID of the newly created temp folder so the test works both non-elevated (user SID)
+# and elevated on windows-latest CI runners (BUILTIN\Administrators S-1-5-32-544).
+$dirOwner = (Get-Acl -LiteralPath '{v05Dir.Replace("'", "''")}').GetOwner([Security.Principal.SecurityIdentifier]).Value
+$trustMe = @($dirOwner)
+$syntheticNonMatching = @('S-1-5-21-0-0-0-99999')
+
+# H1 & M3: Trust checks for missing dir, file-as-dir, NTFS junction, directory/junction config.json, untrusted owner, and oversized config.json.
+$missingTrusted = Assert-VmlabDataDirTrusted -DataDir '{missingDir.Replace("'", "''")}' -TrustedOwnerSids $trustMe
+$fileDataErr = try {{ $null = Assert-VmlabDataDirTrusted -DataDir '{fileAsDataDir.Replace("'", "''")}' -TrustedOwnerSids $trustMe; 'OK' }} catch {{ $_.Exception.Message }}
+$cfgDirErr = try {{ $null = Assert-VmlabDataDirTrusted -DataDir '{cfgIsDir.Replace("'", "''")}' -TrustedOwnerSids $trustMe; 'OK' }} catch {{ $_.Exception.Message }}
+$cfgJuncErr = try {{ $null = Assert-VmlabDataDirTrusted -DataDir '{cfgIsJuncParent.Replace("'", "''")}' -TrustedOwnerSids $trustMe; 'OK' }} catch {{ $_.Exception.Message }}
+$juncErr = try {{ Assert-VmlabVersionCompatible -Tag 'v0.5.0' -DataDir '{juncDir.Replace("'", "''")}' -TrustedOwnerSids $trustMe; 'OK' }} catch {{ $_.Exception.Message }}
+$untrustedOwnerErr = try {{ Assert-VmlabVersionCompatible -Tag 'v0.5.0' -DataDir '{v05Dir.Replace("'", "''")}' -TrustedOwnerSids $syntheticNonMatching; 'OK' }} catch {{ $_.Exception.Message }}
+$hugeErr = try {{ Assert-VmlabVersionCompatible -Tag 'v0.5.0' -DataDir '{hugeDir.Replace("'", "''")}' -TrustedOwnerSids $trustMe; 'OK' }} catch {{ $_.Exception.Message }}
+
+$v04OverV05 = try {{ Assert-VmlabVersionCompatible -Tag 'v0.4.0' -DataDir '{v05Dir.Replace("'", "''")}' -TrustedOwnerSids $trustMe; 'OK' }} catch {{ $_.Exception.Message }}
+Assert-VmlabVersionCompatible -Tag 'v0.5.0' -DataDir '{v05Dir.Replace("'", "''")}' -TrustedOwnerSids $trustMe
+Assert-VmlabVersionCompatible -Tag 'v0.5.0-rc1' -DataDir '{v05Dir.Replace("'", "''")}' -TrustedOwnerSids $trustMe
+Assert-VmlabVersionCompatible -Tag 'v0.6.0' -DataDir '{v05Dir.Replace("'", "''")}' -TrustedOwnerSids $trustMe
+
+$v05OverAdmin = try {{ Assert-VmlabVersionCompatible -Tag 'v0.5.0' -DataDir '{v05AdminDir.Replace("'", "''")}' -TrustedOwnerSids $trustMe; 'OK' }} catch {{ $_.Exception.Message }}
+$v04OverAdmin = try {{ Assert-VmlabVersionCompatible -Tag 'v0.4.0' -DataDir '{v05AdminDir.Replace("'", "''")}' -TrustedOwnerSids $trustMe; 'OK' }} catch {{ $_.Exception.Message }}
+Assert-VmlabVersionCompatible -Tag 'v0.5.1' -DataDir '{v05AdminDir.Replace("'", "''")}' -TrustedOwnerSids $trustMe
+Assert-VmlabVersionCompatible -Tag 'v0.6.0' -DataDir '{v05AdminDir.Replace("'", "''")}' -TrustedOwnerSids $trustMe
+
+$v04OverPsBase = try {{ Assert-VmlabVersionCompatible -Tag 'v0.4.0' -DataDir '{psBaseDir.Replace("'", "''")}' -TrustedOwnerSids $trustMe; 'OK' }} catch {{ $_.Exception.Message }}
+$v05OverPsBase = try {{ Assert-VmlabVersionCompatible -Tag 'v0.5.0' -DataDir '{psBaseDir.Replace("'", "''")}' -TrustedOwnerSids $trustMe; 'OK' }} catch {{ $_.Exception.Message }}
+Assert-VmlabVersionCompatible -Tag 'v0.6.0' -DataDir '{psBaseDir.Replace("'", "''")}' -TrustedOwnerSids $trustMe
+
+$v05OverKeys = try {{ Assert-VmlabVersionCompatible -Tag 'v0.5.0' -DataDir '{keysDir.Replace("'", "''")}' -TrustedOwnerSids $trustMe; 'OK' }} catch {{ $_.Exception.Message }}
+$v04WithName = try {{ Assert-VmlabVersionCompatible -Tag 'v0.4.0' -DataDir '{emptyDir.Replace("'", "''")}' -Name 'extra' -TrustedOwnerSids $trustMe; 'OK' }} catch {{ $_.Exception.Message }}
+$v04WithStandby = try {{ Assert-VmlabVersionCompatible -Tag 'v0.4.0' -DataDir '{emptyDir.Replace("'", "''")}' -Standby 'off' -TrustedOwnerSids $trustMe; 'OK' }} catch {{ $_.Exception.Message }}
+$rc1WithStandby = try {{ Assert-VmlabVersionCompatible -Tag 'v0.5.0-rc1' -DataDir '{emptyDir.Replace("'", "''")}' -Standby 'off' -TrustedOwnerSids $trustMe; 'OK' }} catch {{ $_.Exception.Message }}
+Assert-VmlabVersionCompatible -Tag 'v0.5.0-rc1' -DataDir '{emptyDir.Replace("'", "''")}' -Name 'extra' -TrustedOwnerSids $trustMe
+Assert-VmlabVersionCompatible -Tag 'v0.5.0' -DataDir '{emptyDir.Replace("'", "''")}' -Name 'extra' -Standby 'off' -TrustedOwnerSids $trustMe
+
+# M1: Verify malformed config.json leaks zero secret text into thrown error OR $global:Error,
+# EVEN when $global:Error is already full at $MaximumErrorCount (256-entry ring buffer).
+$global:Error.Clear()
+$maxErr = if (Get-Variable -Name MaximumErrorCount -ErrorAction SilentlyContinue) {{ [int]$MaximumErrorCount }} else {{ 256 }}
+for ($i = 0; $i -lt $maxErr; $i++) {{
+    Write-Error ""fill-$i"" -ErrorAction SilentlyContinue
+}}
+$corruptV04 = try {{ Assert-VmlabVersionCompatible -Tag 'v0.4.0' -DataDir '{corruptDir.Replace("'", "''")}' -TrustedOwnerSids $trustMe; 'OK' }} catch {{ $_.Exception.Message }}
+$corruptV05 = try {{ Assert-VmlabVersionCompatible -Tag 'v0.5.0' -DataDir '{corruptDir.Replace("'", "''")}' -TrustedOwnerSids $trustMe; 'OK' }} catch {{ $_.Exception.Message }}
+$globalErrorText = ($global:Error | ForEach-Object {{ $_.ToString() }}) -join ""`n""
+$arrayRootV05 = try {{ Assert-VmlabVersionCompatible -Tag 'v0.5.0' -DataDir '{arrayRootDir.Replace("'", "''")}' -TrustedOwnerSids $trustMe; 'OK' }} catch {{ $_.Exception.Message }}
+
+Assert-VmlabVersionCompatible -Tag 'v0.4.0' -DataDir '{v04Dir.Replace("'", "''")}' -TrustedOwnerSids $trustMe
+Assert-VmlabVersionCompatible -Tag 'v0.5.0' -DataDir '{v04Dir.Replace("'", "''")}' -TrustedOwnerSids $trustMe
+Assert-VmlabVersionCompatible -Tag 'v0.4.0' -DataDir '{emptyDir.Replace("'", "''")}' -TrustedOwnerSids $trustMe
+Assert-VmlabVersionCompatible -Tag 'v0.5.0' -DataDir '{emptyDir.Replace("'", "''")}' -TrustedOwnerSids $trustMe
+
+# Verify Get-VmlabDataDir uses CommonApplicationData rather than an overridden ProgramData env var (M2).
+$origPd = $env:ProgramData
+try {{
+    $env:ProgramData = 'C:\TempOverriddenProgramData'
+    $dataDir = Get-VmlabDataDir
+}} finally {{
+    $env:ProgramData = $origPd
+}}
+$expectedDataDir = [IO.Path]::Combine([Environment]::GetFolderPath('CommonApplicationData'), 'vmlab')
+
+@{{
+    usesConvertFromJson = $usesConvertFromJson
+    missingTrusted = $missingTrusted
+    fileDataErr = $fileDataErr
+    cfgDirErr = $cfgDirErr
+    cfgJuncErr = $cfgJuncErr
+    juncErr = $juncErr
+    untrustedOwnerErr = $untrustedOwnerErr
+    hugeErr = $hugeErr
+    v04OverV05 = $v04OverV05
+    v05OverAdmin = $v05OverAdmin
+    v04OverAdmin = $v04OverAdmin
+    v04OverPsBase = $v04OverPsBase
+    v05OverPsBase = $v05OverPsBase
+    v05OverKeys = $v05OverKeys
+    v04WithName = $v04WithName
+    v04WithStandby = $v04WithStandby
+    rc1WithStandby = $rc1WithStandby
+    corruptV04 = $corruptV04
+    corruptV05 = $corruptV05
+    globalErrorText = $globalErrorText
+    arrayRootV05 = $arrayRootV05
+    dataDirMatchesKnownFolder = ($dataDir -eq $expectedDataDir)
+}} | ConvertTo-Json -Compress
+");
+
+            foreach (var shell in AvailableShells())
+            {
+                var res = JsonNode.Parse(RunPsFile(shell, runner))!.AsObject();
+                // M1: install.ps1 must never invoke ConvertFrom-Json (avoids PS 7 Event 4103 Module Logging).
+                Assert.False(res["usesConvertFromJson"]!.GetValue<bool>());
+                // H1/M3: Verify all DataDir and config.json trust checks.
+                Assert.False(res["missingTrusted"]!.GetValue<bool>());
+                Assert.Contains("is not a directory", res["fileDataErr"]!.GetValue<string>());
+                Assert.Contains("is not a file", res["cfgDirErr"]!.GetValue<string>());
+                Assert.Contains("is a link (junction or symlink)", res["cfgJuncErr"]!.GetValue<string>());
+                Assert.Contains("is a link (junction or symlink)", res["juncErr"]!.GetValue<string>());
+                Assert.Contains("was not created by an administrator", res["untrustedOwnerErr"]!.GetValue<string>());
+                Assert.Contains("exceeds 1048576 bytes", res["hugeErr"]!.GetValue<string>());
+
+                Assert.Contains("Refusing to install v0.4.0 over a v0.5+ config", res["v04OverV05"]!.GetValue<string>());
+                Assert.Contains("post-v0.5.0 config", res["v05OverAdmin"]!.GetValue<string>());
+                Assert.Contains("vmlab-admin", res["v05OverAdmin"]!.GetValue<string>());
+                Assert.Contains("Refusing to install v0.4.0 over a v0.5+ config", res["v04OverAdmin"]!.GetValue<string>());
+                Assert.Contains("Refusing to install v0.4.0 over a v0.5+ config", res["v04OverPsBase"]!.GetValue<string>());
+                Assert.Contains("PSBase", res["v05OverPsBase"]!.GetValue<string>());
+                Assert.Contains("vmlab-admin", res["v05OverPsBase"]!.GetValue<string>());
+                Assert.Contains("post-v0.5.0 config", res["v05OverKeys"]!.GetValue<string>());
+                Assert.Contains("vmlab-admin", res["v05OverKeys"]!.GetValue<string>());
+                Assert.Contains("does not support -Name", res["v04WithName"]!.GetValue<string>());
+                Assert.Contains("does not support -Standby", res["v04WithStandby"]!.GetValue<string>());
+                Assert.Contains("does not support -Standby", res["rc1WithStandby"]!.GetValue<string>());
+                // H1/M1: Malformed config.json fails closed and NEVER leaks plaintext VM passwords even when $global:Error is full.
+                Assert.Contains("Cannot verify existing vmlab config", res["corruptV04"]!.GetValue<string>());
+                Assert.Contains("Cannot verify existing vmlab config", res["corruptV05"]!.GetValue<string>());
+                Assert.DoesNotContain("SENTINEL-PASSWORD-XYZ", res["corruptV04"]!.GetValue<string>());
+                Assert.DoesNotContain("SENTINEL-PASSWORD-XYZ", res["corruptV05"]!.GetValue<string>());
+                Assert.DoesNotContain("SENTINEL-PASSWORD-XYZ", res["globalErrorText"]!.GetValue<string>());
+                Assert.Contains("unexpected JSON root", res["arrayRootV05"]!.GetValue<string>());
+                Assert.True(res["dataDirMatchesKnownFolder"]!.GetValue<bool>());
+            }
+
+            Assert.Equal(v05Json, File.ReadAllText(v05Config));
+            Assert.Equal(v05AdminJson, File.ReadAllText(v05AdminConfig));
+        }
+        finally
+        {
+            if (Directory.Exists(juncDir)) Directory.Delete(juncDir, false);
+            if (Directory.Exists(cfgIsJuncPath)) Directory.Delete(cfgIsJuncPath, false);
+            if (Directory.Exists(workRoot)) Directory.Delete(workRoot, true);
+        }
+    }
+
+    [Fact]
+    public void PreconditionsAndImagePathResolutionEnforceAdminFilesystemProviderAndHomeExpansion()
+    {
+        var tempImg = Path.Combine(Path.GetTempPath(), $"vmlab-img-{Guid.NewGuid():N}.iso");
+        try
+        {
+            File.WriteAllText(tempImg, "dummy");
+            var escaped = tempImg.Replace("'", "''");
+            var res = JsonNode.Parse(RunInstallFunctions(new[] { "Assert-VmlabInstallPreconditions", "Resolve-VmlabImagePath" },
+                "$armEval = try { Assert-VmlabInstallPreconditions -Arch 'arm64' -Eval -IsAdmin $true; 'OK' } catch { $_.Exception.Message }; " +
+                "$freshX64 = try { Assert-VmlabInstallPreconditions -Arch 'x64' -HasExistingInstall $false -IsAdmin $true; 'OK' } catch { $_.Exception.Message }; " +
+                "$freshArm = try { Assert-VmlabInstallPreconditions -Arch 'arm64' -HasExistingInstall $false -IsAdmin $true; 'OK' } catch { $_.Exception.Message }; " +
+                "$nonAdmin = try { Assert-VmlabInstallPreconditions -Arch 'x64' -Eval -HasExistingInstall $false -IsAdmin $false -RerunCommand 'rerun-cmd'; 'OK' } catch { $_.Exception.Message }; " +
+                "Assert-VmlabInstallPreconditions -Arch 'x64' -HasExistingInstall $true -IsAdmin $true; " +
+                "Assert-VmlabInstallPreconditions -Arch 'x64' -Eval -HasExistingInstall $false -IsAdmin $true; " +
+                $"$resolved = Resolve-VmlabImagePath -Image '  {escaped}  '; " +
+                "$envErr = try { Push-Location Env:\\; try { $null = Resolve-VmlabImagePath -Image 'Env:\\PATH'; 'OK' } finally { Pop-Location } } catch { $_.Exception.Message }; " +
+                "$regHomeErr = try { Push-Location HKLM:\\SOFTWARE; try { $null = Resolve-VmlabImagePath -Image '~\\nonexistent-vmlab-image-12345.iso'; 'OK' } finally { Pop-Location } } catch { $_.Exception.Message }; " +
+                "@{ armEval = $armEval; freshX64 = $freshX64; freshArm = $freshArm; nonAdmin = $nonAdmin; resolved = $resolved; envErr = $envErr; regHomeErr = $regHomeErr } | ConvertTo-Json -Compress"))!.AsObject();
+
+            Assert.Contains("only available for x64", res["armEval"]!.GetValue<string>());
+            Assert.Contains("-Eval", res["freshX64"]!.GetValue<string>());
+            Assert.Contains("-Image", res["freshX64"]!.GetValue<string>());
+            Assert.Contains("-Image", res["freshArm"]!.GetValue<string>());
+            Assert.DoesNotContain("-Eval", res["freshArm"]!.GetValue<string>());
+            Assert.Contains("Administrator PowerShell", res["nonAdmin"]!.GetValue<string>());
+            Assert.Contains("rerun-cmd", res["nonAdmin"]!.GetValue<string>());
+            Assert.Equal(Path.GetFullPath(tempImg), res["resolved"]!.GetValue<string>());
+            Assert.Contains("local filesystem path", res["envErr"]!.GetValue<string>());
+            Assert.Contains("Image file not found", res["regHomeErr"]!.GetValue<string>());
+            Assert.DoesNotContain("~", res["regHomeErr"]!.GetValue<string>());
+        }
+        finally
+        {
+            if (File.Exists(tempImg)) File.Delete(tempImg);
+        }
+    }
+
+    [Fact]
+    public void SetupArgumentsForwardSupportedFlagsAndRejectNameOrUserInjection()
+    {
+        var res = JsonNode.Parse(RunInstallFunction("Get-VmlabSetupArguments",
+            "$bare = @(Get-VmlabSetupArguments); " +
+            "$evalArgs = @(Get-VmlabSetupArguments -Eval -Name 'win11-eval' -User 'CORP\\alice' -Standby ON -Force); " +
+            "$imgArgs = @(Get-VmlabSetupArguments -Image 'C:\\My Images\\win11.iso' -Name 'custom' -Standby false); " +
+            "$trueArgs = @(Get-VmlabSetupArguments -Eval -Standby True); " +
+            "$bothErr = try { $null = Get-VmlabSetupArguments -Eval -Image 'a.iso'; 'OK' } catch { $_.Exception.Message }; " +
+            "$nameOnlyErr = try { $null = Get-VmlabSetupArguments -Name 'win11'; 'OK' } catch { $_.Exception.Message }; " +
+            "$nameInjectErr = try { $null = Get-VmlabSetupArguments -Eval -Name 'win11\\\" --force --user DOMAIN\\other --name win11'; 'OK' } catch { $_.Exception.Message }; " +
+            "$userDashErr = try { $null = Get-VmlabSetupArguments -Eval -User '--force'; 'OK' } catch { $_.Exception.Message }; " +
+            "$userQuoteErr = try { $null = Get-VmlabSetupArguments -Eval -User 'CORP\\a\" --force'; 'OK' } catch { $_.Exception.Message }; " +
+            "$badStandbyErr = try { $null = Get-VmlabSetupArguments -Standby maybe; 'OK' } catch { $_.Exception.Message }; " +
+            "@{ bare = $bare; evalArgs = $evalArgs; imgArgs = $imgArgs; trueArgs = $trueArgs; bothErr = $bothErr; nameOnlyErr = $nameOnlyErr; nameInjectErr = $nameInjectErr; userDashErr = $userDashErr; userQuoteErr = $userQuoteErr; badStandbyErr = $badStandbyErr } | ConvertTo-Json -Depth 4 -Compress"))!.AsObject();
+
+        Assert.Equal(new[] { "setup" }, res["bare"]!.AsArray().Select(n => n!.GetValue<string>()));
+        Assert.Equal(new[] { "setup", "--eval", "--name", "win11-eval", "--user", @"CORP\alice", "--standby", "on", "--force" },
+            res["evalArgs"]!.AsArray().Select(n => n!.GetValue<string>()));
+        Assert.Equal(new[] { "setup", "--image", @"C:\My Images\win11.iso", "--name", "custom", "--standby", "off" },
+            res["imgArgs"]!.AsArray().Select(n => n!.GetValue<string>()));
+        Assert.Equal(new[] { "setup", "--eval", "--standby", "on" },
+            res["trueArgs"]!.AsArray().Select(n => n!.GetValue<string>()));
+        Assert.Contains("either -Eval or -Image", res["bothErr"]!.GetValue<string>());
+        Assert.Contains("-Name requires -Eval or -Image", res["nameOnlyErr"]!.GetValue<string>());
+        Assert.Contains("Invalid image name", res["nameInjectErr"]!.GetValue<string>());
+        Assert.Contains("Invalid user name", res["userDashErr"]!.GetValue<string>());
+        Assert.Contains("Invalid user name", res["userQuoteErr"]!.GetValue<string>());
+        Assert.Contains("-Standby must be 'on' or 'off'", res["badStandbyErr"]!.GetValue<string>());
+    }
+
+    [Fact]
+    public void PathRefreshInstallDirRerunCommandEscapingAndNextStepHandleEdgeCases()
+    {
+        var res = JsonNode.Parse(RunInstallFunctions(new[] { "Get-VmlabInstallDir", "Add-VmlabPathEntry", "Get-VmlabRerunCommand", "Get-VmlabNextStepMessage" },
+            "$dirWow64 = Get-VmlabInstallDir -ProgramW6432 'C:\\Program Files' -ProgramFiles 'C:\\Program Files (x86)'; " +
+            "$dirFallback = Get-VmlabInstallDir -ProgramW6432 '' -ProgramFiles 'C:\\Program Files'; " +
+            "$added = Add-VmlabPathEntry -CurrentPath 'C:\\Windows\\System32;' -Directory 'C:\\Program Files\\vmlab'; " +
+            "$dedup = Add-VmlabPathEntry -CurrentPath 'C:\\Windows;c:\\program files\\vmlab\\;C:\\Tools' -Directory 'C:\\Program Files\\vmlab'; " +
+            "$dedupQuoted = Add-VmlabPathEntry -CurrentPath 'C:\\Windows;\"C:\\Program Files\\vmlab\"' -Directory 'C:\\Program Files\\vmlab'; " +
+            "$dedupQuotedSlash = Add-VmlabPathEntry -CurrentPath 'C:\\Windows;\"C:\\Program Files\\vmlab\\\"' -Directory 'C:\\Program Files\\vmlab'; " +
+            "$semiOnly = Add-VmlabPathEntry -CurrentPath ';;;' -Directory 'C:\\Program Files\\vmlab'; " +
+            "$empty = Add-VmlabPathEntry -CurrentPath '' -Directory 'C:\\Program Files\\vmlab'; " +
+            "$rerunBare = Get-VmlabRerunCommand; " +
+            "$smartQuoteImg = \"C:\\tmp\\a$([char]0x2019) ; Write-Output INJECTED; #win.iso\"; " +
+            "$rerunSmart = Get-VmlabRerunCommand -Version 'v0.5.0' -Image $smartQuoteImg -Name 'win11' -User 'CORP\\alice' -Standby off -Force; " +
+            "$parseErrs = $null; $parsedRerun = [Management.Automation.Language.Parser]::ParseInput($rerunSmart, [ref]$null, [ref]$parseErrs); " +
+            "$stmtCount = $parsedRerun.EndBlock.Statements.Count; " +
+            "$newlineErr = try { $null = Get-VmlabRerunCommand -Image \"a`nb\"; 'OK' } catch { $_.Exception.Message }; " +
+            "$nextReady = Get-VmlabNextStepMessage -Installed $true; " +
+            "$nextReboot = Get-VmlabNextStepMessage -Installed $false -RerunCommand $rerunSmart; " +
+            "@{ dirWow64 = $dirWow64; dirFallback = $dirFallback; added = $added; dedup = $dedup; dedupQuoted = $dedupQuoted; dedupQuotedSlash = $dedupQuotedSlash; semiOnly = $semiOnly; empty = $empty; rerunBare = $rerunBare; rerunSmart = $rerunSmart; parseErrCount = $parseErrs.Count; stmtCount = $stmtCount; newlineErr = $newlineErr; nextReady = $nextReady; nextReboot = $nextReboot } | ConvertTo-Json -Compress"))!.AsObject();
+
+        Assert.Equal(@"C:\Program Files\vmlab", res["dirWow64"]!.GetValue<string>());
+        Assert.Equal(@"C:\Program Files\vmlab", res["dirFallback"]!.GetValue<string>());
+        Assert.Equal(@"C:\Windows\System32;C:\Program Files\vmlab", res["added"]!.GetValue<string>());
+        Assert.Equal(@"C:\Windows;c:\program files\vmlab\;C:\Tools", res["dedup"]!.GetValue<string>());
+        Assert.Equal(@"C:\Windows;""C:\Program Files\vmlab""", res["dedupQuoted"]!.GetValue<string>());
+        Assert.Equal(@"C:\Windows;""C:\Program Files\vmlab\""", res["dedupQuotedSlash"]!.GetValue<string>());
+        Assert.Equal(@"C:\Program Files\vmlab", res["semiOnly"]!.GetValue<string>());
+        Assert.Equal(@"C:\Program Files\vmlab", res["empty"]!.GetValue<string>());
+        Assert.Equal("irm https://raw.githubusercontent.com/nmetulev/vmlab/main/install.ps1 | iex", res["rerunBare"]!.GetValue<string>());
+        Assert.Contains("-User 'CORP\\alice'", res["rerunSmart"]!.GetValue<string>());
+        // Unicode smart-quote U+2019 must be escaped so the printed command parses as exactly one statement.
+        Assert.Equal(0, res["parseErrCount"]!.GetValue<int>());
+        Assert.Equal(1, res["stmtCount"]!.GetValue<int>());
+        Assert.Contains("line breaks", res["newlineErr"]!.GetValue<string>());
+        Assert.Contains("vmlab new", res["nextReady"]!.GetValue<string>());
+        Assert.Contains("After restarting", res["nextReboot"]!.GetValue<string>());
+        Assert.DoesNotContain("vmlab is ready", res["nextReboot"]!.GetValue<string>());
+    }
+
+    [Fact]
+    public void StagingDirRejectsJunctionReparsePointsAndCreatesAtomicProtectedAcls()
+    {
+        var workRoot = Path.Combine(Path.GetTempPath(), $"vmlab-stage-{Guid.NewGuid():N}");
+        var realTarget = Path.Combine(workRoot, "real-target");
+        var sentinelFile = Path.Combine(realTarget, "keep.txt");
+        var junctionPath = Path.Combine(workRoot, "junction-dir");
+        var safeBase = Path.Combine(workRoot, "safe-base");
+        Directory.CreateDirectory(realTarget);
+        Directory.CreateDirectory(safeBase);
+        File.WriteAllText(sentinelFile, "precious");
+
+        try
+        {
+            using (var mk = Process.Start(new ProcessStartInfo("cmd.exe", $"/c mklink /J \"{junctionPath}\" \"{realTarget}\"") { CreateNoWindow = true, UseShellExecute = false })!)
+            {
+                mk.WaitForExit();
+                Assert.Equal(0, mk.ExitCode);
+            }
+
+            var scriptEsc = ScriptPath.Replace("'", "''");
+            var jEsc = junctionPath.Replace("'", "''");
+            var bEsc = safeBase.Replace("'", "''");
+            var runner = Path.Combine(workRoot, "stage-test.ps1");
+            File.WriteAllText(runner, $@"
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+$ast = [Management.Automation.Language.Parser]::ParseFile('{scriptEsc}', [ref]$null, [ref]$null)
+foreach ($fn in 'New-VmlabAdminDirectorySecurity','New-VmlabStagingDir','Remove-VmlabStagingDir') {{
+    . ([scriptblock]::Create($ast.Find({{ param($a) $a -is [Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq $fn }}, $true).Extent.Text))
+}}
+
+$adminAcl = New-VmlabAdminDirectorySecurity
+$owner = $adminAcl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value
+$protected = $adminAcl.AreAccessRulesProtected
+$sids = @($adminAcl.GetAccessRules($true, $false, [System.Security.Principal.SecurityIdentifier]) | ForEach-Object {{ $_.IdentityReference.Value + ':' + $_.FileSystemRights + ':' + $_.AccessControlType }} | Sort-Object)
+
+$jErr = try {{ $null = New-VmlabStagingDir -BaseDir '{jEsc}' -Acl $adminAcl; 'OK' }} catch {{ $_.Exception.Message }}
+Remove-VmlabStagingDir -Path '{jEsc}'
+
+# Exercise the real atomic CreateDirectory(dir, acl) path in both PS 5.1 and PS 7 using a non-admin-writable ACL.
+$meAcl = New-Object System.Security.AccessControl.DirectorySecurity
+$meSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
+$meAcl.SetAccessRuleProtection($true, $false)
+$meAcl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule ($meSid, [System.Security.AccessControl.FileSystemRights]::FullControl, ([System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit), [System.Security.AccessControl.PropagationFlags]::None, [System.Security.AccessControl.AccessControlType]::Allow)))
+$created = New-VmlabStagingDir -BaseDir '{bEsc}' -Acl $meAcl
+$createdAclProtected = (Get-Acl -LiteralPath $created).AreAccessRulesProtected
+Remove-VmlabStagingDir -Path $created
+$createdRemoved = -not (Test-Path -LiteralPath $created)
+
+@{{ jErr = $jErr; owner = $owner; protected = $protected; sids = $sids; createdAclProtected = $createdAclProtected; createdRemoved = $createdRemoved }} | ConvertTo-Json -Compress
+");
+
+            foreach (var shell in AvailableShells())
+            {
+                var res = JsonNode.Parse(RunPsFile(shell, runner))!.AsObject();
+                Assert.Contains("reparse point", res["jErr"]!.GetValue<string>());
+                Assert.True(File.Exists(sentinelFile), "Remove-VmlabStagingDir must never follow a junction to delete target files.");
+                Assert.Equal("S-1-5-32-544", res["owner"]!.GetValue<string>());
+                Assert.True(res["protected"]!.GetValue<bool>());
+                Assert.Equal(new[]
+                {
+                    "S-1-5-18:FullControl:Allow",
+                    "S-1-5-32-544:FullControl:Allow"
+                }, res["sids"]!.AsArray().Select(n => n!.GetValue<string>()));
+                Assert.True(res["createdAclProtected"]!.GetValue<bool>());
+                Assert.True(res["createdRemoved"]!.GetValue<bool>());
+            }
+        }
+        finally
+        {
+            if (Directory.Exists(junctionPath)) Directory.Delete(junctionPath, false);
+            if (Directory.Exists(workRoot)) Directory.Delete(workRoot, true);
+        }
+    }
+
+    [Fact]
+    public void EndToEndOfflineFlowCoversAdminGateLocksTlsSwitchRebootUpgradeAndScopeIsolation()
+    {
+        var workRoot = Path.Combine(Path.GetTempPath(), $"vmlab-e2e-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(workRoot);
+        try
+        {
+            var scriptEsc = ScriptPath.Replace("'", "''");
+            var workEsc = workRoot.Replace("'", "''");
+
+            // Build a real console stub .exe offline and substitute only network + admin-staging host edges
+            // while keeping Assert-VmlabReleaseUrl, FileShare.Read lock, SHA-256, Authenticode, TLS switch/restore,
+            // installed-binary hash verification, PATH refresh, and cleanup completely real.
+            var ps = $@"
+$ErrorActionPreference = 'Stop'
+$work = '{workEsc}'
+$stubExe = Join-Path $work 'stub.exe'
+$stubSrc = @'
+using System;
+using System.IO;
+public class StubMain {{
+    public static int Main(string[] args) {{
+        var log = Environment.GetEnvironmentVariable(""VMLAB_STUB_LOG"");
+        var self = System.Reflection.Assembly.GetExecutingAssembly().Location;
+        // Windows allows renaming a running .exe unless an open handle omits FileShare.Delete.
+        var renameBlocked = false;
+        try {{ File.Move(self, self + "".moved""); }} catch {{ renameBlocked = true; }}
+        if (!string.IsNullOrEmpty(log)) {{
+            File.WriteAllText(log, (renameBlocked ? ""RENAME_BLOCKED"" : ""RENAME_ALLOWED"") + ""|"" + Environment.CurrentDirectory + ""|"" + string.Join("" "", args));
+        }}
+        var stderrMsg = Environment.GetEnvironmentVariable(""VMLAB_STUB_STDERR"");
+        if (!string.IsNullOrEmpty(stderrMsg)) {{
+            Console.Error.WriteLine(stderrMsg);
+        }}
+        var createPath = Environment.GetEnvironmentVariable(""VMLAB_STUB_CREATE_EXE"");
+        if (!string.IsNullOrEmpty(createPath)) {{
+            Directory.CreateDirectory(Path.GetDirectoryName(createPath));
+            File.Copy(self, createPath, true);
+        }}
+        var exitStr = Environment.GetEnvironmentVariable(""VMLAB_STUB_EXIT"");
+        return string.IsNullOrEmpty(exitStr) ? 0 : int.Parse(exitStr);
+    }}
+}}
+'@
+if (-not (Test-Path -LiteralPath $stubExe)) {{
+    Add-Type -TypeDefinition $stubSrc -OutputAssembly $stubExe -OutputType ConsoleApplication
+}}
+$stubHash = (Get-FileHash -LiteralPath $stubExe -Algorithm SHA256).Hash.ToLowerInvariant()
+
+$raw = [IO.File]::ReadAllText('{scriptEsc}')
+$ast = [Management.Automation.Language.Parser]::ParseInput($raw, [ref]$null, [ref]$null)
+$replacements = @(
+    @{{ Name = 'Resolve-VmlabLatestTag'; Body = 'function Resolve-VmlabLatestTag {{ param([string]$Repo = ''nmetulev/vmlab'', [string]$LatestUrl = '''') $script:netCalls++; return ''v0.5.0'' }}' }},
+    @{{ Name = 'Invoke-VmlabDownload'; Body = 'function Invoke-VmlabDownload {{ param([string]$Url, [string]$OutFile = '''', [switch]$AsString, [int]$MaxStringBytes = 65536, [string]$Repo = ''nmetulev/vmlab'', [string]$Tag = '''', [string]$AssetName = '''') $script:netCalls++; $script:protoInsideDownload = [Net.ServicePointManager]::SecurityProtocol; Assert-VmlabReleaseUrl -Url $Url -Repo $Repo -Tag $Tag -AssetName $AssetName; if ($AsString) {{ return $script:mockSums }}; $script:lastTempDir = [IO.Path]::GetDirectoryName($OutFile); [IO.File]::Copy($script:mockExeSource, $OutFile, $true) }}' }},
+    @{{ Name = 'Test-VmlabIsAdmin'; Body = 'function Test-VmlabIsAdmin {{ return $script:mockIsAdmin }}' }},
+    @{{ Name = 'Test-VmlabHyperVServicePresent'; Body = 'function Test-VmlabHyperVServicePresent {{ return $script:mockHasVmms }}' }},
+    @{{ Name = 'Get-VmlabDataDir'; Body = 'function Get-VmlabDataDir {{ return $script:mockDataDir }}' }},
+    @{{ Name = 'Assert-VmlabDataDirTrusted'; Body = 'function Assert-VmlabDataDirTrusted {{ param([string]$DataDir, [string[]]$TrustedOwnerSids = @()) try {{ $a = [IO.File]::GetAttributes($DataDir) }} catch [IO.FileNotFoundException], [IO.DirectoryNotFoundException] {{ return $false }}; if (($a -band [IO.FileAttributes]::ReparsePoint) -ne 0) {{ throw ""$DataDir is a link (junction or symlink)"" }}; return (($a -band [IO.FileAttributes]::Directory) -ne 0) }}' }},
+    @{{ Name = 'New-VmlabStagingDir'; Body = 'function New-VmlabStagingDir {{ param([string]$BaseDir = '''', [System.Security.AccessControl.DirectorySecurity]$Acl = $null) $d = [IO.Path]::Combine($script:stageRoot, ''vmlab-install-'' + [guid]::NewGuid().ToString(''N'')); [void][IO.Directory]::CreateDirectory($d); return $d }}' }}
+)
+$nodes = @($replacements | ForEach-Object {{
+    $n = $_
+    $fn = $ast.Find({{ param($a) $a -is [Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq $n.Name }}, $true)
+    if ($null -eq $fn) {{ throw ""Function not found: $($n.Name)"" }}
+    [pscustomobject]@{{ Start = $fn.Extent.StartOffset; End = $fn.Extent.EndOffset; Body = $n.Body }}
+}} | Sort-Object Start -Descending)
+
+$testScript = $raw
+foreach ($item in $nodes) {{
+    $testScript = $testScript.Substring(0, $item.Start) + $item.Body + $testScript.Substring($item.End)
+}}
+
+# Reuse install.ps1's own Get-VmlabArch so E2E arch detection matches under x64-emulated Arm64 too (M3).
+$archFnAst = $ast.Find({{ param($a) $a -is [Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq 'Get-VmlabArch' }}, $true)
+$detectedArch = & ([scriptblock]::Create($archFnAst.Extent.Text + '; Get-VmlabArch'))
+
+$script:hostLog = [System.Collections.Generic.List[string]]::new()
+$script:netCalls = 0
+$script:lastTempDir = ''
+$script:stageRoot = Join-Path $work 'stage'
+[void][IO.Directory]::CreateDirectory($script:stageRoot)
+$script:mockIsAdmin = $true
+$script:mockHasVmms = $true
+$script:mockDataDir = Join-Path $work 'empty-data'
+$script:mockExeSource = $stubExe
+$script:mockSums = ""$stubHash  vmlab-x64.exe`n$stubHash  vmlab-arm64.exe`n""
+$script:protoInsideDownload = $null
+$script:sigLockWriteBlocked = $false
+$script:sigLockRenameBlocked = $false
+$goodSigner = [pscustomobject]@{{ Subject = 'CN=Nikola Metulev, O=Nikola Metulev, L=Redmond, S=wa, C=US'; SubjectName = (New-Object System.Security.Cryptography.X509Certificates.X500DistinguishedName 'CN=Nikola Metulev, O=Nikola Metulev, L=Redmond, S=wa, C=US') }}
+$tsCert = [pscustomobject]@{{ Subject = 'CN=Microsoft Time-Stamp Service' }}
+$script:mockSig = [pscustomobject]@{{ Status = 'Valid'; StatusMessage = 'OK'; SignatureType = 'Authenticode'; IsOSBinary = $false; SignerCertificate = $goodSigner; TimeStamperCertificate = $tsCert }}
+
+function Write-Host {{ param([Parameter(ValueFromRemainingArguments=$true)]$m) $script:hostLog.Add(($m -join ' ')) }}
+function Get-AuthenticodeSignature {{
+    [CmdletBinding()] param([string]$LiteralPath)
+    # Non-tautological FileShare.Read lock check BEFORE the exe process is ever launched (M6).
+    $script:sigLockWriteBlocked = $false
+    try {{ $fs = [IO.File]::OpenWrite($LiteralPath); $fs.Dispose() }} catch {{ $script:sigLockWriteBlocked = $true }}
+    $script:sigLockRenameBlocked = $false
+    try {{ [IO.File]::Move($LiteralPath, $LiteralPath + '.pre') }} catch {{ $script:sigLockRenameBlocked = $true }}
+    $script:mockSig
+}}
+
+$origPf = $env:ProgramW6432
+$origPath = $env:PATH
+$origProto = [Net.ServicePointManager]::SecurityProtocol
+$origPwd = $PWD.ProviderPath
+$isDesktop = $PSVersionTable.ContainsKey('PSEdition') -and $PSVersionTable['PSEdition'] -eq 'Desktop'
+try {{
+    $dummyIso = Join-Path $work 'win.iso'
+    [IO.File]::WriteAllText($dummyIso, 'iso')
+    $isX64 = ($detectedArch -eq 'x64')
+    $imgParams = if ($isX64) {{ @{{ Eval = $true }} }} else {{ @{{ Image = $dummyIso }} }}
+    $expectedImgArgs = if ($isX64) {{ '--eval' }} else {{ ""--image $dummyIso"" }}
+    $expectedRerunFlag = if ($isX64) {{ '-Eval' }} else {{ '-Image' }}
+
+    # 1. Fresh bare iex fails fast before any network call (H1)
+    $pf1 = Join-Path $work 'pf1'
+    $env:ProgramW6432 = $pf1
+    $script:mockDataDir = Join-Path $pf1 'pd\vmlab'
+    $env:PATH = 'C:\Windows\System32'
+    $script:netCalls = 0
+    $script:mockIsAdmin = $true
+    $script:mockHasVmms = $true
+    $freshIexErr = try {{ $testScript | Invoke-Expression; 'OK' }} catch {{ $_.Exception.Message }}
+    $freshNetCalls = $script:netCalls
+
+    # 2. Non-admin fails fast before any network call with Admin rerun command (H1)
+    $script:netCalls = 0
+    $script:mockIsAdmin = $false
+    $nonAdminErr = try {{ & ([scriptblock]::Create($testScript)) -Version 'v0.5.0' @imgParams; 'OK' }} catch {{ $_.Exception.Message }}
+    $nonAdminNetCalls = $script:netCalls
+    $script:mockIsAdmin = $true
+
+    # 3. Happy path + CWD isolation + legacy PS 5.1 TLS switch/restore + pre-launch & in-process lock checks (H2, H3, M6)
+    $pf3 = Join-Path $work 'pf3'
+    $env:ProgramW6432 = $pf3
+    $env:PATH = 'C:\Windows\System32'
+    $log3 = Join-Path $work 'log3.txt'
+    $env:VMLAB_STUB_LOG = $log3
+    $env:VMLAB_STUB_CREATE_EXE = Join-Path $pf3 'vmlab\vmlab.exe'
+    $env:VMLAB_STUB_EXIT = '0'
+    $env:VMLAB_STUB_STDERR = ''
+    $script:hostLog.Clear()
+    $script:lastTempDir = ''
+    $script:protoInsideDownload = $null
+    if ($isDesktop) {{ [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls }}
+    & ([scriptblock]::Create($testScript)) -Version 'v0.5.0' @imgParams -Name 'win11' -User 'CORP\alice' -Standby false -Force
+    $pwdRestored = ($PWD.ProviderPath -eq $origPwd)
+    $protoAfterHappy = [Net.ServicePointManager]::SecurityProtocol
+    $tlsSwitchedAndRestored = if ($isDesktop) {{ ($script:protoInsideDownload -eq [Net.SecurityProtocolType]::Tls12) -and ($protoAfterHappy -eq [Net.SecurityProtocolType]::Tls) }} else {{ $true }}
+    if ($isDesktop) {{ [Net.ServicePointManager]::SecurityProtocol = $origProto }}
+    $happyLog = [IO.File]::ReadAllText($log3)
+    $happyStageDir = $script:lastTempDir
+    $happyPath = $env:PATH
+    $happyTempGone = -not (Test-Path -LiteralPath $script:lastTempDir)
+    $happyMsg = ($script:hostLog -join ""`n"")
+    $happyPreLockWrite = $script:sigLockWriteBlocked
+    $happyPreLockRename = $script:sigLockRenameBlocked
+
+    # 4. Hyper-V reboot path on fresh install: exit 0 with no vmlab.exe installed (H4)
+    $pf4 = Join-Path $work 'pf4'
+    $env:ProgramW6432 = $pf4
+    $env:PATH = 'C:\Windows\System32'
+    $log4 = Join-Path $work 'log4.txt'
+    $env:VMLAB_STUB_LOG = $log4
+    $env:VMLAB_STUB_CREATE_EXE = ''
+    $env:VMLAB_STUB_EXIT = '0'
+    $env:VMLAB_STUB_STDERR = ''
+    $script:hostLog.Clear()
+    $script:lastTempDir = ''
+    & ([scriptblock]::Create($testScript)) -Version 'v0.5.0' @imgParams
+    $rebootPath = $env:PATH
+    $rebootTempGone = -not (Test-Path -LiteralPath $script:lastTempDir)
+    $rebootMsg = ($script:hostLog -join ""`n"")
+
+    # 5. Hyper-V reboot path on upgrade: old vmlab.exe exists and is NOT replaced by stub (M4)
+    $pf5 = Join-Path $work 'pf5'
+    $oldExe5 = Join-Path $pf5 'vmlab\vmlab.exe'
+    [void][IO.Directory]::CreateDirectory((Split-Path $oldExe5))
+    [IO.File]::WriteAllText($oldExe5, 'old-version-binary')
+    $env:ProgramW6432 = $pf5
+    $env:PATH = 'C:\Windows\System32'
+    $log5 = Join-Path $work 'log5.txt'
+    $env:VMLAB_STUB_LOG = $log5
+    $env:VMLAB_STUB_CREATE_EXE = ''
+    $env:VMLAB_STUB_EXIT = '0'
+    $env:VMLAB_STUB_STDERR = ''
+    $script:hostLog.Clear()
+    $script:lastTempDir = ''
+    $testScript | Invoke-Expression
+    $upgradeRebootPath = $env:PATH
+    $upgradeRebootMsg = ($script:hostLog -join ""`n"")
+
+    # 6. Signature gate blocks before stub runs and restores legacy TLS even on failure (H2, H3, H5)
+    $pf6 = Join-Path $work 'pf6'
+    $env:ProgramW6432 = $pf6
+    $env:PATH = 'C:\Windows\System32'
+    $log6 = Join-Path $work 'log6.txt'
+    $env:VMLAB_STUB_LOG = $log6
+    $env:VMLAB_STUB_CREATE_EXE = Join-Path $pf6 'vmlab\vmlab.exe'
+    $env:VMLAB_STUB_STDERR = ''
+    $script:mockSig = [pscustomobject]@{{ Status = 'Valid'; StatusMessage = 'OK'; SignatureType = 'Authenticode'; IsOSBinary = $false; SignerCertificate = [pscustomobject]@{{ Subject = 'CN=Evil, O=""Corp, CN=Nikola Metulev, O=Nikola Metulev, Inc.""' }}; TimeStamperCertificate = $tsCert }}
+    $script:lastTempDir = ''
+    if ($isDesktop) {{ [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls }}
+    $sigGateErr = try {{ & ([scriptblock]::Create($testScript)) -Version 'v0.5.0' @imgParams; 'OK' }} catch {{ $_.Exception.Message }}
+    $tlsRestoredOnFail = if ($isDesktop) {{ [Net.ServicePointManager]::SecurityProtocol -eq [Net.SecurityProtocolType]::Tls }} else {{ $true }}
+    if ($isDesktop) {{ [Net.ServicePointManager]::SecurityProtocol = $origProto }}
+    $sigRanStub = Test-Path -LiteralPath $log6
+    $sigTempGone = -not (Test-Path -LiteralPath $script:lastTempDir)
+    $sigPath = $env:PATH
+    $script:mockSig = [pscustomobject]@{{ Status = 'Valid'; StatusMessage = 'OK'; SignatureType = 'Authenticode'; IsOSBinary = $false; SignerCertificate = $goodSigner; TimeStamperCertificate = $tsCert }}
+
+    # 7. Non-zero setup exit is not masked by caller-local LASTEXITCODE (M6, H5)
+    $pf7 = Join-Path $work 'pf7'
+    $env:ProgramW6432 = $pf7
+    $env:PATH = 'C:\Windows\System32'
+    $log7 = Join-Path $work 'log7.txt'
+    $env:VMLAB_STUB_LOG = $log7
+    $env:VMLAB_STUB_CREATE_EXE = ''
+    $env:VMLAB_STUB_EXIT = '42'
+    $env:VMLAB_STUB_STDERR = ''
+    $script:lastTempDir = ''
+    $exitErr = & {{
+        $LASTEXITCODE = 0
+        try {{ & ([scriptblock]::Create($testScript)) -Version 'v0.5.0' @imgParams; 'OK' }} catch {{ $_.Exception.Message }}
+    }}
+    $exitTempGone = -not (Test-Path -LiteralPath $script:lastTempDir)
+    $exitPath = $env:PATH
+
+    # 8. Bare iex reinstall after uninstall without --purge + real iex caller-scope isolation checks (M3, M4)
+    $pf8 = Join-Path $work 'pf8'
+    $pd8 = Join-Path $pf8 'pd\vmlab'
+    [void][IO.Directory]::CreateDirectory($pd8)
+    $installed8 = Join-Path $pf8 'vmlab\vmlab.exe'
+    $env:ProgramW6432 = $pf8
+    $script:mockDataDir = $pd8
+    $env:PATH = 'C:\Windows\System32'
+    $log8 = Join-Path $work 'log8.txt'
+    $env:VMLAB_STUB_LOG = $log8
+    $env:VMLAB_STUB_CREATE_EXE = $installed8
+    $env:VMLAB_STUB_EXIT = '0'
+    $env:VMLAB_STUB_STDERR = ''
+    $script:hostLog.Clear()
+    $script:lastTempDir = ''
+    $iexScope = & {{
+        $ErrorActionPreference = 'Continue'
+        $ProgressPreference = 'Continue'
+        $testScript | Invoke-Expression
+        $strictLeaked = $false
+        try {{ $null = $__vmlabStrictModeLeakProbe }} catch {{ $strictLeaked = $true }}
+        @{{
+            eaPreserved = ($ErrorActionPreference -eq 'Continue')
+            progPreserved = ($ProgressPreference -eq 'Continue')
+            helperLeaked = [bool](Get-Command Get-VmlabArch -ErrorAction SilentlyContinue)
+            strictLeaked = $strictLeaked
+        }}
+    }}
+    $upgradeLog = [IO.File]::ReadAllText($log8)
+    $upgradeStageDir = $script:lastTempDir
+    $upgradePath = $env:PATH
+    $upgradeTempGone = -not (Test-Path -LiteralPath $script:lastTempDir)
+    $upgradeMsg = ($script:hostLog -join ""`n"")
+
+    # 9. Published v0.5.0 Hyper-V DISM 3010 (exit 1 when vmms absent) prints restart message instead of throwing (H3)
+    $pf9 = Join-Path $work 'pf9'
+    $env:ProgramW6432 = $pf9
+    $script:mockDataDir = Join-Path $pf9 'pd\vmlab'
+    $env:PATH = 'C:\Windows\System32'
+    $log9 = Join-Path $work 'log9.txt'
+    $env:VMLAB_STUB_LOG = $log9
+    $env:VMLAB_STUB_CREATE_EXE = ''
+    $env:VMLAB_STUB_EXIT = '1'
+    $env:VMLAB_STUB_STDERR = 'vmlab: dism.exe /online /enable-feature /featurename:Microsoft-Hyper-V-All /all /norestart failed (3010)'
+    $script:mockHasVmms = $false
+    $script:hostLog.Clear()
+    $script:lastTempDir = ''
+    & ([scriptblock]::Create($testScript)) -Version 'v0.5.0' @imgParams
+    $dism3010Path = $env:PATH
+    $dism3010TempGone = -not (Test-Path -LiteralPath $script:lastTempDir)
+    $dism3010Msg = ($script:hostLog -join ""`n"")
+
+    # 10. Non-3010 exit 1 when vmms is absent still throws, cleans temp, and leaves PATH unchanged (M4)
+    $pf10b = Join-Path $work 'pf10b'
+    $env:ProgramW6432 = $pf10b
+    $script:mockDataDir = Join-Path $pf10b 'pd\vmlab'
+    $env:PATH = 'C:\Windows\System32'
+    $log10b = Join-Path $work 'log10b.txt'
+    $env:VMLAB_STUB_LOG = $log10b
+    $env:VMLAB_STUB_CREATE_EXE = ''
+    $env:VMLAB_STUB_EXIT = '1'
+    $env:VMLAB_STUB_STDERR = 'vmlab: Windows Home does not include Hyper-V.'
+    $script:mockHasVmms = $false
+    $script:lastTempDir = ''
+    $non3010Err = try {{ & ([scriptblock]::Create($testScript)) -Version 'v0.5.0' @imgParams; 'OK' }} catch {{ $_.Exception.Message }}
+    $non3010Path = $env:PATH
+    $non3010TempGone = -not (Test-Path -LiteralPath $script:lastTempDir)
+
+    # 11. Same-version rerun when Hyper-V is off (vmms absent, existing vmlab.exe has identical hash, exit 0) prints restart message (H3)
+    $pf10 = Join-Path $work 'pf10'
+    $sameExe10 = Join-Path $pf10 'vmlab\vmlab.exe'
+    [void][IO.Directory]::CreateDirectory((Split-Path $sameExe10))
+    [IO.File]::Copy($stubExe, $sameExe10, $true)
+    $env:ProgramW6432 = $pf10
+    $script:mockDataDir = Join-Path $pf10 'pd\vmlab'
+    $env:PATH = 'C:\Windows\System32'
+    $log10 = Join-Path $work 'log10.txt'
+    $env:VMLAB_STUB_LOG = $log10
+    $env:VMLAB_STUB_CREATE_EXE = ''
+    $env:VMLAB_STUB_EXIT = '0'
+    $env:VMLAB_STUB_STDERR = ''
+    $script:mockHasVmms = $false
+    $script:hostLog.Clear()
+    $script:lastTempDir = ''
+    $testScript | Invoke-Expression
+    $sameVerRebootPath = $env:PATH
+    $sameVerRebootMsg = ($script:hostLog -join ""`n"")
+    $script:mockHasVmms = $true
+
+    # 12. Downgrade guard fast-fails before any network call on explicit -Version AND after Resolve-VmlabLatestTag on bare iex (H1, M4, L1)
+    $pf12 = Join-Path $work 'pf12'
+    $pd12 = Join-Path $pf12 'pd\vmlab'
+    [void][IO.Directory]::CreateDirectory($pd12)
+    [IO.File]::WriteAllText((Join-Path $pd12 'config.json'), '{{""allowedSids"":[""S-1-5-21-1""],""defaultImage"":""default"",""images"":{{""default"":{{""file"":""master.vhdx"",""password"":""secret"",""adminUser"":""vmlab-admin""}}}}}}')
+    $env:ProgramW6432 = $pf12
+    $script:mockDataDir = $pd12
+    $env:PATH = 'C:\Windows\System32'
+    $log12 = Join-Path $work 'log12.txt'
+    $env:VMLAB_STUB_LOG = $log12
+    $script:netCalls = 0
+    $downgradeV04Err = try {{ & ([scriptblock]::Create($testScript)) -Version 'v0.4.0' @imgParams; 'OK' }} catch {{ $_.Exception.Message }}
+    $downgradeV05Err = try {{ & ([scriptblock]::Create($testScript)) -Version 'v0.5.0' @imgParams; 'OK' }} catch {{ $_.Exception.Message }}
+    $downgradeNetCalls = $script:netCalls
+    $script:netCalls = 0
+    $downgradeBareErr = try {{ $testScript | Invoke-Expression; 'OK' }} catch {{ $_.Exception.Message }}
+    $downgradeBareNetCalls = $script:netCalls
+    $downgradeRanStub = Test-Path -LiteralPath $log12
+
+    # 13. SHA-256 mismatch blocks execution before stub runs and cleans temp (H5)
+    $pf11 = Join-Path $work 'pf11'
+    $env:ProgramW6432 = $pf11
+    $script:mockDataDir = Join-Path $pf11 'pd\vmlab'
+    $env:PATH = 'C:\Windows\System32'
+    $log11 = Join-Path $work 'log11.txt'
+    $env:VMLAB_STUB_LOG = $log11
+    $env:VMLAB_STUB_CREATE_EXE = ''
+    $env:VMLAB_STUB_STDERR = ''
+    $script:mockSums = ('0' * 64) + ""  vmlab-x64.exe`n"" + ('0' * 64) + ""  vmlab-arm64.exe`n""
+    $script:lastTempDir = ''
+    $hashGateErr = try {{ & ([scriptblock]::Create($testScript)) -Version 'v0.5.0' @imgParams; 'OK' }} catch {{ $_.Exception.Message }}
+    $hashRanStub = Test-Path -LiteralPath $log11
+    $hashTempGone = -not (Test-Path -LiteralPath $script:lastTempDir)
+
+    @{{
+        expectedImgArgs = $expectedImgArgs
+        expectedRerunFlag = $expectedRerunFlag
+        freshIexErr = $freshIexErr
+        freshNetCalls = $freshNetCalls
+        nonAdminErr = $nonAdminErr
+        nonAdminNetCalls = $nonAdminNetCalls
+        happyLog = $happyLog
+        happyStageDir = $happyStageDir
+        happyPath = $happyPath
+        happyTempGone = $happyTempGone
+        happyMsg = $happyMsg
+        happyPreLockWrite = $happyPreLockWrite
+        happyPreLockRename = $happyPreLockRename
+        pwdRestored = $pwdRestored
+        tlsSwitchedAndRestored = $tlsSwitchedAndRestored
+        iexEaPreserved = $iexScope.eaPreserved
+        iexProgPreserved = $iexScope.progPreserved
+        iexHelperLeaked = $iexScope.helperLeaked
+        iexStrictLeaked = $iexScope.strictLeaked
+        rebootPath = $rebootPath
+        rebootTempGone = $rebootTempGone
+        rebootMsg = $rebootMsg
+        upgradeRebootPath = $upgradeRebootPath
+        upgradeRebootMsg = $upgradeRebootMsg
+        sigGateErr = $sigGateErr
+        tlsRestoredOnFail = $tlsRestoredOnFail
+        sigRanStub = $sigRanStub
+        sigTempGone = $sigTempGone
+        sigPath = $sigPath
+        exitErr = $exitErr
+        exitTempGone = $exitTempGone
+        exitPath = $exitPath
+        upgradeLog = $upgradeLog
+        upgradeStageDir = $upgradeStageDir
+        upgradePath = $upgradePath
+        upgradeTempGone = $upgradeTempGone
+        upgradeMsg = $upgradeMsg
+        dism3010Path = $dism3010Path
+        dism3010TempGone = $dism3010TempGone
+        dism3010Msg = $dism3010Msg
+        non3010Err = $non3010Err
+        non3010Path = $non3010Path
+        non3010TempGone = $non3010TempGone
+        sameVerRebootPath = $sameVerRebootPath
+        sameVerRebootMsg = $sameVerRebootMsg
+        downgradeV04Err = $downgradeV04Err
+        downgradeV05Err = $downgradeV05Err
+        downgradeNetCalls = $downgradeNetCalls
+        downgradeBareErr = $downgradeBareErr
+        downgradeBareNetCalls = $downgradeBareNetCalls
+        downgradeRanStub = $downgradeRanStub
+        hashGateErr = $hashGateErr
+        hashRanStub = $hashRanStub
+        hashTempGone = $hashTempGone
+    }} | ConvertTo-Json -Compress
+}} finally {{
+    $env:ProgramW6432 = $origPf
+    $env:PATH = $origPath
+    [Net.ServicePointManager]::SecurityProtocol = $origProto
+    Remove-Item Env:VMLAB_STUB_LOG, Env:VMLAB_STUB_CREATE_EXE, Env:VMLAB_STUB_EXIT, Env:VMLAB_STUB_STDERR -ErrorAction SilentlyContinue
+}}
+";
+            var runnerPath = Path.Combine(workRoot, "runner.ps1");
+            File.WriteAllText(runnerPath, ps);
+
+            foreach (var shell in AvailableShells())
+            {
+                foreach (var sub in new[] { "pf1", "pf3", "pf4", "pf5", "pf6", "pf7", "pf8", "pf9", "pf10", "pf10b", "pf11", "pf12" })
+                {
+                    var p = Path.Combine(workRoot, sub);
+                    if (Directory.Exists(p)) Directory.Delete(p, true);
+                }
+                foreach (var logFile in Directory.GetFiles(workRoot, "log*.txt")) File.Delete(logFile);
+
+                var res = JsonNode.Parse(RunPsFile(shell, runnerPath))!.AsObject();
+                var expectedImgArgs = res["expectedImgArgs"]!.GetValue<string>();
+                var expectedRerunFlag = res["expectedRerunFlag"]!.GetValue<string>();
+                var happyStageDir = res["happyStageDir"]!.GetValue<string>();
+                var upgradeStageDir = res["upgradeStageDir"]!.GetValue<string>();
+
+                // 1. Fresh bare iex
+                Assert.Contains("First-time install", res["freshIexErr"]!.GetValue<string>());
+                Assert.Equal(0, res["freshNetCalls"]!.GetValue<int>());
+
+                // 2. Non-admin gate
+                Assert.Contains("Administrator PowerShell", res["nonAdminErr"]!.GetValue<string>());
+                Assert.Equal(0, res["nonAdminNetCalls"]!.GetValue<int>());
+
+                // 3. Happy path + CWD isolation + locks + TLS
+                Assert.Equal($@"RENAME_BLOCKED|{happyStageDir}|setup {expectedImgArgs} --name win11 --user CORP\alice --standby off --force", res["happyLog"]!.GetValue<string>());
+                Assert.True(res["pwdRestored"]!.GetValue<bool>());
+                Assert.True(res["happyPreLockWrite"]!.GetValue<bool>());
+                Assert.True(res["happyPreLockRename"]!.GetValue<bool>());
+                Assert.Equal($@"C:\Windows\System32;{Path.Combine(workRoot, "pf3", "vmlab")}", res["happyPath"]!.GetValue<string>());
+                Assert.True(res["happyTempGone"]!.GetValue<bool>());
+                Assert.Contains("PATH refreshed - vmlab is ready in this terminal (no need to open a new one). Next: vmlab new", res["happyMsg"]!.GetValue<string>());
+                Assert.True(res["tlsSwitchedAndRestored"]!.GetValue<bool>());
+
+                // 4. Hyper-V reboot path (fresh)
+                Assert.Equal(@"C:\Windows\System32", res["rebootPath"]!.GetValue<string>());
+                Assert.True(res["rebootTempGone"]!.GetValue<bool>());
+                Assert.Contains("After restarting", res["rebootMsg"]!.GetValue<string>());
+                Assert.Contains(expectedRerunFlag, res["rebootMsg"]!.GetValue<string>());
+                Assert.DoesNotContain("vmlab is ready", res["rebootMsg"]!.GetValue<string>());
+
+                // 5. Hyper-V reboot path (upgrade where old vmlab.exe wasn't replaced)
+                Assert.Equal(@"C:\Windows\System32", res["upgradeRebootPath"]!.GetValue<string>());
+                Assert.Contains("After restarting", res["upgradeRebootMsg"]!.GetValue<string>());
+                Assert.DoesNotContain("vmlab is ready", res["upgradeRebootMsg"]!.GetValue<string>());
+
+                // 6. Signature gate + TLS restore on failure
+                Assert.Contains("unexpected signer", res["sigGateErr"]!.GetValue<string>());
+                Assert.True(res["tlsRestoredOnFail"]!.GetValue<bool>());
+                Assert.False(res["sigRanStub"]!.GetValue<bool>());
+                Assert.True(res["sigTempGone"]!.GetValue<bool>());
+                Assert.Equal(@"C:\Windows\System32", res["sigPath"]!.GetValue<string>());
+
+                // 7. Non-zero setup exit
+                Assert.Contains("exit code 42", res["exitErr"]!.GetValue<string>());
+                Assert.True(res["exitTempGone"]!.GetValue<bool>());
+                Assert.Equal(@"C:\Windows\System32", res["exitPath"]!.GetValue<string>());
+
+                // 8. Bare iex upgrade + real Invoke-Expression caller-scope isolation (M4)
+                Assert.Equal($@"RENAME_BLOCKED|{upgradeStageDir}|setup", res["upgradeLog"]!.GetValue<string>());
+                Assert.Equal($@"C:\Windows\System32;{Path.Combine(workRoot, "pf8", "vmlab")}", res["upgradePath"]!.GetValue<string>());
+                Assert.True(res["upgradeTempGone"]!.GetValue<bool>());
+                Assert.Contains("PATH refreshed - vmlab is ready in this terminal (no need to open a new one). Next: vmlab new", res["upgradeMsg"]!.GetValue<string>());
+                Assert.True(res["iexEaPreserved"]!.GetValue<bool>());
+                Assert.True(res["iexProgPreserved"]!.GetValue<bool>());
+                Assert.False(res["iexHelperLeaked"]!.GetValue<bool>());
+                Assert.False(res["iexStrictLeaked"]!.GetValue<bool>());
+
+                // 9. Published v0.5.0 Hyper-V DISM 3010 handling (H3)
+                Assert.Equal(@"C:\Windows\System32", res["dism3010Path"]!.GetValue<string>());
+                Assert.True(res["dism3010TempGone"]!.GetValue<bool>());
+                Assert.Contains("After restarting", res["dism3010Msg"]!.GetValue<string>());
+                Assert.Contains(expectedRerunFlag, res["dism3010Msg"]!.GetValue<string>());
+                Assert.DoesNotContain("vmlab is ready", res["dism3010Msg"]!.GetValue<string>());
+
+                // 10. Non-3010 exit 1 when vmms absent still throws (M4)
+                Assert.Contains("exit code 1", res["non3010Err"]!.GetValue<string>());
+                Assert.Equal(@"C:\Windows\System32", res["non3010Path"]!.GetValue<string>());
+                Assert.True(res["non3010TempGone"]!.GetValue<bool>());
+
+                // 11. Same-version rerun when Hyper-V is off (H3)
+                Assert.Equal(@"C:\Windows\System32", res["sameVerRebootPath"]!.GetValue<string>());
+                Assert.Contains("After restarting", res["sameVerRebootMsg"]!.GetValue<string>());
+                Assert.DoesNotContain("vmlab is ready", res["sameVerRebootMsg"]!.GetValue<string>());
+
+                // 12. Downgrade guard fast-fails before any network call on explicit -Version and after Resolve-VmlabLatestTag on bare iex (H1, M4, L1)
+                Assert.Contains("Refusing to install v0.4.0 over a v0.5+ config", res["downgradeV04Err"]!.GetValue<string>());
+                Assert.Contains("post-v0.5.0 config", res["downgradeV05Err"]!.GetValue<string>());
+                Assert.Equal(0, res["downgradeNetCalls"]!.GetValue<int>());
+                Assert.Contains("post-v0.5.0 config", res["downgradeBareErr"]!.GetValue<string>());
+                Assert.Equal(1, res["downgradeBareNetCalls"]!.GetValue<int>());
+                Assert.False(res["downgradeRanStub"]!.GetValue<bool>());
+
+                // 13. SHA-256 mismatch gate
+                Assert.Contains("SHA-256 mismatch", res["hashGateErr"]!.GetValue<string>());
+                Assert.False(res["hashRanStub"]!.GetValue<bool>());
+                Assert.True(res["hashTempGone"]!.GetValue<bool>());
+            }
+        }
+        finally
+        {
+            if (Directory.Exists(workRoot)) Directory.Delete(workRoot, true);
+        }
+    }
+}

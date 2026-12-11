@@ -37,4 +37,12 @@ public class SetupHelpers
         Assert.Equal(@"%SystemRoot%;C:\Program Files\vmlab\", Setup.WithDir(@"%SystemRoot%;C:\Program Files\vmlab\", dir));
         Assert.Equal(@"%SystemRoot%;C:\x", Setup.WithoutDir(@"%SystemRoot%;C:\Program Files\vmlab;C:\x", dir));
     }
+
+    [Theory]
+    [InlineData(0, true)]
+    [InlineData(3010, true)]
+    [InlineData(1, false)]
+    [InlineData(50, false)]
+    public void DismSuccessAcceptsZeroAndRebootRequired(int code, bool expected) =>
+        Assert.Equal(expected, Setup.IsDismSuccessExitCode(code));
 }
