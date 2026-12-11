@@ -12,7 +12,8 @@ static partial class Eval
     public const string Page = "https://www.microsoft.com/en-us/evalcenter/download-windows-11-enterprise";
     public const int Days = 90;
     public const string IsoFileName = "windows11-enterprise-eval.iso";
-    public static string CacheDir => Path.Combine(Paths.Data, "tmp", "eval-cache");
+    // Keep the "setup-" prefix so Service.cs startup cleanup of Paths.Data\tmp never deletes the cached ISO.
+    public static string CacheDir => Path.Combine(Paths.Data, "tmp", "setup-eval-cache");
 
     public static string Download(string dir)
     {
@@ -38,13 +39,16 @@ static partial class Eval
         AssertNotLinkOrDirectory(file);
         AssertNotLinkOrDirectory(part);
 
+        long extra = extraFreeBytes ?? (40L << 30);
         if (File.Exists(file))
         {
             Console.WriteLine("Checking previously downloaded evaluation ISO...");
             if (string.Equals(HashFile(file), hash, StringComparison.OrdinalIgnoreCase))
             {
-                Console.WriteLine("Reusing previously downloaded evaluation ISO (SHA-256 matches Microsoft)");
                 TryDeleteRegularFile(part);
+                if (extra > 0 && new DriveInfo(dir).AvailableFreeSpace < extra)
+                    throw new IOException($"the image built from the ISO needs about {extra >> 30} GB free on {Path.GetPathRoot(dir)}");
+                Console.WriteLine("Reusing previously downloaded evaluation ISO (SHA-256 matches Microsoft)");
                 return file;
             }
             Console.WriteLine("Cached evaluation ISO does not match Microsoft's current SHA-256; downloading a fresh copy");
@@ -57,7 +61,6 @@ static partial class Eval
         if (!from.Host.EndsWith(".microsoft.com", StringComparison.OrdinalIgnoreCase)) throw Changed($"a Microsoft download (the link leads to {from.Host})");
         long total = resp.Content.Headers.ContentLength ?? 0;
         Directory.CreateDirectory(dir);
-        long extra = extraFreeBytes ?? (40L << 30);
         if (new DriveInfo(dir).AvailableFreeSpace < total + extra)
             throw new IOException($"the ISO ({total >> 30} GB) and the image built from it need about {(total >> 30) + (extra >> 30)} GB free on {Path.GetPathRoot(dir)}");
         Console.WriteLine($"Downloading {Path.GetFileName(from.LocalPath)} ({total / (double)(1L << 30):N1} GB) from {from.Host}");
@@ -135,15 +138,7 @@ static partial class Eval
 
     static void TryDeleteRegularFile(string path)
     {
-        try
-        {
-            if (!File.Exists(path)) return;
-            var attr = File.GetAttributes(path);
-            if (attr.HasFlag(FileAttributes.ReparsePoint) || attr.HasFlag(FileAttributes.Directory)) return;
-            if (attr.HasFlag(FileAttributes.ReadOnly)) File.SetAttributes(path, FileAttributes.Normal);
-            File.Delete(path);
-        }
-        catch { }
+        try { DeleteRegularFile(path); } catch { }
     }
 
     internal static HttpClient Http()

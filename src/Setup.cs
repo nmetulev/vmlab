@@ -267,8 +267,12 @@ static partial class Setup
                 var pwFile = Path.Combine(work, "password.txt");
                 File.WriteAllText(pwFile, password);
                 var code = Run("powershell.exe", BuildImageArgs(Path.Combine(work, "build-image.ps1"), image, newImage, pwFile, stagedProvision, provisionName), check: false, echo: true);
-                if (code != 0) { TryDelete(newImage); throw new InvalidOperationException("building the base image failed (see above). Nothing was changed."); }
-                if (download is not null) Eval.ClearCache(download);
+                if (code != 0)
+                {
+                    TryDelete(newImage);
+                    var hint = download is not null ? $" The verified ISO was kept in {download} for the next --eval retry (delete it to free space)." : "";
+                    throw new InvalidOperationException($"building the base image failed (see above). Nothing was changed.{hint}");
+                }
             }
         }
         finally
@@ -333,7 +337,10 @@ static partial class Setup
             }
             ExtractScripts(Paths.Scripts);
             if (newImage is not null)
+            {
                 SwapImage(imageName, newImage, new ImageInfo { File = $"{imageName}.vhdx", Password = password!, AdminUser = ImageInfo.CurrentAdminUser, EvalExpires = eval ? DateTime.Today.AddDays(Eval.Days).ToString("yyyy-MM-dd") : null, Owner = sid }, force, serviceWasRunning, allowReplace: hadImageBeforeBuild);
+                if (download is not null) Eval.ClearCache(download);
+            }
             // Reload and merge delta under cross-process config lock so concurrent live-service image changes are never clobbered.
             cfg = Config.Update(c =>
             {
@@ -538,6 +545,7 @@ static partial class Setup
         var clonesDir = Path.Combine(Paths.Data, "clones");
         foreach (var f in Directory.Exists(clonesDir) ? Directory.GetFiles(clonesDir) : []) TryDelete(f);
         SweepOrphanImageTemps(setupMutexName: "");
+        Eval.ClearCache();
         if (a.Contains("--purge") && Directory.Exists(Paths.Data))
         {
             foreach (var f in Directory.GetFiles(Paths.Data, "*", SearchOption.AllDirectories)) File.SetAttributes(f, FileAttributes.Normal);

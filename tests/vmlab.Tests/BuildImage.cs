@@ -532,18 +532,22 @@ public class BuildImage
             "$helperCalls = @($cmds | Where-Object { $_.GetCommandName() -eq 'Mount-IsoImage' }); " +
             "$rawMounts = @($cmds | Where-Object { $_.GetCommandName() -eq 'Mount-DiskImage' }); " +
             "$mountInsideHelper = if ($mountDef) { $mountDef.Find({ param($a) $a -is [Management.Automation.Language.CommandAst] -and $a.GetCommandName() -eq 'Mount-DiskImage' }, $true) }; " +
+            "$isoTry = $ast.Find({ param($n) $n -is [Management.Automation.Language.TryStatementAst] -and $n.Body.Extent.Text -match 'Mount-IsoImage' }, $true); " +
+            "$finallyText = if ($isoTry -and $isoTry.Finally) { $isoTry.Finally.Extent.Text } else { '' }; " +
             "@{ " +
             "  parseErrors = $errs.Count; " +
             "  helperCalls = $helperCalls.Count; " +
             "  rawMounts = $rawMounts.Count; " +
             "  rawMountInHelper = ($null -ne $mountInsideHelper); " +
-            "  mountText = if ($mountInsideHelper) { $mountInsideHelper.Extent.Text } else { '' } " +
+            "  mountText = if ($mountInsideHelper) { $mountInsideHelper.Extent.Text } else { '' }; " +
+            "  finallyGuardsDismount = ($finallyText -match 'ShouldDismount' -and $finallyText -match 'Dismount-DiskImage') " +
             "} | ConvertTo-Json -Compress"))!.AsObject();
 
         Assert.Equal(0, res["parseErrors"]!.GetValue<int>());
         Assert.Equal(1, res["helperCalls"]!.GetValue<int>());
         Assert.Equal(1, res["rawMounts"]!.GetValue<int>());
         Assert.True(res["rawMountInHelper"]!.GetValue<bool>());
+        Assert.True(res["finallyGuardsDismount"]!.GetValue<bool>());
         var mountText = res["mountText"]!.GetValue<string>();
         Assert.Contains("-StorageType ISO", mountText);
         Assert.Contains("-Access ReadOnly", mountText);
@@ -556,11 +560,12 @@ public class BuildImage
         var res = JsonNode.Parse(Ps.Run("build-image.ps1", "Mount-IsoImage",
             "$script:attempts = 0; $script:dismounts = 0; $script:sleeps = [System.Collections.Generic.List[int]]::new(); " +
             "$script:logs = [System.Collections.Generic.List[string]]::new(); $script:mountFlags = ''; " +
-            "function Say($m) { $script:logs.Add($m) }; " +
+            "function Say($m) { Write-Output $m }; " +
+            "function Out-Host { [CmdletBinding()] param([Parameter(ValueFromPipeline)]$InputObject) process { if ($null -ne $InputObject) { $script:logs.Add(\"$InputObject\") } } }; " +
             "function Start-Sleep { [CmdletBinding()] param([int]$Seconds, [int]$Milliseconds) if ($PSBoundParameters.ContainsKey('Seconds')) { $script:sleeps.Add($Seconds) } }; " +
             "function Get-DiskImage { [CmdletBinding()] param([string]$ImagePath) [pscustomobject]@{ ImagePath = $ImagePath; Attached = $false } }; " +
             "function Dismount-DiskImage { [CmdletBinding()] param([string]$ImagePath) $script:dismounts++ }; " +
-            "function Get-Volume { [CmdletBinding()] param([Parameter(ValueFromPipeline)]$DiskImage) process { [pscustomobject]@{ DriveLetter = 'E' } } }; " +
+            "function Get-Volume { [CmdletBinding()] param([Parameter(ValueFromPipeline)]$DiskImage) process { [pscustomobject]@{ DriveLetter = [char]'E' } } }; " +
             "function Mount-DiskImage { [CmdletBinding()] param([string]$ImagePath, [string]$StorageType, [string]$Access, [switch]$PassThru) " +
             "  $script:attempts++; $script:mountFlags = \"$StorageType|$Access|$($PassThru.IsPresent)\"; " +
             "  if ($script:attempts -eq 1) { " +
@@ -573,11 +578,13 @@ public class BuildImage
             "  }; " +
             "  [pscustomobject]@{ ImagePath = $ImagePath; Attached = $true } " +
             "}; " +
-            "$dl = Mount-IsoImage -ImagePath 'C:\\test.iso'; " +
-            "@{ dl = $dl; dlType = $dl.GetType().Name; attempts = $script:attempts; dismounts = $script:dismounts; sleeps = $script:sleeps; logs = $script:logs; flags = $script:mountFlags } | ConvertTo-Json -Depth 4 -Compress"))!.AsObject();
+            "$m = Mount-IsoImage -ImagePath 'C:\\test.iso'; " +
+            "@{ isSingle = ($m -is [pscustomobject]); dl = $m.DriveLetter; dlType = $m.DriveLetter.GetType().Name; shouldDismount = $m.ShouldDismount; attempts = $script:attempts; dismounts = $script:dismounts; sleeps = $script:sleeps; logs = $script:logs; flags = $script:mountFlags } | ConvertTo-Json -Depth 4 -Compress"))!.AsObject();
 
+        Assert.True(res["isSingle"]!.GetValue<bool>());
         Assert.Equal("E", res["dl"]!.GetValue<string>());
         Assert.Equal("String", res["dlType"]!.GetValue<string>());
+        Assert.True(res["shouldDismount"]!.GetValue<bool>());
         Assert.Equal("ISO|ReadOnly|True", res["flags"]!.GetValue<string>());
         Assert.Equal(3, res["attempts"]!.GetValue<int>());
         Assert.Equal(2, res["dismounts"]!.GetValue<int>());
@@ -586,55 +593,128 @@ public class BuildImage
     }
 
     [Fact]
-    public void MountIsoImageRecoversImmediatelyWhenAlreadyAttachedWithDriveLetter()
+    public void MountIsoImageRecoversWhenAttachedAfterTimeoutAndRetriesWhenAttachedWithoutDriveLetter()
     {
         var res = JsonNode.Parse(Ps.Run("build-image.ps1", "Mount-IsoImage",
-            "$script:attempts = 0; $script:dismounts = 0; $script:sleeps = 0; $script:logs = [System.Collections.Generic.List[string]]::new(); " +
-            "function Say($m) { $script:logs.Add($m) }; " +
+            "$script:logs = [System.Collections.Generic.List[string]]::new(); " +
+            "function Say($m) { Write-Output $m }; " +
+            "function Out-Host { [CmdletBinding()] param([Parameter(ValueFromPipeline)]$InputObject) process { if ($null -ne $InputObject) { $script:logs.Add(\"$InputObject\") } } }; " +
+            // Case 1: Not pre-mounted, Mount-DiskImage throws 0x80070079, but ISO attached with [char]'G'.
+            "$script:attempts = 0; $script:dismounts = 0; $script:sleeps = 0; $script:getCalls = 0; " +
             "function Start-Sleep { [CmdletBinding()] param([int]$Seconds, [int]$Milliseconds) $script:sleeps++ }; " +
             "function Dismount-DiskImage { [CmdletBinding()] param([string]$ImagePath) $script:dismounts++ }; " +
-            "function Get-DiskImage { [CmdletBinding()] param([string]$ImagePath) [pscustomobject]@{ ImagePath = $ImagePath; Attached = $true } }; " +
-            "function Get-Volume { [CmdletBinding()] param([Parameter(ValueFromPipeline)]$DiskImage) process { [pscustomobject]@{ DriveLetter = 'G' } } }; " +
+            "function Get-DiskImage { [CmdletBinding()] param([string]$ImagePath) $script:getCalls++; [pscustomobject]@{ ImagePath = $ImagePath; Attached = ($script:getCalls -gt 1) } }; " +
+            "function Get-Volume { [CmdletBinding()] param([Parameter(ValueFromPipeline)]$DiskImage) process { [pscustomobject]@{ DriveLetter = [char]'G' } } }; " +
             "function Mount-DiskImage { [CmdletBinding()] param([string]$ImagePath, [string]$StorageType, [string]$Access, [switch]$PassThru) " +
             "  $script:attempts++; " +
             "  $ex = New-Object System.Exception 'The semaphore timeout period has expired.'; " +
             "  $PSCmdlet.ThrowTerminatingError((New-Object System.Management.Automation.ErrorRecord $ex, 'HRESULT 0x80070079,Mount-DiskImage', ([System.Management.Automation.ErrorCategory]::OperationTimeout), $ImagePath)) " +
             "}; " +
-            "$dl = Mount-IsoImage -ImagePath 'C:\\test.iso'; " +
-            "@{ dl = $dl; attempts = $script:attempts; dismounts = $script:dismounts; sleeps = $script:sleeps; logs = $script:logs } | ConvertTo-Json -Depth 4 -Compress"))!.AsObject();
+            "$m1 = Mount-IsoImage -ImagePath 'C:\\test.iso'; " +
+            "$c1 = @{ dl = $m1.DriveLetter; shouldDismount = $m1.ShouldDismount; attempts = $script:attempts; dismounts = $script:dismounts; sleeps = $script:sleeps; logs = @($script:logs) }; " +
+            // Case 2: Attached after timeout but Get-Volume only yields [char]0 -> dismounts, retries, and succeeds on attempt 2.
+            "$script:attempts = 0; $script:dismounts = 0; $script:secSleeps = [System.Collections.Generic.List[int]]::new(); $script:getCalls = 0; " +
+            "function Start-Sleep { [CmdletBinding()] param([int]$Seconds, [int]$Milliseconds) if ($PSBoundParameters.ContainsKey('Seconds')) { $script:secSleeps.Add($Seconds) } }; " +
+            "function Get-DiskImage { [CmdletBinding()] param([string]$ImagePath) $script:getCalls++; [pscustomobject]@{ ImagePath = $ImagePath; Attached = ($script:getCalls -gt 1) } }; " +
+            "function Get-Volume { [CmdletBinding()] param([Parameter(ValueFromPipeline)]$DiskImage) process { if ($script:attempts -lt 2) { return [pscustomobject]@{ DriveLetter = [char]0 } }; [pscustomobject]@{ DriveLetter = [char]'K' } } }; " +
+            "function Mount-DiskImage { [CmdletBinding()] param([string]$ImagePath, [string]$StorageType, [string]$Access, [switch]$PassThru) " +
+            "  $script:attempts++; " +
+            "  if ($script:attempts -eq 1) { " +
+            "    $ex = New-Object System.Exception 'The semaphore timeout period has expired.'; " +
+            "    $PSCmdlet.ThrowTerminatingError((New-Object System.Management.Automation.ErrorRecord $ex, 'HRESULT 0x80070079,Mount-DiskImage', ([System.Management.Automation.ErrorCategory]::OperationTimeout), $ImagePath)) " +
+            "  }; " +
+            "  [pscustomobject]@{ ImagePath = $ImagePath; Attached = $true } " +
+            "}; " +
+            "$m2 = Mount-IsoImage -ImagePath 'C:\\test.iso' -VolumeWaitSeconds 1; " +
+            "$c2 = @{ dl = $m2.DriveLetter; shouldDismount = $m2.ShouldDismount; attempts = $script:attempts; dismounts = $script:dismounts; secSleeps = @($script:secSleeps) }; " +
+            "@{ c1 = $c1; c2 = $c2 } | ConvertTo-Json -Depth 4 -Compress"))!.AsObject();
 
-        Assert.Equal("G", res["dl"]!.GetValue<string>());
-        Assert.Equal(1, res["attempts"]!.GetValue<int>());
-        Assert.Equal(0, res["dismounts"]!.GetValue<int>());
-        Assert.Equal(0, res["sleeps"]!.GetValue<int>());
-        Assert.Contains(res["logs"]!.AsArray().Select(n => n!.GetValue<string>()), s => s.Contains("G:"));
+        var c1 = res["c1"]!.AsObject();
+        Assert.Equal("G", c1["dl"]!.GetValue<string>());
+        Assert.True(c1["shouldDismount"]!.GetValue<bool>());
+        Assert.Equal(1, c1["attempts"]!.GetValue<int>());
+        Assert.Equal(0, c1["dismounts"]!.GetValue<int>());
+        Assert.Equal(0, c1["sleeps"]!.GetValue<int>());
+        Assert.Contains(c1["logs"]!.AsArray().Select(n => n!.GetValue<string>()), s => s.Contains("G:"));
+
+        var c2 = res["c2"]!.AsObject();
+        Assert.Equal("K", c2["dl"]!.GetValue<string>());
+        Assert.True(c2["shouldDismount"]!.GetValue<bool>());
+        Assert.Equal(2, c2["attempts"]!.GetValue<int>());
+        Assert.Equal(1, c2["dismounts"]!.GetValue<int>());
+        Assert.Equal(new[] { 3 }, c2["secSleeps"]!.AsArray().Select(n => n!.GetValue<int>()));
     }
 
     [Fact]
-    public void MountIsoImageWaitsForDelayedDriveLetter()
+    public void MountIsoImagePreservesPreExistingMountsWithoutEjecting()
     {
         var res = JsonNode.Parse(Ps.Run("build-image.ps1", "Mount-IsoImage",
+            "$script:logs = [System.Collections.Generic.List[string]]::new(); $script:mounts = 0; $script:dismounts = 0; " +
+            "function Say($m) { Write-Output $m }; " +
+            "function Out-Host { [CmdletBinding()] param([Parameter(ValueFromPipeline)]$InputObject) process { if ($null -ne $InputObject) { $script:logs.Add(\"$InputObject\") } } }; " +
+            "function Mount-DiskImage { [CmdletBinding()] param([string]$ImagePath, [string]$StorageType, [string]$Access, [switch]$PassThru) $script:mounts++; throw 'should not mount' }; " +
+            "function Dismount-DiskImage { [CmdletBinding()] param([string]$ImagePath) $script:dismounts++ }; " +
+            "function Get-DiskImage { [CmdletBinding()] param([string]$ImagePath) [pscustomobject]@{ ImagePath = $ImagePath; Attached = $true } }; " +
+            "function Get-Volume { [CmdletBinding()] param([Parameter(ValueFromPipeline)]$DiskImage) process { [pscustomobject]@{ DriveLetter = [char]'Z' } } }; " +
+            "$reused = Mount-IsoImage -ImagePath 'C:\\already.iso'; " +
+            // Pre-mounted without a drive letter must fail without ejecting another app's mount.
+            "function Get-Volume { [CmdletBinding()] param([Parameter(ValueFromPipeline)]$DiskImage) process { [pscustomobject]@{ DriveLetter = [char]0 } } }; " +
+            "$noLetterErr = ''; " +
+            "try { $null = Mount-IsoImage -ImagePath 'C:\\already.iso' } catch { $noLetterErr = $_.Exception.Message }; " +
+            "@{ dl = $reused.DriveLetter; shouldDismount = $reused.ShouldDismount; mounts = $script:mounts; dismounts = $script:dismounts; noLetterErr = $noLetterErr; logs = $script:logs } | ConvertTo-Json -Depth 4 -Compress"))!.AsObject();
+
+        Assert.Equal("Z", res["dl"]!.GetValue<string>());
+        Assert.False(res["shouldDismount"]!.GetValue<bool>());
+        Assert.Equal(0, res["mounts"]!.GetValue<int>());
+        Assert.Equal(0, res["dismounts"]!.GetValue<int>());
+        Assert.Contains("already mounted without a drive letter", res["noLetterErr"]!.GetValue<string>());
+        Assert.Contains(res["logs"]!.AsArray().Select(n => n!.GetValue<string>()), s => s.Contains("Z:"));
+    }
+
+    [Fact]
+    public void MountIsoImageWaitsForDelayedDriveLetterAndRetriesWhenUnassigned()
+    {
+        var res = JsonNode.Parse(Ps.Run("build-image.ps1", "Mount-IsoImage",
+            "function Say($m) { Write-Output $m }; " +
+            "function Out-Host { [CmdletBinding()] param([Parameter(ValueFromPipeline)]$InputObject) process { } }; " +
+            "function Get-DiskImage { [CmdletBinding()] param([string]$ImagePath) [pscustomobject]@{ ImagePath = $ImagePath; Attached = $false } }; " +
             "$script:volPolls = 0; $script:msSleeps = [System.Collections.Generic.List[int]]::new(); $script:dismounts = 0; " +
-            "function Say($m) { }; " +
             "function Start-Sleep { [CmdletBinding()] param([int]$Seconds, [int]$Milliseconds) if ($PSBoundParameters.ContainsKey('Milliseconds')) { $script:msSleeps.Add($Milliseconds) } }; " +
             "function Dismount-DiskImage { [CmdletBinding()] param([string]$ImagePath) $script:dismounts++ }; " +
             "function Mount-DiskImage { [CmdletBinding()] param([string]$ImagePath, [string]$StorageType, [string]$Access, [switch]$PassThru) [pscustomobject]@{ ImagePath = $ImagePath; Attached = $true } }; " +
-            "function Get-Volume { [CmdletBinding()] param([Parameter(ValueFromPipeline)]$DiskImage) process { $script:volPolls++; if ($script:volPolls -lt 3) { return $null }; [pscustomobject]@{ DriveLetter = 'H' } } }; " +
-            "$dl = Mount-IsoImage -ImagePath 'C:\\test.iso'; " +
-            "@{ dl = $dl; volPolls = $script:volPolls; msSleeps = $script:msSleeps; dismounts = $script:dismounts } | ConvertTo-Json -Depth 4 -Compress"))!.AsObject();
+            "function Get-Volume { [CmdletBinding()] param([Parameter(ValueFromPipeline)]$DiskImage) process { $script:volPolls++; if ($script:volPolls -lt 3) { return [pscustomobject]@{ DriveLetter = [char]0 } }; [pscustomobject]@{ DriveLetter = [char]'H' } } }; " +
+            "$m = Mount-IsoImage -ImagePath 'C:\\test.iso'; " +
+            "$delayed = @{ dl = $m.DriveLetter; shouldDismount = $m.ShouldDismount; volPolls = $script:volPolls; msSleeps = @($script:msSleeps); dismounts = $script:dismounts }; " +
+            // Persistent missing drive letter retries 3 times, dismounts each time, and throws a clear error.
+            "$script:attempts = 0; $script:dismounts = 0; $script:secSleeps = [System.Collections.Generic.List[int]]::new(); " +
+            "function Start-Sleep { [CmdletBinding()] param([int]$Seconds, [int]$Milliseconds) if ($PSBoundParameters.ContainsKey('Seconds')) { $script:secSleeps.Add($Seconds) } }; " +
+            "function Mount-DiskImage { [CmdletBinding()] param([string]$ImagePath, [string]$StorageType, [string]$Access, [switch]$PassThru) $script:attempts++; [pscustomobject]@{ ImagePath = $ImagePath; Attached = $true } }; " +
+            "function Get-Volume { [CmdletBinding()] param([Parameter(ValueFromPipeline)]$DiskImage) process { [pscustomobject]@{ DriveLetter = [char]0 } } }; " +
+            "$unassignedErr = ''; " +
+            "try { $null = Mount-IsoImage -ImagePath 'C:\\test.iso' -VolumeWaitSeconds 1 } catch { $unassignedErr = $_.Exception.Message }; " +
+            "@{ delayed = $delayed; unassigned = @{ err = $unassignedErr; attempts = $script:attempts; dismounts = $script:dismounts; secSleeps = @($script:secSleeps) } } | ConvertTo-Json -Depth 4 -Compress"))!.AsObject();
 
-        Assert.Equal("H", res["dl"]!.GetValue<string>());
-        Assert.Equal(3, res["volPolls"]!.GetValue<int>());
-        Assert.Equal(new[] { 500, 500 }, res["msSleeps"]!.AsArray().Select(n => n!.GetValue<int>()));
-        Assert.Equal(0, res["dismounts"]!.GetValue<int>());
+        var delayed = res["delayed"]!.AsObject();
+        Assert.Equal("H", delayed["dl"]!.GetValue<string>());
+        Assert.True(delayed["shouldDismount"]!.GetValue<bool>());
+        Assert.Equal(3, delayed["volPolls"]!.GetValue<int>());
+        Assert.Equal(new[] { 500, 500 }, delayed["msSleeps"]!.AsArray().Select(n => n!.GetValue<int>()));
+        Assert.Equal(0, delayed["dismounts"]!.GetValue<int>());
+
+        var unassigned = res["unassigned"]!.AsObject();
+        Assert.Equal(3, unassigned["attempts"]!.GetValue<int>());
+        Assert.Equal(3, unassigned["dismounts"]!.GetValue<int>());
+        Assert.Equal(new[] { 3, 6 }, unassigned["secSleeps"]!.AsArray().Select(n => n!.GetValue<int>()));
+        Assert.Contains("did not assign a drive letter", unassigned["err"]!.GetValue<string>());
     }
 
     [Fact]
-    public void MountIsoImageExhaustsRetriesWithActionableTimeoutErrorAndFailsFastOnNonTransientError()
+    public void MountIsoImageExhaustsRetriesWithActionableErrorsAndFailsFastOnNonTransientError()
     {
         var res = JsonNode.Parse(Ps.Run("build-image.ps1", "Mount-IsoImage",
+            "function Say($m) { Write-Output $m }; " +
+            "function Out-Host { [CmdletBinding()] param([Parameter(ValueFromPipeline)]$InputObject) process { } }; " +
             "$script:attempts = 0; $script:dismounts = 0; $script:sleeps = [System.Collections.Generic.List[int]]::new(); " +
-            "function Say($m) { }; " +
             "function Start-Sleep { [CmdletBinding()] param([int]$Seconds, [int]$Milliseconds) if ($PSBoundParameters.ContainsKey('Seconds')) { $script:sleeps.Add($Seconds) } }; " +
             "function Get-DiskImage { [CmdletBinding()] param([string]$ImagePath) [pscustomobject]@{ ImagePath = $ImagePath; Attached = $false } }; " +
             "function Dismount-DiskImage { [CmdletBinding()] param([string]$ImagePath) $script:dismounts++ }; " +
@@ -646,6 +726,16 @@ public class BuildImage
             "$timeoutErr = ''; " +
             "try { $null = Mount-IsoImage -ImagePath 'C:\\test.iso' } catch { $timeoutErr = $_.Exception.Message }; " +
             "$timeoutAttempts = $script:attempts; $timeoutDismounts = $script:dismounts; $timeoutSleeps = @($script:sleeps); " +
+            // Non-timeout transient error (0x80070015 device not ready) exhausts retries with generic message.
+            "$script:attempts = 0; $script:dismounts = 0; $script:sleeps.Clear(); " +
+            "function Mount-DiskImage { [CmdletBinding()] param([string]$ImagePath, [string]$StorageType, [string]$Access, [switch]$PassThru) " +
+            "  $script:attempts++; " +
+            "  $ex = New-Object System.Exception 'The device is not ready.'; " +
+            "  $PSCmdlet.ThrowTerminatingError((New-Object System.Management.Automation.ErrorRecord $ex, 'HRESULT 0x80070015,Mount-DiskImage', ([System.Management.Automation.ErrorCategory]::DeviceError), $ImagePath)) " +
+            "}; " +
+            "$notReadyErr = ''; " +
+            "try { $null = Mount-IsoImage -ImagePath 'C:\\test.iso' } catch { $notReadyErr = $_.Exception.Message }; " +
+            "$notReadyAttempts = $script:attempts; $notReadyDismounts = $script:dismounts; $notReadySleeps = @($script:sleeps); " +
             // Non-transient error must fail fast on attempt 1 without dismount or sleep.
             "$script:attempts = 0; $script:dismounts = 0; $script:sleeps.Clear(); " +
             "function Mount-DiskImage { [CmdletBinding()] param([string]$ImagePath, [string]$StorageType, [string]$Access, [switch]$PassThru) " +
@@ -655,7 +745,7 @@ public class BuildImage
             "}; " +
             "$fatalErr = ''; " +
             "try { $null = Mount-IsoImage -ImagePath 'C:\\test.iso' } catch { $fatalErr = $_.Exception.Message }; " +
-            "@{ timeoutErr = $timeoutErr; timeoutAttempts = $timeoutAttempts; timeoutDismounts = $timeoutDismounts; timeoutSleeps = $timeoutSleeps; fatalErr = $fatalErr; fatalAttempts = $script:attempts; fatalDismounts = $script:dismounts; fatalSleeps = @($script:sleeps) } | ConvertTo-Json -Depth 4 -Compress"))!.AsObject();
+            "@{ timeoutErr = $timeoutErr; timeoutAttempts = $timeoutAttempts; timeoutDismounts = $timeoutDismounts; timeoutSleeps = $timeoutSleeps; notReadyErr = $notReadyErr; notReadyAttempts = $notReadyAttempts; notReadyDismounts = $notReadyDismounts; notReadySleeps = $notReadySleeps; fatalErr = $fatalErr; fatalAttempts = $script:attempts; fatalDismounts = $script:dismounts; fatalSleeps = @($script:sleeps) } | ConvertTo-Json -Depth 4 -Compress"))!.AsObject();
 
         Assert.Equal(3, res["timeoutAttempts"]!.GetValue<int>());
         Assert.Equal(3, res["timeoutDismounts"]!.GetValue<int>());
@@ -663,7 +753,14 @@ public class BuildImage
         var timeoutErr = res["timeoutErr"]!.GetValue<string>();
         Assert.Contains("0x80070079", timeoutErr);
         Assert.Contains("Antivirus", timeoutErr, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("--eval", timeoutErr);
+        Assert.DoesNotContain("--eval", timeoutErr);
+
+        Assert.Equal(3, res["notReadyAttempts"]!.GetValue<int>());
+        Assert.Equal(3, res["notReadyDismounts"]!.GetValue<int>());
+        Assert.Equal(new[] { 3, 6 }, res["notReadySleeps"]!.AsArray().Select(n => n!.GetValue<int>()));
+        var notReadyErr = res["notReadyErr"]!.GetValue<string>();
+        Assert.Contains("The device is not ready", notReadyErr);
+        Assert.DoesNotContain("0x80070079", notReadyErr);
 
         Assert.Equal(1, res["fatalAttempts"]!.GetValue<int>());
         Assert.Equal(0, res["fatalDismounts"]!.GetValue<int>());

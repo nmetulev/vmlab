@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Net;
 using System.Security.Cryptography;
 using System.Text;
@@ -5,7 +6,7 @@ using Xunit;
 
 namespace Vmlab.Tests;
 
-// Talks to Microsoft's Evaluation Center, so it only runs when VMLAB_NETWORK_TESTS=1 (not in CI).
+// Unit tests for Eval cache/download behavior run everywhere; live Evaluation Center checks require VMLAB_NETWORK_TESTS=1.
 public class EvalCenter
 {
     sealed class FakeHandler(Func<HttpRequestMessage, HttpResponseMessage> respond) : HttpMessageHandler
@@ -30,7 +31,38 @@ public class EvalCenter
         }
     }
 
+    sealed class FailingStream(byte[] initialChunk) : Stream
+    {
+        bool sentChunk;
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => initialChunk.Length * 2;
+        public override long Position { get => sentChunk ? initialChunk.Length : 0; set => throw new NotSupportedException(); }
+        public override void Flush() { }
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override int Read(byte[] buffer, int offset, int count)
+        {
+            if (!sentChunk)
+            {
+                sentChunk = true;
+                int n = Math.Min(count, initialChunk.Length);
+                Array.Copy(initialChunk, 0, buffer, offset, n);
+                return n;
+            }
+            throw new IOException("simulated mid-transfer reset");
+        }
+    }
+
     static string Sha256Hex(byte[] bytes) => Convert.ToHexStringLower(SHA256.HashData(bytes));
+
+    [Fact]
+    public void CacheDirUsesSetupPrefixSoServiceStartupDoesNotDeleteIt()
+    {
+        Assert.StartsWith("setup-", Path.GetFileName(Eval.CacheDir), StringComparison.Ordinal);
+    }
 
     [Fact]
     public void FindsTheIsoAndItsPublishedHash()
@@ -80,7 +112,34 @@ public class EvalCenter
     }
 
     [Fact]
-    public void DeletesStaleCachedIsoAndDownloadsAtomicallyViaPartFile()
+    public void CacheHitStillChecksRequiredFreeSpaceAndKeepsIso()
+    {
+        var dir = Directory.CreateTempSubdirectory("vmlab-eval-lowspace-").FullName;
+        try
+        {
+            var payload = Encoding.UTF8.GetBytes("verified-iso-with-low-disk");
+            var expectedHash = Sha256Hex(payload);
+            var cachedPath = Path.Combine(dir, Eval.IsoFileName);
+            var leftoverPart = cachedPath + ".part";
+            File.WriteAllBytes(cachedPath, payload);
+            File.WriteAllText(leftoverPart, "stale-part");
+
+            var handler = new FakeHandler(_ => throw new InvalidOperationException("HTTP download should not run on cache hit"));
+            using var http = new HttpClient(handler);
+
+            var ex = Assert.Throws<IOException>(() =>
+                Eval.Download(dir, http, _ => ("https://software-static.download.prss.microsoft.com/test.iso", expectedHash), extraFreeBytes: long.MaxValue));
+            Assert.Contains("GB free", ex.Message);
+            Assert.Equal(0, handler.Calls);
+            Assert.True(File.Exists(cachedPath));
+            Assert.Equal(payload, File.ReadAllBytes(cachedPath));
+            Assert.False(File.Exists(leftoverPart));
+        }
+        finally { Directory.Delete(dir, true); }
+    }
+
+    [Fact]
+    public void DeletesStaleReadOnlyCachedIsoAndDownloadsAtomicallyViaPartFile()
     {
         var dir = Directory.CreateTempSubdirectory("vmlab-eval-refresh-").FullName;
         try
@@ -90,7 +149,12 @@ public class EvalCenter
             var freshHash = Sha256Hex(freshPayload);
             var cachedPath = Path.Combine(dir, Eval.IsoFileName);
             var partPath = cachedPath + ".part";
+            var unrelatedFile = Path.Combine(dir, "keep-me.txt");
             File.WriteAllBytes(cachedPath, stalePayload);
+            File.SetAttributes(cachedPath, FileAttributes.ReadOnly);
+            File.WriteAllText(partPath, "stale-readonly-part");
+            File.SetAttributes(partPath, FileAttributes.ReadOnly);
+            File.WriteAllText(unrelatedFile, "unrelated");
 
             bool sawPartDuringDownload = false;
             bool isoAbsentDuringDownload = false;
@@ -116,24 +180,36 @@ public class EvalCenter
             Assert.False(File.Exists(partPath));
             Assert.Equal(freshPayload, File.ReadAllBytes(cachedPath));
 
+            // ClearCache removes ISO/.part but keeps non-empty directory when unrelated files exist.
             Eval.ClearCache(dir);
             Assert.False(File.Exists(cachedPath));
+            Assert.True(Directory.Exists(dir));
+            Assert.True(File.Exists(unrelatedFile));
+
+            // Once empty, ClearCache removes the directory itself.
+            File.Delete(unrelatedFile);
+            Eval.ClearCache(dir);
             Assert.False(Directory.Exists(dir));
         }
-        finally { if (Directory.Exists(dir)) Directory.Delete(dir, true); }
+        finally
+        {
+            if (Directory.Exists(dir))
+            {
+                foreach (var f in Directory.GetFiles(dir)) File.SetAttributes(f, FileAttributes.Normal);
+                Directory.Delete(dir, true);
+            }
+        }
     }
 
     [Fact]
-    public void DeletesPartFileWhenDownloadedIsoFailsHashVerification()
+    public void CreatesMissingCacheDirectoryOnFirstDownload()
     {
-        var dir = Directory.CreateTempSubdirectory("vmlab-eval-badhash-").FullName;
+        var root = Directory.CreateTempSubdirectory("vmlab-eval-first-").FullName;
+        var cacheDir = Path.Combine(root, "setup-eval-cache");
         try
         {
-            var payload = Encoding.UTF8.GetBytes("tampered-bytes");
-            var wrongHash = Sha256Hex(Encoding.UTF8.GetBytes("expected-bytes"));
-            var cachedPath = Path.Combine(dir, Eval.IsoFileName);
-            var partPath = cachedPath + ".part";
-
+            var payload = Encoding.UTF8.GetBytes("first-run-iso-payload");
+            var hash = Sha256Hex(payload);
             var handler = new FakeHandler(req => new HttpResponseMessage(HttpStatusCode.OK)
             {
                 RequestMessage = req,
@@ -141,12 +217,103 @@ public class EvalCenter
             });
             using var http = new HttpClient(handler);
 
-            var ex = Assert.Throws<InvalidOperationException>(() =>
-                Eval.Download(dir, http, _ => ("https://software-static.download.prss.microsoft.com/eval.iso", wrongHash), extraFreeBytes: 0));
-            Assert.Contains("SHA-256", ex.Message);
-            Assert.False(File.Exists(partPath));
-            Assert.False(File.Exists(cachedPath));
+            var path = Eval.Download(cacheDir, http, _ => ("https://software-static.download.prss.microsoft.com/eval.iso", hash), extraFreeBytes: 0);
+            Assert.Equal(Path.Combine(cacheDir, Eval.IsoFileName), path);
+            Assert.Equal(payload, File.ReadAllBytes(path));
         }
-        finally { if (Directory.Exists(dir)) Directory.Delete(dir, true); }
+        finally { Directory.Delete(root, true); }
+    }
+
+    [Fact]
+    public void DeletesPartFileWhenDownloadedIsoFailsHashVerificationOrStreamThrows()
+    {
+        var dir = Directory.CreateTempSubdirectory("vmlab-eval-failures-").FullName;
+        try
+        {
+            var payload = Encoding.UTF8.GetBytes("tampered-bytes");
+            var wrongHash = Sha256Hex(Encoding.UTF8.GetBytes("expected-bytes"));
+            var cachedPath = Path.Combine(dir, Eval.IsoFileName);
+            var partPath = cachedPath + ".part";
+
+            var hashHandler = new FakeHandler(req => new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                RequestMessage = req,
+                Content = new ByteArrayContent(payload)
+            });
+            using (var http = new HttpClient(hashHandler))
+            {
+                var ex = Assert.Throws<InvalidOperationException>(() =>
+                    Eval.Download(dir, http, _ => ("https://software-static.download.prss.microsoft.com/eval.iso", wrongHash), extraFreeBytes: 0));
+                Assert.Contains("SHA-256", ex.Message);
+                Assert.False(File.Exists(partPath));
+                Assert.False(File.Exists(cachedPath));
+            }
+
+            var streamHandler = new FakeHandler(req => new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                RequestMessage = req,
+                Content = new StreamContent(new FailingStream(Encoding.UTF8.GetBytes("partial-chunk")))
+            });
+            using (var http = new HttpClient(streamHandler))
+            {
+                var ex = Assert.Throws<IOException>(() =>
+                    Eval.Download(dir, http, _ => ("https://software-static.download.prss.microsoft.com/eval.iso", wrongHash), extraFreeBytes: 0));
+                Assert.Contains("mid-transfer", ex.Message);
+                Assert.False(File.Exists(partPath));
+                Assert.False(File.Exists(cachedPath));
+            }
+        }
+        finally { Directory.Delete(dir, true); }
+    }
+
+    [Fact]
+    public void RejectsJunctionCacheDirAndDirectoryCollisionsWithoutMutatingTarget()
+    {
+        var root = Directory.CreateTempSubdirectory("vmlab-eval-safety-").FullName;
+        var target = Path.Combine(root, "target");
+        var junction = Path.Combine(root, "junction");
+        Directory.CreateDirectory(target);
+        var sentinel = Path.Combine(target, Eval.IsoFileName);
+        File.WriteAllText(sentinel, "do-not-delete");
+        try
+        {
+            using (var p = Process.Start(new ProcessStartInfo("cmd.exe", $"/c mklink /J \"{junction}\" \"{target}\"")
+            { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true })!)
+            {
+                p.WaitForExit();
+                Assert.Equal(0, p.ExitCode);
+            }
+
+            var handler = new FakeHandler(_ => throw new InvalidOperationException("HTTP should not be called for invalid cache paths"));
+            using var http = new HttpClient(handler);
+            var ex = Assert.Throws<InvalidOperationException>(() =>
+                Eval.Download(junction, http, _ => ("https://software-static.download.prss.microsoft.com/eval.iso", new string('a', 64)), extraFreeBytes: 0));
+            Assert.Contains("link", ex.Message);
+            Assert.Equal(0, handler.Calls);
+
+            // ClearCache must refuse to follow a junction and leave target contents untouched.
+            Eval.ClearCache(junction);
+            Assert.True(File.Exists(sentinel));
+
+            // A directory occupying the .iso or .part path must be rejected cleanly.
+            var collisionDir = Path.Combine(root, "collision");
+            var isoAsDir = Path.Combine(collisionDir, Eval.IsoFileName);
+            Directory.CreateDirectory(isoAsDir);
+            var isoDirEx = Assert.Throws<InvalidOperationException>(() =>
+                Eval.Download(collisionDir, http, _ => ("https://software-static.download.prss.microsoft.com/eval.iso", new string('a', 64)), extraFreeBytes: 0));
+            Assert.Contains("folder", isoDirEx.Message);
+            Directory.Delete(isoAsDir);
+
+            var partAsDir = Path.Combine(collisionDir, Eval.IsoFileName + ".part");
+            Directory.CreateDirectory(partAsDir);
+            var partDirEx = Assert.Throws<InvalidOperationException>(() =>
+                Eval.Download(collisionDir, http, _ => ("https://software-static.download.prss.microsoft.com/eval.iso", new string('a', 64)), extraFreeBytes: 0));
+            Assert.Contains("folder", partDirEx.Message);
+        }
+        finally
+        {
+            if (Directory.Exists(junction)) Directory.Delete(junction);
+            if (Directory.Exists(root)) Directory.Delete(root, true);
+        }
     }
 }

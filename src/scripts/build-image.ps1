@@ -281,8 +281,19 @@ function Mount-IsoImage {
     return $null
   }
 
+  $preExisting = $null
+  try { $preExisting = Get-DiskImage -ImagePath $ImagePath -ErrorAction SilentlyContinue } catch { }
+  if ($preExisting -and $preExisting.Attached) {
+    $dl = & $waitForDriveLetter $preExisting 0
+    if ($dl) {
+      Say "ISO is already mounted at ${dl}:; reusing existing mount" | Out-Host
+      return [pscustomobject]@{ DriveLetter = $dl; ShouldDismount = $false }
+    }
+    throw "The ISO '$ImagePath' is already mounted without a drive letter. Dismount it first, then run the command again."
+  }
+
   for ($attempt = 1; $attempt -le $MaxAttempts; $attempt++) {
-    $iso = $null
+    $iso = $null; $retryLog = $null; $finalError = $null
     try {
       $iso = Mount-DiskImage -ImagePath $ImagePath -StorageType ISO -Access ReadOnly -PassThru -ErrorAction Stop
     } catch {
@@ -304,34 +315,33 @@ function Mount-IsoImage {
         $recovered = & $waitForDriveLetter $existing ([Math]::Min($VolumeWaitSeconds, 5))
         if ($recovered) {
           Say "ISO attached at ${recovered}: after transient mount error; continuing" | Out-Host
-          return $recovered
+          return [pscustomobject]@{ DriveLetter = $recovered; ShouldDismount = $true }
         }
       }
 
-      try { Dismount-DiskImage -ImagePath $ImagePath -ErrorAction SilentlyContinue | Out-Null } catch { }
-      if ($attempt -lt $MaxAttempts) {
-        $delay = $RetryDelaySeconds * $attempt
-        Say "Mount-DiskImage failed (attempt $attempt of $MaxAttempts): $msg. Retrying in ${delay}s..." | Out-Host
-        Start-Sleep -Seconds $delay
-        continue
+      $retryLog = "Mount-DiskImage failed (attempt $attempt of $MaxAttempts): $msg"
+      $finalError = if ($isTimeout) {
+        "Windows timed out mounting the ISO after $MaxAttempts attempts (0x80070079). Antivirus software scanning a large ISO or a busy Virtual Disk Service often causes this. Wait a minute and run the command again."
+      } else {
+        "Failed to mount the ISO after $MaxAttempts attempts: $msg. Wait a minute and run the command again."
       }
-      if ($isTimeout) {
-        throw "Windows timed out mounting the ISO after $MaxAttempts attempts (0x80070079). Antivirus software scanning a new 7+ GB ISO or a busy Virtual Disk Service often causes this. Wait a minute and run the command again (vmlab setup --eval reuses the verified ISO)."
-      }
-      throw "Failed to mount the ISO after $MaxAttempts attempts: $msg. Wait a minute and run the command again."
     }
 
-    $dl = & $waitForDriveLetter $iso $VolumeWaitSeconds
-    if ($dl) { return $dl }
+    if (-not $finalError) {
+      $dl = & $waitForDriveLetter $iso $VolumeWaitSeconds
+      if ($dl) { return [pscustomobject]@{ DriveLetter = $dl; ShouldDismount = $true } }
+      $retryLog = "Mounted ISO did not receive a drive letter (attempt $attempt of $MaxAttempts)"
+      $finalError = "Mounted the ISO, but Windows did not assign a drive letter within $VolumeWaitSeconds seconds. Run the command again."
+    }
 
     try { Dismount-DiskImage -ImagePath $ImagePath -ErrorAction SilentlyContinue | Out-Null } catch { }
     if ($attempt -lt $MaxAttempts) {
       $delay = $RetryDelaySeconds * $attempt
-      Say "Mounted ISO did not receive a drive letter (attempt $attempt of $MaxAttempts). Retrying in ${delay}s..." | Out-Host
+      Say "$retryLog. Retrying in ${delay}s..." | Out-Host
       Start-Sleep -Seconds $delay
       continue
     }
-    throw "Mounted the ISO, but Windows did not assign a drive letter within $VolumeWaitSeconds seconds. Run the command again."
+    throw $finalError
   }
 }
 function Remove-BuildVmAndDisk([guid]$VmId, [string]$DiskPath, [bool]$DeleteDisk) {
@@ -352,8 +362,10 @@ New-Item -ItemType Directory -Force (Split-Path $Out) | Out-Null
 
 if ($Image -match '\.iso$') {
   Say "Reading $Image"
+  $mount = $null
   try {
-    $dl = Mount-IsoImage -ImagePath $Image
+    $mount = Mount-IsoImage -ImagePath $Image
+    $dl = $mount.DriveLetter
     $wim = "${dl}:\sources\install.wim"; if (-not (Test-Path $wim)) { $wim = "${dl}:\sources\install.esd" }
     $all = Get-WindowsImage -ImagePath $wim
     $pick = ($all | Where-Object ImageName -match 'Enterprise(?! N)' | Select-Object -First 1), ($all | Where-Object ImageName -match 'Pro(?! N)' | Select-Object -First 1), $all[0] | Where-Object { $_ } | Select-Object -First 1
@@ -390,7 +402,7 @@ if ($Image -match '\.iso$') {
       if ($LASTEXITCODE -ne 0) { throw ("bcdboot failed ($LASTEXITCODE): $bcdOut" + $(if ($imgErr) { " (after $imgErr)" })) }
     }
     } finally { Dismount-VHD -Path $Out }
-  } finally { Dismount-DiskImage -ImagePath $Image -ErrorAction SilentlyContinue | Out-Null }
+  } finally { if ($mount -and $mount.ShouldDismount) { Dismount-DiskImage -ImagePath $Image -ErrorAction SilentlyContinue | Out-Null } }
 } elseif ($Image -match '\.vhdx?$') {
   Say "Copying $Image"
   Copy-Item $Image $Out
