@@ -78,7 +78,7 @@ static class Cli
             case "exec":
                 {
                     var p = ParseExecArgs(a);
-                    if (p.Help) return Program.Usage();
+                    if (p.Help) return Program.Print(Help.ForCommand("exec")!);
                     return await Job(p.Vm, new JsonObject { ["verb"] = p.Admin ? "exec-admin" : "exec", ["name"] = p.Vm, ["script"] = p.Script, ["timeout"] = p.Timeout }, p.Timeout, p.Json);
                 }
             case "cp":
@@ -89,7 +89,7 @@ static class Cli
             case "ui":
                 {
                     var p = ParseUiArgs(a);
-                    if (p.Help) return Program.Usage();
+                    if (p.Help) return Program.Print(Help.ForCommand("ui")!);
                     return await Job(p.Vm, new JsonObject { ["verb"] = "ui", ["name"] = p.Vm, ["args"] = new JsonArray(p.Args.Select(x => (JsonNode)x).ToArray()), ["timeout"] = p.Timeout }, p.Timeout, p.Json);
                 }
             case "record":
@@ -149,8 +149,7 @@ static class Cli
                     var r = Client.Check(await Client.Call(new JsonObject { ["verb"] = "list" }));
                     var vms = r["vms"]!.AsArray();
                     if (json) { Console.WriteLine(vms.ToJsonString()); return 0; }
-                    if (vms.Count == 0) { Console.WriteLine("no VMs"); return 0; }
-                    foreach (var v in vms) Console.WriteLine(ListLine(v!.AsObject()));
+                    Console.WriteLine(FormatListTable(vms));
                     return 0;
                 }
             case "status":
@@ -158,25 +157,11 @@ static class Cli
                     if (a.Length != 1) throw new ArgumentException("usage: vmlab status");
                     var r = Client.Check(await Client.Call(new JsonObject { ["verb"] = "ping" }, 10));
                     var list = Client.Check(await Client.Call(new JsonObject { ["verb"] = "list" }));
-                    var load = StatusLoad(list["vms"]!.AsArray());
-                    var images = r["images"]?.AsArray() ?? [];
-                    var sbState = list["standby"]?.GetValue<string>() ?? (r["standbyEnabled"]?.GetValue<bool>() == true ? "idle" : "off");
-                    var sbText = FormatStandbyStatus(sbState, r["defaultImage"]?.GetValue<string>());
-                    Console.WriteLine($"vmlab service {r["version"]} is running. {load}{sbText} {images.Count} image{(images.Count == 1 ? "" : "s")} (default: {r["defaultImage"]}; see vmlab images).");
-                    foreach (var i in images)
-                        if (DateTime.TryParse(i!["evalExpires"]?.GetValue<string>(), out var expires))
-                        {
-                            var renew = $"vmlab setup --eval{(i["name"]!.GetValue<string>() == Config.DefaultName ? "" : $" --name {i["name"]}")} --force";
-                            Console.WriteLine((expires - DateTime.Today).Days is var left and > 0
-                                ? $"Image '{i["name"]}' is the Windows 11 Enterprise evaluation: {left} days left (until {expires:yyyy-MM-dd}). Renew: {renew}"
-                                : $"Image '{i["name"]}', the Windows 11 Enterprise evaluation, expired on {expires:yyyy-MM-dd}; Windows in its VMs shuts down every hour. Renew: {renew}");
-                        }
-                    if (r["version"]?.GetValue<string>() != Program.Version)
-                        Console.WriteLine($"Note: this vmlab.exe is {Program.Version} but the service is {r["version"]}. To use {Program.Version} everywhere: vmlab setup");
+                    Console.WriteLine(FormatStatus(r, list, Program.Version));
                     return 0;
                 }
             default:
-                throw new ArgumentException($"unknown command '{a[0]}'. Run 'vmlab help'.");
+                throw new ArgumentException(Help.UnknownCommandMessage(a[0]));
         }
     }
 
@@ -482,6 +467,37 @@ static class Cli
     internal static string ListLine(JsonObject v) =>
         $"{v["name"],-24} {v["state"],-8} {v["uptime"],4} min  {Cores(v["cpu"]),-8} {Memory(v),-14}  {v["image"]}{(v["windows"] is { } w ? $" ({w})" : "")}";
 
+    internal static string FormatListTable(JsonArray vms)
+    {
+        if (vms.Count == 0) return "no VMs";
+        var rows = vms.Select(node =>
+        {
+            var v = node!.AsObject();
+            var image = $"{v["image"]}{(v["windows"] is { } w ? $" ({w})" : "")}";
+            return (
+                Name: v["name"]?.GetValue<string>() ?? "",
+                State: v["state"]?.GetValue<string>() ?? "",
+                Uptime: $"{v["uptime"]} min",
+                Cpu: Cores(v["cpu"]),
+                Mem: Memory(v),
+                Image: image);
+        }).ToList();
+
+        int wName = Math.Max("NAME".Length, rows.Max(r => r.Name.Length));
+        int wState = Math.Max("STATE".Length, rows.Max(r => r.State.Length));
+        int wUptime = Math.Max("UPTIME".Length, rows.Max(r => r.Uptime.Length));
+        int wCpu = Math.Max("CPU".Length, rows.Max(r => r.Cpu.Length));
+        int wMem = Math.Max("MEMORY".Length, rows.Max(r => r.Mem.Length));
+
+        var lines = new List<string>(rows.Count + 1)
+        {
+            $"{"NAME".PadRight(wName)}  {"STATE".PadRight(wState)}  {"UPTIME".PadRight(wUptime)}  {"CPU".PadRight(wCpu)}  {"MEMORY".PadRight(wMem)}  IMAGE",
+        };
+        foreach (var r in rows)
+            lines.Add($"{r.Name.PadRight(wName)}  {r.State.PadRight(wState)}  {r.Uptime.PadRight(wUptime)}  {r.Cpu.PadRight(wCpu)}  {r.Mem.PadRight(wMem)}  {r.Image}");
+        return string.Join(Environment.NewLine, lines);
+    }
+
     static string RunningMemSummary(List<JsonNode?> vms)
     {
         var totalMax = vms.Sum(v => v!["memGB"]?.GetValue<int>() ?? 0);
@@ -510,14 +526,61 @@ static class Cli
             : $"{vms.Count} VM{(vms.Count == 1 ? "" : "s")} running ({vms.Sum(v => v!["cpu"]?.GetValue<int>() ?? 0)} cores, {RunningMemSummary(vms)}){sleepNote}.";
     }
 
-    internal static string FormatStandbyStatus(string sbState, string? defaultImage) => sbState switch
+    static string StandbyDetail(string sbState, string? defaultImage) => sbState switch
     {
-        "ready" => $" Standby: ready ({defaultImage}).",
-        "preparing" => $" Standby: preparing ({defaultImage}).",
-        "paused-low-ram" => " Standby: paused (<=16 GB RAM; resumes when no VMs are running).",
-        "idle" => " Standby: on (prepares when idle).",
-        _ => " Standby: off.",
+        "ready" => $"ready ({defaultImage})",
+        "preparing" => $"preparing ({defaultImage})",
+        "paused-low-ram" => "paused (<=16 GB RAM; resumes when no VMs are running)",
+        "idle" => "on (prepares when idle)",
+        _ => "off",
     };
+
+    internal static string FormatStandbyStatus(string sbState, string? defaultImage) =>
+        $" Standby: {StandbyDetail(sbState, defaultImage)}.";
+
+    internal static string FormatStatus(JsonObject ping, JsonObject list, string cliVersion, DateTime? today = null)
+    {
+        var now = (today ?? DateTime.Today).Date;
+        var serviceVersion = ping["version"]?.GetValue<string>() ?? "unknown";
+        var defaultImage = ping["defaultImage"]?.GetValue<string>();
+        var images = ping["images"]?.AsArray() ?? [];
+        var sbState = list["standby"]?.GetValue<string>() ?? (ping["standbyEnabled"]?.GetValue<bool>() == true ? "idle" : "off");
+        var load = StatusLoad(list["vms"]!.AsArray()).TrimEnd('.');
+        var imageSummary = images.Count == 0
+            ? "0 installed (run 'vmlab setup --eval' or 'vmlab setup --image <file>')"
+            : $"{images.Count} installed (default: {defaultImage}; see 'vmlab images')";
+
+        var lines = new List<string>
+        {
+            $"Service:  running (v{serviceVersion})",
+            $"VMs:      {load}",
+            $"Standby:  {StandbyDetail(sbState, defaultImage)}",
+            $"Images:   {imageSummary}",
+        };
+
+        var notes = new List<string>();
+        foreach (var i in images)
+        {
+            if (DateTime.TryParse(i!["evalExpires"]?.GetValue<string>(), CultureInfo.InvariantCulture, DateTimeStyles.None, out var expires))
+            {
+                var name = i["name"]!.GetValue<string>();
+                var renew = $"vmlab setup --eval{(name == Config.DefaultName ? "" : $" --name {name}")} --force";
+                notes.Add((expires.Date - now).Days is var left and > 0
+                    ? $"Note: Image '{name}' eval has {left} {(left == 1 ? "day" : "days")} left (until {expires:yyyy-MM-dd})."
+                    : $"Note: Image '{name}' eval expired on {expires:yyyy-MM-dd} (VMs shut down every hour).");
+                notes.Add($"      Renew: {renew}");
+            }
+        }
+        if (serviceVersion != cliVersion)
+            notes.Add($"Note: CLI is {cliVersion} but service is {serviceVersion}. Update with: vmlab setup");
+
+        if (notes.Count > 0)
+        {
+            lines.Add("");
+            lines.AddRange(notes);
+        }
+        return string.Join(Environment.NewLine, lines);
+    }
 
     internal static string RecordSummary(JsonObject r, string file) =>
         $"Saved {file}: {r["seconds"]} s, {r["frames"]} frames ({r["fps"]} fps), {r["width"]}x{r["height"]}, {(r["bytes"]?.GetValue<long>() ?? 0) / 1024.0 / 1024:F1} MB" +
