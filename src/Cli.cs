@@ -464,9 +464,6 @@ static class Cli
         return $"{mem} GB";
     }
 
-    internal static string ListLine(JsonObject v) =>
-        $"{v["name"],-24} {v["state"],-8} {v["uptime"],4} min  {Cores(v["cpu"]),-8} {Memory(v),-14}  {v["image"]}{(v["windows"] is { } w ? $" ({w})" : "")}";
-
     internal static string FormatListTable(JsonArray vms)
     {
         if (vms.Count == 0) return "no VMs";
@@ -526,7 +523,7 @@ static class Cli
             : $"{vms.Count} VM{(vms.Count == 1 ? "" : "s")} running ({vms.Sum(v => v!["cpu"]?.GetValue<int>() ?? 0)} cores, {RunningMemSummary(vms)}){sleepNote}.";
     }
 
-    static string StandbyDetail(string sbState, string? defaultImage) => sbState switch
+    internal static string StandbyDetail(string sbState, string? defaultImage) => sbState switch
     {
         "ready" => $"ready ({defaultImage})",
         "preparing" => $"preparing ({defaultImage})",
@@ -535,10 +532,7 @@ static class Cli
         _ => "off",
     };
 
-    internal static string FormatStandbyStatus(string sbState, string? defaultImage) =>
-        $" Standby: {StandbyDetail(sbState, defaultImage)}.";
-
-    internal static string FormatStatus(JsonObject ping, JsonObject list, string cliVersion, DateTime? today = null)
+    internal static string FormatStatus(JsonObject ping, JsonObject list, string cliVersion, DateTime? today = null, string? processPath = null)
     {
         var now = (today ?? DateTime.Today).Date;
         var serviceVersion = ping["version"]?.GetValue<string>() ?? "unknown";
@@ -572,7 +566,7 @@ static class Cli
             }
         }
         if (serviceVersion != cliVersion)
-            notes.Add($"Note: CLI is {cliVersion} but service is {serviceVersion}. Update with: vmlab setup");
+            notes.Add($"Note: CLI is {cliVersion} but service is {serviceVersion}. Update with: {Help.SetupExecutable(processPath)} setup");
 
         if (notes.Count > 0)
         {

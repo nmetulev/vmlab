@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 using System.Text.Json.Nodes;
 using Xunit;
 
@@ -331,30 +332,36 @@ public class CliHelpAndFormatting
     [Fact]
     public void RootHelpShowsGroupedCommandsGetStartedAndSmartSetupExecutable()
     {
-        var installed = Help.Root(@"C:\Program Files\vmlab\vmlab.exe");
-        Assert.StartsWith($"vmlab {Program.Version} - throwaway Windows VMs on Hyper-V", installed);
-        Assert.Contains("Get started:", installed);
-        Assert.Contains("  vmlab setup --eval", installed);
-        Assert.Contains("Work in a VM:", installed);
-        Assert.Contains("Manage VMs:", installed);
-        Assert.Contains("Images & setup:", installed);
-        Assert.Contains("Run 'vmlab <command> --help' for options and examples.", installed);
+        var installedX64 = Help.Root(@"C:\Program Files\vmlab\vmlab.exe", Architecture.X64);
+        Assert.StartsWith($"vmlab {Program.Version} - throwaway Windows VMs on Hyper-V", installedX64);
+        Assert.Contains("Get started:", installedX64);
+        Assert.Contains("  vmlab setup --eval", installedX64);
+        Assert.Contains("Work in a VM:", installedX64);
+        Assert.Contains("Manage VMs:", installedX64);
+        Assert.Contains("Images & setup:", installedX64);
+        Assert.Contains("Run 'vmlab <command> --help' for options and examples.", installedX64);
 
-        // Uninstalled downloaded binary uses its own exe name in the setup step.
-        var portableX64 = Help.Root(@"C:\Users\alice\Downloads\vmlab-x64.exe");
+        // Uninstalled downloaded x64 binary uses its own exe name in the setup step.
+        var portableX64 = Help.Root(@"C:\Users\alice\Downloads\vmlab-x64.exe", Architecture.X64);
         Assert.Contains(@"  .\vmlab-x64.exe setup --eval", portableX64);
         Assert.Contains("  vmlab new myvm", portableX64);
 
-        var portableArm = Help.Root(@"C:\Users\alice\Downloads\vmlab-arm64.exe");
-        Assert.Contains(@"  .\vmlab-arm64.exe setup --eval", portableArm);
+        // H2: Arm64 (by binary name or OS architecture) leads with --image instead of x64-only --eval.
+        var portableArm = Help.Root(@"C:\Users\alice\Downloads\vmlab-arm64.exe", Architecture.X64);
+        Assert.Contains(@"  .\vmlab-arm64.exe setup --image <iso>", portableArm);
+        Assert.DoesNotContain("setup --eval", portableArm);
+
+        var installedArm = Help.Root(@"C:\Program Files\vmlab\vmlab.exe", Architecture.Arm64);
+        Assert.Contains("  vmlab setup --image <iso>", installedArm);
+        Assert.DoesNotContain("setup --eval", installedArm);
 
         // Non-vmlab hosts (e.g. dotnet/testhost) fall back to 'vmlab'.
         Assert.Equal("vmlab", Help.SetupExecutable(@"C:\Program Files\dotnet\dotnet.exe"));
         Assert.Equal("vmlab", Help.SetupExecutable(@"C:\Program Files\vmlab\vmlab.exe"));
         Assert.Equal(@".\vmlab-x64.exe", Help.SetupExecutable(@"D:\bin\vmlab-x64.exe"));
 
-        // Every root help line fits comfortably within 85 columns.
-        foreach (var text in new[] { installed, portableX64, portableArm })
+        // Every root help line fits comfortably within 85 columns on both x64 and Arm64.
+        foreach (var text in new[] { installedX64, portableX64, portableArm, installedArm })
             foreach (var line in text.Split('\n'))
                 Assert.True(line.TrimEnd('\r').Length <= 85, $"Line exceeds 85 columns ({line.TrimEnd('\r').Length}): {line}");
     }
@@ -365,8 +372,8 @@ public class CliHelpAndFormatting
         Assert.Equal(19, Help.Commands.Count);
         foreach (var cmd in Help.Commands)
         {
-            var viaHelp = Help.ForArgs(["help", cmd], @"C:\Program Files\vmlab\vmlab.exe");
-            var viaFlag = Help.ForArgs([cmd, "--help"], @"C:\Program Files\vmlab\vmlab.exe");
+            var viaHelp = Help.ForArgs(["help", cmd], @"C:\Program Files\vmlab\vmlab.exe", Architecture.X64);
+            var viaFlag = Help.ForArgs([cmd, "--help"], @"C:\Program Files\vmlab\vmlab.exe", Architecture.X64);
             Assert.Equal(viaHelp, viaFlag);
             Assert.Contains("Usage:", viaHelp);
             Assert.Contains("Options:", viaHelp);
@@ -375,16 +382,45 @@ public class CliHelpAndFormatting
                 Assert.True(line.TrimEnd('\r').Length <= 85, $"'{cmd}' help line exceeds 85 columns ({line.TrimEnd('\r').Length}): {line}");
         }
 
-        // No-args, --help, and bare 'help' all render root help.
-        var root = Help.Root(@"C:\Program Files\vmlab\vmlab.exe");
-        Assert.Equal(root, Help.ForArgs([], @"C:\Program Files\vmlab\vmlab.exe"));
-        Assert.Equal(root, Help.ForArgs(["--help"], @"C:\Program Files\vmlab\vmlab.exe"));
-        Assert.Equal(root, Help.ForArgs(["help"], @"C:\Program Files\vmlab\vmlab.exe"));
-        Assert.Equal(root, Help.ForArgs(["help", "--help"], @"C:\Program Files\vmlab\vmlab.exe"));
+        // No-args, --help, bare 'help', 'help help', 'help version', and 'version --help' all render root help (M4, L5).
+        var root = Help.Root(@"C:\Program Files\vmlab\vmlab.exe", Architecture.X64);
+        foreach (var argv in new[]
+        {
+            Array.Empty<string>(),
+            ["--help"],
+            ["help"],
+            ["help", "--help"],
+            ["help", "help"],
+            ["help", "HELP"],
+            ["help", "version"],
+            ["help", "--version"],
+            ["version", "--help"],
+            ["--version", "--help"],
+        })
+        {
+            Assert.Equal(root, Help.ForArgs(argv, @"C:\Program Files\vmlab\vmlab.exe", Architecture.X64));
+        }
 
-        // Setup per-command help also adapts to uninstalled binary name.
-        var setupPortable = Help.ForArgs(["setup", "--help"], @"C:\Downloads\vmlab-x64.exe");
-        Assert.Contains(@".\vmlab-x64.exe setup --eval", setupPortable);
+        // Multi-argument help routing resolves to the command's help page (L5).
+        Assert.Equal(Help.ForCommand("image"), Help.ForArgs(["image", "save", "--help"]));
+        Assert.Equal(Help.ForCommand("cp"), Help.ForArgs(["cp", "--json", "--help"]));
+
+        // Setup per-command help adapts to uninstalled binary name, documents --provision, and leads with --image on Arm64 (H2).
+        var setupPortableX64 = Help.ForArgs(["setup", "--help"], @"C:\Downloads\vmlab-x64.exe", Architecture.X64);
+        Assert.Contains(@".\vmlab-x64.exe setup --eval", setupPortableX64);
+        Assert.Contains("--provision <file>", setupPortableX64);
+
+        var setupPortableArm = Help.ForArgs(["setup", "--help"], @"C:\Downloads\vmlab-arm64.exe", Architecture.Arm64);
+        Assert.Contains(@".\vmlab-arm64.exe setup --image .\win11-arm64.iso", setupPortableArm);
+        Assert.Contains("--provision <file>", setupPortableArm);
+        Assert.DoesNotContain(@".\vmlab-arm64.exe setup --eval", setupPortableArm);
+        foreach (var line in setupPortableArm.Split('\n'))
+            Assert.True(line.TrimEnd('\r').Length <= 85, $"Arm64 setup help line exceeds 85 columns ({line.TrimEnd('\r').Length}): {line}");
+
+        // M5: record --help does not claim click highlights (disabled in Recorder).
+        var recordHelp = Help.ForArgs(["record", "--help"]);
+        Assert.Contains("--cursor", recordHelp);
+        Assert.DoesNotContain("click highlight", recordHelp, StringComparison.OrdinalIgnoreCase);
     }
 
     [Fact]
@@ -413,6 +449,7 @@ public class CliHelpAndFormatting
     [Theory]
     [InlineData("ls", "list")]
     [InlineData("ps", "list")]
+    [InlineData("vm", "list")]
     [InlineData("shot", "screenshot")]
     [InlineData("snap", "screenshot")]
     [InlineData("delete", "rm")]
@@ -429,12 +466,17 @@ public class CliHelpAndFormatting
     [InlineData("install", "setup")]
     [InlineData("LS", "list")]
     [InlineData("lst", "list")]
+    [InlineData("lisst", "list")]
+    [InlineData("lisk", "list")]
     [InlineData("lsit", "list")]
     [InlineData("statu", "status")]
     [InlineData("exce", "exec")]
     [InlineData("recrod", "record")]
     [InlineData("screnshot", "screenshot")]
     [InlineData("uninstal", "uninstall")]
+    [InlineData("mr", "rm")]
+    [InlineData("pc", "cp")]
+    [InlineData("iu", "ui")]
     public void UnknownCommandSuggestsAliasesAndSingleEditTypos(string input, string expected)
     {
         Assert.Equal(expected, Help.SuggestCommand(input));
@@ -447,10 +489,33 @@ public class CliHelpAndFormatting
     }
 
     [Theory]
+    [InlineData("restart")]
+    [InlineData("reboot")]
+    [InlineData("RESTART")]
+    public void RestartAndRebootNeverSuggestDestructiveResetDirectly(string input)
+    {
+        // H1: restart/reboot must not steer users straight to destructive 'vmlab reset'.
+        Assert.Null(Help.SuggestCommand(input));
+        var msg = Help.UnknownCommandMessage(input);
+        Assert.DoesNotContain("Did you mean 'vmlab reset'", msg);
+        Assert.Contains("vmlab stop <vm>", msg);
+        Assert.Contains("vmlab start <vm>", msg);
+    }
+
+    [Theory]
     [InlineData("completely-unknown")]
     [InlineData("foobar")]
     [InlineData("-m")]
     [InlineData("--bogus")]
+    [InlineData("save")]
+    [InlineData("purge")]
+    [InlineData("r")]
+    [InlineData("am")]
+    [InlineData("lsix")]
+    [InlineData("tsil")]
+    [InlineData("listxx")]
+    [InlineData("")]
+    [InlineData("   ")]
     public void UnknownCommandWithoutCloseMatchOmitsSuggestion(string input)
     {
         Assert.Null(Help.SuggestCommand(input));
@@ -458,7 +523,7 @@ public class CliHelpAndFormatting
     }
 
     [Fact]
-    public void ListTableAlignsColumnsForLongNamesAndStaticMemoryAndPreservesEmptyMessage()
+    public void ListTableAlignsColumnsForLongNamesShortValuesAndMissingWindows()
     {
         Assert.Equal("no VMs", Cli.FormatListTable([]));
 
@@ -508,10 +573,28 @@ public class CliHelpAndFormatting
         Assert.Equal(memCol, lines[2].IndexOf("16 GB (static)", StringComparison.Ordinal));
         Assert.Equal(imgCol, lines[1].IndexOf("default (Windows 11", StringComparison.Ordinal));
         Assert.Equal(imgCol, lines[2].IndexOf("win10 (Windows 10", StringComparison.Ordinal));
+
+        // L6: Rows narrower than headers still pad to header width, and missing 'windows' omits parentheses.
+        var shortVm = new JsonArray(
+            new JsonObject
+            {
+                ["name"] = "a",
+                ["state"] = "Off",
+                ["uptime"] = 0,
+                ["cpu"] = 1,
+                ["memGB"] = 4,
+                ["image"] = "default",
+            });
+        var shortLines = Cli.FormatListTable(shortVm).Split(Environment.NewLine);
+        Assert.Equal(2, shortLines.Length);
+        Assert.Equal(shortLines[0].IndexOf("STATE", StringComparison.Ordinal), shortLines[1].IndexOf("Off", StringComparison.Ordinal));
+        Assert.Equal(shortLines[0].IndexOf("IMAGE", StringComparison.Ordinal), shortLines[1].IndexOf("default", StringComparison.Ordinal));
+        Assert.EndsWith("default", shortLines[1]);
+        Assert.DoesNotContain("()", shortLines[1]);
     }
 
     [Fact]
-    public void StatusFormatsMultiLineSummaryWithOptionalEvalAndVersionNotes()
+    public void StatusFormatsMultiLineSummaryWithOptionalEvalStandbyAndVersionNotes()
     {
         var ping = new JsonObject
         {
@@ -543,7 +626,7 @@ public class CliHelpAndFormatting
         Assert.Contains("Renew: vmlab setup --eval --name old-eval --force", output);
         Assert.DoesNotContain("CLI is", output);
 
-        // Version mismatch adds a note; clean status with no eval/mismatch has exactly 4 lines.
+        // L3: Version mismatch adapts to portable binary name; clean status with no eval/mismatch has exactly 4 lines.
         var cleanPing = new JsonObject
         {
             ["version"] = "0.4.0",
@@ -551,10 +634,38 @@ public class CliHelpAndFormatting
             ["images"] = new JsonArray(new JsonObject { ["name"] = "default" }),
         };
         var cleanList = new JsonObject { ["standby"] = "off", ["vms"] = new JsonArray() };
-        var mismatch = Cli.FormatStatus(cleanPing, cleanList, cliVersion: "0.5.0", today: new DateTime(2026, 12, 10));
-        Assert.Contains("Note: CLI is 0.5.0 but service is 0.4.0. Update with: vmlab setup", mismatch);
+        var mismatch = Cli.FormatStatus(cleanPing, cleanList, cliVersion: "0.5.0", today: new DateTime(2026, 12, 10), processPath: @"C:\Downloads\vmlab-x64.exe");
+        Assert.Contains(@"Note: CLI is 0.5.0 but service is 0.4.0. Update with: .\vmlab-x64.exe setup", mismatch);
 
         var matched = Cli.FormatStatus(cleanPing, cleanList, cliVersion: "0.4.0", today: new DateTime(2026, 12, 10));
         Assert.Equal(4, matched.Split(Environment.NewLine).Length);
+
+        // M8: 0 images, standbyEnabled fallback (true/false), preparing, paused-low-ram, and 1-day/0-day eval expiry.
+        var zeroImagesPing = new JsonObject { ["version"] = "0.5.0", ["standbyEnabled"] = true, ["images"] = new JsonArray() };
+        var fallbackOn = Cli.FormatStatus(zeroImagesPing, new JsonObject { ["vms"] = new JsonArray() }, cliVersion: "0.5.0");
+        Assert.Contains("Standby:  on (prepares when idle)", fallbackOn);
+        Assert.Contains("Images:   0 installed (run 'vmlab setup --eval' or 'vmlab setup --image <file>')", fallbackOn);
+
+        var fallbackOff = Cli.FormatStatus(
+            new JsonObject { ["version"] = "0.5.0", ["standbyEnabled"] = false, ["images"] = new JsonArray() },
+            new JsonObject { ["vms"] = new JsonArray() },
+            cliVersion: "0.5.0");
+        Assert.Contains("Standby:  off", fallbackOff);
+
+        var preparing = Cli.FormatStatus(
+            new JsonObject { ["version"] = "0.5.0", ["defaultImage"] = "default", ["images"] = new JsonArray(new JsonObject { ["name"] = "default", ["evalExpires"] = "2026-12-11" }) },
+            new JsonObject { ["standby"] = "preparing", ["vms"] = new JsonArray() },
+            cliVersion: "0.5.0",
+            today: new DateTime(2026, 12, 10));
+        Assert.Contains("Standby:  preparing (default)", preparing);
+        Assert.Contains("has 1 day left (until 2026-12-11)", preparing);
+
+        var pausedAndDayZero = Cli.FormatStatus(
+            new JsonObject { ["version"] = "0.5.0", ["defaultImage"] = "default", ["images"] = new JsonArray(new JsonObject { ["name"] = "default", ["evalExpires"] = "2026-12-10" }) },
+            new JsonObject { ["standby"] = "paused-low-ram", ["vms"] = new JsonArray() },
+            cliVersion: "0.5.0",
+            today: new DateTime(2026, 12, 10));
+        Assert.Contains("Standby:  paused (<=16 GB RAM; resumes when no VMs are running)", pausedAndDayZero);
+        Assert.Contains("eval expired on 2026-12-10", pausedAndDayZero);
     }
 }

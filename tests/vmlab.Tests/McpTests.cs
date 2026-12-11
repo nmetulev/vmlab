@@ -86,7 +86,7 @@ public class McpMessages
         Assert.Equal("1 VM running (4 cores, 2.5/4 GB) (1 sleeping).", Cli.StatusLoad(new JsonArray(
             new JsonObject { ["state"] = "Running", ["cpu"] = 4, ["memGB"] = 4, ["memAssignedMB"] = 2560, ["dynamicMemory"] = true },
             new JsonObject { ["state"] = "Saved", ["cpu"] = 4, ["memGB"] = 4, ["memAssignedMB"] = 0, ["dynamicMemory"] = true })));
-        Assert.Contains("paused (<=16 GB RAM", Cli.FormatStandbyStatus("paused-low-ram", "default"));
+        Assert.Contains("paused (<=16 GB RAM", Cli.StandbyDetail("paused-low-ram", "default"));
     }
 
     [Fact]
