@@ -55,7 +55,8 @@ static class Program
                                               [--fps <n>] [--max-edge <px>] [--cursor] [--duration-sec <n>]
           vmlab record <vm> --stop <file.mp4> stop and save the recording
           vmlab open <vm>                     open the VM's window (needs Hyper-V Administrators)
-          vmlab stop <vm> / vmlab start <vm>  shut down cleanly, keeping the disk / start again
+          vmlab sleep <vm>                    save memory to disk (0 MB RAM, 0% CPU); wake fast with start
+          vmlab stop <vm> / vmlab start <vm>  shut down cleanly, keeping the disk / start or wake again
           vmlab reset <vm>                    reset a VM back to a clean post-boot desktop state
           vmlab rm <vm>... | --all            delete VMs
           vmlab list [--json]                 list your VMs, with their image and Windows build

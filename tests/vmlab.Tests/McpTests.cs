@@ -26,6 +26,98 @@ public class McpMessages
         Assert.Equal(false, reset["annotations"]?["readOnlyHint"]?.GetValue<bool>());
         Assert.Contains("vm", reset["inputSchema"]?["required"]?.AsArray().Select(x => x!.GetValue<string>()) ?? []);
     }
+
+    [Fact]
+    public void ToolsIncludeVmSleepAndServiceSupportsSleepLifecycle()
+    {
+        var sleep = Mcp.Tools().Select(t => t!.AsObject()).FirstOrDefault(t => t["name"]?.GetValue<string>() == "vm_sleep");
+        Assert.NotNull(sleep);
+        Assert.Equal(false, sleep!["annotations"]?["destructiveHint"]?.GetValue<bool>());
+        Assert.Equal(false, sleep["annotations"]?["readOnlyHint"]?.GetValue<bool>());
+        Assert.Contains("vm", sleep["inputSchema"]?["required"]?.AsArray().Select(x => x!.GetValue<string>()) ?? []);
+
+        var (savedText, savedErr) = Mcp.Format("vm_sleep", new JsonObject { ["vm"] = "demo" }, new JsonObject { ["ok"] = true, ["alreadySaved"] = false });
+        Assert.False(savedErr);
+        Assert.Contains("0 MB RAM", savedText);
+        Assert.Contains("vm_start", savedText);
+
+        var (alreadyText, alreadyErr) = Mcp.Format("vm_sleep", new JsonObject { ["vm"] = "demo" }, new JsonObject { ["ok"] = true, ["alreadySaved"] = true });
+        Assert.False(alreadyErr);
+        Assert.Contains("already sleeping", alreadyText);
+
+        Assert.Contains("0 MB RAM", Cli.SleepMessage("demo", new JsonObject { ["alreadySaved"] = false }));
+        Assert.Contains("already sleeping", Cli.SleepMessage("demo", new JsonObject { ["alreadySaved"] = true }));
+
+        Assert.Contains("sleep", PipeServer.Verbs);
+        Assert.True(PipeServer.ShouldBumpVmGen("sleep"));
+        Assert.False(PipeServer.ShouldBumpVmGen("exec"));
+        Assert.True(PipeServer.ShouldDropWorkerAffinity("sleep"));
+        Assert.False(PipeServer.ShouldDropWorkerAffinity("exec"));
+        Assert.False(PipeServer.ShouldDropWorkerAffinity("start"));
+        Assert.True(PipeServer.ShouldScheduleStandbyReplenish("sleep"));
+        Assert.True(PipeServer.ShouldScheduleStandbyReplenish("stop"));
+        Assert.False(PipeServer.ShouldScheduleStandbyReplenish("exec"));
+
+        // M6: Behavioral worker-affinity tracking and eviction.
+        var known = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        PipeServer.UpdateWorkerAffinity(known, "demo", dropAffinity: false);
+        PipeServer.UpdateWorkerAffinity(known, "vmlab-standby-abc123", dropAffinity: false);
+        Assert.Single(known);
+        Assert.Contains("demo", known);
+        PipeServer.UpdateWorkerAffinity(known, "demo", dropAffinity: true);
+        Assert.Empty(known);
+
+        // L1: MCP error formatting maps CLI verbs to MCP tool names.
+        var (errText, isErr) = Mcp.Format("vm_exec", new JsonObject { ["vm"] = "demo" }, new JsonObject
+        {
+            ["ok"] = false,
+            ["error"] = "VM 'demo' is sleeping; run 'vmlab start demo' to wake it",
+        });
+        Assert.True(isErr);
+        Assert.Contains("vm_start demo", errText);
+        Assert.DoesNotContain("vmlab start", errText);
+        Assert.Equal("run 'vm_start demo', then 'vm_stop demo'", Mcp.FormatError("run 'vmlab start demo', then 'vmlab stop demo'"));
+
+        // M3 + L3: Status load and standby formatting (including sleeping Dynamic Memory VMs and <=16 GB paused state).
+        Assert.Equal("No VMs running.", Cli.StatusLoad([]));
+        Assert.Equal("No VMs running (2 sleeping).", Cli.StatusLoad(new JsonArray(
+            new JsonObject { ["state"] = "Saved", ["cpu"] = 4, ["memGB"] = 4, ["memAssignedMB"] = 0, ["dynamicMemory"] = true },
+            new JsonObject { ["state"] = "Saved", ["cpu"] = 4, ["memGB"] = 4, ["memAssignedMB"] = 0, ["dynamicMemory"] = true })));
+        Assert.Equal("1 VM running (4 cores, 2.5/4 GB) (1 sleeping).", Cli.StatusLoad(new JsonArray(
+            new JsonObject { ["state"] = "Running", ["cpu"] = 4, ["memGB"] = 4, ["memAssignedMB"] = 2560, ["dynamicMemory"] = true },
+            new JsonObject { ["state"] = "Saved", ["cpu"] = 4, ["memGB"] = 4, ["memAssignedMB"] = 0, ["dynamicMemory"] = true })));
+        Assert.Contains("paused (<=16 GB RAM", Cli.FormatStandbyStatus("paused-low-ram", "default"));
+    }
+
+    [Fact]
+    public async Task LowRamStandbyPrepareTrackerCancelsInFlightPrepareAndWaitsForCleanup()
+    {
+        Assert.True(PipeServer.ShouldCancelStandbyForVerb("start", 16L << 30));
+        Assert.True(PipeServer.ShouldCancelStandbyForVerb("new", 15L << 30));
+        Assert.True(PipeServer.ShouldCancelStandbyForVerb("reset", 16L << 30));
+        Assert.False(PipeServer.ShouldCancelStandbyForVerb("exec", 16L << 30));
+        Assert.False(PipeServer.ShouldCancelStandbyForVerb("start", 32L << 30));
+
+        var tracker = new PipeServer.StandbyPrepareTracker();
+        // Refuses to begin when foreground requests are already active.
+        Assert.Null(tracker.TryBegin(CancellationToken.None, () => true));
+
+        // Cancels an in-flight standby prepare and waits until its cleanup calls Complete().
+        var prepCts = tracker.TryBegin(CancellationToken.None, () => false);
+        Assert.NotNull(prepCts);
+        bool cleanupFinished = false;
+        var cancelTask = tracker.CancelAndWaitAsync(CancellationToken.None);
+        Assert.True(prepCts!.IsCancellationRequested);
+        Assert.False(cancelTask.IsCompleted);
+
+        cleanupFinished = true;
+        tracker.Complete(prepCts);
+        await cancelTask;
+        Assert.True(cleanupFinished);
+
+        // Once completed, subsequent CancelAndWaitAsync returns immediately.
+        await tracker.CancelAndWaitAsync(CancellationToken.None);
+    }
 }
 
 public class McpHostPaths : IDisposable

@@ -185,6 +185,22 @@ function Get-VmMemoryInfo($vm) {
   }
 }
 
+# Estimates host disk space Save-VM will write: currently assigned RAM when reported (handles Dynamic Memory VMs that
+# grew above MemoryStartup), else MemoryMaximum for Dynamic Memory, else MemoryStartup (default 4 GB).
+function Get-VmSaveMemoryBytes($vm) {
+  if ($vm -and $vm.PSObject.Properties['MemoryAssigned'] -and [int64]$vm.MemoryAssigned -gt 0) {
+    return [double]$vm.MemoryAssigned
+  }
+  if ($vm -and $vm.PSObject.Properties['DynamicMemoryEnabled'] -and [bool]$vm.DynamicMemoryEnabled -and
+      $vm.PSObject.Properties['MemoryMaximum'] -and [int64]$vm.MemoryMaximum -gt 0) {
+    return [double]$vm.MemoryMaximum
+  }
+  if ($vm -and $vm.PSObject.Properties['MemoryStartup'] -and [int64]$vm.MemoryStartup -gt 0) {
+    return [double]$vm.MemoryStartup
+  }
+  [double](4GB)
+}
+
 # Collects every VHDX/AVHDX/MRT/RCT file under $clones proven to belong to a VM object (including checkpoints and
 # renamed standby disks), stopping strictly before $images so base images are never touched.
 function Get-VmCloneFiles($vmOrName) {
@@ -285,9 +301,10 @@ function Remove-StandbyVmById([guid]$vmId) {
   foreach ($f in $files) { Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue }
 }
 
-function Remove-StandbyVms([string]$imageFilter = '', [switch]$ThrowOnError) {
+function Remove-StandbyVms([string]$imageFilter = '', [switch]$ThrowOnError, [switch]$BuildingOnly) {
   Invoke-WithStandbyLock {
     foreach ($cand in @(Get-VM | Where-Object { Test-StandbyVm $_ })) {
+      if ($BuildingOnly -and $cand.Notes -notlike 'vmlab-standby-building*') { continue }
       $match = if (-not $imageFilter) { $true }
                elseif ($cand.Notes -like 'vmlab-standby*') { $cand.Notes -like "vmlab-standby;$imageFilter;*" -or $cand.Notes -eq "vmlab-standby-building;$imageFilter" }
                else { (Image-Of $cand.Name) -eq $imageFilter }
@@ -401,6 +418,52 @@ function Get-HostFileBudget([string]$hostFile) {
   (New-Object IO.DriveInfo ([IO.Path]::GetPathRoot($hostFile))).AvailableFreeSpace - 5GB
 }
 
+function Get-HostTotalMemoryGB($osInfo = $null) {
+  $os = if ($osInfo) { $osInfo } else { Get-CimInstance Win32_OperatingSystem }
+  if ($os -and $os.PSObject.Properties['TotalVisibleMemorySize'] -and $os.TotalVisibleMemorySize -gt 0) {
+    return [double]($os.TotalVisibleMemorySize / 1MB)
+  }
+  $cs = try { Get-CimInstance Win32_ComputerSystem } catch { $null }
+  if ($cs -and $cs.PSObject.Properties['TotalPhysicalMemory'] -and $cs.TotalPhysicalMemory -gt 0) {
+    return [double]($cs.TotalPhysicalMemory / 1GB)
+  }
+  0.0
+}
+
+# On hosts with <= 16 GB total physical RAM, skip background standby replenishment while any user VM holds RAM
+# (anything other than Off or Saved) to avoid doubling peak RAM during standby creation.
+function Test-StandbyBlockedByLowRam([double]$totalRamGB, $allVms = $null) {
+  if ($totalRamGB -le 0 -or $totalRamGB -gt 16) { return $false }
+  if ($null -eq $allVms) { $allVms = @(Get-VM) }
+  return @($allVms | Where-Object {
+    ($_.Notes -eq 'vmlab' -or $_.Notes -like 'vmlab;*') -and
+    $_.State.ToString() -notin 'Off', 'Saved'
+  }).Count -gt 0
+}
+
+function Wait-VmSettled([string]$vmName, [int]$waitSec = 30) {
+  $transitional = 'Stopping', 'Saving', 'Pausing', 'Reset', 'Starting', 'Resuming', 'FastSaving', 'ForceShutdown', 'ForceReboot'
+  $hasBusy = [bool](Get-Command Test-VmBusy -ErrorAction SilentlyContinue)
+  $t = [Diagnostics.Stopwatch]::StartNew()
+  $v = Get-VM -Name $vmName
+  $st = $v.State.ToString()
+  while ($t.Elapsed.TotalSeconds -lt $waitSec -and ($st -in $transitional -or ($hasBusy -and (Test-VmBusy $v)))) {
+    Start-Sleep -Milliseconds 200
+    $v = Get-VM -Name $vmName
+    $st = $v.State.ToString()
+  }
+  $st
+}
+
+function Assert-VmRunning([string]$vmName, $vmObj = $null) {
+  $v = if ($vmObj) { $vmObj } else { Get-VM -Name $vmName }
+  $st = $v.State.ToString()
+  if ($st -eq 'Running') { return $v }
+  if ($st -eq 'Saved') { throw "VM '$vmName' is sleeping; run 'vmlab start $vmName' to wake it" }
+  if ($st -eq 'Off') { throw "$vmName is off (VMs don't start again after this PC restarts). Start it: vmlab start $vmName" }
+  throw "VM '$vmName' is not running (state: $st). Start it: vmlab start $vmName"
+}
+
 # One PowerShell Direct session per VM, reused while it stays open. Probes idle sessions (>5 min) so WinRM IdleTimeout
 # reconnects transparently before running user commands.
 function Session {
@@ -416,8 +479,7 @@ function Session {
     } catch { }
   }
   if ($s) { Remove-PSSession $s -ErrorAction SilentlyContinue; $sessions.Remove($Name) }
-  $v = Get-VM -Name $Name
-  if ($v.State -ne 'Running') { throw "$Name is off (VMs don't start again after this PC restarts). Start it: vmlab start $Name" }
+  $v = Assert-VmRunning $Name
   $s = New-PSSession -VMName $Name -Credential (Cred $Name)
   $sessions[$Name] = $s
   $vmSessionMeta[$Name] = @{ Id = $v.Id; Boot = (Get-Date) - $v.Uptime; LastUsed = [DateTime]::UtcNow }
@@ -1030,8 +1092,8 @@ function Test-VmHeartbeatOk([string]$vmName) {
 # Waits until the VM's desktop is signed in and its guest helper is running. Uses Heartbeat as a fast-path signal
 # (up to 25 s grace so disabled/localized Heartbeat falls through to PowerShell Direct), caches the opened PSSession
 # in $sessions[$Name], disables WinRE Automatic Repair on existing images, and kick-starts the guest helper if needed.
-function Wait-Desktop([switch]$AllowRetryStart, [int]$HeartbeatGraceSec = 25) {
-  Progress 'Starting Windows'
+function Wait-Desktop([switch]$AllowRetryStart, [int]$HeartbeatGraceSec = 25, [switch]$Resuming) {
+  Progress $(if ($Resuming) { 'Waking Windows' } else { 'Starting Windows' })
   $hbOk = $false; $waitedForBoot = $false; $retriedStart = $false
   $hbSw = [Diagnostics.Stopwatch]::StartNew()
   while (-not $hbOk -and $sw.Elapsed.TotalSeconds -lt 300 -and $hbSw.Elapsed.TotalSeconds -lt $HeartbeatGraceSec) {
@@ -1051,7 +1113,7 @@ function Wait-Desktop([switch]$AllowRetryStart, [int]$HeartbeatGraceSec = 25) {
     $waitedForBoot = $true
     Start-Sleep -Milliseconds 300
   }
-  Progress 'Signing in'
+  Progress $(if ($Resuming) { 'Connecting to desktop' } else { 'Signing in' })
   if ($waitedForBoot -and $hbOk) { Start-Sleep -Milliseconds 1500 }
   $ready = $false; $s = $null; $cred = Cred $Name; $psConnectedAt = $null; $lastKickAt = $null
   while (-not $ready -and $sw.Elapsed.TotalSeconds -lt 300) {
@@ -1166,7 +1228,7 @@ function Try-ClaimStandby([string]$targetName, [string]$expectedNote, [string]$o
 function Invoke-Request([string]$Verb, [string]$Name, [string]$Script, [string]$Src, [string]$Dst,
                         [int]$Timeout = 600, [int]$Cpu = 4, [int]$MemGB = 4, [string]$Offline, [string]$StaticMemory, [string]$Owner, [string]$Admin, [string]$UiArgs,
                         [int]$Fps = 15, [int]$MaxEdge, [string]$Cursor, [int]$Duration, [string]$Image, [string]$NewImage,
-                        [string]$JobId, [string]$JobKind = '', [int]$VmGen = 0, [string]$AllowStandby = 'true', [string]$Result) {
+                        [string]$JobId, [string]$JobKind = '', [int]$VmGen = 0, [string]$AllowStandby = 'true', [string]$BuildingOnly = 'false', [string]$Result) {
 $sw = [Diagnostics.Stopwatch]::StartNew()
 try {
   Read-Images
@@ -1234,7 +1296,7 @@ try {
           try {
             Progress "Starting $Name from image '$Image' (standby)"
             Start-VM -Name $Name
-            Wait-Desktop
+            Wait-Desktop -Resuming
           } catch {
             try { Remove-VmAndDisks $Name -IgnoreMissing } catch { }
             throw
@@ -1304,8 +1366,13 @@ try {
         if ($valid.Count -gt 0) { $valid[0].Name } else { $null }
       }
       if ($existingStandby) { Done @{ ready = $true; created = $false; name = $existingStandby }; return }
+      $osMem = Get-CimInstance Win32_OperatingSystem
+      $totalRamGB = Get-HostTotalMemoryGB $osMem
+      if (Test-StandbyBlockedByLowRam $totalRamGB) {
+        Done @{ ready = $false; skipped = 'low-ram-vm-running' }; return
+      }
       $memCfg = Get-VmMemoryConfig 4 $false
-      $freeGB = (Get-CimInstance Win32_OperatingSystem).FreePhysicalMemory / 1MB
+      $freeGB = $osMem.FreePhysicalMemory / 1MB
       New-Item -ItemType Directory -Force $clones | Out-Null
       $diskGB = Get-FreeDiskGB $clones
       # Building a standby allocates ~5.4 GB (VHDX/AVHDX + saved state); require >= 28 GB so C: stays well above new's 20 GB floor.
@@ -1355,7 +1422,7 @@ try {
       Done @{ ready = $true; created = $true; name = $Name }
     }
     'standby-prune' {
-      Remove-StandbyVms $Image
+      Remove-StandbyVms $Image -BuildingOnly:($BuildingOnly -eq 'true')
       Done @{}
     }
     'reset' {
@@ -1484,7 +1551,9 @@ try {
       $dst = Join-Path $images "$NewImage.vhdx"
       if (Test-Path -LiteralPath $dst) { throw "$dst already exists" }
       Clear-VmCache $Name
-      if ((Get-VM -Name $Name).State -ne 'Off') { throw "$Name is running. Shut it down cleanly first, so Windows has written everything to its disk: vmlab stop $Name" }
+      $saveSt = (Get-VM -Name $Name).State.ToString()
+      if ($saveSt -eq 'Saved') { throw "VM '$Name' is sleeping (saved state). Wake and shut it down cleanly first so Windows writes everything to disk: run 'vmlab start $Name', then 'vmlab stop $Name'" }
+      if ($saveSt -ne 'Off') { throw "$Name is running. Shut it down cleanly first, so Windows has written everything to its disk: vmlab stop $Name" }
       Progress "Saving $Name as image '$NewImage' (a few minutes)"
       # Write to a unique hidden-prefix temp VHDX and atomically commit under Global\vmlab-config so a failed or
       # racing image-save can never delete a base VHDX committed concurrently by 'vmlab setup'.
@@ -1666,15 +1735,35 @@ try {
       }
       Done @{ exit = $r.exit; stdout = "$($r.stdout)"; stderr = "$($r.stderr)" }
     }
+    'sleep' {
+      Clear-VmCache $Name
+      $st = Wait-VmSettled $Name 30
+      if ($st -in 'Stopping', 'Saving', 'Pausing', 'Reset', 'Starting', 'Resuming', 'FastSaving', 'ForceShutdown', 'ForceReboot') {
+        throw "VM '$Name' is still in state '$st' after 30 s; try again shortly"
+      }
+      if ($st -eq 'Saved') { Done @{ alreadySaved = $true }; return }
+      if ($st -eq 'Off') { throw "VM '$Name' is off (already uses 0 MB RAM). Start it with: vmlab start $Name" }
+      if ($st -notin 'Running', 'Paused') { throw "can't sleep VM '$Name' while it is in state '$st'" }
+      # Save-VM writes up to the VM's assigned/configured RAM to the saved-state volume; keep the 5 GB host disk reserve.
+      $vNow = Get-VM -Name $Name
+      if ((Get-Command Test-VmBusy -ErrorAction SilentlyContinue) -and (Test-VmBusy $vNow)) {
+        throw "VM '$Name' is still busy with a Hyper-V operation after 30 s; try again shortly"
+      }
+      $saveDir = if ($vNow.PSObject.Properties['Path'] -and $vNow.Path -and [IO.Path]::IsPathRooted($vNow.Path)) { $vNow.Path } else { $clones }
+      $memBytes = Get-VmSaveMemoryBytes $vNow
+      $needGB = [int][math]::Ceiling($memBytes / 1GB) + 5
+      $freeDiskGB = Get-FreeDiskGB $saveDir
+      if ($freeDiskGB -lt $needGB) {
+        throw ('not enough free disk space to sleep {0} ({1:N1} GB free, {2} GB needed to save memory while keeping 5 GB free). Shut it down instead (vmlab stop {0}) or delete VMs (vmlab rm).' -f $Name, $freeDiskGB, $needGB)
+      }
+      Progress "Saving $Name to disk"
+      Save-VM -Name $Name -ErrorAction Stop
+      Done @{ alreadySaved = $false }
+    }
     'stop' {
       Clear-VmCache $Name
-      $t = [Diagnostics.Stopwatch]::StartNew()
-      while ($t.Elapsed.TotalSeconds -lt 30) {
-        $st = (Get-VM -Name $Name).State.ToString()
-        if ($st -notin 'Stopping', 'Saving') { break }
-        Start-Sleep -Milliseconds 200
-      }
-      $st = (Get-VM -Name $Name).State.ToString()
+      $st = Wait-VmSettled $Name 30
+      if ($st -eq 'Saved') { throw "VM '$Name' is sleeping (saved state). Wake it first to shut down cleanly: run 'vmlab start $Name', then 'vmlab stop $Name'" }
       if ($st -ne 'Off') { Progress "Shutting down $Name"; Stop-VM -Name $Name -Force }
       Done @{}
     }
@@ -1685,8 +1774,7 @@ try {
         $t = [Diagnostics.Stopwatch]::StartNew()
         while ($t.Elapsed.TotalSeconds -lt 15 -and (Get-VM -Name $Name).State.ToString() -eq 'Stopping') { Start-Sleep -Milliseconds 200 }
       }
-      $stNow = (Get-VM -Name $Name).State.ToString()
-      if ($stNow -ne 'Running') { throw "$Name is off (state: $stNow). Start it: vmlab start $Name" }
+      $null = Assert-VmRunning $Name
       Invoke-Vm -AllowRetry -ScriptBlock {
         foreach ($svc in 'TermService', 'vmicrdv') {
           if ((Get-Service $svc -ErrorAction SilentlyContinue).StartType -ne 'Disabled') { Set-Service $svc -StartupType Disabled; Stop-Service $svc -Force -ErrorAction SilentlyContinue }
@@ -1696,9 +1784,10 @@ try {
     }
     'start' {
       Clear-VmCache $Name
+      $wasSaved = $vm.State.ToString() -in 'Saved', 'Saving'
       Ensure-VmRunning $Name
-      Wait-Desktop -AllowRetryStart
-      Done @{}
+      Wait-Desktop -AllowRetryStart -Resuming:$wasSaved
+      Done @{ resumed = $wasSaved }
     }
     'cancel' {
       # The caller went away (Ctrl+C): cancel ONLY this specific job's process tree, never touching recordings or other jobs.
@@ -1736,6 +1825,7 @@ try {
       Done @{}
     }
     'cp-in' {
+      $null = Assert-VmRunning $Name $vm
       Enable-Gsi
       if (Test-Path -LiteralPath $Src -PathType Container) {
         $zip = "$Src.zip"; $vmZip = "C:\vmlab\in\$([guid]::NewGuid().ToString('N')).zip"
@@ -1782,6 +1872,7 @@ try {
       Done @{ dir = [bool]$item.dir }
     }
     'screenshot' {
+      $null = Assert-VmRunning $Name $vm
       Add-Type -AssemblyName System.Drawing
       $W = 1920; $H = 1080
       $bytes = $null
@@ -1827,6 +1918,8 @@ try {
           $standbyState = 'ready'
         } elseif (@($all | Where-Object { $_.Notes -like 'vmlab-standby-building*' -and $_.Name -like 'vmlab-standby-*' }).Count -gt 0) {
           $standbyState = 'preparing'
+        } elseif (Test-StandbyBlockedByLowRam (Get-HostTotalMemoryGB) $all) {
+          $standbyState = 'paused-low-ram'
         } else {
           $standbyState = 'idle'
         }
