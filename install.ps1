@@ -701,19 +701,7 @@ param(
     }
 
     function Get-VmlabDataDir {
-        param(
-            [AllowEmptyString()]
-            [string]$ProgramData
-        )
-
-        $root = if ($PSBoundParameters.ContainsKey('ProgramData')) {
-            $ProgramData
-        } elseif ([Environment]::GetEnvironmentVariable('ProgramData')) {
-            [Environment]::GetEnvironmentVariable('ProgramData')
-        } else {
-            [Environment]::GetFolderPath('CommonApplicationData')
-        }
-        return [IO.Path]::Combine($root, 'vmlab')
+        return [IO.Path]::Combine([Environment]::GetFolderPath('CommonApplicationData'), 'vmlab')
     }
 
     function Add-VmlabPathEntry {
@@ -791,7 +779,7 @@ param(
         if (-not $Installed) {
             return "vmlab setup has not finished installing yet (for example, a restart is needed after enabling Hyper-V). After restarting, run:`n  $RerunCommand"
         }
-        return 'vmlab is ready in this terminal. Next: vmlab new'
+        return 'PATH refreshed - vmlab is ready in this terminal (no need to open a new one). Next: vmlab new'
     }
 
     function Test-VmlabIsAdmin {
@@ -814,18 +802,55 @@ param(
         $m = [regex]::Match($Tag.Trim(), '^v([0-9]+)\.([0-9]+)\.([0-9]+)')
         if (-not $m.Success) { return }
         $ver = New-Object Version ([int]$m.Groups[1].Value, [int]$m.Groups[2].Value, [int]$m.Groups[3].Value)
-        if ($ver -ge [Version]'0.5.0') { return }
+        if ($ver -gt [Version]'0.5.0') { return }
 
         $configPath = [IO.Path]::Combine($DataDir, 'config.json')
         if (-not [IO.File]::Exists($configPath)) { return }
 
+        # Parse into plain dictionaries (never PSObject) so reserved names like 'PSBase' cannot fail open.
         try {
-            $cfg = [IO.File]::ReadAllText($configPath) | ConvertFrom-Json
+            $rawJson = [IO.File]::ReadAllText($configPath)
+            if ($PSVersionTable.PSVersion.Major -ge 6) {
+                $cfg = $rawJson | ConvertFrom-Json -AsHashtable
+            } else {
+                Add-Type -AssemblyName System.Web.Extensions
+                $cfg = (New-Object System.Web.Script.Serialization.JavaScriptSerializer).DeserializeObject($rawJson)
+            }
         } catch {
-            return
+            throw "Cannot verify existing vmlab config at '$configPath' before installing ${Tag}: $($_.Exception.Message)"
         }
-        if ($null -ne $cfg -and $cfg.PSObject.Properties['images']) {
+        if ($null -eq $cfg -or -not ($cfg -is [System.Collections.IDictionary])) {
+            throw "Cannot verify existing vmlab config at '$configPath' before installing ${Tag}: unexpected JSON root."
+        }
+
+        $images = $null
+        $hasImages = $false
+        foreach ($k in $cfg.Keys) {
+            if ([string]$k -ieq 'images') {
+                $hasImages = $true
+                $images = $cfg[$k]
+                break
+            }
+        }
+        if (-not $hasImages) { return }
+
+        if ($ver -lt [Version]'0.5.0') {
             throw "Refusing to install $Tag over a v0.5+ config at '$configPath': vmlab < v0.5.0 cannot read multi-image config.json and would erase registered images and VM passwords. Upgrade to v0.5.0+ or run 'vmlab uninstall --purge' first."
+        }
+
+        if ($images -is [System.Collections.IDictionary]) {
+            foreach ($imgKey in $images.Keys) {
+                $entry = $images[$imgKey]
+                if (-not ($entry -is [System.Collections.IDictionary])) { continue }
+                foreach ($ek in $entry.Keys) {
+                    if ([string]$ek -ieq 'adminUser') {
+                        $adminUser = if ($null -ne $entry[$ek]) { ([string]$entry[$ek]).Trim() } else { '' }
+                        if ($adminUser -and -not $adminUser.Equals('vmlab', [StringComparison]::OrdinalIgnoreCase)) {
+                            throw "Refusing to install $Tag over a post-v0.5.0 config at '$configPath': image '$imgKey' uses adminUser '$adminUser', which $Tag would strip from config.json and break PowerShell Direct authentication. Install a newer release or run 'vmlab uninstall --purge' first."
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -870,7 +895,7 @@ param(
 
         # Create the staging directory atomically with the protected ACL descriptor (PS 7 and PS 5.1).
         $aclExtType = 'System.IO.FileSystemAclExtensions' -as [type]
-        if ($null -ne $aclExtType) {
+        if ($null -ne $aclExtType -and $null -ne $aclExtType.GetMethod('CreateDirectory', [type[]]@([System.Security.AccessControl.DirectorySecurity], [string]))) {
             $null = [System.IO.FileSystemAclExtensions]::CreateDirectory($security, $dir)
         } else {
             $null = [IO.Directory]::CreateDirectory($dir, $security)
