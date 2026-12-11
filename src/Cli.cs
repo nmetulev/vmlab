@@ -226,11 +226,28 @@ static class Cli
         try { r = await Client.Call(req, (timeoutSec ?? 720) + 180, json ? null : Console.Error.WriteLine); }
         catch (Exception e) when (json) { error = e.Message; }
         var o = Outcome.From(vm, r, error, timeoutSec, sw.Elapsed.TotalSeconds);
-        if (json) { Console.WriteLine(o.ToJsonString()); return Outcome.ExitCode(o); }
-        if (o["outcome"]!.GetValue<string>() is "vm_error" or "cancelled") throw new InvalidOperationException(o["error"]!.GetValue<string>());
-        Console.Write(o["stdout"]!.GetValue<string>());
-        Console.Error.Write(o["stderr"]!.GetValue<string>());
-        if (o["outcome"]!.GetValue<string>() == "timeout") Console.Error.WriteLine($"vmlab: {o["error"]} (use --timeout <sec> to allow longer)");
+        return WriteJobResult(o, json, Console.Out, Console.Error);
+    }
+
+    internal static int WriteJobResult(JsonObject o, bool json, TextWriter stdout, TextWriter stderr)
+    {
+        if (json)
+        {
+            stdout.WriteLine(o.ToJsonString());
+            stdout.Flush();
+            return Outcome.ExitCode(o);
+        }
+        var outText = o["stdout"]?.GetValue<string>() ?? "";
+        var errText = o["stderr"]?.GetValue<string>() ?? "";
+        if (outText.Length > 0) { stdout.Write(outText); stdout.Flush(); }
+        if (errText.Length > 0) { stderr.Write(errText); stderr.Flush(); }
+        var outcome = o["outcome"]!.GetValue<string>();
+        if (outcome is "vm_error" or "cancelled") throw new InvalidOperationException(o["error"]!.GetValue<string>());
+        if (outcome == "timeout")
+        {
+            stderr.WriteLine($"vmlab: {o["error"]} (use --timeout <sec> to allow longer)");
+            stderr.Flush();
+        }
         return Outcome.ExitCode(o);
     }
 

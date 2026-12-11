@@ -357,4 +357,100 @@ public class GuestHelper
             try { Directory.Delete(dir, true); } catch { }
         }
     }
+
+    [Fact]
+    public void JobWorkerCapturesAllStreamsAndMatchesCliForwarding()
+    {
+        var workerPath = Path.Combine(Ps.Scripts, "job-worker.ps1");
+        var dir = Directory.CreateTempSubdirectory("vmlab-streams-").FullName;
+        try
+        {
+            static (int Exit, string Stdout, string Stderr) RunWorker(string worker, string dirPath, string name, string code)
+            {
+                var sf = Path.Combine(dirPath, name + ".ps1");
+                File.WriteAllText(sf, code, new System.Text.UTF8Encoding(true));
+                var psi = new ProcessStartInfo("powershell.exe")
+                {
+                    WorkingDirectory = @"C:\Windows\System32",
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                    RedirectStandardInput = true,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    StandardOutputEncoding = System.Text.Encoding.UTF8,
+                    StandardErrorEncoding = System.Text.Encoding.UTF8,
+                };
+                foreach (var a in new[] { "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", worker }) psi.ArgumentList.Add(a);
+                using var p = Process.Start(psi)!;
+                Assert.Equal("@ready", p.StandardOutput.ReadLine());
+                var outTask = p.StandardOutput.ReadToEndAsync();
+                var errTask = p.StandardError.ReadToEndAsync();
+                p.StandardInput.WriteLine(sf);
+                p.StandardInput.Close();
+                Assert.True(p.WaitForExit(15_000));
+                return (p.ExitCode, outTask.GetAwaiter().GetResult(), errTask.GetAwaiter().GetResult());
+            }
+
+            static void AssertCliParity((int Exit, string Stdout, string Stderr) run)
+            {
+                var serverResp = new JsonObject { ["ok"] = true, ["exit"] = run.Exit.ToString(), ["stdout"] = run.Stdout, ["stderr"] = run.Stderr };
+                var outcome = Outcome.From("vm1", serverResp, null, 600, 0.5);
+
+                using var plainOut = new StringWriter();
+                using var plainErr = new StringWriter();
+                var plainExit = Cli.WriteJobResult(outcome, json: false, plainOut, plainErr);
+
+                using var jsonOut = new StringWriter();
+                using var jsonErr = new StringWriter();
+                var jsonExit = Cli.WriteJobResult(outcome, json: true, jsonOut, jsonErr);
+                var parsed = JsonNode.Parse(jsonOut.ToString())!.AsObject();
+
+                Assert.Equal(run.Exit, plainExit);
+                Assert.Equal(jsonExit, plainExit);
+                Assert.Equal(parsed["stdout"]!.GetValue<string>(), plainOut.ToString());
+                Assert.Equal(parsed["stderr"]!.GetValue<string>(), plainErr.ToString());
+                Assert.Equal("", jsonErr.ToString());
+            }
+
+            // Combined stdout streams (Write-Output, Write-Host, Write-Warning, object formatting).
+            var streams = RunWorker(workerPath, dir, "streams", """
+                Write-Output 'from-output'
+                Write-Host 'from-host'
+                Write-Warning 'from-warning'
+                [pscustomobject]@{ Key = 'val' }
+                """);
+            Assert.Equal(0, streams.Exit);
+            Assert.Contains("from-output", streams.Stdout);
+            Assert.Contains("from-host", streams.Stdout);
+            Assert.Contains("WARNING: from-warning", streams.Stdout);
+            Assert.Contains("val", streams.Stdout);
+            Assert.Equal("", streams.Stderr);
+            AssertCliParity(streams);
+
+            // Output without a trailing newline ([Console]::Write and Write-Host -NoNewline).
+            var noNewline = RunWorker(workerPath, dir, "no-newline", "[Console]::Write('cw-'); Write-Host -NoNewline 'host-end'");
+            Assert.Equal(0, noNewline.Exit);
+            Assert.Equal("cw-host-end", noNewline.Stdout);
+            Assert.Equal("", noNewline.Stderr);
+            AssertCliParity(noNewline);
+
+            // Non-terminating Write-Error writes to stderr with exit 0.
+            var writeErr = RunWorker(workerPath, dir, "write-error", "Write-Error 'non-terminating'");
+            Assert.Equal(0, writeErr.Exit);
+            Assert.Equal("", writeErr.Stdout);
+            Assert.Contains("non-terminating", writeErr.Stderr);
+            AssertCliParity(writeErr);
+
+            // Native exe with stdout, stderr, and non-zero exit code.
+            var nativeNz = RunWorker(workerPath, dir, "native-nz", """cmd.exe /c "echo native-out & echo native-err 1>&2 & exit /b 5" """);
+            Assert.Equal(5, nativeNz.Exit);
+            Assert.Contains("native-out", nativeNz.Stdout);
+            Assert.Contains("native-err", nativeNz.Stderr);
+            AssertCliParity(nativeNz);
+        }
+        finally
+        {
+            try { Directory.Delete(dir, true); } catch { }
+        }
+    }
 }

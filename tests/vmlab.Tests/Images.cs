@@ -628,4 +628,73 @@ public class Outcomes
         Assert.Equal(outcome is "ok" or "script_failed", o["error"] is null);
         Assert.Equal(1.2, o["durationSec"]!.GetValue<double>());
     }
+
+    [Fact]
+    public void WriteJobResultForwardsStdoutStderrAndFlushesWithoutJson()
+    {
+        // Use non-AutoFlush StreamWriters to verify explicit Flush() even when output has no trailing newline.
+        static (int Exit, string Stdout, string Stderr, Exception? Thrown) Capture(JsonObject o, bool json)
+        {
+            using var outMs = new MemoryStream();
+            using var errMs = new MemoryStream();
+            using var outW = new StreamWriter(outMs, new System.Text.UTF8Encoding(false), leaveOpen: true) { AutoFlush = false };
+            using var errW = new StreamWriter(errMs, new System.Text.UTF8Encoding(false), leaveOpen: true) { AutoFlush = false };
+            try
+            {
+                var exit = Cli.WriteJobResult(o, json, outW, errW);
+                return (exit, System.Text.Encoding.UTF8.GetString(outMs.ToArray()), System.Text.Encoding.UTF8.GetString(errMs.ToArray()), null);
+            }
+            catch (Exception ex)
+            {
+                return (-1, System.Text.Encoding.UTF8.GetString(outMs.ToArray()), System.Text.Encoding.UTF8.GetString(errMs.ToArray()), ex);
+            }
+        }
+
+        // Stdout without trailing newline is written and flushed verbatim without --json.
+        var noNewline = Outcome.From("vm1", R("""{"ok":true,"exit":"0","stdout":"no-newline","stderr":""}"""), null, 600, 0.5);
+        var plainNoNl = Capture(noNewline, json: false);
+        Assert.Equal(0, plainNoNl.Exit);
+        Assert.Equal("no-newline", plainNoNl.Stdout);
+        Assert.Equal("", plainNoNl.Stderr);
+        var jsonNoNl = Capture(noNewline, json: true);
+        Assert.Equal(0, jsonNoNl.Exit);
+        Assert.Equal("no-newline", JsonNode.Parse(jsonNoNl.Stdout)!["stdout"]!.GetValue<string>());
+
+        // Stderr-only output goes to stderr without --json (stdout stays empty), while --json embeds it on stdout.
+        var errOnly = Outcome.From("vm1", R("""{"ok":true,"exit":"0","stdout":"","stderr":"stderr-only"}"""), null, 600, 0.5);
+        var plainErr = Capture(errOnly, json: false);
+        Assert.Equal(0, plainErr.Exit);
+        Assert.Equal("", plainErr.Stdout);
+        Assert.Equal("stderr-only", plainErr.Stderr);
+        var jsonErr = Capture(errOnly, json: true);
+        Assert.Equal("stderr-only", JsonNode.Parse(jsonErr.Stdout)!["stderr"]!.GetValue<string>());
+        Assert.Equal("", jsonErr.Stderr);
+
+        // Non-zero exit preserves both stdout and stderr and returns the script's exit code.
+        var failed = Outcome.From("vm1", R("""{"ok":true,"exit":"5","stdout":"out-line\n","stderr":"err-line\n"}"""), null, 600, 1.0);
+        var plainFail = Capture(failed, json: false);
+        Assert.Equal(5, plainFail.Exit);
+        Assert.Equal("out-line\n", plainFail.Stdout);
+        Assert.Equal("err-line\n", plainFail.Stderr);
+
+        // Timeout forwards partial stdout/stderr and appends the timeout diagnostic on stderr.
+        var timedOut = Outcome.From("vm1", R("""{"ok":true,"exit":"timeout","stdout":"partial-out","stderr":"partial-err"}"""), null, 30, 30.0);
+        var plainTmo = Capture(timedOut, json: false);
+        Assert.Equal(1, plainTmo.Exit);
+        Assert.Equal("partial-out", plainTmo.Stdout);
+        Assert.StartsWith("partial-err", plainTmo.Stderr);
+        Assert.Contains("timed out after 30 s", plainTmo.Stderr);
+
+        // vm_error and cancelled preserve any partial stdout/stderr before throwing (matching --json).
+        var vmErr = Outcome.From("vm1", R("""{"ok":true,"exit":"no result (VM busy?)","stdout":"before-drop","stderr":"err-before-drop"}"""), null, 600, 2.0);
+        var plainVmErr = Capture(vmErr, json: false);
+        Assert.IsType<InvalidOperationException>(plainVmErr.Thrown);
+        Assert.Equal("before-drop", plainVmErr.Stdout);
+        Assert.Equal("err-before-drop", plainVmErr.Stderr);
+
+        var cancelled = Outcome.From("vm1", R("""{"ok":false,"error":"cancelled","stdout":"before-cancel","stderr":""}"""), null, 600, 1.0);
+        var plainCancel = Capture(cancelled, json: false);
+        Assert.IsType<InvalidOperationException>(plainCancel.Thrown);
+        Assert.Equal("before-cancel", plainCancel.Stdout);
+    }
 }
