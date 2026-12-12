@@ -20,16 +20,18 @@ Optional GitHub release tag to install (for example, v0.5.0). Defaults to the
 latest GitHub Release.
 
 .PARAMETER Eval
-Forwards --eval to 'vmlab setup' to download and build Microsoft's 90-day
-Windows 11 Enterprise evaluation base image (x64 only).
+Forwards --eval to 'vmlab setup' on v0.6.0 and earlier releases (x64 only).
+On v0.7.0+, install vmlab first and run 'vmlab image add --eval'.
 
 .PARAMETER Image
-Path to a local Windows ISO or VHDX file, forwarded as --image to
-'vmlab setup'. Supports ~ and relative paths.
+Path to a local Windows ISO or VHDX file (no network drives or symlink/junction
+segments), forwarded as --image to 'vmlab setup' on v0.6.0 and earlier releases.
+On v0.7.0+, install vmlab first and run 'vmlab image add --source <path>'.
 
 .PARAMETER Name
-Optional base image name forwarded as --name to 'vmlab setup' (requires -Eval
-or -Image; starts with a letter or digit, 2-40 letters, digits, '.', '_', or '-').
+Optional base image name forwarded as --name to 'vmlab setup' on v0.5.0-v0.6.0
+(requires -Eval or -Image; starts with a letter or digit, 2-40 letters, digits,
+'.', '_', or '-'). On v0.7.0+, pass --name to 'vmlab image add'.
 
 .PARAMETER User
 Optional Windows account (DOMAIN\name) forwarded as --user to 'vmlab setup'
@@ -40,8 +42,8 @@ Optional standby pool mode ('on' or 'off', also accepts 'true'/'false'),
 forwarded as --standby to 'vmlab setup'.
 
 .PARAMETER Force
-Forwards --force to 'vmlab setup' when replacing an existing base image that
-has VMs.
+Forwards --force to 'vmlab setup' on v0.6.0 and earlier releases when replacing
+an existing base image that has VMs. On v0.7.0+, pass --force to 'vmlab image add'.
 
 .PARAMETER AllowUnsigned
 Allows installing an older unsigned release (Authenticode status NotSigned).
@@ -49,20 +51,20 @@ Tampered, untrusted, catalog-signed, or third-party signed binaries are still
 rejected.
 
 .EXAMPLE
-# First-time install on x64 using Microsoft's 90-day evaluation image (prompts once for UAC if not elevated):
-& ([scriptblock]::Create((irm https://raw.githubusercontent.com/nmetulev/vmlab/main/install.ps1))) -Eval
-
-.EXAMPLE
-# First-time install on x64 or Arm64 using a local Windows ISO or VHDX:
-& ([scriptblock]::Create((irm https://raw.githubusercontent.com/nmetulev/vmlab/main/install.ps1))) -Image ~\Downloads\windows.iso
-
-.EXAMPLE
-# Install a specific release tag:
-& ([scriptblock]::Create((irm https://raw.githubusercontent.com/nmetulev/vmlab/main/install.ps1))) -Version v0.5.0 -Eval
-
-.EXAMPLE
-# Upgrade an existing vmlab installation:
+# Install or upgrade vmlab (prompts once for UAC if not elevated):
 irm https://raw.githubusercontent.com/nmetulev/vmlab/main/install.ps1 | iex
+
+.EXAMPLE
+# Install a specific release tag with standby disabled:
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/nmetulev/vmlab/main/install.ps1))) -Version v0.7.0 -Standby off
+
+.EXAMPLE
+# Install v0.6.0 on x64 using Microsoft's 90-day evaluation image:
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/nmetulev/vmlab/main/install.ps1))) -Version v0.6.0 -Eval
+
+.EXAMPLE
+# Install v0.6.0 on x64 or Arm64 using a local Windows ISO or VHDX:
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/nmetulev/vmlab/main/install.ps1))) -Version v0.6.0 -Image ~\Downloads\windows.iso
 
 .NOTES
 Piping to Invoke-Expression (irm ... | iex) executes the top-level param block
@@ -693,6 +695,19 @@ param(
         return $resolved
     }
 
+    function Test-VmlabIsImageLessRelease {
+        param(
+            [AllowEmptyString()]
+            [string]$Tag = ''
+        )
+
+        if ([string]::IsNullOrWhiteSpace($Tag)) { return $false }
+        $m = [regex]::Match($Tag.Trim(), '^v([0-9]+)\.([0-9]+)\.([0-9]+)(-[0-9A-Za-z.-]+)?$')
+        if (-not $m.Success) { return $false }
+        $ver = New-Object Version ([int]$m.Groups[1].Value, [int]$m.Groups[2].Value, [int]$m.Groups[3].Value)
+        return ($ver -ge [Version]'0.7.0')
+    }
+
     function Assert-VmlabInstallPreconditions {
         param(
             [Parameter(Mandatory)]
@@ -701,13 +716,14 @@ param(
             [AllowEmptyString()]
             [string]$Image = '',
             [bool]$HasExistingInstall = $false,
+            [bool]$RequiresImage = $true,
             [string]$ScriptUrl = 'https://raw.githubusercontent.com/nmetulev/vmlab/main/install.ps1'
         )
 
         if ($Eval -and $Arch -ne 'x64') {
             throw "Microsoft's Windows 11 Enterprise evaluation is only available for x64 PCs. On Arm64, pass a Windows Arm64 ISO or VHDX with -Image <path>."
         }
-        if (-not $Eval -and [string]::IsNullOrWhiteSpace($Image) -and -not $HasExistingInstall) {
+        if ($RequiresImage -and -not $Eval -and [string]::IsNullOrWhiteSpace($Image) -and -not $HasExistingInstall) {
             if ($Arch -eq 'x64') {
                 throw "First-time install needs a Windows image. Run one of:`n  & ([scriptblock]::Create((irm $ScriptUrl))) -Eval`n  & ([scriptblock]::Create((irm $ScriptUrl))) -Image <path-to-windows.iso>`n(For upgrades on a PC that already has vmlab, bare 'irm $ScriptUrl | iex' works without flags.)"
             }
@@ -945,11 +961,19 @@ param(
             [string]$RerunCommand = '',
             [AllowEmptyString()]
             [string]$Name = '',
-            [switch]$Eval
+            [switch]$Eval,
+            [bool]$NeedsImage = $false,
+            [string]$Arch = 'x64'
         )
 
         if (-not $Installed) {
             return "vmlab setup has not finished installing yet (for example, a restart is needed after enabling Hyper-V). After restarting, run:`n  $RerunCommand"
+        }
+        if ($NeedsImage) {
+            if ($Arch -eq 'arm64') {
+                return 'PATH refreshed - vmlab is ready in this terminal (no need to open a new one). Next (in an Administrator terminal): vmlab image add --source <windows-arm64.iso>'
+            }
+            return 'PATH refreshed - vmlab is ready in this terminal (no need to open a new one). Next: vmlab image add --eval (or as admin: vmlab image add --source <windows.iso>)'
         }
         $cleanName = $Name.Trim()
         $nextCmd = if ($cleanName -and -not $cleanName.Equals('default', [StringComparison]::OrdinalIgnoreCase)) {
@@ -1508,10 +1532,16 @@ exit `$__exitCode
             [string]$Tag,
             [Parameter(Mandatory)]
             [string]$DataDir,
+            [switch]$Eval,
+            [AllowEmptyString()]
+            [string]$Image = '',
             [AllowEmptyString()]
             [string]$Name = '',
             [AllowEmptyString()]
             [string]$Standby = '',
+            [switch]$Force,
+            [string]$Arch = 'x64',
+            [string]$ScriptUrl = 'https://raw.githubusercontent.com/nmetulev/vmlab/main/install.ps1',
             [string[]]$TrustedOwnerSids,
             [int]$MaxConfigBytes = 1048576,
             [bool]$SkipConfigCheck = $false
@@ -1521,6 +1551,23 @@ exit `$__exitCode
         if (-not $m.Success) { return }
         $ver = New-Object Version ([int]$m.Groups[1].Value, [int]$m.Groups[2].Value, [int]$m.Groups[3].Value)
         $isPrerelease = $m.Groups[4].Success
+        if ($ver -ge [Version]'0.7.0') {
+            $removed = [System.Collections.Generic.List[string]]::new()
+            if ($Eval) { $removed.Add('-Eval') }
+            if (-not [string]::IsNullOrWhiteSpace($Image)) { $removed.Add('-Image') }
+            if (-not [string]::IsNullOrWhiteSpace($Name)) { $removed.Add('-Name') }
+            if ($Force) { $removed.Add('-Force') }
+            if ($removed.Count -gt 0) {
+                $flagList = $removed -join ', '
+                $imgHint = if ($Arch -eq 'arm64') {
+                    'vmlab image add --source <windows-arm64.iso>  (in an Administrator terminal)'
+                } else {
+                    'vmlab image add --eval   or   vmlab image add --source <windows.iso>'
+                }
+                throw "Release $Tag no longer creates base images during 'vmlab setup' ($flagList moved to 'vmlab image add'). First install with:`n  irm $ScriptUrl | iex`nThen create a base image with:`n  $imgHint"
+            }
+            return
+        }
         if ($ver -lt [Version]'0.5.0' -and -not [string]::IsNullOrWhiteSpace($Name)) {
             throw "Release $Tag does not support -Name (added in v0.5.0). Install v0.5.0+ or omit -Name."
         }
@@ -1777,10 +1824,12 @@ exit `$__exitCode
         [IO.Directory]::Exists($dataDir)
     }
     $hasExistingInstall = (Test-Path -LiteralPath $installedExePath -PathType Leaf) -or $hasExistingDataDir
-    Assert-VmlabInstallPreconditions -Arch $arch -Eval:$Eval -Image $resolvedImage -HasExistingInstall $hasExistingInstall -ScriptUrl $scriptUrl
+    $requiresImagePreCheck = if ($requestedTag) { -not (Test-VmlabIsImageLessRelease -Tag $requestedTag) } else { $false }
     if ($requestedTag) {
-        Assert-VmlabVersionCompatible -Tag $requestedTag -DataDir $dataDir -Name $Name -Standby $Standby -SkipConfigCheck:(-not $isAdmin)
+        Assert-VmlabVersionCompatible -Tag $requestedTag -DataDir $dataDir -Eval:$Eval -Image $resolvedImage -Name $Name -Standby $Standby -Force:$Force -Arch $arch -ScriptUrl $scriptUrl -SkipConfigCheck:(-not $isAdmin)
     }
+    Assert-VmlabInstallPreconditions -Arch $arch -Eval:$Eval -Image $resolvedImage -HasExistingInstall $hasExistingInstall -RequiresImage $requiresImagePreCheck -ScriptUrl $scriptUrl
+    $needsImageAfterInstall = (-not $hasExistingInstall) -and (-not $Eval) -and [string]::IsNullOrWhiteSpace($resolvedImage)
 
     if (-not $isAdmin) {
         if ($null -ne $bootstrap) {
@@ -1810,7 +1859,7 @@ exit `$__exitCode
         if ($null -eq $currentPath) { $currentPath = '' }
         $env:PATH = Add-VmlabPathEntry -CurrentPath $currentPath -Directory $installDir
 
-        Write-Host (Get-VmlabNextStepMessage -Installed $true -Name $Name -Eval:$Eval)
+        Write-Host (Get-VmlabNextStepMessage -Installed $true -Name $Name -Eval:$Eval -NeedsImage $needsImageAfterInstall -Arch $arch)
         return
     }
 
@@ -1840,7 +1889,8 @@ exit `$__exitCode
         } else {
             Write-Host "Resolving latest release from $repo..."
             $resolvedTag = Resolve-VmlabLatestTag -Repo $repo
-            Assert-VmlabVersionCompatible -Tag $resolvedTag -DataDir $dataDir -Name $Name -Standby $Standby
+            Assert-VmlabVersionCompatible -Tag $resolvedTag -DataDir $dataDir -Eval:$Eval -Image $resolvedImage -Name $Name -Standby $Standby -Force:$Force -Arch $arch -ScriptUrl $scriptUrl
+            Assert-VmlabInstallPreconditions -Arch $arch -Eval:$Eval -Image $resolvedImage -HasExistingInstall $hasExistingInstall -RequiresImage (-not (Test-VmlabIsImageLessRelease -Tag $resolvedTag)) -ScriptUrl $scriptUrl
             $resolvedTag
         }
 
@@ -1937,5 +1987,5 @@ exit `$__exitCode
     if ($null -eq $currentPath) { $currentPath = '' }
     $env:PATH = Add-VmlabPathEntry -CurrentPath $currentPath -Directory $installDir
 
-    Write-Host (Get-VmlabNextStepMessage -Installed $true -Name $Name -Eval:$Eval)
+    Write-Host (Get-VmlabNextStepMessage -Installed $true -Name $Name -Eval:$Eval -NeedsImage $needsImageAfterInstall -Arch $arch)
 }

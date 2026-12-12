@@ -12,7 +12,7 @@ Requires Windows 10 or 11 Pro, Enterprise, or Education (x64 or Arm64) with Hype
    ```powershell
    .\vmlab-x64.exe setup
    ```
-   Or install via `install.ps1`:
+   Or install via `install.ps1` from any PowerShell terminal (prompts once for UAC and refreshes `PATH` in your current shell):
    ```powershell
    irm https://raw.githubusercontent.com/nmetulev/vmlab/main/install.ps1 | iex
    ```

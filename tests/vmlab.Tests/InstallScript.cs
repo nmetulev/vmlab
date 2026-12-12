@@ -995,8 +995,10 @@ $tagUnparseable = Test-VmlabReparsePointIsLink -Path '{escaped}' -Attributes $rp
             "$nextDefault = Get-VmlabNextStepMessage -Installed $true -Name 'default'; " +
             "$nextEval = Get-VmlabNextStepMessage -Installed $true -Eval; " +
             "$nextEvalNamed = Get-VmlabNextStepMessage -Installed $true -Name 'win11' -Eval; " +
+            "$nextNeedsImgX64 = Get-VmlabNextStepMessage -Installed $true -NeedsImage $true -Arch 'x64'; " +
+            "$nextNeedsImgArm64 = Get-VmlabNextStepMessage -Installed $true -NeedsImage $true -Arch 'arm64'; " +
             "$nextReboot = Get-VmlabNextStepMessage -Installed $false -RerunCommand $rerunSmart; " +
-            "@{ dirWow64 = $dirWow64; dirFallback = $dirFallback; added = $added; dedup = $dedup; dedupQuoted = $dedupQuoted; dedupQuotedSlash = $dedupQuotedSlash; semiOnly = $semiOnly; empty = $empty; rerunBare = $rerunBare; rerunSmart = $rerunSmart; parseErrCount = $parseErrs.Count; stmtCount = $stmtCount; newlineErr = $newlineErr; nextReady = $nextReady; nextNamed = $nextNamed; nextDefault = $nextDefault; nextEval = $nextEval; nextEvalNamed = $nextEvalNamed; nextReboot = $nextReboot } | ConvertTo-Json -Compress"))!.AsObject();
+            "@{ dirWow64 = $dirWow64; dirFallback = $dirFallback; added = $added; dedup = $dedup; dedupQuoted = $dedupQuoted; dedupQuotedSlash = $dedupQuotedSlash; semiOnly = $semiOnly; empty = $empty; rerunBare = $rerunBare; rerunSmart = $rerunSmart; parseErrCount = $parseErrs.Count; stmtCount = $stmtCount; newlineErr = $newlineErr; nextReady = $nextReady; nextNamed = $nextNamed; nextDefault = $nextDefault; nextEval = $nextEval; nextEvalNamed = $nextEvalNamed; nextNeedsImgX64 = $nextNeedsImgX64; nextNeedsImgArm64 = $nextNeedsImgArm64; nextReboot = $nextReboot } | ConvertTo-Json -Compress"))!.AsObject();
 
         Assert.Equal(@"C:\Program Files\vmlab", res["dirWow64"]!.GetValue<string>());
         Assert.Equal(@"C:\Program Files\vmlab", res["dirFallback"]!.GetValue<string>());
@@ -1018,6 +1020,9 @@ $tagUnparseable = Test-VmlabReparsePointIsLink -Path '{escaped}' -Attributes $rp
         Assert.EndsWith("Next: vmlab new", res["nextDefault"]!.GetValue<string>());
         Assert.Contains("Next: vmlab new (run vmlab status to see evaluation expiry)", res["nextEval"]!.GetValue<string>());
         Assert.Contains("Next: vmlab new --image win11 (run vmlab status to see evaluation expiry)", res["nextEvalNamed"]!.GetValue<string>());
+        Assert.Contains("Next: vmlab image add --eval", res["nextNeedsImgX64"]!.GetValue<string>());
+        Assert.Contains("vmlab image add --source <windows-arm64.iso>", res["nextNeedsImgArm64"]!.GetValue<string>());
+        Assert.DoesNotContain("--eval", res["nextNeedsImgArm64"]!.GetValue<string>());
         Assert.Contains("After restarting", res["nextReboot"]!.GetValue<string>());
         Assert.DoesNotContain("vmlab is ready", res["nextReboot"]!.GetValue<string>());
     }
@@ -1150,7 +1155,7 @@ $stubHash = (Get-FileHash -LiteralPath $stubExe -Algorithm SHA256).Hash.ToLowerI
 $raw = [IO.File]::ReadAllText('{scriptEsc}')
 $ast = [Management.Automation.Language.Parser]::ParseInput($raw, [ref]$null, [ref]$null)
 $replacements = @(
-    @{{ Name = 'Resolve-VmlabLatestTag'; Body = 'function Resolve-VmlabLatestTag {{ param([string]$Repo = ''nmetulev/vmlab'', [string]$LatestUrl = '''') $script:netCalls++; return ''v0.5.0'' }}' }},
+    @{{ Name = 'Resolve-VmlabLatestTag'; Body = 'function Resolve-VmlabLatestTag {{ param([string]$Repo = ''nmetulev/vmlab'', [string]$LatestUrl = '''') $script:netCalls++; return $script:mockLatestTag }}' }},
     @{{ Name = 'Invoke-VmlabDownload'; Body = 'function Invoke-VmlabDownload {{ param([string]$Url, [string]$OutFile = '''', [switch]$AsString, [int]$MaxStringBytes = 65536, [string]$Repo = ''nmetulev/vmlab'', [string]$Tag = '''', [string]$AssetName = '''') $script:netCalls++; $script:protoInsideDownload = [Net.ServicePointManager]::SecurityProtocol; Assert-VmlabReleaseUrl -Url $Url -Repo $Repo -Tag $Tag -AssetName $AssetName; if ($AsString) {{ return $script:mockSums }}; $script:lastTempDir = [IO.Path]::GetDirectoryName($OutFile); [IO.File]::Copy($script:mockExeSource, $OutFile, $true) }}' }},
     @{{ Name = 'Test-VmlabIsAdmin'; Body = 'function Test-VmlabIsAdmin {{ return $script:mockIsAdmin }}' }},
     @{{ Name = 'Test-VmlabIsInteractive'; Body = 'function Test-VmlabIsInteractive {{ return $true }}' }},
@@ -1183,6 +1188,7 @@ $script:lastTempDir = ''
 $script:stageRoot = Join-Path $work 'stage'
 [void][IO.Directory]::CreateDirectory($script:stageRoot)
 $script:mockIsAdmin = $true
+$script:mockLatestTag = 'v0.5.0'
 $script:mockCallerSid = 'S-1-5-21-100-200-300-1001'
 $script:elevCalls = 0
 $script:lastElevFile = ''
@@ -1225,7 +1231,11 @@ try {{
     $expectedImgArgs = if ($isX64) {{ '--eval' }} else {{ ""--image $dummyIso"" }}
     $expectedRerunFlag = if ($isX64) {{ '-Eval' }} else {{ '-Image' }}
 
-    # 1. Fresh bare iex fails fast before any network call (H1)
+    # 1. Fresh PC behavior for <= v0.6.0 vs >= v0.7.0:
+    #    - Explicit -Version v0.6.0 without image fails fast before any network call (0 netCalls)
+    #    - Bare iex when latest resolves to v0.5.0/v0.6.0 fails after Resolve-VmlabLatestTag (1 netCall) before downloading
+    #    - Explicit -Version v0.7.0 -Eval (or -Image/-Name/-Force) fails fast before any network call with vmlab image add hint
+    #    - Bare iex when latest resolves to v0.7.0 succeeds on a fresh PC with zero image flags and prints vmlab image add next step
     $pf1 = Join-Path $work 'pf1'
     $env:ProgramW6432 = $pf1
     $script:mockDataDir = Join-Path $pf1 'pd\vmlab'
@@ -1233,8 +1243,35 @@ try {{
     $script:netCalls = 0
     $script:mockIsAdmin = $true
     $script:mockHasVmms = $true
+    $freshV06ExplicitErr = try {{ & ([scriptblock]::Create($testScript)) -Version 'v0.6.0'; 'OK' }} catch {{ $_.Exception.Message }}
+    $freshV06ExplicitNetCalls = $script:netCalls
+    $freshV07EvalErr = try {{ & ([scriptblock]::Create($testScript)) -Version 'v0.7.0' @imgParams; 'OK' }} catch {{ $_.Exception.Message }}
+    $freshV07ForceErr = try {{ & ([scriptblock]::Create($testScript)) -Version 'v0.7.0' -Force; 'OK' }} catch {{ $_.Exception.Message }}
+    $freshV07RejectNetCalls = $script:netCalls
+    $script:mockLatestTag = 'v0.6.0'
     $freshIexErr = try {{ $testScript | Invoke-Expression; 'OK' }} catch {{ $_.Exception.Message }}
     $freshNetCalls = $script:netCalls
+
+    # Fresh PC bare iex when latest resolves to v0.7.0 installs image-less setup and prints vmlab image add guidance
+    $pf1v07 = Join-Path $work 'pf1v07'
+    $env:ProgramW6432 = $pf1v07
+    $script:mockDataDir = Join-Path $pf1v07 'pd\vmlab'
+    $env:PATH = 'C:\Windows\System32'
+    $log1v07 = Join-Path $work 'log1v07.txt'
+    $env:VMLAB_STUB_LOG = $log1v07
+    $env:VMLAB_STUB_CREATE_EXE = Join-Path $pf1v07 'vmlab\vmlab.exe'
+    $env:VMLAB_STUB_EXIT = '0'
+    $env:VMLAB_STUB_STDERR = ''
+    $script:mockLatestTag = 'v0.7.0'
+    $script:hostLog.Clear()
+    $testScript | Invoke-Expression
+    $v07FreshLog = [IO.File]::ReadAllText($log1v07)
+    $v07FreshPath = $env:PATH
+    $v07FreshMsg = ($script:hostLog -join ""`n"")
+    $script:netCalls = 0
+    $v07LatestEvalErr = try {{ & ([scriptblock]::Create($testScript)) @imgParams; 'OK' }} catch {{ $_.Exception.Message }}
+    $v07LatestEvalNetCalls = $script:netCalls
+    $script:mockLatestTag = 'v0.5.0'
 
     # 2. Non-admin auto-elevates without network calls or staging, and refreshes caller PATH on exit 0
     $pf2 = Join-Path $work 'pf2'
@@ -1565,8 +1602,18 @@ try {{
     @{{
         expectedImgArgs = $expectedImgArgs
         expectedRerunFlag = $expectedRerunFlag
+        freshV06ExplicitErr = $freshV06ExplicitErr
+        freshV06ExplicitNetCalls = $freshV06ExplicitNetCalls
+        freshV07EvalErr = $freshV07EvalErr
+        freshV07ForceErr = $freshV07ForceErr
+        freshV07RejectNetCalls = $freshV07RejectNetCalls
         freshIexErr = $freshIexErr
         freshNetCalls = $freshNetCalls
+        v07FreshLog = $v07FreshLog
+        v07FreshPath = $v07FreshPath
+        v07FreshMsg = $v07FreshMsg
+        v07LatestEvalErr = $v07LatestEvalErr
+        v07LatestEvalNetCalls = $v07LatestEvalNetCalls
         nonAdminNetCalls = $nonAdminNetCalls
         nonAdminElevCalls = $nonAdminElevCalls
         nonAdminTempDir = $nonAdminTempDir
@@ -1645,7 +1692,7 @@ try {{
 
             foreach (var shell in AvailableShells())
             {
-                foreach (var sub in new[] { "pf1", "pf2", "pf3", "pf4", "pf5", "pf6", "pf7", "pf8", "pf9", "pf10", "pf10b", "pf11", "pf12", "pf13", "pf13b", "pf13c", "pf13d" })
+                foreach (var sub in new[] { "pf1", "pf1v07", "pf2", "pf3", "pf4", "pf5", "pf6", "pf7", "pf8", "pf9", "pf10", "pf10b", "pf11", "pf12", "pf13", "pf13b", "pf13c", "pf13d" })
                 {
                     var p = Path.Combine(workRoot, sub);
                     if (Directory.Exists(p)) Directory.Delete(p, true);
@@ -1658,9 +1705,19 @@ try {{
                 var happyStageDir = res["happyStageDir"]!.GetValue<string>();
                 var upgradeStageDir = res["upgradeStageDir"]!.GetValue<string>();
 
-                // 1. Fresh bare iex
+                // 1. Fresh PC <= v0.6.0 vs >= v0.7.0 behavior
+                Assert.Contains("First-time install", res["freshV06ExplicitErr"]!.GetValue<string>());
+                Assert.Equal(0, res["freshV06ExplicitNetCalls"]!.GetValue<int>());
+                Assert.Contains("vmlab image add", res["freshV07EvalErr"]!.GetValue<string>());
+                Assert.Contains("vmlab image add", res["freshV07ForceErr"]!.GetValue<string>());
+                Assert.Equal(0, res["freshV07RejectNetCalls"]!.GetValue<int>());
                 Assert.Contains("First-time install", res["freshIexErr"]!.GetValue<string>());
-                Assert.Equal(0, res["freshNetCalls"]!.GetValue<int>());
+                Assert.Equal(1, res["freshNetCalls"]!.GetValue<int>());
+                Assert.EndsWith("|setup", res["v07FreshLog"]!.GetValue<string>());
+                Assert.Equal($@"C:\Windows\System32;{Path.Combine(workRoot, "pf1v07", "vmlab")}", res["v07FreshPath"]!.GetValue<string>());
+                Assert.Contains("vmlab image add", res["v07FreshMsg"]!.GetValue<string>());
+                Assert.Contains("vmlab image add", res["v07LatestEvalErr"]!.GetValue<string>());
+                Assert.Equal(1, res["v07LatestEvalNetCalls"]!.GetValue<int>());
 
                 // 2. Non-admin auto-elevation
                 Assert.Equal(0, res["nonAdminNetCalls"]!.GetValue<int>());
@@ -2090,7 +2147,9 @@ try {{
     $badStandbyErr = try {{ & ([scriptblock]::Create($testScript)) -Eval -Standby 'maybe'; 'OK' }} catch {{ $_.Exception.Message }}
     $badVerNameErr = try {{ & ([scriptblock]::Create($testScript)) -Version 'v0.4.0' -Eval -Name 'extra'; 'OK' }} catch {{ $_.Exception.Message }}
     $missingImgErr = try {{ & ([scriptblock]::Create($testScript)) -Image (Join-Path $work 'does-not-exist.iso'); 'OK' }} catch {{ $_.Exception.Message }}
-    $freshBareErr = try {{ $testScript | Invoke-Expression; 'OK' }} catch {{ $_.Exception.Message }}
+    $freshV06BareErr = try {{ & ([scriptblock]::Create($testScript)) -Version 'v0.6.0'; 'OK' }} catch {{ $_.Exception.Message }}
+    $v07EvalPreErr = try {{ & ([scriptblock]::Create($testScript)) -Version 'v0.7.0' -Eval; 'OK' }} catch {{ $_.Exception.Message }}
+    $v07ForcePreErr = try {{ & ([scriptblock]::Create($testScript)) -Version 'v0.7.0' -Force; 'OK' }} catch {{ $_.Exception.Message }}
 
     # H4: Local file execution refuses auto-elevation before UAC.
     $localScriptPath = Join-Path $work 'local-install.ps1'
@@ -2124,7 +2183,18 @@ try {{
 
     $expectedTestScriptHash = Get-VmlabTextSha256 -Text $testScript
 
-    # B. Special characters in -Image, caller SID forwarding (H3), inbox powershell.exe + System32 CWD (H2), no -ExecutionPolicy Bypass (H1).
+    # B0. Fresh PC non-admin bare iex (v0.7.0+ image-less) auto-elevates cleanly, refreshes PATH, and prints vmlab image add next step.
+    $pfB0 = Join-Path $work 'pfB0'
+    $env:ProgramW6432 = $pfB0
+    $env:PATH = 'C:\Windows\System32'
+    $script:elevCalls = 0; $script:hostLog.Clear()
+    $script:elevAction = {{ param($fp, $al, $wd) return 0 }}
+    $testScript | Invoke-Expression
+    $b0ElevCalls = $script:elevCalls
+    $b0Path = $env:PATH
+    $b0HostLog = ($script:hostLog -join ""`n"")
+
+    # B. Special characters in -Image (v0.6.0), caller SID forwarding (H3), inbox powershell.exe + System32 CWD (H2), no -ExecutionPolicy Bypass (H1).
     $pfB = Join-Path $work 'pfB'
     $env:ProgramW6432 = $pfB
     $env:PATH = 'C:\Windows\System32'
@@ -2279,7 +2349,9 @@ try {{
         badStandbyErr = $badStandbyErr
         badVerNameErr = $badVerNameErr
         missingImgErr = $missingImgErr
-        freshBareErr = $freshBareErr
+        freshV06BareErr = $freshV06BareErr
+        v07EvalPreErr = $v07EvalPreErr
+        v07ForcePreErr = $v07ForcePreErr
         localFileErr = $localFileErr
         nonInteractiveErr = $nonInteractiveErr
         emptySidErr = $emptySidErr
@@ -2289,6 +2361,9 @@ try {{
         fastFailElevCalls = $fastFailElevCalls
         fastFailNetCalls = $fastFailNetCalls
         fastFailStageCalls = $fastFailStageCalls
+        b0ElevCalls = $b0ElevCalls
+        b0Path = $b0Path
+        b0HostLog = $b0HostLog
         bElevCalls = $bElevCalls
         bNetCalls = $bNetCalls
         bStageCalls = $bStageCalls
@@ -2354,7 +2429,7 @@ try {{
 
             foreach (var shell in AvailableShells())
             {
-                foreach (var sub in new[] { "pfA", "pfB", "pfC", "pfD", "pfE", "pfF" })
+                foreach (var sub in new[] { "pfA", "pfB0", "pfB", "pfC", "pfD", "pfE", "pfF" })
                 {
                     var p = Path.Combine(workRoot, sub);
                     if (Directory.Exists(p)) Directory.Delete(p, true);
@@ -2408,7 +2483,9 @@ try {{
                 Assert.Contains("-Standby must be 'on' or 'off'", res["badStandbyErr"]!.GetValue<string>());
                 Assert.Contains("does not support -Name", res["badVerNameErr"]!.GetValue<string>());
                 Assert.Contains("Image file not found", res["missingImgErr"]!.GetValue<string>());
-                Assert.Contains("First-time install", res["freshBareErr"]!.GetValue<string>());
+                Assert.Contains("First-time install", res["freshV06BareErr"]!.GetValue<string>());
+                Assert.Contains("vmlab image add", res["v07EvalPreErr"]!.GetValue<string>());
+                Assert.Contains("vmlab image add", res["v07ForcePreErr"]!.GetValue<string>());
                 Assert.Contains("local install.ps1 file", res["localFileErr"]!.GetValue<string>());
                 Assert.Contains("non-interactive session", res["nonInteractiveErr"]!.GetValue<string>());
                 Assert.Contains("-Eval", res["nonInteractiveErr"]!.GetValue<string>());
@@ -2420,6 +2497,12 @@ try {{
                 Assert.Equal(0, res["fastFailElevCalls"]!.GetValue<int>());
                 Assert.Equal(0, res["fastFailNetCalls"]!.GetValue<int>());
                 Assert.Equal(0, res["fastFailStageCalls"]!.GetValue<int>());
+
+                // B0. Fresh PC non-admin bare iex (v0.7.0+ image-less) auto-elevates cleanly, refreshes PATH, and prints vmlab image add next step
+                Assert.Equal(1, res["b0ElevCalls"]!.GetValue<int>());
+                Assert.Equal($@"C:\Windows\System32;{Path.Combine(workRoot, "pfB0", "vmlab")}", res["b0Path"]!.GetValue<string>());
+                Assert.Contains("Asking for administrator permission...", res["b0HostLog"]!.GetValue<string>());
+                Assert.Contains("Next: vmlab image add --eval", res["b0HostLog"]!.GetValue<string>());
 
                 // B. Elevation args, inbox powershell.exe + System32 CWD (H2), in-memory bootstrap SID (H1), embedded script SHA-256 (M2), tailored next-step (M4)
                 var expectedTestHash = res["expectedTestScriptHash"]!.GetValue<string>();
