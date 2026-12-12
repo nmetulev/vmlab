@@ -534,30 +534,37 @@ public class Images
     }
 
     [Fact]
-    public async Task OneAtATimeReleasesMutexCleanlyAndCleanupScriptsHandleHivesNotesAndUninstall()
+    public void OneAtATimeReleasesMutexCleanlyAndCleanupScriptsHandleHivesNotesAndUninstall()
     {
         // L2 + concurrency guard: OneAtATime rejects concurrent thread, and Dispose calls ReleaseMutex cleanly
         // (no AbandonedMutexException on next thread's WaitOne).
         var mutexName = "Local\\vmlab-test-lock-" + Guid.NewGuid().ToString("N");
-        var held = new ManualResetEventSlim(false);
-        var release = new ManualResetEventSlim(false);
-        var holder = Task.Run(() =>
+        using var held = new ManualResetEventSlim(false);
+        using var release = new ManualResetEventSlim(false);
+        Exception? holderError = null;
+        var holder = new Thread(() =>
         {
-            using var m = Setup.OneAtATime(mutexName);
-            held.Set();
-            release.Wait(10_000);
-        });
-        Assert.True(held.Wait(5000));
+            try
+            {
+                using var m = Setup.OneAtATime(mutexName);
+                held.Set();
+                release.Wait(TimeSpan.FromSeconds(30));
+            }
+            catch (Exception ex) { holderError = ex; }
+        }) { IsBackground = true };
+        holder.Start();
         try
         {
+            Assert.True(held.Wait(TimeSpan.FromSeconds(15)));
             var ex = Assert.Throws<InvalidOperationException>(() => Setup.OneAtATime(mutexName));
             Assert.Contains("another vmlab setup, uninstall, or image build is running", ex.Message);
         }
         finally
         {
             release.Set();
-            await holder.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.True(holder.Join(TimeSpan.FromSeconds(10)));
         }
+        Assert.Null(holderError);
         using (var probe = new Mutex(false, mutexName))
         {
             // Clean ReleaseMutex means WaitOne(0) succeeds WITHOUT throwing AbandonedMutexException.
@@ -936,12 +943,12 @@ public class Images
             using var writerCts = new CancellationTokenSource();
             var writerTask = Task.Run(async () =>
             {
-                for (int i = 0; i < 4; i++)
+                for (int i = 0; i < 5; i++)
                 {
-                    await Task.Delay(120, writerCts.Token);
+                    await Task.Delay(250, writerCts.Token);
                     await server.WriteAsync(Encoding.UTF8.GetBytes($$"""{"progress":"step {{i}}"}""" + "\n"), writerCts.Token);
                 }
-                await Task.Delay(120, writerCts.Token);
+                await Task.Delay(250, writerCts.Token);
                 await server.WriteAsync(Encoding.UTF8.GetBytes("""{"ok":true,"image":"default"}""" + "\n"), writerCts.Token);
             });
 
@@ -949,9 +956,9 @@ public class Images
             var seen = new List<string>();
             try
             {
-                var r = await Client.ReadResponseAsync(reader, TimeSpan.FromMilliseconds(350), seen.Add, resetOnProgress);
+                var r = await Client.ReadResponseAsync(reader, TimeSpan.FromMilliseconds(900), seen.Add, resetOnProgress);
                 await writerTask;
-                Assert.Equal(4, seen.Count);
+                Assert.Equal(5, seen.Count);
                 return r;
             }
             catch
@@ -1500,7 +1507,7 @@ public class Images
     }
 
     [Fact]
-    public async Task SetupAssertDataDirTrustedRejectsReparsePointsAndSweepHonorsSetupMutex()
+    public void SetupAssertDataDirTrustedRejectsReparsePointsAndSweepHonorsSetupMutex()
     {
         // H1 + M5: AssertDataDirTrusted rejects a directory junction/reparse point before elevated reads/deletes,
         // and SweepOrphanImageTemps deletes read-only .*.tmp.vhdx files only when the setup mutex is free.
@@ -1528,26 +1535,33 @@ public class Images
             File.WriteAllText(legit, "legit-base");
 
             var mutexName = "Local\\vmlab-test-m5-" + Guid.NewGuid().ToString("N");
-            var held = new ManualResetEventSlim(false);
-            var release = new ManualResetEventSlim(false);
-            var holder = Task.Run(() =>
+            using var held = new ManualResetEventSlim(false);
+            using var release = new ManualResetEventSlim(false);
+            Exception? holderError = null;
+            var holder = new Thread(() =>
             {
-                using var m = new Mutex(false, mutexName);
-                bool got = m.WaitOne(5000);
-                try { held.Set(); release.Wait(10_000); }
-                finally { if (got) m.ReleaseMutex(); }
-            });
-            Assert.True(held.Wait(5000));
+                try
+                {
+                    using var m = new Mutex(false, mutexName);
+                    if (!m.WaitOne(TimeSpan.FromSeconds(15))) return;
+                    try { held.Set(); release.Wait(TimeSpan.FromSeconds(30)); }
+                    finally { m.ReleaseMutex(); }
+                }
+                catch (Exception ex) { holderError = ex; }
+            }) { IsBackground = true };
+            holder.Start();
             try
             {
+                Assert.True(held.Wait(TimeSpan.FromSeconds(15)));
                 Setup.SweepOrphanImageTemps(imgDir, mutexName);
                 Assert.True(File.Exists(orphan), "active setup mutex must prevent sweeping in-flight staging file");
             }
             finally
             {
                 release.Set();
-                await holder.WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.True(holder.Join(TimeSpan.FromSeconds(10)));
             }
+            Assert.Null(holderError);
 
             Setup.SweepOrphanImageTemps(imgDir, mutexName);
             Assert.False(File.Exists(orphan));
