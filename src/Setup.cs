@@ -5,6 +5,7 @@ using System.Security.AccessControl;
 using System.Security.Cryptography;
 using System.Security.Principal;
 using System.Text;
+using System.Text.RegularExpressions;
 using Microsoft.Win32;
 
 namespace Vmlab;
@@ -117,7 +118,27 @@ static partial class Setup
         return copy;
     }
 
-    internal static string BuildImageArgs(string scriptPath, string imagePath, string outPath, string passwordFile, string? provisionPath = null, string? provisionName = null)
+    internal static string ResolveBuildImageInput(
+        string image,
+        string workDir,
+        Action<string> log,
+        CancellationToken cancel = default,
+        long reserveFreeBytes = 0)
+    {
+        if (!image.EndsWith(".iso", StringComparison.OrdinalIgnoreCase))
+            return image;
+        try
+        {
+            return IsoReader.ExtractInstallImage(image, workDir, log, cancel, reserveFreeBytes);
+        }
+        catch (Exception e) when (e is NotSupportedException or InvalidDataException)
+        {
+            log($"Couldn't read the ISO directly ({e.Message}); falling back to Windows ISO mount");
+            return image;
+        }
+    }
+
+    internal static string BuildImageArgs(string scriptPath, string imagePath, string outPath, string passwordFile, string? provisionPath = null, string? provisionName = null, bool deleteExtractedSource = false)
     {
         List<string> args = ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", scriptPath,
             "-Image", Path.GetFullPath(imagePath), "-Out", outPath, "-PasswordFile", passwordFile];
@@ -131,6 +152,8 @@ static partial class Setup
                 args.Add(provisionName);
             }
         }
+        if (deleteExtractedSource)
+            args.Add("-DeleteExtractedSource");
         return string.Join(" ", args.Select(Quote));
     }
 
@@ -237,6 +260,7 @@ static partial class Setup
             throw new InvalidOperationException($"rebuilding image '{imageName}' deletes the {vms.Length} VMs made from it ({string.Join(", ", vms.Select(v => v.Name))}). Delete them first (vmlab rm), or run setup again with --force.");
 
         SecureData(sid);
+        SweepOrphanSetupTemps(setupMutexName: "");
 
         // Build the new image first, so a bad image leaves the current install working.
         string? newImage = null, password = null, download = null, work = null, stagedProvision = null;
@@ -260,13 +284,38 @@ static partial class Setup
                 Say("Building the base image from " + image + (provisionName is not null ? $" (provision: {provisionName})" : ""));
                 work ??= Path.Combine(Paths.Data, "tmp", "setup-" + Guid.NewGuid().ToString("N"));
                 ExtractScripts(work);
+                string buildInput;
+                using (var cts = new CancellationTokenSource())
+                {
+                    ConsoleCancelEventHandler onCancel = (_, e) => { e.Cancel = true; cts.Cancel(); };
+                    Console.CancelKeyPress += onCancel;
+                    try
+                    {
+                        buildInput = ResolveBuildImageInput(image, work, Say, cts.Token, reserveFreeBytes: 5L << 30);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        var hint = download is not null ? $" The verified ISO was kept in {download} for the next --eval retry (delete it to free space)." : "";
+                        throw new InvalidOperationException($"cancelled while extracting the Windows ISO. Nothing was changed.{hint}");
+                    }
+                    catch (Exception e) when (e is FileNotFoundException or IOException or InvalidOperationException)
+                    {
+                        var hint = download is not null ? $" The verified ISO was kept in {download} for the next --eval retry (delete it to free space)." : "";
+                        throw new InvalidOperationException($"couldn't extract the Windows install image from {image}: {e.Message} Nothing was changed.{hint}", e);
+                    }
+                    finally
+                    {
+                        Console.CancelKeyPress -= onCancel;
+                    }
+                }
+                bool deleteExtractedSource = !string.Equals(buildInput, image, StringComparison.OrdinalIgnoreCase);
                 // Leading '.' is disallowed by Config.ValidName, so this staging file can never collide with a registered image.
                 newImage = Path.Combine(Paths.Images, $".{imageName}.{Guid.NewGuid():N}.tmp.vhdx");
                 password = "Vm!" + Convert.ToHexString(RandomNumberGenerator.GetBytes(12));
                 // The password goes in a file only SYSTEM and Administrators can read, not on a command line.
                 var pwFile = Path.Combine(work, "password.txt");
                 File.WriteAllText(pwFile, password);
-                var code = Run("powershell.exe", BuildImageArgs(Path.Combine(work, "build-image.ps1"), image, newImage, pwFile, stagedProvision, provisionName), check: false, echo: true);
+                var code = Run("powershell.exe", BuildImageArgs(Path.Combine(work, "build-image.ps1"), buildInput, newImage, pwFile, stagedProvision, provisionName, deleteExtractedSource), check: false, echo: true);
                 if (code != 0)
                 {
                     TryDelete(newImage);
@@ -545,6 +594,7 @@ static partial class Setup
         var clonesDir = Path.Combine(Paths.Data, "clones");
         foreach (var f in Directory.Exists(clonesDir) ? Directory.GetFiles(clonesDir) : []) TryDelete(f);
         SweepOrphanImageTemps(setupMutexName: "");
+        SweepOrphanSetupTemps(setupMutexName: "");
         Eval.ClearCache();
         if (a.Contains("--purge") && Directory.Exists(Paths.Data))
         {
@@ -590,6 +640,51 @@ static partial class Setup
                 if (!locked) return;
             }
             foreach (var f in Directory.GetFiles(dir, ".*.tmp.vhdx")) TryDelete(f);
+        }
+        catch { }
+        finally
+        {
+            if (locked && mtx is not null) { try { mtx.ReleaseMutex(); } catch { } }
+            mtx?.Dispose();
+        }
+    }
+
+    [GeneratedRegex(@"^setup-[0-9a-f]{32}$", RegexOptions.IgnoreCase)]
+    private static partial Regex SetupTempDirRx();
+
+    // Removes orphaned setup-<guid> temp directories left under Paths.Data\tmp by an interrupted setup
+    // (which may hold a 5-6 GB extracted install.wim/esd). Preserves setup-eval-cache, skips reparse points,
+    // and skips cleanly if setupMutexName is currently held by a live setup process.
+    internal static void SweepOrphanSetupTemps(string? tmpDir = null, string setupMutexName = @"Global\vmlab-setup")
+    {
+        var dir = tmpDir ?? Path.Combine(Paths.Data, "tmp");
+        if (!Directory.Exists(dir)) return;
+        try
+        {
+            if (File.GetAttributes(dir).HasFlag(FileAttributes.ReparsePoint)) return;
+        }
+        catch { return; }
+
+        Mutex? mtx = null;
+        bool locked = false;
+        try
+        {
+            if (setupMutexName.Length > 0)
+            {
+                mtx = new Mutex(false, setupMutexName);
+                try { locked = mtx.WaitOne(0); } catch (AbandonedMutexException) { locked = true; }
+                if (!locked) return;
+            }
+            foreach (var sub in Directory.GetDirectories(dir))
+            {
+                if (!SetupTempDirRx().IsMatch(Path.GetFileName(sub))) continue;
+                try
+                {
+                    if (File.GetAttributes(sub).HasFlag(FileAttributes.ReparsePoint)) continue;
+                    Directory.Delete(sub, true);
+                }
+                catch { }
+            }
         }
         catch { }
         finally

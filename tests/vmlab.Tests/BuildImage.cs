@@ -767,4 +767,90 @@ public class BuildImage
         Assert.Empty(res["fatalSleeps"]!.AsArray());
         Assert.Contains("Access is denied", res["fatalErr"]!.GetValue<string>());
     }
+
+    [Fact]
+    public void InvokeWithWindowsImageRoutesWimEsdDirectlyAndGuardsIsoDismount()
+    {
+        var path = Path.Combine(Ps.Scripts, "build-image.ps1").Replace("'", "''");
+        var astRes = JsonNode.Parse(Ps.RunCode(
+            $"$errs = $null; $ast = [Management.Automation.Language.Parser]::ParseFile('{path}', [ref]$null, [ref]$errs); " +
+            "$cmds = @($ast.FindAll({ param($a) $a -is [Management.Automation.Language.CommandAst] }, $true)); " +
+            "$resolveCmd = $cmds | Where-Object { $_.GetCommandName() -eq 'Resolve-Path' } | Select-Object -First 1; " +
+            "$invokeCall = $cmds | Where-Object { $_.GetCommandName() -eq 'Invoke-WithWindowsImage' } | Select-Object -First 1; " +
+            "$expandCmd = $cmds | Where-Object { $_.GetCommandName() -eq 'Expand-WindowsImage' } | Select-Object -First 1; " +
+            "$deleteAfter = $cmds | Where-Object { $_.GetCommandName() -eq 'Remove-Item' -and $_.Extent.Text -match '\\$wim' } | Select-Object -First 1; " +
+            "@{ " +
+            "  parseErrors = $errs.Count; " +
+            "  usesLiteralResolvePath = ($null -ne $resolveCmd -and $resolveCmd.Extent.Text -match '-LiteralPath'); " +
+            "  callsHelper = ($null -ne $invokeCall); " +
+            "  deletesWimAfterExpand = ($null -ne $expandCmd -and $null -ne $deleteAfter -and $deleteAfter.Extent.StartOffset -gt $expandCmd.Extent.EndOffset) " +
+            "} | ConvertTo-Json -Compress"))!.AsObject();
+
+        Assert.Equal(0, astRes["parseErrors"]!.GetValue<int>());
+        Assert.True(astRes["usesLiteralResolvePath"]!.GetValue<bool>());
+        Assert.True(astRes["callsHelper"]!.GetValue<bool>());
+        Assert.True(astRes["deletesWimAfterExpand"]!.GetValue<bool>());
+
+        var res = JsonNode.Parse(Ps.Run("build-image.ps1", "Invoke-WithWindowsImage",
+            "function RunCase([string]$img, [bool]$delFlag, [bool]$hasWim, [bool]$shouldDismount, [bool]$throwInAction) { " +
+            "  $script:mountIso = 0; $script:mountDisk = 0; $script:dismount = 0; $script:seenWim = $null; $script:seenDel = $null; $err = ''; " +
+            "  function Mount-IsoImage([string]$ImagePath) { $script:mountIso++; [pscustomobject]@{ DriveLetter = 'Z'; ShouldDismount = $shouldDismount } }; " +
+            "  function Mount-DiskImage { $script:mountDisk++ }; " +
+            "  function Dismount-DiskImage([string]$ImagePath) { $script:dismount++ }; " +
+            "  function Test-Path { [CmdletBinding()] param([string]$LiteralPath) return ($hasWim -and $LiteralPath -like '*install.wim') }; " +
+            "  try { " +
+            "    Invoke-WithWindowsImage -ImagePath $img -DeleteExtractedSource:$delFlag -Action { param($w, $d) $script:seenWim = $w; $script:seenDel = $d; if ($throwInAction) { throw 'boom' } } " +
+            "  } catch { $err = $_.Exception.Message }; " +
+            "  @{ mountIso = $script:mountIso; mountDisk = $script:mountDisk; dismount = $script:dismount; wim = $script:seenWim; del = $script:seenDel; err = $err } " +
+            "}; " +
+            "@{ " +
+            "  wimDirect = RunCase 'C:\\tmp\\install.wim' $false $true $true $false; " +
+            "  wimDelete = RunCase 'C:\\tmp\\install.wim' $true  $true $true $false; " +
+            "  esdDelete = RunCase 'C:\\tmp\\install.esd' $true  $true $true $false; " +
+            "  isoWim    = RunCase 'C:\\tmp\\win11.iso'   $true  $true $true $false; " +
+            "  isoEsd    = RunCase 'C:\\tmp\\win11.iso'   $false $false $false $false; " +
+            "  isoThrows = RunCase 'C:\\tmp\\win11.iso'   $false $true $true $true; " +
+            "  badExt    = RunCase 'C:\\tmp\\win11.img'   $false $true $true $false " +
+            "} | ConvertTo-Json -Depth 4 -Compress"))!.AsObject();
+
+        // Direct .wim / .esd never calls Mount-IsoImage, Mount-DiskImage, or Dismount-DiskImage.
+        var wimDirect = res["wimDirect"]!.AsObject();
+        Assert.Equal(0, wimDirect["mountIso"]!.GetValue<int>());
+        Assert.Equal(0, wimDirect["mountDisk"]!.GetValue<int>());
+        Assert.Equal(0, wimDirect["dismount"]!.GetValue<int>());
+        Assert.Equal(@"C:\tmp\install.wim", wimDirect["wim"]!.GetValue<string>());
+        Assert.False(wimDirect["del"]!.GetValue<bool>());
+
+        var wimDelete = res["wimDelete"]!.AsObject();
+        Assert.Equal(0, wimDelete["mountIso"]!.GetValue<int>());
+        Assert.True(wimDelete["del"]!.GetValue<bool>());
+
+        var esdDelete = res["esdDelete"]!.AsObject();
+        Assert.Equal(0, esdDelete["mountIso"]!.GetValue<int>());
+        Assert.Equal(@"C:\tmp\install.esd", esdDelete["wim"]!.GetValue<string>());
+        Assert.True(esdDelete["del"]!.GetValue<bool>());
+
+        // .iso mounts, dismounts when ShouldDismount is true, and never sets deleteAfterExpand.
+        var isoWim = res["isoWim"]!.AsObject();
+        Assert.Equal(1, isoWim["mountIso"]!.GetValue<int>());
+        Assert.Equal(1, isoWim["dismount"]!.GetValue<int>());
+        Assert.Equal(@"Z:\sources\install.wim", isoWim["wim"]!.GetValue<string>());
+        Assert.False(isoWim["del"]!.GetValue<bool>());
+
+        // .iso falls back to install.esd and skips dismount when reusing an existing mount (ShouldDismount = false).
+        var isoEsd = res["isoEsd"]!.AsObject();
+        Assert.Equal(1, isoEsd["mountIso"]!.GetValue<int>());
+        Assert.Equal(0, isoEsd["dismount"]!.GetValue<int>());
+        Assert.Equal(@"Z:\sources\install.esd", isoEsd["wim"]!.GetValue<string>());
+
+        // Throwing inside action still triggers finally dismount.
+        var isoThrows = res["isoThrows"]!.AsObject();
+        Assert.Equal(1, isoThrows["dismount"]!.GetValue<int>());
+        Assert.Equal("boom", isoThrows["err"]!.GetValue<string>());
+
+        // Unsupported extension fails cleanly without mounting.
+        var badExt = res["badExt"]!.AsObject();
+        Assert.Equal(0, badExt["mountIso"]!.GetValue<int>());
+        Assert.Contains(".wim", badExt["err"]!.GetValue<string>());
+    }
 }
