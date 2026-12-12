@@ -14,18 +14,18 @@ Only `vmlab setup`, `vmlab uninstall`, and building from a local `--source` ISO/
 
 ## Install with `install.ps1`
 
-Run `install.ps1` to install or upgrade `vmlab`:
+Run `install.ps1` from any PowerShell terminal to install or upgrade `vmlab`. If you are not already elevated, it validates your flags first, prompts once via UAC (never staging downloads in user-writable `%TEMP%`), streams progress into your terminal, and refreshes `PATH` in your current PowerShell session:
 ```powershell
 irm https://raw.githubusercontent.com/nmetulev/vmlab/main/install.ps1 | iex
 ```
 
-Then open a terminal and create your first base image:
+Then create your first base image right from the same terminal:
 ```powershell
 vmlab image add --eval                           # x64: Microsoft's free 90-day Windows 11 Enterprise eval (no admin)
 vmlab image add --source C:\path\to\windows.iso  # x64 or Arm64: your own Windows ISO or sysprepped VHDX (admin terminal)
 ```
 
-> **Note:** Piping to `iex` runs the script's `param` block in your shell scope. Use `& ([scriptblock]::Create((irm ...)))` when passing flags (such as `-Version v0.6.0` or `-Standby off`) to avoid setting parameter variables in your current shell.
+> **Note:** Piping to `iex` runs the script's `param` block in your shell scope. Use `& ([scriptblock]::Create((irm ...)))` when passing flags (such as `-Version v0.6.0` or `-Standby off`) to avoid setting parameter variables in your current shell. To run a pinned release tag, commit, or locally reviewed copy of `install.ps1`, open an Administrator PowerShell terminal and run it directly. When targeting `v0.6.0` or earlier (`-Version v0.6.0`), `-Eval` and `-Image <path>` (local drive without symlink or junction segments) remain supported.
 
 ## Manual download and verification
 
