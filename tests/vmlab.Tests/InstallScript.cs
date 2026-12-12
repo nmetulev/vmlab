@@ -775,27 +775,24 @@ $expectedDataDir = [IO.Path]::Combine([Environment]::GetFolderPath('CommonApplic
         var juncDir = Path.Combine(workRoot, "junc");
         var juncDenyDir = Path.Combine(workRoot, "junc-deny");
         var juncDenyReaDir = Path.Combine(workRoot, "junc-deny-rea");
+        var juncDenyRDir = Path.Combine(workRoot, "junc-deny-r");
         Directory.CreateDirectory(subDir);
         var tempImg = Path.Combine(subDir, "win.iso");
         try
         {
             File.WriteAllText(tempImg, "dummy");
-            foreach (var j in new[] { juncDir, juncDenyDir, juncDenyReaDir })
+            foreach (var j in new[] { juncDir, juncDenyDir, juncDenyReaDir, juncDenyRDir })
             {
                 using var mk = Process.Start(new ProcessStartInfo("cmd.exe", $"/c mklink /J \"{j}\" \"{realDir}\"") { CreateNoWindow = true, UseShellExecute = false })!;
                 mk.WaitForExit();
                 Assert.Equal(0, mk.ExitCode);
             }
-            // H1: Deny ReadData and Deny REA on junctions (where PS 5.1 .LinkType returns $null).
-            using (var deny = Process.Start(new ProcessStartInfo("icacls.exe", $"\"{juncDenyDir}\" /L /deny \"*S-1-1-0:(RD)\"") { CreateNoWindow = true, UseShellExecute = false })!)
+            // H1/H2: Deny RD, Deny REA, and Deny R on junctions (Deny R causes PS 7 .LinkTarget to return $null).
+            foreach (var (jd, perm) in new[] { (juncDenyDir, "(RD)"), (juncDenyReaDir, "(REA)"), (juncDenyRDir, "(R)") })
             {
+                using var deny = Process.Start(new ProcessStartInfo("icacls.exe", $"\"{jd}\" /L /deny \"*S-1-1-0:{perm}\"") { CreateNoWindow = true, UseShellExecute = false })!;
                 deny.WaitForExit();
                 Assert.Equal(0, deny.ExitCode);
-            }
-            using (var denyRea = Process.Start(new ProcessStartInfo("icacls.exe", $"\"{juncDenyReaDir}\" /L /deny \"*S-1-1-0:(REA)\"") { CreateNoWindow = true, UseShellExecute = false })!)
-            {
-                denyRea.WaitForExit();
-                Assert.Equal(0, denyRea.ExitCode);
             }
 
             var scriptEsc = ScriptPath.Replace("'", "''");
@@ -805,6 +802,7 @@ $expectedDataDir = [IO.Path]::Combine([Environment]::GetFolderPath('CommonApplic
             var juncMissingChildEsc = Path.Combine(juncDir, "missing-child", "win.iso").Replace("'", "''");
             var juncDenyImgEsc = Path.Combine(juncDenyDir, "sub", "win.iso").Replace("'", "''");
             var juncDenyReaImgEsc = Path.Combine(juncDenyReaDir, "sub", "win.iso").Replace("'", "''");
+            var juncDenyRImgEsc = Path.Combine(juncDenyRDir, "sub", "win.iso").Replace("'", "''");
             var realDirEsc = realDir.Replace("'", "''");
 
             var runner = Path.Combine(workRoot, "precond-test.ps1");
@@ -830,9 +828,15 @@ $juncAncestorErr = try {{ $null = Resolve-VmlabImagePath -Image '{juncImgEsc}'; 
 $juncTopDownErr = try {{ $null = Resolve-VmlabImagePath -Image '{juncMissingChildEsc}'; 'OK' }} catch {{ $_.Exception.Message }}
 $juncDenyErr = try {{ $null = Resolve-VmlabImagePath -Image '{juncDenyImgEsc}'; 'OK' }} catch {{ $_.Exception.Message }}
 $juncDenyReaErr = try {{ $null = Resolve-VmlabImagePath -Image '{juncDenyReaImgEsc}'; 'OK' }} catch {{ $_.Exception.Message }}
+$juncDenyRErr = try {{ $null = Resolve-VmlabImagePath -Image '{juncDenyRImgEsc}'; 'OK' }} catch {{ $_.Exception.Message }}
 $juncDirectErr = try {{ $null = Resolve-VmlabImagePath -Image '{juncDirEsc}'; 'OK' }} catch {{ $_.Exception.Message }}
 $dirErr = try {{ $null = Resolve-VmlabImagePath -Image '{realDirEsc}'; 'OK' }} catch {{ $_.Exception.Message }}
 $regHomeErr = try {{ Push-Location HKLM:\SOFTWARE; try {{ $null = Resolve-VmlabImagePath -Image '~\nonexistent-vmlab-image-12345.iso'; 'OK' }} finally {{ Pop-Location }} }} catch {{ $_.Exception.Message }}
+
+# M4: Verify live inbox fsutil.exe reparsepoint query exits 0 and reports the real 0xA0000003 junction tag.
+$fsutilExe = [IO.Path]::Combine([Environment]::GetFolderPath('System'), 'fsutil.exe')
+$fsutilOut = (@(& $fsutilExe reparsepoint query '{juncDirEsc}' 2>&1) | ForEach-Object {{ $_.ToString() }}) -join ""`n""
+$fsutilExit = $LASTEXITCODE
 
 # H1: Verify reparse-tag classification on Archive|ReparsePoint (0x420) allows hydrated OneDrive & CompactOS and rejects symlinks/junctions/unparseable output.
 $rpAttrs = [IO.FileAttributes]::Archive -bor [IO.FileAttributes]::ReparsePoint
@@ -855,9 +859,12 @@ $tagUnparseable = Test-VmlabReparsePointIsLink -Path '{escaped}' -Attributes $rp
     juncTopDownErr = $juncTopDownErr
     juncDenyErr = $juncDenyErr
     juncDenyReaErr = $juncDenyReaErr
+    juncDenyRErr = $juncDenyRErr
     juncDirectErr = $juncDirectErr
     dirErr = $dirErr
     regHomeErr = $regHomeErr
+    fsutilExit = $fsutilExit
+    fsutilOut = $fsutilOut
     tagOneDrive = $tagOneDrive
     tagCompactOs = $tagCompactOs
     tagSymlink = $tagSymlink
@@ -885,10 +892,13 @@ $tagUnparseable = Test-VmlabReparsePointIsLink -Path '{escaped}' -Attributes $rp
                 Assert.Contains("cannot go through a link", res["juncTopDownErr"]!.GetValue<string>());
                 Assert.Contains("cannot go through a link", res["juncDenyErr"]!.GetValue<string>());
                 Assert.Contains("cannot go through a link", res["juncDenyReaErr"]!.GetValue<string>());
+                Assert.Contains("cannot go through a link", res["juncDenyRErr"]!.GetValue<string>());
                 Assert.Contains("cannot use a link", res["juncDirectErr"]!.GetValue<string>());
                 Assert.Contains("Image file not found", res["dirErr"]!.GetValue<string>());
                 Assert.Contains("Image file not found", res["regHomeErr"]!.GetValue<string>());
                 Assert.DoesNotContain("~", res["regHomeErr"]!.GetValue<string>());
+                Assert.Equal(0, res["fsutilExit"]!.GetValue<int>());
+                Assert.Contains("0xa0000003", res["fsutilOut"]!.GetValue<string>(), StringComparison.OrdinalIgnoreCase);
                 Assert.False(res["tagOneDrive"]!.GetValue<bool>());
                 Assert.False(res["tagCompactOs"]!.GetValue<bool>());
                 Assert.True(res["tagSymlink"]!.GetValue<bool>());
@@ -898,7 +908,7 @@ $tagUnparseable = Test-VmlabReparsePointIsLink -Path '{escaped}' -Attributes $rp
         }
         finally
         {
-            foreach (var jd in new[] { juncDenyDir, juncDenyReaDir })
+            foreach (var jd in new[] { juncDenyDir, juncDenyReaDir, juncDenyRDir })
             {
                 if (Directory.Exists(jd))
                 {
@@ -1814,6 +1824,21 @@ try {{
             "$b['Outcome'] = 'not-installed'\n";
         string staleScriptHash = Sha256Norm(staleScriptBody);
 
+        var pipeBreakFile = Path.Combine(workRoot, "pipe-break.json");
+        var pipeBreakEsc = pipeBreakFile.Replace("'", "''");
+        string pipeBreakScriptBody =
+            "param([switch]$Eval)\n" +
+            "$b = (Get-Variable -Name '__vmlabBootstrap' -ErrorAction SilentlyContinue).Value\n" +
+            "Write-Host 'FIRST_LINE_BEFORE_CLOSE'\n" +
+            "Start-Sleep -Milliseconds 300\n" +
+            "Write-Host 'LINE_AFTER_CLOSE_1'\n" +
+            "Write-Host 'LINE_AFTER_CLOSE_2'\n" +
+            "$json = @{ PipeBroken = [bool]$b['PipeBroken'] } | ConvertTo-Json -Compress\n" +
+            $"[IO.File]::WriteAllText('{pipeBreakEsc}', $json, (New-Object Text.UTF8Encoding $false))\n" +
+            "if ([bool]$b['PipeBroken']) { throw 'Installer output pipe closed before setup started.' }\n" +
+            "$b['Outcome'] = 'installed'\n";
+        string pipeBreakScriptHash = Sha256Norm(pipeBreakScriptBody);
+
         string differentMainBody = "param([switch]$Eval)\nWrite-Host 'mutated-main'\n";
 
         var serverTask = Task.Run(async () =>
@@ -1861,6 +1886,9 @@ try {{
                                     break;
                                 case "/stale":
                                     body = Encoding.UTF8.GetBytes(staleScriptBody);
+                                    break;
+                                case "/pipe-break":
+                                    body = Encoding.UTF8.GetBytes(pipeBreakScriptBody);
                                     break;
                                 case "/mismatch":
                                     body = Encoding.UTF8.GetBytes(differentMainBody);
@@ -1942,6 +1970,7 @@ $okScriptHash = '{okScriptHash}'
 $asciiScriptHash = '{asciiScriptHash}'
 $rebootScriptHash = '{rebootScriptHash}'
 $staleScriptHash = '{staleScriptHash}'
+$pipeBreakScriptHash = '{pipeBreakScriptHash}'
 $rtFile = '{rtEsc}'
 $rtFileAscii = '{rtEscAscii}'
 
@@ -2122,12 +2151,14 @@ try {{
     $testErrPipeName = 'vmlab-install-' + [guid]::NewGuid().ToString('N')
     $testWrongOwnerPipeName = 'vmlab-install-' + [guid]::NewGuid().ToString('N')
     $testUnlistenedPipeName = 'vmlab-install-' + [guid]::NewGuid().ToString('N')
+    $testBreakPipeName = 'vmlab-install-' + [guid]::NewGuid().ToString('N')
     $rtScriptForOk = New-VmlabElevatedScript -Version 'v0.6.0' -Image $trickyIso -Name 'win_11-test' -UserSid 'S-1-12-1-123-456-789-1001' -Standby 'OFF' -Force -AllowUnsigned -ExpectedScriptHash $okScriptHash -LogPipe $testPipeName -PipeOwnerSid $currentUserSid
     $rtScriptAscii = New-VmlabElevatedScript -Image $trickyAsciiIso -User ""AzureAD\Alice O'Brien"" -ExpectedScriptHash $asciiScriptHash
     $rtScriptEvalOk = New-VmlabElevatedScript -Eval -ExpectedScriptHash $okScriptHash
     $rtScriptMismatchPipe = New-VmlabElevatedScript -Eval -ExpectedScriptHash $okScriptHash -LogPipe $testErrPipeName -PipeOwnerSid $currentUserSid
     $rtScriptWrongOwner = New-VmlabElevatedScript -Eval -ExpectedScriptHash $okScriptHash -LogPipe $testWrongOwnerPipeName -PipeOwnerSid 'S-1-5-21-9-9-9-1999'
     $rtScriptUnlistenedPipe = New-VmlabElevatedScript -Eval -ExpectedScriptHash $okScriptHash -LogPipe $testUnlistenedPipeName -PipeOwnerSid $currentUserSid
+    $rtScriptPipeBreak = New-VmlabElevatedScript -Eval -ExpectedScriptHash $pipeBreakScriptHash -LogPipe $testBreakPipeName -PipeOwnerSid $currentUserSid
     $rtScriptReboot = New-VmlabElevatedScript -Eval -ExpectedScriptHash $rebootScriptHash
     $rtScriptStale = New-VmlabElevatedScript -Eval -ExpectedScriptHash $staleScriptHash
 
@@ -2207,6 +2238,8 @@ try {{
     $script:elevAction = {{ param($fp, $al, $wd) return 2 }}
     $pipeConnectFailErr = try {{ & ([scriptblock]::Create($testScript)) -Eval; 'OK' }} catch {{ $_.Exception.Message }}
     $pipeConnectFailPath = $env:PATH
+    $pipeConnectFailBareErr = try {{ $testScript | Invoke-Expression; 'OK' }} catch {{ $_.Exception.Message }}
+    $pipeConnectFailExplicitUserErr = try {{ & ([scriptblock]::Create($testScript)) -Eval -User 'CORP\bob'; 'OK' }} catch {{ $_.Exception.Message }}
 
     $script:hostLog.Clear()
     $script:elevAction = {{ param($fp, $al, $wd) return 3010 }}
@@ -2267,6 +2300,7 @@ try {{
         testPipeName = $testPipeName
         testErrPipeName = $testErrPipeName
         testWrongOwnerPipeName = $testWrongOwnerPipeName
+        testBreakPipeName = $testBreakPipeName
         bPath = $bPath
         bHostLog = $bHostLog
         parseErrCountB = $parseErrsB.Count
@@ -2278,6 +2312,7 @@ try {{
         rtScriptMismatchPipe = $rtScriptMismatchPipe
         rtScriptWrongOwner = $rtScriptWrongOwner
         rtScriptUnlistenedPipe = $rtScriptUnlistenedPipe
+        rtScriptPipeBreak = $rtScriptPipeBreak
         rtScriptReboot = $rtScriptReboot
         rtScriptStale = $rtScriptStale
         decodedC = $decodedC
@@ -2302,6 +2337,8 @@ try {{
         closedWindowPath = $closedWindowPath
         pipeConnectFailErr = $pipeConnectFailErr
         pipeConnectFailPath = $pipeConnectFailPath
+        pipeConnectFailBareErr = $pipeConnectFailBareErr
+        pipeConnectFailExplicitUserErr = $pipeConnectFailExplicitUserErr
         hvRebootPath = $hvRebootPath
         hvRebootMsg = $hvRebootMsg
     }} | ConvertTo-Json -Depth 4 -Compress
@@ -2422,8 +2459,9 @@ try {{
                     Assert.DoesNotContain("ErrorRecord", stderr, StringComparison.OrdinalIgnoreCase);
                 }
 
-                // M3 + H1: Run full bootstrap payloads using real -NoProfile -NonInteractive -EncodedCommand with cancellation-safe pipe wait.
-                async Task<(int ExitCode, string StdOut, string StdErr, string PipeOut)> RunBootstrapEncodedAsync(string scriptText, string loopbackPath, bool seedAmbientSid = false, string? pipeName = null)
+                // M3 + H1: Run full bootstrap payloads in inbox powershell.exe (matching production and PS 7.4 LTS)
+                // using real -NoProfile -NonInteractive -EncodedCommand with explicit PipeSecurity (C1 + H1).
+                async Task<(int ExitCode, string StdOut, string StdErr, string PipeOut)> RunBootstrapEncodedAsync(string scriptText, string loopbackPath, bool seedAmbientSid = false, string? pipeName = null, bool closeAfterFirstLine = false)
                 {
                     var swapped = scriptText.Replace("https://raw.githubusercontent.com/nmetulev/vmlab/main/install.ps1", prefix + loopbackPath);
                     var enc = Convert.ToBase64String(Encoding.Unicode.GetBytes(swapped));
@@ -2432,8 +2470,7 @@ try {{
                     Task<string>? pipeReadTask = null;
                     if (!string.IsNullOrEmpty(pipeName))
                     {
-                        // C1: Explicitly set PipeSecurity owner to WindowsIdentity.GetCurrent().User so
-                        // elevated CI runners (whose default TokenOwner is S-1-5-32-544) match TokenUser.
+                        // C1 + H1: Explicit PipeSecurity owner = TokenUser and ReadAttributes on Administrators ACE.
                         var meSid = System.Security.Principal.WindowsIdentity.GetCurrent().User!;
                         var sysSid = new System.Security.Principal.SecurityIdentifier(System.Security.Principal.WellKnownSidType.LocalSystemSid, null);
                         var admSid = new System.Security.Principal.SecurityIdentifier(System.Security.Principal.WellKnownSidType.BuiltinAdministratorsSid, null);
@@ -2442,7 +2479,7 @@ try {{
                         pipeSec.SetAccessRuleProtection(true, false);
                         pipeSec.AddAccessRule(new System.IO.Pipes.PipeAccessRule(meSid, System.IO.Pipes.PipeAccessRights.FullControl, System.Security.AccessControl.AccessControlType.Allow));
                         pipeSec.AddAccessRule(new System.IO.Pipes.PipeAccessRule(sysSid, System.IO.Pipes.PipeAccessRights.FullControl, System.Security.AccessControl.AccessControlType.Allow));
-                        pipeSec.AddAccessRule(new System.IO.Pipes.PipeAccessRule(admSid, System.IO.Pipes.PipeAccessRights.WriteData | System.IO.Pipes.PipeAccessRights.ReadPermissions | System.IO.Pipes.PipeAccessRights.Synchronize, System.Security.AccessControl.AccessControlType.Allow));
+                        pipeSec.AddAccessRule(new System.IO.Pipes.PipeAccessRule(admSid, System.IO.Pipes.PipeAccessRights.WriteData | System.IO.Pipes.PipeAccessRights.ReadPermissions | System.IO.Pipes.PipeAccessRights.ReadAttributes | System.IO.Pipes.PipeAccessRights.Synchronize, System.Security.AccessControl.AccessControlType.Allow));
                         pipeSrv = System.IO.Pipes.NamedPipeServerStreamAcl.Create(
                             pipeName,
                             System.IO.Pipes.PipeDirection.In,
@@ -2458,6 +2495,8 @@ try {{
                             {
                                 await pipeSrv.WaitForConnectionAsync(pipeCts.Token);
                                 using var sr = new StreamReader(pipeSrv, Encoding.UTF8);
+                                if (closeAfterFirstLine)
+                                    return (await sr.ReadLineAsync()) ?? "";
                                 return await sr.ReadToEndAsync();
                             }
                             catch (OperationCanceledException)
@@ -2468,7 +2507,9 @@ try {{
                     }
                     try
                     {
-                        var psi = new ProcessStartInfo(shell)
+                        // Production always launches the elevated bootstrap in inbox Windows PowerShell 5.1 (M3).
+                        var childShell = Path.Combine(expectedSysDir, "WindowsPowerShell", "v1.0", "powershell.exe");
+                        var psi = new ProcessStartInfo(childShell)
                         {
                             RedirectStandardInput = true,
                             RedirectStandardOutput = true,
@@ -2616,6 +2657,15 @@ try {{
                 var unlistenedRes = await RunBootstrapEncodedAsync(res["rtScriptUnlistenedPipe"]!.GetValue<string>(), "ok");
                 Assert.Equal(2, unlistenedRes.ExitCode);
 
+                // M1: Real closed-pipe test verifying __WriteVmlabPipeLine flips PipeBroken=$true without throwing on subsequent writes.
+                if (File.Exists(pipeBreakFile)) File.Delete(pipeBreakFile);
+                var pipeBreakRes = await RunBootstrapEncodedAsync(res["rtScriptPipeBreak"]!.GetValue<string>(), "pipe-break", pipeName: res["testBreakPipeName"]!.GetValue<string>(), closeAfterFirstLine: true);
+                Assert.Equal(1, pipeBreakRes.ExitCode);
+                AssertNoStdErrErrors(pipeBreakRes.StdErr);
+                Assert.Equal("FIRST_LINE_BEFORE_CLOSE", pipeBreakRes.PipeOut);
+                var pipeBreakObj = JsonNode.Parse(File.ReadAllText(pipeBreakFile))!.AsObject();
+                Assert.True(pipeBreakObj["PipeBroken"]!.GetValue<bool>());
+
                 var rebootBootRes = await RunBootstrapEncodedAsync(res["rtScriptReboot"]!.GetValue<string>(), "reboot");
                 Assert.Equal(3010, rebootBootRes.ExitCode);
                 AssertNoStdErrErrors(rebootBootRes.StdErr);
@@ -2656,8 +2706,12 @@ try {{
                 Assert.Equal(@"C:\Windows\System32", res["closedWindowPath"]!.GetValue<string>());
                 Assert.Contains("Could not connect to the elevated installer output stream", res["pipeConnectFailErr"]!.GetValue<string>());
                 Assert.Contains("-Eval", res["pipeConnectFailErr"]!.GetValue<string>());
-                Assert.Contains("-User <DOMAIN\\name>", res["pipeConnectFailErr"]!.GetValue<string>());
+                Assert.Contains("also pass -User <DOMAIN\\name>", res["pipeConnectFailErr"]!.GetValue<string>());
                 Assert.Equal(@"C:\Windows\System32", res["pipeConnectFailPath"]!.GetValue<string>());
+                // L1: Bare iex form gives scriptblock::Create syntax for -User; explicit -User omits the extra hint.
+                Assert.Contains("scriptblock]::Create((irm", res["pipeConnectFailBareErr"]!.GetValue<string>());
+                Assert.Contains("-User <DOMAIN\\name>", res["pipeConnectFailBareErr"]!.GetValue<string>());
+                Assert.DoesNotContain("different administrator account", res["pipeConnectFailExplicitUserErr"]!.GetValue<string>());
                 Assert.Equal(@"C:\Windows\System32", res["hvRebootPath"]!.GetValue<string>());
                 Assert.Contains("After restarting", res["hvRebootMsg"]!.GetValue<string>());
                 Assert.DoesNotContain("vmlab is ready", res["hvRebootMsg"]!.GetValue<string>());
@@ -2701,13 +2755,10 @@ $script:throwOnHost = $false
 function Write-Host {{ [CmdletBinding(PositionalBinding=$false)] param([Parameter(Position=0, ValueFromRemainingArguments=$true)]$m, [ConsoleColor]$ForegroundColor) if ($script:throwOnHost) {{ throw 'SIMULATED_CTRL_C' }}; $script:relayed.Add(($m -join ' ')) }}
 function Write-Warning {{ param([Parameter(Position=0)]$Message) $script:relayedWarnings.Add([string]$Message) }}
 
-$childExe = if ($PSVersionTable.ContainsKey('PSEdition') -and $PSVersionTable['PSEdition'] -eq 'Core') {{
-    [IO.Path]::Combine($PSHOME, 'pwsh.exe')
-}} else {{
-    [IO.Path]::Combine($PSHOME, 'powershell.exe')
-}}
+# M3: Production always launches the elevated child in inbox Windows PowerShell 5.1.
+$childExe = [IO.Path]::Combine([Environment]::GetFolderPath('System'), 'WindowsPowerShell', 'v1.0', 'powershell.exe')
 
-# 1. Live streaming of progress, Write-Warning routing (M4), ERROR: capture in State (M4), and protected PipeSecurity (M2).
+# 1. Live streaming, Write-Warning routing (M4), ERROR: capture (M4), protected PipeSecurity with exact ACEs & ReadAttributes (H1, M2).
 $pipe1 = 'vmlab-install-' + [guid]::NewGuid().ToString('N')
 $child1 = ""
 `$rights = [IO.Pipes.PipeAccessRights]::WriteData -bor [IO.Pipes.PipeAccessRights]::ReadPermissions
@@ -2716,10 +2767,18 @@ $child1 = ""
 `$aclExt = 'System.IO.Pipes.PipesAclExtensions' -as [type]
 `$sec = if (`$null -ne `$aclExt) {{ `$aclExt::GetAccessControl(`$c) }} else {{ `$c.GetAccessControl() }}
 `$owner = `$sec.GetOwner([Security.Principal.SecurityIdentifier]).Value
-`$sids = @(`$sec.GetAccessRules(`$true, `$false, [Security.Principal.SecurityIdentifier]) | ForEach-Object {{ `$_.IdentityReference.Value }})
+`$rules = @(`$sec.GetAccessRules(`$true, `$true, [Security.Principal.SecurityIdentifier]))
+`$admRule = `$rules | Where-Object {{ `$_.IdentityReference.Value -eq 'S-1-5-32-544' }} | Select-Object -First 1
+`$admHasReadAttr = (`$null -ne `$admRule) -and ((`$admRule.PipeAccessRights -band [IO.Pipes.PipeAccessRights]::ReadAttributes) -ne 0)
+`$admHasReadData = (`$null -ne `$admRule) -and ((`$admRule.PipeAccessRights -band [IO.Pipes.PipeAccessRights]::ReadData) -ne 0)
+`$sids = @(`$rules | ForEach-Object {{ `$_.IdentityReference.Value }})
 `$w = New-Object IO.StreamWriter (`$c, (New-Object Text.UTF8Encoding `$false))
 `$w.AutoFlush = `$true
 `$w.WriteLine('OWNER:' + `$owner)
+`$w.WriteLine('PROTECTED:' + `$sec.AreAccessRulesProtected)
+`$w.WriteLine('RULE_COUNT:' + `$rules.Count)
+`$w.WriteLine('ADM_READ_ATTR:' + `$admHasReadAttr)
+`$w.WriteLine('ADM_READ_DATA:' + `$admHasReadData)
 `$w.WriteLine('HAS_EVERYONE:' + (`$sids -contains 'S-1-1-0'))
 `$w.WriteLine('STREAM_LINE_1')
 `$w.WriteLine('WARNING: STREAM_WARN')
@@ -2736,6 +2795,55 @@ $exit1 = Start-VmlabElevatedProcess -FilePath $childExe -ArgumentList @('-NoProf
 $lines1 = @($script:relayed)
 $warns1 = @($script:relayedWarnings)
 $meSidVal = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+
+# 1b. H1 over-the-shoulder ACL regression: verify a client holding ONLY $admRights (no FullControl) can Connect, GetOwner, and WriteLine.
+$otsPipe = 'vmlab-install-' + [guid]::NewGuid().ToString('N')
+$meSidObj = [Security.Principal.WindowsIdentity]::GetCurrent().User
+$otsSec = New-Object System.IO.Pipes.PipeSecurity
+$otsSec.SetOwner($meSidObj)
+$otsSec.SetAccessRuleProtection($true, $false)
+$otsRights = [IO.Pipes.PipeAccessRights]::WriteData -bor [IO.Pipes.PipeAccessRights]::ReadPermissions -bor [IO.Pipes.PipeAccessRights]::ReadAttributes -bor [IO.Pipes.PipeAccessRights]::Synchronize
+$otsSec.AddAccessRule((New-Object System.IO.Pipes.PipeAccessRule ($meSidObj, $otsRights, [Security.AccessControl.AccessControlType]::Allow)))
+$aclType = 'System.IO.Pipes.NamedPipeServerStreamAcl' -as [type]
+$otsSrv = if ($null -ne $aclType) {{
+    $aclType::Create($otsPipe, [IO.Pipes.PipeDirection]::In, 1, [IO.Pipes.PipeTransmissionMode]::Byte, [IO.Pipes.PipeOptions]::Asynchronous, 4096, 4096, $otsSec)
+}} else {{
+    New-Object System.IO.Pipes.NamedPipeServerStream ($otsPipe, [IO.Pipes.PipeDirection]::In, 1, [IO.Pipes.PipeTransmissionMode]::Byte, [IO.Pipes.PipeOptions]::Asynchronous, 4096, 4096, $otsSec)
+}}
+$otsLine = ''
+try {{
+    $otsWait = $otsSrv.WaitForConnectionAsync()
+    $otsChild = ""
+`$rights = [IO.Pipes.PipeAccessRights]::WriteData -bor [IO.Pipes.PipeAccessRights]::ReadPermissions
+`$c = New-Object System.IO.Pipes.NamedPipeClientStream ('.', '$otsPipe', `$rights, [IO.Pipes.PipeOptions]::None, [Security.Principal.TokenImpersonationLevel]::Identification, [IO.HandleInheritability]::None)
+`$c.Connect(5000)
+`$aclExt = 'System.IO.Pipes.PipesAclExtensions' -as [type]
+`$s = if (`$null -ne `$aclExt) {{ `$aclExt::GetAccessControl(`$c) }} else {{ `$c.GetAccessControl() }}
+`$o = `$s.GetOwner([Security.Principal.SecurityIdentifier]).Value
+`$w = New-Object IO.StreamWriter (`$c, (New-Object Text.UTF8Encoding `$false))
+`$w.AutoFlush = `$true
+`$w.WriteLine('OTS_OK:' + `$o)
+`$w.Dispose()
+`$c.Dispose()
+exit 0
+""
+    $otsEnc = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($otsChild))
+    $otsPsi = New-Object Diagnostics.ProcessStartInfo ($childExe)
+    $otsPsi.Arguments = ""-NoProfile -NonInteractive -EncodedCommand $otsEnc""
+    $otsPsi.UseShellExecute = $false
+    $otsPsi.CreateNoWindow = $true
+    $otsProc = [Diagnostics.Process]::Start($otsPsi)
+    while (-not $otsWait.IsCompleted -and -not $otsProc.WaitForExit(100)) {{ }}
+    if ($otsWait.Status -eq [Threading.Tasks.TaskStatus]::RanToCompletion) {{
+        $otsReader = New-Object IO.StreamReader ($otsSrv, [Text.Encoding]::UTF8)
+        try {{ $otsLine = $otsReader.ReadLine() }} finally {{ $otsReader.Dispose() }}
+    }}
+    $otsProc.WaitForExit()
+    $otsExit = $otsProc.ExitCode
+    $otsProc.Dispose()
+}} finally {{
+    $otsSrv.Dispose()
+}}
 
 # 2. Child exits immediately without connecting to the pipe (must not hang and must return child exit code).
 $pipe2 = 'vmlab-install-' + [guid]::NewGuid().ToString('N')
@@ -2791,6 +2899,8 @@ $interruptNotice = $errCapture.ToString()
     lines1 = $lines1
     warns1 = $warns1
     lastErr1 = $state1['LastError']
+    otsExit = $otsExit
+    otsLine = $otsLine
     exit2 = $exit2
     lines2Count = $lines2.Count
     startErr = $startErr
@@ -2804,10 +2914,12 @@ $interruptNotice = $errCapture.ToString()
                 var res = JsonNode.Parse(RunPsFile(shell, runner))!.AsObject();
                 var meSidVal = res["meSidVal"]!.GetValue<string>();
                 Assert.Equal(0, res["exit1"]!.GetValue<int>());
-                Assert.Equal(new[] { "OWNER:" + meSidVal, "HAS_EVERYONE:False", "STREAM_LINE_1", "ERROR: STREAM_ERR" },
+                Assert.Equal(new[] { "OWNER:" + meSidVal, "PROTECTED:True", "RULE_COUNT:3", "ADM_READ_ATTR:True", "ADM_READ_DATA:False", "HAS_EVERYONE:False", "STREAM_LINE_1", "ERROR: STREAM_ERR" },
                     res["lines1"]!.AsArray().Select(n => n!.GetValue<string>()));
                 Assert.Equal(new[] { "STREAM_WARN" }, res["warns1"]!.AsArray().Select(n => n!.GetValue<string>()));
                 Assert.Equal("STREAM_ERR", res["lastErr1"]!.GetValue<string>());
+                Assert.Equal(0, res["otsExit"]!.GetValue<int>());
+                Assert.Equal("OTS_OK:" + meSidVal, res["otsLine"]!.GetValue<string>());
                 Assert.Equal(7, res["exit2"]!.GetValue<int>());
                 Assert.Equal(0, res["lines2Count"]!.GetValue<int>());
                 Assert.NotEqual("OK", res["startErr"]!.GetValue<string>());

@@ -582,12 +582,12 @@ param(
             # Fail closed when a reparse point cannot be inspected.
             return $true
         }
-        # PowerShell 7+ (.NET 8+) exposes LinkTarget directly from FindFirstFileW (safe even on
-        # Deny RD/REA links and returns $null for OneDrive Files On-Demand and CompactOS files).
+        # PowerShell 7+ (.NET 8+) exposes LinkTarget; only short-circuit when non-null because
+        # .NET returns $null both for non-link reparse points AND when opening a Deny R link fails.
         if (-not $PSBoundParameters.ContainsKey('ReparseQueryOutput')) {
             $linkTargetProp = $item.PSObject.Properties['LinkTarget']
-            if ($null -ne $linkTargetProp) {
-                return ($null -ne $linkTargetProp.Value)
+            if ($null -ne $linkTargetProp -and $null -ne $linkTargetProp.Value) {
+                return $true
             }
             $linkTypeProp = $item.PSObject.Properties['LinkType']
             if ($null -ne $linkTypeProp -and $linkTypeProp.Value -in 'SymbolicLink', 'Junction') {
@@ -1293,7 +1293,7 @@ exit `$__exitCode
             $pipeSec.SetAccessRuleProtection($true, $false)
             $pipeSec.AddAccessRule((New-Object System.IO.Pipes.PipeAccessRule ($meSid, [IO.Pipes.PipeAccessRights]::FullControl, [Security.AccessControl.AccessControlType]::Allow)))
             $pipeSec.AddAccessRule((New-Object System.IO.Pipes.PipeAccessRule ($sysSid, [IO.Pipes.PipeAccessRights]::FullControl, [Security.AccessControl.AccessControlType]::Allow)))
-            $admRights = [IO.Pipes.PipeAccessRights]::WriteData -bor [IO.Pipes.PipeAccessRights]::ReadPermissions -bor [IO.Pipes.PipeAccessRights]::Synchronize
+            $admRights = [IO.Pipes.PipeAccessRights]::WriteData -bor [IO.Pipes.PipeAccessRights]::ReadPermissions -bor [IO.Pipes.PipeAccessRights]::ReadAttributes -bor [IO.Pipes.PipeAccessRights]::Synchronize
             $pipeSec.AddAccessRule((New-Object System.IO.Pipes.PipeAccessRule ($admSid, $admRights, [Security.AccessControl.AccessControlType]::Allow)))
 
             $pipeOpts = [IO.Pipes.PipeOptions]::Asynchronous
@@ -1430,7 +1430,14 @@ exit `$__exitCode
         }
         if ($exitCode -eq 2) {
             $cmdHint = if (-not [string]::IsNullOrWhiteSpace($RerunCommand)) { $RerunCommand } else { "irm $ScriptUrl | iex" }
-            throw "Could not connect to the elevated installer output stream. Open an Administrator PowerShell terminal and run:`n  $cmdHint`n(If elevating with a different administrator account, also pass -User <DOMAIN\name>.)"
+            $userHint = if (-not [string]::IsNullOrWhiteSpace($User)) {
+                ''
+            } elseif ($cmdHint -like '*| iex') {
+                "`n(If elevating with a different administrator account, run: & ([scriptblock]::Create((irm $ScriptUrl))) -User <DOMAIN\name>)"
+            } else {
+                "`n(If elevating with a different administrator account, also pass -User <DOMAIN\name>.)"
+            }
+            throw "Could not connect to the elevated installer output stream. Open an Administrator PowerShell terminal and run:`n  $cmdHint$userHint"
         }
         if ($exitCode -eq -1073741510) {
             throw 'Elevated installer was interrupted before installation finished.'
