@@ -240,7 +240,7 @@ public class IsoReaderTests
 
         // Non-ISO input passes through untouched.
         var vhdx = Path.Combine(tmp.Path, "win.vhdx");
-        Assert.Equal(vhdx, Setup.ResolveBuildImageInput(vhdx, work, logs.Add));
+        Assert.Equal(vhdx, ImageBuilder.ResolveBuildImageInput(vhdx, work, logs.Add));
 
         // Valid UDF ISO extracts install.wim into workDir.
         var payload = DeterministicBytes(4096, seed: 99);
@@ -248,7 +248,7 @@ public class IsoReaderTests
         File.WriteAllBytes(udfIso, new UdfImageBuilder(false, false, false)
             .WithSingleExtentFile("install.wim", payload, 40)
             .Build());
-        var resolved = Setup.ResolveBuildImageInput(udfIso, work, logs.Add);
+        var resolved = ImageBuilder.ResolveBuildImageInput(udfIso, work, logs.Add);
         Assert.Equal(Path.Combine(work, "install.wim"), resolved);
         Assert.Equal(Sha256Hex(payload), Sha256Hex(File.ReadAllBytes(resolved)));
 
@@ -256,7 +256,7 @@ public class IsoReaderTests
         var exoticIso = Path.Combine(tmp.Path, "exotic.iso");
         File.WriteAllBytes(exoticIso, new byte[40 * SectorSize]);
         logs.Clear();
-        var fallback = Setup.ResolveBuildImageInput(exoticIso, work, logs.Add);
+        var fallback = ImageBuilder.ResolveBuildImageInput(exoticIso, work, logs.Add);
         Assert.Equal(exoticIso, fallback);
         Assert.Contains(logs, l => l.Contains("falling back to Windows ISO mount", StringComparison.OrdinalIgnoreCase));
 
@@ -264,7 +264,7 @@ public class IsoReaderTests
         var corruptIso = Path.Combine(tmp.Path, "corrupt.iso");
         File.WriteAllBytes(corruptIso, new byte[4096]);
         logs.Clear();
-        Assert.Equal(corruptIso, Setup.ResolveBuildImageInput(corruptIso, work, logs.Add));
+        Assert.Equal(corruptIso, ImageBuilder.ResolveBuildImageInput(corruptIso, work, logs.Add));
         Assert.Contains(logs, l => l.Contains("falling back to Windows ISO mount", StringComparison.OrdinalIgnoreCase));
 
         // Missing install.wim in a valid UDF (FileNotFoundException) fails fast and does NOT fall back.
@@ -272,19 +272,19 @@ public class IsoReaderTests
         File.WriteAllBytes(missingWimIso, new UdfImageBuilder(false, false, false)
             .WithSingleExtentFile("readme.txt", DeterministicBytes(512, 5), 40)
             .Build());
-        Assert.Throws<FileNotFoundException>(() => Setup.ResolveBuildImageInput(missingWimIso, Path.Combine(tmp.Path, "work2"), logs.Add));
+        Assert.Throws<FileNotFoundException>(() => ImageBuilder.ResolveBuildImageInput(missingWimIso, Path.Combine(tmp.Path, "work2"), logs.Add));
 
         // Cancellation fails fast and does NOT fall back.
         using var cts = new CancellationTokenSource();
         cts.Cancel();
-        Assert.Throws<OperationCanceledException>(() => Setup.ResolveBuildImageInput(udfIso, Path.Combine(tmp.Path, "work3"), logs.Add, cts.Token));
+        Assert.Throws<OperationCanceledException>(() => ImageBuilder.ResolveBuildImageInput(udfIso, Path.Combine(tmp.Path, "work3"), logs.Add, cts.Token));
 
         // Disk-space failure (IOException) fails fast and does NOT fall back.
-        Assert.Throws<IOException>(() => Setup.ResolveBuildImageInput(udfIso, Path.Combine(tmp.Path, "work4"), logs.Add, reserveFreeBytes: long.MaxValue / 2));
+        Assert.Throws<IOException>(() => ImageBuilder.ResolveBuildImageInput(udfIso, Path.Combine(tmp.Path, "work4"), logs.Add, reserveFreeBytes: long.MaxValue / 2));
 
         // BuildImageArgs appends -DeleteExtractedSource only when requested.
-        Assert.DoesNotContain("-DeleteExtractedSource", Setup.BuildImageArgs("b.ps1", "a.wim", "o.vhdx", "p.txt"));
-        Assert.Contains("-DeleteExtractedSource", Setup.BuildImageArgs("b.ps1", "a.wim", "o.vhdx", "p.txt", deleteExtractedSource: true));
+        Assert.DoesNotContain("-DeleteExtractedSource", ImageBuilder.BuildImageArgs("b.ps1", "a.wim", "o.vhdx", "p.txt"));
+        Assert.Contains("-DeleteExtractedSource", ImageBuilder.BuildImageArgs("b.ps1", "a.wim", "o.vhdx", "p.txt", deleteExtractedSource: true));
     }
 
     [Fact]

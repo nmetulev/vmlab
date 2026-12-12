@@ -7,23 +7,30 @@ Think of it as Windows Sandbox, except you can run several VMs at once, script t
 
 Requires Windows 10 or 11 Pro, Enterprise, or Education (x64 or Arm64) with Hyper-V.
 
-1. **Install vmlab and build a base image** in an **Administrator PowerShell** terminal (takes 5–15 min):
-
-   On x64, using Microsoft's free 90-day Windows 11 Enterprise evaluation:
+1. **Install vmlab** (~3 seconds, one UAC prompt):
+   Download `vmlab-x64.exe` (or `vmlab-arm64.exe` on Arm64) from [Releases](https://github.com/nmetulev/vmlab/releases), [verify your download](docs/setup.md#manual-download-and-verification), and double-click it — or run:
    ```powershell
-   & ([scriptblock]::Create((irm https://raw.githubusercontent.com/nmetulev/vmlab/main/install.ps1))) -Eval
+   .\vmlab-x64.exe setup
+   ```
+   Or install via `install.ps1`:
+   ```powershell
+   irm https://raw.githubusercontent.com/nmetulev/vmlab/main/install.ps1 | iex
+   ```
+   If Hyper-V is off, setup turns it on — restart your PC and run setup again.
+
+2. **Create your first base image** (takes 5–15 min):
+
+   On x64, using Microsoft's free 90-day Windows 11 Enterprise evaluation (normal terminal, no admin needed):
+   ```powershell
+   vmlab image add --eval
    ```
 
-   On x64 or Arm64, using your own Windows ISO or sysprepped VHDX:
+   On x64 or Arm64, using your own Windows ISO or sysprepped VHDX (run from an Administrator terminal):
    ```powershell
-   & ([scriptblock]::Create((irm https://raw.githubusercontent.com/nmetulev/vmlab/main/install.ps1))) -Image C:\path\to\windows.iso
+   vmlab image add --source C:\path\to\windows.iso
    ```
 
-   If Hyper-V is off, setup turns it on — restart your PC and run the same command again.
-   To upgrade later, run `irm https://raw.githubusercontent.com/nmetulev/vmlab/main/install.ps1 | iex` in an Administrator PowerShell terminal.
-   Manual `vmlab-x64.exe` and `vmlab-arm64.exe` binaries are also on [Releases](https://github.com/nmetulev/vmlab/releases) — [verify your download](docs/setup.md#manual-download-and-verification), then run `.\vmlab-x64.exe setup --eval` or `--image <windows.iso>`.
-
-2. **Run your first VM** (day-to-day commands need no admin):
+3. **Run your first VM** (day-to-day commands need no admin):
    ```powershell
    vmlab new demo                                      # fresh VM, ready in ~1 min
    vmlab cp .\myapp demo:C:\myapp                      # copy files in
@@ -45,7 +52,7 @@ Requires Windows 10 or 11 Pro, Enterprise, or Education (x64 or Arm64) with Hype
 | `vmlab sleep` / `start` / `stop` / `reset <vm>` | Freeze to 0 MB RAM, wake or start, shut down, or reset to clean desktop |
 | `vmlab list` / `rm <vm>...` | List your VMs (`--json`) or delete them (`--all`) |
 | `vmlab open <vm>` | Open the VM's Hyper-V desktop window |
-| `vmlab images` / `image` | List base images, save a stopped VM, set default, or remove an image |
+| `vmlab images` / `image` | Add, list, save, set default, or remove base images (`image add --eval` / `--source`) |
 | `vmlab status` | Show service health, active VMs, standby pool, and image expiry |
 
 Run `vmlab <command> --help` for full options and examples.

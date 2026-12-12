@@ -33,7 +33,10 @@ public class BuildImage
             "  hasSetMpPreference = ($cmdNames -contains 'Set-MpPreference'); " +
             "  hasDisableRealtime = ($paramNames -contains 'DisableRealtimeMonitoring'); " +
             "  hasRemoveAppx = (($cmdNames -contains 'Remove-AppxPackage') -or ($cmdNames -contains 'Remove-AppxProvisionedPackage')); " +
-            "  keepsDevMode = $devMode " +
+            "  keepsDevMode = $devMode; " +
+            "  callsInvokeImageBcdboot = ($cmdNames -contains 'Invoke-ImageBcdboot'); " +
+            "  hasNoReparseCheck = ($cmdNames -contains 'Assert-NoReparseUnderRoot'); " +
+            "  acceptsLegacyVhd = ([IO.File]::ReadAllText('" + path + "').Contains('\\.vhdx?$')) " +
             "} | ConvertTo-Json -Compress"))!.AsObject();
 
         Assert.Equal(0, res["parseErrors"]!.GetValue<int>());
@@ -48,6 +51,148 @@ public class BuildImage
         // Inbox AppX packages and Developer Mode must stay intact.
         Assert.False(res["hasRemoveAppx"]!.GetValue<bool>());
         Assert.True(res["keepsDevMode"]!.GetValue<bool>());
+        // H2 + C3 + M2 guards: uses Invoke-ImageBcdboot helper, checks reparse points, rejects .vhd.
+        Assert.True(res["callsInvokeImageBcdboot"]!.GetValue<bool>());
+        Assert.True(res["hasNoReparseCheck"]!.GetValue<bool>());
+        Assert.False(res["acceptsLegacyVhd"]!.GetValue<bool>());
+    }
+
+    [Fact]
+    public void AssertNoReparseUnderRootAllowsNormalTreeRejectsJunctionsAndHasValidWofStructLayout()
+    {
+        var dir = Directory.CreateTempSubdirectory("vmlab-reparse-img-").FullName;
+        var outside = Directory.CreateTempSubdirectory("vmlab-reparse-out-").FullName;
+        var junc = Path.Combine(dir, "vmlab");
+        try
+        {
+            Directory.CreateDirectory(Path.Combine(dir, "Windows", "Panther"));
+            var normalFile = Path.Combine(dir, "Windows", "Panther", "unattend.xml");
+            File.WriteAllText(normalFile, "<xml/>");
+            using (var p = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("cmd.exe", $"/c mklink /J \"{junc}\" \"{outside}\"") { CreateNoWindow = true, UseShellExecute = false })!)
+            {
+                p.WaitForExit();
+                Assert.Equal(0, p.ExitCode);
+            }
+            var qDir = dir.Replace("'", "''");
+            var qNormal = normalFile.Replace("'", "''");
+            var scriptPath = Path.Combine(Ps.Scripts, "build-image.ps1").Replace("'", "''");
+            var res = JsonNode.Parse(Ps.Run("build-image.ps1", "Assert-NoReparseUnderRoot",
+                $"Assert-NoReparseUnderRoot '{qDir}' @('Windows\\Panther\\unattend.xml', 'NonExistent\\file.txt'); " +
+                $"$err = try {{ Assert-NoReparseUnderRoot '{qDir}' @('vmlab\\guest-helper.ps1'); '' }} catch {{ $_.Exception.Message }}; " +
+                // M3: Neither normal files nor directory junctions should trigger csc.exe / Add-Type compilation.
+                "$compiledEarly = $null -ne ('VmlabReparseProbe' -as [type]); " +
+                // H1: Compile the exact C# TypeDefinition embedded in Assert-NoReparseUnderRoot and verify Win32 Pack=4 layout.
+                $"$fnText = [Management.Automation.Language.Parser]::ParseFile('{scriptPath}', [ref]$null, [ref]$null).Find({{ param($a) $a -is [Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq 'Assert-NoReparseUnderRoot' }}, $true).Extent.Text; " +
+                "$m = [regex]::Match($fnText, '(?s)Add-Type -TypeDefinition @\"\\r?\\n(.*?)\\r?\\n\"@'); " +
+                "if (-not $m.Success) { throw 'VmlabReparseProbe Add-Type block not found' }; " +
+                "Add-Type -TypeDefinition $m.Groups[1].Value; " +
+                "$t = [VmlabReparseProbe+WIN32_FIND_DATAW]; " +
+                "$off = [Runtime.InteropServices.Marshal]::OffsetOf([type]$t, 'dwReserved0').ToInt32(); " +
+                "$sz  = [Runtime.InteropServices.Marshal]::SizeOf([type]$t); " +
+                $"$wofNormal = [VmlabReparseProbe]::IsCompactOsWofFile('{qNormal}'); " +
+                "@{ ok = $true; err = $err; compiledEarly = $compiledEarly; offset = $off; size = $sz; wofNormal = $wofNormal } | ConvertTo-Json -Compress"))!.AsObject();
+            Assert.True(res["ok"]!.GetValue<bool>());
+            Assert.Contains("reparse point", res["err"]!.GetValue<string>(), StringComparison.OrdinalIgnoreCase);
+            Assert.False(res["compiledEarly"]!.GetValue<bool>());
+            Assert.Equal(36, res["offset"]!.GetValue<int>());
+            Assert.Equal(592, res["size"]!.GetValue<int>());
+            Assert.False(res["wofNormal"]!.GetValue<bool>());
+        }
+        finally
+        {
+            if (Directory.Exists(junc)) Directory.Delete(junc);
+            Directory.Delete(dir, true);
+            Directory.Delete(outside, true);
+        }
+    }
+
+    [Fact]
+    public void InvokeImageBcdbootHandlesHostStderrFallbackAndErrorsUnderStopMode()
+    {
+        // H2 + M5 regression test: under PS 5.1 $ErrorActionPreference = 'Stop', native stderr from host bcdboot.exe
+        // must NOT abort before -AllowImageFallback runs. Test all 4 branches with real native .cmd binaries.
+        var dir = Directory.CreateTempSubdirectory("vmlab-bcd-").FullName;
+        try
+        {
+            var hostOk = Path.Combine(dir, "host-ok.cmd");
+            var hostFail = Path.Combine(dir, "host-fail.cmd");
+            var imgOk = Path.Combine(dir, "img-ok.cmd");
+            var imgFail = Path.Combine(dir, "img-fail.cmd");
+            var imgRanMarker = Path.Combine(dir, "img-ran.txt");
+
+            File.WriteAllText(hostOk, "@echo host-warn 1>&2\r\n@exit /b 0\r\n");
+            File.WriteAllText(hostFail, "@echo Failure when attempting to copy boot files. 1>&2\r\n@exit /b 193\r\n");
+            File.WriteAllText(imgOk, $"@echo ran>>\"{imgRanMarker}\"\r\n@exit /b 0\r\n");
+            File.WriteAllText(imgFail, "@echo img-err 1>&2\r\n@exit /b 5\r\n");
+
+            var qHostOk = hostOk.Replace("'", "''");
+            var qHostFail = hostFail.Replace("'", "''");
+            var qImgOk = imgOk.Replace("'", "''");
+            var qImgFail = imgFail.Replace("'", "''");
+
+            var res = JsonNode.Parse(Ps.Run("build-image.ps1", new[] { "Assert-NoReparseUnderRoot", "Invoke-ImageBcdboot" },
+                "$ErrorActionPreference = 'Stop'; " +
+                // 1) Host succeeds (with stderr) -> never invokes image bcdboot.
+                $"Invoke-ImageBcdboot -WinDrive 'W' -EfiDrive 'S' -AllowImageFallback -HostBcd '{qHostOk}' -ImageBcd '{qImgOk}'; " +
+                $"$ranOnHostOk = Test-Path -LiteralPath '{imgRanMarker.Replace("'", "''")}'; " +
+                // 2) Host fails with stderr + exit 193 and AllowImageFallback is false -> throws host error, never runs image bcdboot.
+                $"$noFbErr = try {{ Invoke-ImageBcdboot -WinDrive 'W' -EfiDrive 'S' -HostBcd '{qHostFail}' -ImageBcd '{qImgOk}'; '' }} catch {{ $_.Exception.Message }}; " +
+                $"$ranOnNoFb = Test-Path -LiteralPath '{imgRanMarker.Replace("'", "''")}'; " +
+                // 3) Host fails with stderr + exit 193 and AllowImageFallback is true -> falls through and succeeds via image bcdboot.
+                $"Invoke-ImageBcdboot -WinDrive 'W' -EfiDrive 'S' -AllowImageFallback -HostBcd '{qHostFail}' -ImageBcd '{qImgOk}'; " +
+                $"$ranOnFb = Test-Path -LiteralPath '{imgRanMarker.Replace("'", "''")}'; " +
+                // 4) Both host and image fail -> throws combined diagnostic.
+                $"$bothErr = try {{ Invoke-ImageBcdboot -WinDrive 'W' -EfiDrive 'S' -AllowImageFallback -HostBcd '{qHostFail}' -ImageBcd '{qImgFail}'; '' }} catch {{ $_.Exception.Message }}; " +
+                "@{ ranOnHostOk = $ranOnHostOk; noFbErr = $noFbErr; ranOnNoFb = $ranOnNoFb; ranOnFb = $ranOnFb; bothErr = $bothErr } | ConvertTo-Json -Compress"))!.AsObject();
+
+            Assert.False(res["ranOnHostOk"]!.GetValue<bool>());
+            Assert.Contains("host bcdboot failed (193)", res["noFbErr"]!.GetValue<string>());
+            Assert.False(res["ranOnNoFb"]!.GetValue<bool>());
+            Assert.True(res["ranOnFb"]!.GetValue<bool>());
+            Assert.Contains("image bcdboot failed (5)", res["bothErr"]!.GetValue<string>());
+            Assert.Contains("after host bcdboot failed (193)", res["bothErr"]!.GetValue<string>());
+        }
+        finally { Directory.Delete(dir, true); }
+    }
+
+    [Fact]
+    public void DirectStagedVhdxInOutSamePathIsNotDeletedBeforeMount()
+    {
+        // C1 regression test: when ImageBuilder stages a .vhdx directly to $Out and invokes build-image.ps1
+        // with -Image $vhdx -Out $vhdx, build-image.ps1 must keep $vhdx intact (clearing ReadOnly) instead of deleting it.
+        var dir = Directory.CreateTempSubdirectory("vmlab-c1-vhdx-").FullName;
+        try
+        {
+            var vhdx = Path.Combine(dir, ".staged.tmp.vhdx");
+            var pwFile = Path.Combine(dir, "password.txt");
+            File.WriteAllText(vhdx, "staged-vhdx-bytes");
+            File.SetAttributes(vhdx, FileAttributes.ReadOnly);
+            File.WriteAllText(pwFile, "Vm!TestPassword123");
+
+            var scriptPath = Path.Combine(Ps.Scripts, "build-image.ps1").Replace("'", "''");
+            var qVhdx = vhdx.Replace("'", "''");
+            var qPw = pwFile.Replace("'", "''");
+            var res = JsonNode.Parse(Ps.RunCode(
+                "$global:probeMounted = ''; $global:probeExisted = $false; $global:probeContent = ''; " +
+                "function Mount-VHD { param([string]$Path, [switch]$Passthru) " +
+                "  $global:probeMounted = $Path; $global:probeExisted = Test-Path -LiteralPath $Path; " +
+                "  if ($global:probeExisted) { $global:probeContent = [IO.File]::ReadAllText($Path) }; " +
+                "  throw 'STOP_AFTER_MOUNT_PROBE' " +
+                "}; " +
+                $"$err = try {{ & '{scriptPath}' -Image '{qVhdx}' -Out '{qVhdx}' -PasswordFile '{qPw}' | Out-Null; '' }} catch {{ $_.Exception.Message }}; " +
+                "@{ err = $err; mountedPath = $global:probeMounted; existedAtMount = $global:probeExisted; contentAtMount = $global:probeContent } | ConvertTo-Json -Compress"))!.AsObject();
+
+            Assert.Equal("STOP_AFTER_MOUNT_PROBE", res["err"]!.GetValue<string>());
+            Assert.True(res["existedAtMount"]!.GetValue<bool>());
+            Assert.Equal("staged-vhdx-bytes", res["contentAtMount"]!.GetValue<string>());
+            Assert.True(File.Exists(vhdx));
+            Assert.False(File.GetAttributes(vhdx).HasFlag(FileAttributes.ReadOnly));
+        }
+        finally
+        {
+            foreach (var f in Directory.GetFiles(dir)) try { File.SetAttributes(f, FileAttributes.Normal); } catch { }
+            Directory.Delete(dir, true);
+        }
     }
 
     [Fact]
@@ -56,7 +201,7 @@ public class BuildImage
         var policiesRes = JsonNode.Parse(Ps.Run("build-image.ps1", "Set-OfflineGuestPolicies",
             "$script:regCalls = [System.Collections.Generic.List[string]]::new(); " +
             "function reg { $script:regCalls.Add(($args -join ' ')); $global:LASTEXITCODE = 0 }; " +
-            "Set-OfflineGuestPolicies 'HKLM\\VMLAB_IMG'; " +
+            "Set-OfflineGuestPolicies 'HKLM\\VMLAB_IMG' -RegExe 'reg'; " +
             "@{ regCalls = $script:regCalls } | ConvertTo-Json -Compress"))!.AsObject();
 
         Assert.Equal(new[]
@@ -71,7 +216,7 @@ public class BuildImage
         var partialPolicies = JsonNode.Parse(Ps.Run("build-image.ps1", "Set-OfflineGuestPolicies",
             "$script:written = [System.Collections.Generic.List[string]]::new(); " +
             "function reg { $cmd = ($args -join ' '); if ($cmd -like '*AllowNewsAndInterests*') { throw 'denied' }; $script:written.Add($cmd); $global:LASTEXITCODE = 0 }; " +
-            "Set-OfflineGuestPolicies 'HKLM\\VMLAB_IMG'; " +
+            "Set-OfflineGuestPolicies 'HKLM\\VMLAB_IMG' -RegExe 'reg'; " +
             "@{ count = $script:written.Count } | ConvertTo-Json -Compress"))!.AsObject();
         Assert.Equal(3, partialPolicies["count"]!.GetValue<int>());
 
@@ -79,7 +224,7 @@ public class BuildImage
             "$script:regCalls = [System.Collections.Generic.List[string]]::new(); " +
             "function Test-Path { [CmdletBinding()] param([string]$LiteralPath) return ($LiteralPath -eq 'X:\\Users\\Default\\NTUSER.DAT') }; " +
             "function reg { $script:regCalls.Add(($args -join ' ')); $global:LASTEXITCODE = 0 }; " +
-            "Remove-OfflineDefaultOneDrive 'X:\\'; " +
+            "Remove-OfflineDefaultOneDrive 'X:\\' -RegExe 'reg'; " +
             "@{ regCalls = $script:regCalls } | ConvertTo-Json -Compress"))!.AsObject();
 
         Assert.Equal(new[]
@@ -180,7 +325,7 @@ public class BuildImage
             "$script:regCalls = [System.Collections.Generic.List[string]]::new(); " +
             "function Test-Path { [CmdletBinding()] param([string]$LiteralPath) $false }; " +
             "function reg { $script:regCalls.Add(($args -join ' ')); $global:LASTEXITCODE = 0 }; " +
-            "Remove-OfflineDefaultOneDrive 'X:\\'; " +
+            "Remove-OfflineDefaultOneDrive 'X:\\' -RegExe 'reg'; " +
             "@{ regCalls = $script:regCalls } | ConvertTo-Json -Compress"))!.AsObject();
         Assert.Empty(missingRes["regCalls"]!.AsArray());
 
@@ -189,7 +334,7 @@ public class BuildImage
             "$script:regCalls = [System.Collections.Generic.List[string]]::new(); " +
             "function Test-Path { [CmdletBinding()] param([string]$LiteralPath) $true }; " +
             "function reg { $script:regCalls.Add(($args -join ' ')); $global:LASTEXITCODE = 1 }; " +
-            "Remove-OfflineDefaultOneDrive 'X:\\'; " +
+            "Remove-OfflineDefaultOneDrive 'X:\\' -RegExe 'reg'; " +
             "@{ regCalls = $script:regCalls } | ConvertTo-Json -Compress"))!.AsObject();
         Assert.Equal(new[] { @"load HKU\VMLAB_DEF X:\Users\Default\NTUSER.DAT" },
             loadFailRes["regCalls"]!.AsArray().Select(n => n!.GetValue<string>()));
@@ -199,11 +344,11 @@ public class BuildImage
             "$script:attempts = 0; $script:sleeps = 0; " +
             "function Start-Sleep { param($Seconds) $script:sleeps++ }; " +
             "function reg { $script:attempts++; $global:LASTEXITCODE = if ($script:attempts -lt 3) { 1 } else { 0 } }; " +
-            "$recovered = Invoke-RegUnload 'HKU\\VMLAB_DEF'; " +
+            "$recovered = Invoke-RegUnload 'HKU\\VMLAB_DEF' -RegExe 'reg'; " +
             "$recAttempts = $script:attempts; $recSleeps = $script:sleeps; " +
             "$script:attempts = 0; $script:sleeps = 0; " +
             "function reg { $script:attempts++; $global:LASTEXITCODE = 1 }; " +
-            "$exhausted = Invoke-RegUnload 'HKU\\VMLAB_DEF'; " +
+            "$exhausted = Invoke-RegUnload 'HKU\\VMLAB_DEF' -RegExe 'reg'; " +
             "@{ recovered = $recovered; recAttempts = $recAttempts; recSleeps = $recSleeps; exhausted = $exhausted; exhAttempts = $script:attempts; exhSleeps = $script:sleeps } | ConvertTo-Json -Compress"))!.AsObject();
 
         Assert.True(retryRes["recovered"]!.GetValue<bool>());

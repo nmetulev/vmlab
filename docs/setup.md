@@ -8,48 +8,24 @@ This guide covers requirements, installing or upgrading `vmlab`, getting a Windo
   - Windows Home does not include Hyper-V.
   - Windows Server lacks the Hyper-V Default Switch that `vmlab` uses.
   - If Hyper-V is off, setup turns it on. Restart your PC and run setup again.
-- **Windows image:** A Windows `.iso` or sysprepped `.vhdx` matching your PC's CPU architecture (`x64` or `Arm64`), in any language. On x64 PCs, `--eval` (or `-Eval`) downloads Microsoft's free 90-day Windows 11 Enterprise evaluation ISO automatically.
+- **Windows image:** A Windows `.iso` or sysprepped `.vhdx` matching your PC's CPU architecture (`x64` or `Arm64`), in any language. On x64 PCs, `vmlab image add --eval` downloads Microsoft's free 90-day Windows 11 Enterprise evaluation ISO automatically.
 
-Only `vmlab setup` and `vmlab uninstall` require administrator rights. Day-to-day commands run **without admin**.
+Only `vmlab setup`, `vmlab uninstall`, and building from a local `--source` ISO/VHDX require administrator rights. Creating a base image with `vmlab image add --eval` (x64, single-user PC) and all day-to-day VM commands run **without admin** through the `vmlab` service.
 
 ## Install with `install.ps1`
 
-Run `install.ps1` in an **Administrator PowerShell** terminal. It detects your 64-bit Windows CPU architecture (`x64` or `arm64`), resolves the latest or requested GitHub Release tag, downloads `SHA256SUMS.txt` into memory and `vmlab-<arch>.exe` into an administrator-only staging folder under `%SystemRoot%\Temp` over HTTPS, holds a `FileShare.Read` lock across SHA-256 verification, Authenticode publisher/timestamp verification, and `vmlab setup`, cleans up the staging folder, and adds `C:\Program Files\vmlab` to `PATH` in your current PowerShell session.
-
-First-time install on x64 (Administrator PowerShell) with Microsoft's free 90-day Windows 11 Enterprise evaluation (~8 GB):
-```powershell
-& ([scriptblock]::Create((irm https://raw.githubusercontent.com/nmetulev/vmlab/main/install.ps1))) -Eval
-```
-
-First-time install on x64 or Arm64 (Administrator PowerShell) with a local Windows ISO or sysprepped VHDX:
-```powershell
-& ([scriptblock]::Create((irm https://raw.githubusercontent.com/nmetulev/vmlab/main/install.ps1))) -Image C:\path\to\windows.iso
-```
-
-Upgrade an existing `vmlab` install (Administrator PowerShell; keeps your base images):
+Run `install.ps1` to install or upgrade `vmlab`:
 ```powershell
 irm https://raw.githubusercontent.com/nmetulev/vmlab/main/install.ps1 | iex
 ```
 
-> **Note:** Piping to `iex` runs the script's `param` block in your shell scope. Use `& ([scriptblock]::Create((irm ...)))` when passing flags or to avoid setting parameter variables in your current shell.
-
-### Installer parameters
-
-| Parameter | What it does |
-|---|---|
-| `-Version <tag>` | Install a specific GitHub Release tag (for example, `v0.5.0`). Defaults to the latest release. |
-| `-Eval` | Forward `--eval` to `vmlab setup` (x64 only). |
-| `-Image <path>` | Forward `--image <path>` to `vmlab setup` (supports `~` and relative paths). |
-| `-Name <name>` | Forward `--name <name>` to `vmlab setup` (requires `-Eval` or `-Image`; 2–40 letters, digits, `.`, `_`, or `-`). |
-| `-User <DOMAIN\name>` | Forward `--user <DOMAIN\name>` to `vmlab setup` when installing for another user. |
-| `-Standby on\|off` | Forward `--standby` to `vmlab setup` (also accepts `true` or `false`). |
-| `-Force` | Forward `--force` to `vmlab setup` when replacing an existing base image that has VMs. |
-| `-AllowUnsigned` | Allow installing an older unsigned release (`NotSigned`). Tampered, untrusted, catalog-signed, or third-party signed binaries are still rejected. |
-
-Example installing a specific release tag (`-Version` selects the release binary while loading `install.ps1` from `main`; to pin the installer script itself or review it before running, fetch `install.ps1` from a specific release tag or commit, or use [manual download and verification](#manual-download-and-verification)):
+Then open a terminal and create your first base image:
 ```powershell
-& ([scriptblock]::Create((irm https://raw.githubusercontent.com/nmetulev/vmlab/main/install.ps1))) -Version v0.5.0 -Eval
+vmlab image add --eval                           # x64: Microsoft's free 90-day Windows 11 Enterprise eval (no admin)
+vmlab image add --source C:\path\to\windows.iso  # x64 or Arm64: your own Windows ISO or sysprepped VHDX (admin terminal)
 ```
+
+> **Note:** Piping to `iex` runs the script's `param` block in your shell scope. Use `& ([scriptblock]::Create((irm ...)))` when passing flags (such as `-Version v0.6.0` or `-Standby off`) to avoid setting parameter variables in your current shell.
 
 ## Manual download and verification
 
@@ -65,16 +41,17 @@ Example installing a specific release tag (`-Version` selects the release binary
    ```
    Confirm `Status` is `Valid`, `TimeStamperCertificate` is present, and `SignerCertificate.Subject` matches the publisher listed in the release notes.
    Older unsigned releases may trigger Windows SmartScreen ("Windows protected your PC"). If the SHA-256 hash matches `SHA256SUMS.txt`, choose **More info → Run anyway**.
-4. Run setup from the download folder:
+4. **Install `vmlab`:** Double-click `vmlab-x64.exe` (or `vmlab-arm64.exe`) and press Enter at the prompt, or run from a terminal:
    ```powershell
-   .\vmlab-x64.exe setup --image C:\path\to\windows.iso
+   .\vmlab-x64.exe setup
    ```
-   Or on x64 with Microsoft's free 90-day evaluation:
+   Approve the admin prompt. Setup enables Hyper-V if needed (asking you to restart if it just turned Hyper-V on), installs `C:\Program Files\vmlab\vmlab.exe`, adds `C:\Program Files\vmlab` to Machine `PATH`, and starts the `vmlab` service (~3 seconds). You can delete the downloaded file afterwards.
+5. Open a new terminal and create your first base image (5–15 min):
    ```powershell
-   .\vmlab-x64.exe setup --eval
+   vmlab image add --eval                           # x64: free 90-day Windows 11 Enterprise eval (no admin)
+   vmlab image add --source C:\path\to\windows.iso  # x64 or Arm64: local Windows 10/11 ISO or VHDX (admin terminal)
    ```
-   Approve the admin prompt. Setup builds the base image (5–15 min), installs `C:\Program Files\vmlab\vmlab.exe`, starts the `vmlab` service, and adds `vmlab` to Machine `PATH`. You can delete the downloaded file afterwards.
-5. Open a new terminal and run `vmlab new`.
+6. Run `vmlab new`.
 
 ## Where to get a Windows image
 
@@ -82,8 +59,8 @@ Example installing a specific release tag (`-Version` selects the release binary
 
 | Source | Good for | How |
 |---|---|---|
-| **Windows 11 Enterprise evaluation** | Trying `vmlab` and short tests. Free, expires after 90 days, for evaluation only. x64 only. | `vmlab setup --eval` downloads the en-US ISO from Microsoft's [Evaluation Center](https://www.microsoft.com/evalcenter/evaluate-windows-11-enterprise) and verifies Microsoft's published SHA-256 hash. `vmlab status` shows days left. `vmlab setup --eval --force` starts a new 90-day period (deletes VMs using that image). After expiry, Windows shuts down every hour. |
-| **Visual Studio subscription** | Development and testing, if you have a subscription. | Download a Windows 11 ISO (x64 or Arm64) from [my.visualstudio.com](https://my.visualstudio.com/Downloads), then run `vmlab setup --image <iso>`. |
+| **Windows 11 Enterprise evaluation** | Trying `vmlab` and short tests. Free, expires after 90 days, for evaluation only. x64 only. | `vmlab image add --eval` downloads the en-US ISO from Microsoft's [Evaluation Center](https://www.microsoft.com/evalcenter/evaluate-windows-11-enterprise) and verifies Microsoft's published SHA-256 hash. `vmlab status` shows days left. `vmlab image add --eval --force` starts a new 90-day period (deletes VMs using that image). After expiry, Windows shuts down every hour. |
+| **Visual Studio subscription** | Development and testing, if you have a subscription. | Download a Windows 11 ISO (x64 or Arm64) from [my.visualstudio.com](https://my.visualstudio.com/Downloads), then run `vmlab image add --source <iso>`. |
 | **Organization volume license** | Work use covered by your company's agreement. | Request Windows 11 Enterprise media from your IT team, usually via the [Microsoft 365 admin center](https://admin.microsoft.com). |
 | **Retail Windows 11** | Personal use. Each VM is a separate Windows installation and needs its own license. | Download the [Windows 11 ISO](https://www.microsoft.com/software-download/windows11) or [Arm64 ISO](https://www.microsoft.com/software-download/windows11arm64). |
 
@@ -91,27 +68,27 @@ Microsoft's ready-made "Windows 11 development environment" VMs are no longer av
 
 ## Arm64 notes
 
-- Use `vmlab-arm64.exe` (or `install.ps1 -Image <arm64.iso>`).
+- Use `vmlab-arm64.exe` (or `install.ps1`).
 - `--eval` is **x64 only** because Microsoft's Evaluation Center only publishes x64 Windows 11 Enterprise evaluation ISOs.
-- Pass a Windows Arm64 `.iso` or sysprepped Arm64 `.vhdx` via `--image` (or `-Image`). x64 Windows images cannot boot on Arm64 Hyper-V hosts.
+- Pass a Windows Arm64 `.iso` or sysprepped Arm64 `.vhdx` via `vmlab image add --source <arm64.iso>`. x64 Windows images cannot boot on Arm64 Hyper-V hosts.
 
 ## Provisioning base images
 
-To automate repeatable base-image builds from an ISO, VHDX, or `--eval`, pass `--provision <file>` to `vmlab setup` (run `vmlab setup` directly; `install.ps1` does not forward `--provision`):
+To automate repeatable base-image builds from an ISO, VHDX, or `--eval`, pass `--provision <file>` to `vmlab image add`:
 
 ```powershell
 # PowerShell provisioning script (for example, turning Developer Mode off or applying custom Windows settings)
-vmlab setup --eval --name clean-retail --provision .\clean-retail.ps1
+vmlab image add --eval --name clean-retail --provision .\clean-retail.ps1
 
 # WinGet Configuration file (runs winget configure -f <file> --accept-configuration-agreements --disable-interactivity)
-vmlab setup --eval --name dev-box --provision .\dev-box.dsc.yaml
+vmlab image add --eval --name dev-box --provision .\dev-box.dsc.yaml
 ```
 
-Supported file extensions: `.ps1`, `.dsc.yaml`, `.winget`, and `.yaml` (must be a local file, not a UNC path, directory, or symlink/junction).
+Supported file extensions: `.ps1`, `.dsc.yaml`, `.winget`, and `.yaml` (must be a local file up to 1 MB, not a UNC path, directory, or symlink/junction). The CLI reads the file under your user account and sends its validated content to the service so the service never opens an arbitrary host path as `SYSTEM`.
 
-- Setup runs the provisioning file elevated as `vmlab-admin` during first boot, right before sealing the image, and deletes the staged file before sealing.
+- The build runs the provisioning file elevated as `vmlab-admin` during first boot, right before sealing the image, and deletes the staged file before sealing.
 - Because `vmlab-admin` has a separate user profile from the interactive Standard User `vmlab`, use `--provision` for machine-wide changes (`HKLM`, machine-scope installs). For per-user `vmlab` desktop settings or per-user MSIX apps, customize a VM with `vmlab exec` and save it with `vmlab image save` (see [Images & VM lifecycle](images.md#save-a-prepared-vm-as-an-image)).
-- If the script or `winget configure` exits non-zero — or if `winget.exe` is not installed on that Windows image (such as Windows LTSC) — setup aborts, deletes the build VM and temporary disk, and leaves existing images untouched.
+- If the script or `winget configure` exits non-zero — or if `winget.exe` is not installed on that Windows image (such as Windows LTSC) — the build aborts, deletes the build VM and temporary disk, and leaves existing images untouched.
 
 ## Multi-user PCs (`--user`)
 
@@ -120,6 +97,9 @@ To allow another local or domain user on this PC to use `vmlab`, run as admin:
 vmlab setup --user <DOMAIN\name>
 ```
 Each user sees and controls only their own VMs. Elevated administrators can manage any VM.
+On shared multi-user PCs:
+- Creating or replacing the machine-wide default image, changing the default (`vmlab image default`), and using `--provision` or `--source` require an elevated administrator terminal.
+- Non-admin users can still build their own named `--eval` images, and cannot overwrite another user's base image or use `--force` to delete another user's VMs.
 
 ## Standby pool (`--standby`)
 
@@ -132,8 +112,8 @@ Standby defaults to **on** on single-user PCs and **off** on multi-user/shared h
 
 ## Updating vmlab and rebuilding images
 
-- **Update `vmlab` without touching images:** Run `irm https://raw.githubusercontent.com/nmetulev/vmlab/main/install.ps1 | iex` in an Administrator PowerShell terminal, or run `.\vmlab-x64.exe setup` with no `--image` or `--eval`.
-- **Rebuild an image:** Run `vmlab setup --image <file>` (or `--eval`) with `--name <name>` for any image other than `default`. Rebuilding deletes only the VMs made from that image, and requires `--force` if any exist.
+- **Update `vmlab` without touching images:** Run `irm https://raw.githubusercontent.com/nmetulev/vmlab/main/install.ps1 | iex`, or download the new `.exe` and run `.\vmlab-x64.exe setup`.
+- **Rebuild an image:** Run `vmlab image add --source <file> --force` (or `--eval --force`) with `--name <name>` for any image other than `default`. Rebuilding deletes only the VMs made from that image.
 - **Check evaluation expiry:** Run `vmlab status` to see days remaining on an evaluation image.
 
 ## Security and isolation boundaries

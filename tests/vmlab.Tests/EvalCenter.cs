@@ -316,4 +316,78 @@ public class EvalCenter
             if (Directory.Exists(root)) Directory.Delete(root, true);
         }
     }
+
+    [Fact]
+    public void LookupAndDownloadEnforceHttpsMicrosoftLinksAndCleanUpPartOnMidStreamCancel()
+    {
+        // M5 + M8: Eval.Lookup rejects HTTP and non-Microsoft ISO/verify links BEFORE fetching the verify page (handler.Calls == 1).
+        static string FakePage(string isoUrl, string verifyUrl) =>
+            $"<a aria-label=\"64-bit edition: Download Windows 11 Enterprise ISO 64-bit (en-US)\" href=\"{isoUrl}\">ISO</a>" +
+            $"<a href=\"{verifyUrl}\">How to verify the authenticity</a>";
+
+        foreach (var (isoUrl, verifyUrl, expectedFragment) in new[]
+        {
+            ("http://go.microsoft.com/fwlink/?linkid=1", "https://www.microsoft.com/verify", "over HTTPS"),
+            ("https://evil.example/win11.iso", "https://www.microsoft.com/verify", "evil.example"),
+            ("https://go.microsoft.com/fwlink/?linkid=1", "http://www.microsoft.com/verify", "over HTTPS"),
+            ("https://go.microsoft.com/fwlink/?linkid=1", "https://evil.example/verify", "evil.example"),
+        })
+        {
+            var h = new FakeHandler(req => req.RequestUri!.AbsoluteUri == Eval.Page
+                ? new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(FakePage(isoUrl, verifyUrl)) }
+                : new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("Eval x64 Eval EN-US " + new string('a', 64)) });
+            using var http = new HttpClient(h);
+            var ex = Assert.Throws<InvalidOperationException>(() => Eval.Lookup(http));
+            Assert.Equal(1, h.Calls);
+            Assert.Contains(expectedFragment, ex.Message, StringComparison.OrdinalIgnoreCase);
+        }
+
+        // Redirected verify page pointing off microsoft.com is rejected with host diagnostic.
+        using (var http = new HttpClient(new FakeHandler(req =>
+        {
+            if (req.RequestUri!.AbsoluteUri == Eval.Page)
+                return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(FakePage("https://go.microsoft.com/fwlink/?linkid=1", "https://www.microsoft.com/verify")) };
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                RequestMessage = new HttpRequestMessage(HttpMethod.Get, "https://evil.example/hash"),
+                Content = new StringContent("Eval x64 Eval EN-US " + new string('a', 64)),
+            };
+        })))
+        {
+            var ex = Assert.Throws<InvalidOperationException>(() => Eval.Lookup(http));
+            Assert.Contains("evil.example", ex.Message, StringComparison.OrdinalIgnoreCase);
+        }
+
+        // Download rejects HTTP redirect (even when SHA-256 matches) and cleans up .part on mid-stream cancellation.
+        var dir = Directory.CreateTempSubdirectory("vmlab-eval-m8-").FullName;
+        try
+        {
+            var isoBytes = Encoding.UTF8.GetBytes("iso");
+            using (var http = new HttpClient(new FakeHandler(_ => new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                RequestMessage = new HttpRequestMessage(HttpMethod.Get, "http://download.microsoft.com/win11.iso"),
+                Content = new ByteArrayContent(isoBytes),
+            })))
+            {
+                var ex = Assert.Throws<InvalidOperationException>(() =>
+                    Eval.Download(dir, http, _ => ("https://go.microsoft.com/fwlink/?linkid=1", Sha256Hex(isoBytes)), extraFreeBytes: 0));
+                Assert.Contains("over HTTPS", ex.Message, StringComparison.OrdinalIgnoreCase);
+            }
+
+            using var cts = new CancellationTokenSource();
+            var payload = Encoding.UTF8.GetBytes("chunk-before-cancel");
+            using (var http = new HttpClient(new FakeHandler(_ => new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                RequestMessage = new HttpRequestMessage(HttpMethod.Get, "https://software-static.download.prss.microsoft.com/win11.iso"),
+                Content = new StreamContent(new InspectingStream(payload, () => cts.Cancel())),
+            })))
+            {
+                Assert.Throws<OperationCanceledException>(() =>
+                    Eval.Download(dir, http, _ => ("https://go.microsoft.com/fwlink/?linkid=1", Sha256Hex(payload)), extraFreeBytes: 0, log: _ => { }, cancel: cts.Token));
+            }
+            Assert.False(File.Exists(Path.Combine(dir, Eval.IsoFileName)));
+            Assert.False(File.Exists(Path.Combine(dir, Eval.IsoFileName + ".part")));
+        }
+        finally { Directory.Delete(dir, true); }
+    }
 }

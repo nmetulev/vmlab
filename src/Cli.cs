@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Globalization;
+using System.Runtime.InteropServices;
 using System.Security.Principal;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
@@ -38,28 +39,33 @@ static class Cli
             case "images":
                 {
                     if (a.Length != 1) throw new ArgumentException("usage: vmlab images");
-                    var images = Client.Check(await Client.Call(new JsonObject { ["verb"] = "images" }))["images"]!.AsArray();
-                    if (images.Count == 0) { Console.WriteLine("no images. Make one (as admin): vmlab setup --image <file> or vmlab setup --eval"); return 0; }
-                    foreach (var i in images) Console.WriteLine(ImageLine(i!.AsObject()));
-                    return 0;
+                    return await ListImagesAsync();
                 }
             case "image":
                 {
-                    var (verb, target, newImage) = ParseImageArgs(a);
-                    if (verb == "image-rm")
+                    var p = ParseImageArgs(a);
+                    if (p.Verb == "images")
+                        return await ListImagesAsync();
+                    if (p.Verb == "image-add")
                     {
-                        Client.Check(await Client.Call(new JsonObject { ["verb"] = verb, ["image"] = target }));
-                        Console.WriteLine($"removed image {target}");
+                        var req = BuildImageAddRequest(p);
+                        var r = Client.Check(await Client.Call(req, timeoutSec: 7200, progress: m => Console.Error.WriteLine(m), resetTimeoutOnProgress: true));
+                        Console.WriteLine(FormatImageAddSuccess(r));
                     }
-                    else if (verb == "image-default")
+                    else if (p.Verb == "image-rm")
                     {
-                        Client.Check(await Client.Call(new JsonObject { ["verb"] = verb, ["image"] = target }));
-                        Console.WriteLine($"'{target}' is now the default image for vmlab new");
+                        Client.Check(await Client.Call(new JsonObject { ["verb"] = p.Verb, ["image"] = p.Target }));
+                        Console.WriteLine($"removed image {p.Target}");
+                    }
+                    else if (p.Verb == "image-default")
+                    {
+                        Client.Check(await Client.Call(new JsonObject { ["verb"] = p.Verb, ["image"] = p.Target }));
+                        Console.WriteLine($"'{p.Target}' is now the default image for vmlab new");
                     }
                     else
                     {
-                        var r = Client.Check(await Client.Call(new JsonObject { ["verb"] = verb, ["name"] = target, ["newImage"] = newImage }, 3900, m => Console.Error.WriteLine(m + "...")));
-                        Console.WriteLine($"Saved {target} as image '{newImage}' ({r["sizeGB"]} GB, based on '{r["source"]}'). Use it with: vmlab new --image {newImage}");
+                        var r = Client.Check(await Client.Call(new JsonObject { ["verb"] = p.Verb, ["name"] = p.Target, ["newImage"] = p.NewImage }, 3900, m => Console.Error.WriteLine(m + "...")));
+                        Console.WriteLine($"Saved {p.Target} as image '{p.NewImage}' ({r["sizeGB"]} GB, based on '{r["source"]}'). Use it with: vmlab new --image {p.NewImage}");
                     }
                     return 0;
                 }
@@ -424,14 +430,77 @@ static class Cli
         return (false, a[1..]);
     }
 
-    internal static (string Verb, string Target, string? NewImage) ParseImageArgs(string[] a)
+    static async Task<int> ListImagesAsync()
     {
-        const string usage = "usage: vmlab image rm <image>  |  vmlab image default <image>  |  vmlab image save <vm> --name <image>";
+        var images = Client.Check(await Client.Call(new JsonObject { ["verb"] = "images" }))["images"]!.AsArray();
+        Console.WriteLine(FormatImageList(images, Help.IsArm64()));
+        return 0;
+    }
+
+    internal static string FormatImageList(JsonArray images, bool isArm64)
+    {
+        if (images.Count == 0)
+            return isArm64
+                ? "no images yet. Create one (as admin): vmlab image add --source <windows-arm64.iso>"
+                : "no images yet. Create one with: vmlab image add --eval  or  vmlab image add --source <windows.iso> (as admin)";
+        return string.Join(Environment.NewLine, images.Select(i => ImageLine(i!.AsObject())));
+    }
+
+    internal sealed record ImageArgs(
+        string Verb,
+        string? Target = null,
+        string? NewImage = null,
+        bool Eval = false,
+        string? Source = null,
+        string? Provision = null,
+        bool Force = false);
+
+    internal static ImageArgs ParseImageArgs(string[] a)
+    {
+        const string usage = "usage: vmlab image add (--eval | --source <iso|vhdx>) [--name <image>] [--provision <file>] [--force]  |  vmlab image list  |  vmlab image save <vm> --name <image>  |  vmlab image default <image>  |  vmlab image rm <image>";
+        const string addUsage = "usage: vmlab image add (--eval | --source <windows.iso | windows.vhdx>) [--name <image>] [--provision <file>] [--force]";
         if (a.Length < 2) throw new ArgumentException(usage);
+        if (a[1] == "list")
+        {
+            if (a.Length != 2)
+                throw new ArgumentException(a[2].StartsWith('-') ? $"unknown option '{a[2]}'. usage: vmlab image list" : "usage: vmlab image list");
+            return new ImageArgs("images");
+        }
+        if (a[1] == "add")
+        {
+            bool eval = false, force = false;
+            string? source = null, name = null, provision = null;
+            for (int i = 2; i < a.Length; i++)
+            {
+                switch (a[i])
+                {
+                    case "--eval": eval = true; break;
+                    case "--force": force = true; break;
+                    case "--source":
+                        if (i + 1 >= a.Length || a[i + 1].StartsWith('-')) throw new ArgumentException($"--source needs a file path. {addUsage}");
+                        source = a[++i]; break;
+                    case "--name":
+                        if (i + 1 >= a.Length || a[i + 1].StartsWith('-')) throw new ArgumentException($"--name needs an image name. {addUsage}");
+                        name = a[++i]; break;
+                    case "--provision":
+                        if (i + 1 >= a.Length || a[i + 1].StartsWith('-')) throw new ArgumentException($"--provision needs a file path. {addUsage}");
+                        provision = a[++i]; break;
+                    case "--image":
+                        throw new ArgumentException($"unknown option '--image' (use '--source <file>' for the ISO or VHDX, and '--name <image>' to name it). {addUsage}");
+                    default:
+                        throw new ArgumentException(a[i].StartsWith('-') ? $"unknown option '{a[i]}'. {addUsage}" : $"unexpected '{a[i]}'. {addUsage}");
+                }
+            }
+            if (eval && source is not null) throw new ArgumentException("use either --eval or --source, not both");
+            if (!eval && source is null) throw new ArgumentException($"specify --eval or --source <windows.iso | windows.vhdx>. {addUsage}");
+            var imageName = name ?? Config.DefaultName;
+            if (!Config.ValidName(imageName)) throw new ArgumentException("image names are 2-40 letters, digits, '.', '_' or '-'");
+            return new ImageArgs("image-add", Target: imageName, Eval: eval, Source: source, Provision: provision, Force: force);
+        }
         if (a[1] == "rm")
-            return ("image-rm", ParsePositional(a, 2, 1, "an image name", usage)[0], null);
+            return new ImageArgs("image-rm", Target: ParsePositional(a, 2, 1, "an image name", usage)[0]);
         if (a[1] == "default")
-            return ("image-default", ParsePositional(a, 2, 1, "an image name", usage)[0], null);
+            return new ImageArgs("image-default", Target: ParsePositional(a, 2, 1, "an image name", usage)[0]);
         if (a[1] == "save")
         {
             if (a.Length > 2 && a[2].StartsWith('-'))
@@ -446,10 +515,57 @@ static class Cli
             }
             if (a[4].StartsWith('-'))
                 throw new ArgumentException($"unknown option '{a[4]}' (expected an image name after --name). {usage}");
-            return ("image-save", a[2], a[4]);
+            return new ImageArgs("image-save", Target: a[2], NewImage: a[4]);
         }
         if (a[1].StartsWith('-')) throw new ArgumentException($"unknown option '{a[1]}'. {usage}");
         throw new ArgumentException(usage);
+    }
+
+    internal static JsonObject BuildImageAddRequest(
+        ImageArgs p,
+        Architecture? osArch = null,
+        Func<string, ImageBuilder.ProvisionPayload>? readProvision = null,
+        Func<string, string>? validateSource = null,
+        bool? isAdmin = null)
+    {
+        if (p.Eval && (osArch ?? RuntimeInformation.OSArchitecture) != Architecture.X64)
+            throw new ArgumentException("Microsoft's evaluation of Windows 11 Enterprise is only for x64 PCs. On an Arm PC, use an Arm64 ISO with --source; see 'Where to get a Windows image' in docs/setup.md.");
+        if (p.Source is not null && !(isAdmin ?? Setup.IsAdmin()))
+            throw new UnauthorizedAccessException("building an image from a local --source file requires an elevated administrator terminal. Open an Administrator terminal and run the command again, or use --eval (x64, no admin needed).");
+        var req = new JsonObject
+        {
+            ["verb"] = "image-add",
+            ["image"] = p.Target ?? Config.DefaultName,
+            ["eval"] = p.Eval,
+            ["force"] = p.Force,
+        };
+        if (p.Source is not null)
+            req["source"] = (validateSource ?? ImageBuilder.ValidateLocalSourcePath)(p.Source);
+        if (p.Provision is not null)
+        {
+            var payload = (readProvision ?? (path => ImageBuilder.ReadProvisionFile(path)))(p.Provision);
+            req["provisionName"] = payload.FileName;
+            req["provisionExt"] = payload.Extension;
+            req["provisionContentBase64"] = payload.ContentBase64;
+        }
+        return req;
+    }
+
+    internal static string FormatImageAddSuccess(JsonObject r)
+    {
+        var name = r["image"]!.GetValue<string>();
+        bool isDefault = r["default"]?.GetValue<bool>() == true;
+        var lines = new List<string>
+        {
+            isDefault ? $"Image '{name}' is ready (the default)." : $"Image '{name}' is ready.",
+        };
+        if (r["evalExpires"]?.GetValue<string>() is { Length: > 0 } expires)
+        {
+            lines.Add($"It is Microsoft's Windows 11 Enterprise evaluation, which expires on {expires} ({Eval.Days} days from now).");
+            lines.Add($"After that, Windows in its VMs shuts down every hour. To start a new 90 days: vmlab image add --eval{(name == Config.DefaultName ? "" : $" --name {name}")} --force (this deletes its VMs)");
+        }
+        lines.Add(isDefault ? "Try: vmlab new" : $"Try: vmlab new --image {name}");
+        return string.Join(Environment.NewLine, lines);
     }
 
     internal static string Memory(JsonObject v)
@@ -523,16 +639,16 @@ static class Cli
             : $"{vms.Count} VM{(vms.Count == 1 ? "" : "s")} running ({vms.Sum(v => v!["cpu"]?.GetValue<int>() ?? 0)} cores, {RunningMemSummary(vms)}){sleepNote}.";
     }
 
-    internal static string StandbyDetail(string sbState, string? defaultImage) => sbState switch
+    internal static string StandbyDetail(string sbState, string? defaultImage, bool hasImages = true) => sbState switch
     {
         "ready" => $"ready ({defaultImage})",
         "preparing" => $"preparing ({defaultImage})",
         "paused-low-ram" => "paused (<=16 GB RAM; resumes when no VMs are running)",
-        "idle" => "on (prepares when idle)",
+        "idle" => hasImages ? "on (prepares when idle)" : "on (waiting for first image)",
         _ => "off",
     };
 
-    internal static string FormatStatus(JsonObject ping, JsonObject list, string cliVersion, DateTime? today = null, string? processPath = null)
+    internal static string FormatStatus(JsonObject ping, JsonObject list, string cliVersion, DateTime? today = null, string? processPath = null, Architecture? osArch = null)
     {
         var now = (today ?? DateTime.Today).Date;
         var serviceVersion = ping["version"]?.GetValue<string>() ?? "unknown";
@@ -540,15 +656,18 @@ static class Cli
         var images = ping["images"]?.AsArray() ?? [];
         var sbState = list["standby"]?.GetValue<string>() ?? (ping["standbyEnabled"]?.GetValue<bool>() == true ? "idle" : "off");
         var load = StatusLoad(list["vms"]!.AsArray()).TrimEnd('.');
+        bool isArm64 = Help.IsArm64(processPath, osArch);
         var imageSummary = images.Count == 0
-            ? "0 installed (run 'vmlab setup --eval' or 'vmlab setup --image <file>')"
+            ? (isArm64
+                ? "0 installed (run 'vmlab image add --source <windows-arm64.iso>' as admin)"
+                : "0 installed (run 'vmlab image add --eval' or 'vmlab image add --source <file>')")
             : $"{images.Count} installed (default: {defaultImage}; see 'vmlab images')";
 
         var lines = new List<string>
         {
             $"Service:  running (v{serviceVersion})",
             $"VMs:      {load}",
-            $"Standby:  {StandbyDetail(sbState, defaultImage)}",
+            $"Standby:  {StandbyDetail(sbState, defaultImage, hasImages: images.Count > 0)}",
             $"Images:   {imageSummary}",
         };
 
@@ -558,7 +677,7 @@ static class Cli
             if (DateTime.TryParse(i!["evalExpires"]?.GetValue<string>(), CultureInfo.InvariantCulture, DateTimeStyles.None, out var expires))
             {
                 var name = i["name"]!.GetValue<string>();
-                var renew = $"vmlab setup --eval{(name == Config.DefaultName ? "" : $" --name {name}")} --force";
+                var renew = $"vmlab image add --eval{(name == Config.DefaultName ? "" : $" --name {name}")} --force";
                 notes.Add((expires.Date - now).Days is var left and > 0
                     ? $"Note: Image '{name}' eval has {left} {(left == 1 ? "day" : "days")} left (until {expires:yyyy-MM-dd})."
                     : $"Note: Image '{name}' eval expired on {expires:yyyy-MM-dd} (VMs shut down every hour).");

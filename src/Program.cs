@@ -1,13 +1,18 @@
 // vmlab: throwaway Windows VMs from a base image, for agents, reviews and tests.
 // One exe: the CLI (new/exec/cp/shot/rm/list), the MCP server (mcp), setup/uninstall, and the Windows service (service).
+using System.Runtime.InteropServices;
+
 namespace Vmlab;
 
-static class Program
+static partial class Program
 {
     public const string Version = "0.6.0";
 
     static async Task<int> Main(string[] args)
     {
+        if (ShouldPromptInteractiveInstall(args, Console.IsInputRedirected, Console.IsOutputRedirected, ConsoleProcessCount))
+            return RunInteractiveInstall(Console.In, Console.Out, Console.Error, Setup.Install);
+
         var cmd = ShouldShowHelp(args) ? "help" : args[0].ToLowerInvariant();
         if (cmd is "setup" or "uninstall") Setup.RedirectIfLogging(args);
         try
@@ -29,6 +34,52 @@ static class Program
             return 1;
         }
     }
+
+    // True only when launched with no arguments in a brand-new standalone console (for example double-clicked in
+    // File Explorer), never when run inside an existing terminal or with redirected stdin/stdout.
+    internal static bool ShouldPromptInteractiveInstall(string[] args, bool isInputRedirected, bool isOutputRedirected, Func<uint> getConsoleProcessCount) =>
+        args.Length == 0 && !isInputRedirected && !isOutputRedirected && getConsoleProcessCount() == 1;
+
+    internal static int RunInteractiveInstall(TextReader input, TextWriter output, TextWriter error, Func<string[], int> runSetup)
+    {
+        output.WriteLine($"vmlab {Version} - throwaway Windows VMs on Hyper-V");
+        output.WriteLine();
+        output.Write($"Install vmlab to {Paths.Program} and add 'vmlab' to PATH? [Y/n] ");
+        output.Flush();
+        var reply = input.ReadLine();
+        int exitCode = 0;
+        if (reply is not null && (reply.Trim().Length == 0 || reply.Trim().Equals("y", StringComparison.OrdinalIgnoreCase) || reply.Trim().Equals("yes", StringComparison.OrdinalIgnoreCase)))
+        {
+            output.WriteLine();
+            try
+            {
+                exitCode = runSetup([]);
+            }
+            catch (Exception e)
+            {
+                error.WriteLine($"vmlab: {e.Message}");
+                exitCode = 1;
+            }
+        }
+        else
+        {
+            output.WriteLine("Canceled. Nothing was changed.");
+        }
+        output.WriteLine();
+        output.Write("Press Enter to close...");
+        output.Flush();
+        input.ReadLine();
+        return exitCode;
+    }
+
+    static unsafe uint ConsoleProcessCount()
+    {
+        uint* list = stackalloc uint[2];
+        return GetConsoleProcessList(list, 2);
+    }
+
+    [LibraryImport("kernel32.dll")]
+    private static unsafe partial uint GetConsoleProcessList(uint* lpdwProcessList, uint dwProcessCount);
 
     // '--help' anywhere before '--' shows help and runs nothing (after '--' it belongs to the command run in the VM).
     // exec and ui check for help inside their own parsers so help flags after <vm> or '--' still pass through.

@@ -188,7 +188,9 @@ static partial class Mcp
                 : $"{A("vm")} is sleeping (0 MB RAM; desktop state kept). vm_start wakes it.", false);
             case "vm_images":
                 var images = r["images"]!.AsArray();
-                return (images.Count == 0 ? "No images." : string.Join("\n", images.Select(i => Cli.ImageLine(i!.AsObject()))) + "\n(* = the default image)", false);
+                return (images.Count == 0
+                    ? "No images yet. Create one with: vmlab image add --eval (x64) or vmlab image add --source <windows.iso> (as admin)."
+                    : string.Join("\n", images.Select(i => Cli.ImageLine(i!.AsObject()))) + "\n(* = the default image)", false);
             case "vm_copy_in": return ($"Copied {HostPath(_root, A("host_path"))} to {A("vm")}:{A("vm_path")}.", false);
             case "vm_copy_out": return ($"Copied {A("vm")}:{A("vm_path")} to {HostPath(_root, A("host_path"))}.", false);
             case "vm_screenshot": return ($"Saved {HostPath(_root, A("host_path"))}.", false);
