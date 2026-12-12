@@ -1,72 +1,55 @@
 # How vmlab works
 
 vmlab is one exe with three jobs: the command line (`vmlab new`, `exec`, …), the MCP server for agents (`vmlab mcp`),
-and a Windows service that does the Hyper-V work. Everything that needs admin rights happens once, during setup.
-After that you never need admin: the service does the privileged work, but only through a fixed set of commands.
+and a Windows service that does the Hyper-V work. Host install (`vmlab setup`) and building from a local `--source`
+ISO/VHDX run elevated; after setup, `vmlab image add --eval` (single-user x64 PCs) and all day-to-day VM commands run
+without admin through the service's fixed set of commands.
 
-## 1. Setup
+## 1. Setup and base images
 
 ```mermaid
 flowchart TD
-    A["You run<br/>vmlab-x64.exe setup --image win.iso<br/>(or --eval) [--provision file]"] --> B{"Image & provision<br/>files valid?"}
-    B -- no --> X["Error, nothing changed"]
-    B -- yes --> C["One UAC prompt:<br/>setup re-runs as admin"]
-    C --> D{"Hyper-V on?<br/>VMs to delete<br/>without --force?"}
-    D -- "Hyper-V off" --> E["Turn Hyper-V on;<br/>restart and run setup again"]
-    D -- "VMs, no --force" --> X
-    D -- ok --> F["Build the base disk from the ISO or VHDX<br/>(--eval: download Microsoft's evaluation<br/>ISO, check its SHA-256)"]
-    F --> G["Add answer file (Standard User vmlab,<br/>admin vmlab-admin), guest helper,<br/>shell policies, and Default-profile<br/>cleanup offline"]
-    G --> H["First boot in a build VM<br/>(internet-only rules):<br/>Windows setup + sign-in"]
-    H --> I["Start the guest helper from a logon task;<br/>lock down C:\vmlab; delete answer file;<br/>disable noisy services and exclude helper<br/>paths; run optional --provision elevated<br/>and delete staged file; disk read-only"]
-    I --> J["Copy itself to<br/>Program Files\vmlab\vmlab.exe;<br/>swap in the new image"]
-    J --> K["Start the 'vmlab' service;<br/>add vmlab to PATH"]
-    K --> L["Open a new terminal:<br/>vmlab new"]
+    A["Double-click vmlab-x64.exe<br/>or run: vmlab-x64.exe setup"] --> B["One UAC prompt:<br/>enable Hyper-V if needed,<br/>install exe + scripts,<br/>start 'vmlab' service, add to PATH"]
+    B --> C["Create a base image:<br/>vmlab image add --eval (x64, no UAC)<br/>or --source win.iso (admin terminal)"]
+    C --> D["Service checks ownership & locks;<br/>stages --source as caller or downloads<br/>Microsoft Eval ISO + checks SHA-256"]
+    D --> E["Apply ISO or copy VHDX;<br/>add answer file (vmlab + vmlab-admin),<br/>guest helper, policies offline"]
+    E --> F["First boot in build VM (internet-only):<br/>harden C:\vmlab, delete answer file,<br/>trim services, run optional --provision,<br/>seal read-only"]
+    F --> G["Atomic swap under Global\vmlab-config;<br/>ready for: vmlab new"]
 ```
 
-You download `vmlab-x64.exe` (or `vmlab-arm64.exe`) and run it with `setup`. It checks the image file (and any optional
-`--provision <file>`, verifying it is a local drive file, exists, is not a directory or link, and ends in `.ps1`,
-`.dsc.yaml`, `.winget`, or `.yaml`) first, resolves relative `--image` and `--provision` paths, and then asks
-for admin rights once; the elevated copy sends its output back over a pipe. If Hyper-V is off, it turns it on and asks
-you to restart. A new image means deleting every vmlab VM, so if there are any, setup stops unless you add `--force`.
+**Install (`vmlab setup`, admin once, ~3 seconds):** Double-click `vmlab-x64.exe` (or `vmlab-arm64.exe`) from File
+Explorer — which detects its fresh standalone console and prompts to install — or run `.\vmlab-x64.exe setup` in a
+terminal. Setup elevates once, enables Hyper-V if needed (asking for a restart if it just turned Hyper-V on), secures
+`C:\ProgramData\vmlab` (`SYSTEM` and `Administrators` only; refusing a folder created by another user or containing
+links), copies itself to `C:\Program Files\vmlab\vmlab.exe` along with its embedded scripts, writes `config.json`
+(initially with 0 images), starts the `vmlab` Windows service, and adds `C:\Program Files\vmlab` to Machine `PATH`.
+Running `vmlab setup` again updates binaries or toggles `--standby` / `--user` without touching existing images.
 
-Then it builds the **base image**, a disk in `C:\ProgramData\vmlab\images\` named after the image (`--name`, default `default`; an install from vmlab 0.4 keeps its `master.vhdx` as `default`). An ISO's Windows image is applied to a
-new virtual disk; a sysprepped VHDX is copied. With `--eval`, setup first finds the Windows 11 Enterprise evaluation
-ISO on Microsoft's Evaluation Center, downloads it from Microsoft, and checks it against the SHA-256 Microsoft
-publishes; the ISO is deleted once the disk is built, and `vmlab status` counts down its 90 days. Setup adds an answer file
-that creates two local accounts with separate random passwords: Standard User `vmlab` (`Users` group only, signed in
-automatically on the interactive desktop) and local administrator `vmlab-admin` (`Administrators` group, used over
-PowerShell Direct for setup, `exec --admin`, and file transfers). The answer file also uses the image's own language and
-this PC's time zone (Hyper-V gives VMs a clock in that zone). Offline, setup also adds a small **guest helper** script,
-writes policy registry keys to turn off lock screen, Widgets, GameDVR, and web search, disables the screensaver, and
-removes OneDrive auto-start entries from the Default user profile before first sign-in.
+**Build a base image (`vmlab image add`):** Once the service is running, `vmlab image add --eval` (no admin needed on
+single-user x64 PCs) or `vmlab image add --source <windows.iso | windows.vhdx>` (elevated Administrator terminal) builds
+a base image inside the service and streams progress over the named pipe (Ctrl+C cancels the build and cleans up the
+temporary build VM and disk):
 
-Windows then boots once in a temporary VM with a name of its own and the same internet-only rules as every VM. Setup
-connects over PowerShell Direct as `vmlab-admin`, disables lock-screen and sleep timeouts, switches the guest helper to
-a logon task running as `vmlab`, locks down `C:\vmlab` ACLs (so Standard User `vmlab` can read `C:\vmlab`, `cancel`,
-`guest-helper.ps1`, `job-worker.ps1`, and `ui`, and write only to `outbox` and `rec`, while `C:\vmlab\admin` is
-strictly `SYSTEM` and `Administrators` only), deletes the answer file (it holds the VM passwords), disables WinRE
-Automatic Repair, applies remaining best-effort base-image trimming (disabling `WSearch`, `SysMain`, `DiagTrack`, and
-`UsoSvc` for subsequent boots; cleaning any `HKCU` OneDrive Run entries; and adding Windows Defender exclusions for only
-the admin-owned helper paths `C:\vmlab\guest-helper.ps1`, `C:\vmlab\job-worker.ps1`, `C:\vmlab\admin`, and
-`C:\vmlab\ui`—leaving guest-writable `C:\vmlab\outbox` and `C:\vmlab\rec`, `AppXSvc`, `ClipSVC`, Developer Mode,
-Explorer, UI Automation, and Defender real-time protection intact). If `--provision <file>` was supplied, setup stages
-the handle-verified file into admin-only `C:\ProgramData\vmlab\tmp\...` before downloading/building, transfers its bytes
-over PowerShell Direct into admin-only `C:\vmlab\admin\provision.<ext>`, and runs it elevated as `vmlab-admin` right
-after `Optimize-VmlabGuest` (either `powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File` for `.ps1`
-or `winget configure -f <file> --accept-configuration-agreements --disable-interactivity` for `.dsc.yaml`, `.winget`, or
-`.yaml`, registering `Microsoft.DesktopAppInstaller` for `vmlab-admin` if present and failing clearly if `winget.exe` is
-absent). Because provisioning runs as `vmlab-admin` (a separate user profile from Standard User `vmlab`), use
-`--provision` for machine-wide changes and `vmlab exec` + `vmlab stop` + `vmlab image save` for per-user `vmlab`
-customizations or fast (~2-minute) derived images. The staged file is always removed before sealing; any non-zero exit
-code or interruption aborts image creation, turns off and removes the build VM, and deletes the temporary VHDX so no
-half-configured image is committed. Finally setup shuts the build VM down, marks the disk read-only, copies itself to `C:\Program Files\vmlab\vmlab.exe`, and swaps the new disk in, saving it together with its
-`adminUser` (`vmlab-admin`, defaulting to `vmlab` for older single-account images) and random admin password in
-`C:\ProgramData\vmlab\config.json` (only SYSTEM and admins can read it; setup refuses that folder if another user
-created it). The old disk is kept until then. Setup starts the
-`vmlab` service and adds vmlab to your PATH. Running setup again without `--image` just updates vmlab and keeps the
-base disk; if nothing changed, it doesn't even restart the service. Each image has its own password, Windows version
-and evaluation date in config.json; rebuilding one image deletes only the VMs made from it, and adding a new one
-doesn't stop the service at all.
+- **Security boundaries:** For `--eval`, the service enforces `https://` and `.microsoft.com` across redirects and verifies Microsoft's published SHA-256 hash (allowed without admin on single-user PCs). For `--source <file>`, an elevated administrator terminal is required on all PCs; the service opens the file under caller impersonation (`RunAsClient`), verifies the handle against links/TOCTOU, and stages it into admin-only storage (staging `.vhdx` directly to the build target to avoid double-copying), while `build-image.ps1` runs the host's `System32\bcdboot.exe` first (falling back to a reparse-checked image `bcdboot.exe` only on admin `--source` ISOs if host `bcdboot` fails, such as older Windows 10 ISOs on 26xxx hosts) and rejects reparse points inside the mounted disk (allowing only CompactOS WOF regular files). For `--provision <file>`, the CLI validates and reads the file under the caller's token (local drive only, `.ps1`/`.dsc.yaml`/`.winget`/`.yaml`, up to 1 MB, no links) and sends its content over the pipe so `LocalSystem` never opens a caller-supplied provision path. On shared multi-user PCs (whenever the allowlist does not
+contain solely the caller's own user SID), `--provision`, `image default`, and creating/replacing the default image
+require an elevated administrator. Replacing an existing image requires `--force`, drains/blocks concurrent image operations (`new`, `reset`, `image-save`, `image-rm`, `image-default`) via a service swap gate, verifies owner/admin authorization, and never lets a non-admin delete another user's VMs.
+- **Image build (`build-image.ps1`):** An ISO's Windows image is applied to a new virtual disk; a sysprepped VHDX is
+  copied. With `--eval`, the service downloads Microsoft's Windows 11 Enterprise evaluation ISO from
+  `*.microsoft.com` and verifies Microsoft's published SHA-256 hash; the ISO is deleted once the disk is built, and
+  `vmlab status` counts down its 90 days. The answer file creates two local accounts with separate random passwords:
+  Standard User `vmlab` (`Users` group only, signed in automatically on the interactive desktop) and local
+  administrator `vmlab-admin` (`Administrators` group, used over PowerShell Direct for build, `exec --admin`, and file
+  transfers), matching the image's language and this PC's system time zone. Offline, it adds the **guest helper**
+  script, writes policy registry keys to turn off lock screen, Widgets, GameDVR, and web search, disables the
+  screensaver, and removes OneDrive auto-start entries from the Default user profile before first sign-in.
+- **First boot and sealing:** Windows boots once in a temporary build VM (`vmlab-image-build-*`) with the same
+  internet-only rules as every VM. `build-image.ps1` connects over PowerShell Direct as `vmlab-admin`, disables
+  lock-screen and sleep timeouts, switches the guest helper to a logon task running as `vmlab`, locks down `C:\vmlab`
+  ACLs, deletes the answer file, disables WinRE Automatic Repair, trims noisy background services (`WSearch`, `SysMain`,
+  `DiagTrack`, `UsoSvc`) and Defender exclusions for admin-only helper paths, and runs optional `--provision` elevated
+  as `vmlab-admin` (deleting the staged file before sealing). Finally it shuts down the build VM, marks the disk
+  read-only, and atomically commits the image and its random password into `C:\ProgramData\vmlab\config.json` under
+  `Global\vmlab-config` (keeping the old disk until commit succeeds).
 
 ## 2. The pieces at runtime
 

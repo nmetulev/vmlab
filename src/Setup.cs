@@ -10,173 +10,32 @@ using Microsoft.Win32;
 
 namespace Vmlab;
 
-// vmlab setup [--image <vhdx|iso> | --eval] [--name <image>] [--provision <file>] [--user DOMAIN\name] [--force]   (as admin; asks for elevation if needed)
+// vmlab setup [--user DOMAIN\name] [--standby on|off]   (as admin; asks for elevation if needed)
 // vmlab uninstall [--purge] [--force]
 static partial class Setup
 {
-    internal sealed record SetupOptions(string? Image, string? User, string? UserSid, bool? Standby, bool Force, bool Eval, string ImageName, bool HasNameFlag, string? Provision = null);
-    internal sealed record ValidatedProvision(string FullPath, string Extension);
+    internal sealed record SetupOptions(string? User, string? UserSid, bool? Standby);
 
-    static readonly string[] ProvisionExtensions = [".dsc.yaml", ".ps1", ".winget", ".yaml"];
+    static string SysExe(string name) => Path.Combine(Environment.SystemDirectory, name);
+    internal static readonly string PowerShellExe = Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe");
 
-    internal static string ProvisionExtension(string path)
+    internal static SetupOptions ParseArgs(string[] a, bool? isArm64 = null)
     {
-        if (string.IsNullOrWhiteSpace(path))
-            throw new ArgumentException("--provision needs a file path");
-        var fileName = Path.GetFileName(path.TrimEnd('\\', '/'));
-        if (fileName.Contains(':'))
-            throw new ArgumentException($"invalid --provision file name '{fileName}'");
-        foreach (var ext in ProvisionExtensions)
-        {
-            if (fileName.Length > ext.Length && fileName.EndsWith(ext, StringComparison.OrdinalIgnoreCase))
-                return ext;
-        }
-        throw new ArgumentException($"unsupported --provision file type '{(fileName.Length > 0 ? fileName : path)}': use .ps1, .dsc.yaml, .winget, or .yaml");
-    }
-
-    internal static ValidatedProvision ValidateProvisionFile(string path)
-    {
-        if (string.IsNullOrWhiteSpace(path))
-            throw new ArgumentException("--provision needs a file path");
-        if (path.StartsWith(@"\\", StringComparison.Ordinal) || path.StartsWith("//", StringComparison.Ordinal))
-            throw new ArgumentException($"--provision must be a local file path (UNC and device paths are not supported): {path}");
-        var ext = ProvisionExtension(path);
-        string full;
-        try { full = Path.GetFullPath(path); }
-        catch (Exception e) { throw new ArgumentException($"invalid --provision path '{path}': {e.Message}", e); }
-        if (full.Length < 3 || !char.IsAsciiLetter(full[0]) || full[1] != ':' || full[2] != '\\')
-            throw new ArgumentException($"--provision must be a local file path: {path}");
-        if (full.IndexOf(':', 2) >= 0)
-            throw new ArgumentException($"invalid --provision path '{path}'");
-        if (full.TrimEnd('\\', '/').Length != full.Length)
-            throw new ArgumentException($"--provision must be a file, not a directory: {path}");
-        FileAttributes attr;
-        try { attr = File.GetAttributes(full); }
-        catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException)
-        {
-            throw new FileNotFoundException($"--provision file not found: {path}");
-        }
-        // Check LinkTarget rather than raw FileAttributes.ReparsePoint so OneDrive and CompactOS files work while
-        // symlinks and directory junctions are rejected.
-        FileSystemInfo leafInfo = attr.HasFlag(FileAttributes.Directory) ? new DirectoryInfo(full) : new FileInfo(full);
-        if (leafInfo.LinkTarget is not null)
-            throw new ArgumentException($"--provision cannot use a link: {path}");
-        if (attr.HasFlag(FileAttributes.Directory))
-            throw new ArgumentException($"--provision must be a file, not a directory: {path}");
-        var root = Path.GetPathRoot(full)?.TrimEnd('\\', '/') ?? "";
-        for (var cur = Path.GetDirectoryName(full)?.TrimEnd('\\', '/');
-             !string.IsNullOrEmpty(cur) && cur.Length > root.Length;
-             cur = Path.GetDirectoryName(cur)?.TrimEnd('\\', '/'))
-        {
-            var di = new DirectoryInfo(cur);
-            if (di.LinkTarget is not null)
-                throw new ArgumentException($"--provision path cannot go through a link ({cur})");
-        }
-        return new ValidatedProvision(full, ext);
-    }
-
-    internal static string StageProvisionFile(string path, string workDir)
-    {
-        var validated = ValidateProvisionFile(path);
-        Directory.CreateDirectory(workDir);
-        var staged = Path.Combine(workDir, "provision" + validated.Extension);
-        using var handle = CreateFileW(validated.FullPath, GENERIC_READ, FILE_SHARE_READ, 0, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, 0);
-        if (handle.IsInvalid)
-        {
-            int err = Marshal.GetLastWin32Error();
-            if (err is 2 or 3) throw new FileNotFoundException($"--provision file not found: {path}");
-            throw new IOException($"could not open --provision file '{path}' (error {err})");
-        }
-        if (!GetFileInformationByHandle(handle, out var info))
-            throw new IOException($"could not inspect --provision file '{path}' (error {Marshal.GetLastWin32Error()})");
-        if ((info.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0)
-            throw new ArgumentException($"--provision must be a file, not a directory: {path}");
-        // Verify the open handle's resolved final path matches the validated long path so swapped symlinks/junctions
-        // cannot redirect reads (TOCTOU) while still allowing OneDrive/CompactOS files and 8.3 short paths.
-        var finalPath = GetFinalPath(handle);
-        var expectedLong = GetLongPath(validated.FullPath);
-        if (!string.Equals(finalPath, expectedLong, StringComparison.OrdinalIgnoreCase))
-            throw new ArgumentException($"--provision cannot use a link or redirected path: {path}");
-        using var src = new FileStream(handle, FileAccess.Read);
-        using var dst = new FileStream(staged, FileMode.Create, FileAccess.Write, FileShare.None);
-        src.CopyTo(dst);
-        return staged;
-    }
-
-    internal static string[] WithResolvedPaths(string[] a, string? imagePath, string? provisionFullPath)
-    {
-        if (imagePath is null && provisionFullPath is null) return a;
-        var imageFull = imagePath is not null ? Path.GetFullPath(imagePath) : null;
-        var copy = (string[])a.Clone();
-        for (int i = 0; i + 1 < copy.Length; i++)
-        {
-            if (copy[i] == "--provision" && provisionFullPath is not null)
-                copy[++i] = provisionFullPath;
-            else if (copy[i] == "--image" && imageFull is not null)
-                copy[++i] = imageFull;
-        }
-        return copy;
-    }
-
-    internal static string ResolveBuildImageInput(
-        string image,
-        string workDir,
-        Action<string> log,
-        CancellationToken cancel = default,
-        long reserveFreeBytes = 0)
-    {
-        if (!image.EndsWith(".iso", StringComparison.OrdinalIgnoreCase))
-            return image;
-        try
-        {
-            return IsoReader.ExtractInstallImage(image, workDir, log, cancel, reserveFreeBytes);
-        }
-        catch (Exception e) when (e is NotSupportedException or InvalidDataException)
-        {
-            log($"Couldn't read the ISO directly ({e.Message}); falling back to Windows ISO mount");
-            return image;
-        }
-    }
-
-    internal static string BuildImageArgs(string scriptPath, string imagePath, string outPath, string passwordFile, string? provisionPath = null, string? provisionName = null, bool deleteExtractedSource = false)
-    {
-        List<string> args = ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", scriptPath,
-            "-Image", Path.GetFullPath(imagePath), "-Out", outPath, "-PasswordFile", passwordFile];
-        if (provisionPath is not null)
-        {
-            args.Add("-Provision");
-            args.Add(provisionPath);
-            if (!string.IsNullOrWhiteSpace(provisionName))
-            {
-                args.Add("-ProvisionName");
-                args.Add(provisionName);
-            }
-        }
-        if (deleteExtractedSource)
-            args.Add("-DeleteExtractedSource");
-        return string.Join(" ", args.Select(Quote));
-    }
-
-    internal static SetupOptions ParseArgs(string[] a)
-    {
-        const string usage = "usage: vmlab setup [--image <vhdx|iso> | --eval] [--name <image>] [--provision <file>] [--user DOMAIN\\name] [--standby on|off] [--force]";
-        string? image = null, user = null, userSid = null, standbyOpt = null, name = null, provision = null;
-        bool force = false, eval = false;
+        const string usage = "usage: vmlab setup [--user DOMAIN\\name] [--standby on|off]";
+        string? user = null, userSid = null, standbyOpt = null;
         for (int i = 0; i < a.Length; i++)
         {
             switch (a[i])
             {
-                case "--force": force = true; break;
-                case "--eval": eval = true; break;
+                case "--eval":
                 case "--image":
-                    if (i + 1 >= a.Length || a[i + 1].StartsWith('-')) throw new ArgumentException($"--image needs a file path. {usage}");
-                    image = a[++i]; break;
                 case "--name":
-                    if (i + 1 >= a.Length || a[i + 1].StartsWith('-')) throw new ArgumentException($"--name needs an image name. {usage}");
-                    name = a[++i]; break;
                 case "--provision":
-                    if (i + 1 >= a.Length || a[i + 1].StartsWith('-')) throw new ArgumentException($"--provision needs a file path. {usage}");
-                    provision = a[++i]; break;
+                case "--force":
+                    var hint = (isArm64 ?? Help.IsArm64())
+                        ? "vmlab image add --source <windows-arm64.iso> (in an Administrator terminal)"
+                        : "vmlab image add --eval   or   vmlab image add --source <windows.iso>";
+                    throw new ArgumentException($"'{a[i]}' is no longer part of 'vmlab setup'. First install with 'vmlab setup', then build images with: {hint}");
                 case "--user":
                     if (i + 1 >= a.Length || a[i + 1].StartsWith('-')) throw new ArgumentException($"--user needs a user name. {usage}");
                     user = a[++i]; break;
@@ -201,169 +60,73 @@ static partial class Setup
             "off" or "false" => false,
             _ => throw new ArgumentException("--standby must be 'on' or 'off'"),
         };
-        if (eval && image is not null) throw new ArgumentException("use either --image or --eval, not both");
-        var imageName = name ?? Config.DefaultName;
-        if (!Config.ValidName(imageName)) throw new ArgumentException("image names are 2-40 letters, digits, '.', '_' or '-'");
-        if (name is not null && image is null && !eval) throw new ArgumentException("--name goes with --image <file> or --eval");
-        if (provision is not null && image is null && !eval) throw new ArgumentException("--provision goes with --image <file> or --eval");
-        return new SetupOptions(image, user, userSid, standbySetting, force, eval, imageName, name is not null, provision);
+        return new SetupOptions(user, userSid, standbySetting);
+    }
+
+    internal static string NextStepMessage(int imageCount, bool isArm64, bool sharedPc = false)
+    {
+        if (imageCount > 0)
+            return "Done. Open a new terminal and try:  vmlab new";
+        if (isArm64)
+            return """
+              vmlab is installed and added to PATH. Open an Administrator terminal and create your first base image:
+                vmlab image add --source <windows-arm64.iso>  (Windows 10/11 Arm64 ISO or VHDX)
+              """;
+        return sharedPc
+            ? """
+              vmlab is installed and added to PATH. Open an Administrator terminal and create the first base image:
+                vmlab image add --eval                  (free 90-day Windows 11 Eval, x64)
+                vmlab image add --source <windows.iso>  (local Windows ISO or VHDX)
+              """
+            : """
+              vmlab is installed and added to PATH. Open a new terminal and create your first base image:
+                vmlab image add --eval                  (free 90-day Windows 11 Eval, x64, no admin)
+                vmlab image add --source <windows.iso>  (local Windows ISO or VHDX, run as admin)
+              """;
     }
 
     public static int Install(string[] a)
     {
         var opts = ParseArgs(a);
-        string? image = opts.Image, user = opts.User, userSid = opts.UserSid;
+        string? user = opts.User, userSid = opts.UserSid;
         bool? standbySetting = opts.Standby;
-        bool force = opts.Force, eval = opts.Eval;
-        var imageName = opts.ImageName;
-        if (image is not null && !File.Exists(image)) throw new FileNotFoundException($"not found: {image}");
-        ValidatedProvision? provision = opts.Provision is not null ? ValidateProvisionFile(opts.Provision) : null;
-        if (eval && System.Runtime.InteropServices.RuntimeInformation.OSArchitecture != System.Runtime.InteropServices.Architecture.X64)
-            throw new ArgumentException("Microsoft's evaluation of Windows 11 Enterprise is only for x64 PCs. On an Arm PC, use an Arm64 ISO with --image; see 'Where to get a Windows image' in docs/setup.md.");
-        bool rebuild = image is not null || eval;
-        if (!IsAdmin()) return Elevate(["setup", .. WithResolvedPaths(a, image, provision?.FullPath), "--user-sid", WindowsIdentity.GetCurrent().User!.Value]);
+        if (!IsAdmin()) return Elevate(["setup", .. a, "--user-sid", WindowsIdentity.GetCurrent().User!.Value]);
         using var one = OneAtATime();
 
         var sid = userSid ?? (user is not null ? new NTAccount(user).Translate(typeof(SecurityIdentifier)).Value : WindowsIdentity.GetCurrent().User!.Value);
-        if (!rebuild && Config.Load().Images.Count == 0) throw new ArgumentException("first setup needs a Windows image: vmlab setup --image <windows.vhdx | windows.iso>, or vmlab setup --eval for Microsoft's free 90-day evaluation");
         if (((string?)Registry.GetValue(@"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion", "EditionID", null) ?? "").StartsWith("Core", StringComparison.OrdinalIgnoreCase))
             throw new InvalidOperationException("Windows Home doesn't include Hyper-V. vmlab needs Windows 10 or 11 Pro, Enterprise or Education.");
 
         if (!ServiceExists("vmms"))
         {
             Say("Hyper-V isn't enabled. Enabling it now...");
-            var dismCode = Run("dism.exe", "/online /enable-feature /featurename:Microsoft-Hyper-V-All /all /norestart", check: false);
+            var dismCode = Run(SysExe("dism.exe"), "/online /enable-feature /featurename:Microsoft-Hyper-V-All /all /norestart", check: false);
             if (!IsDismSuccessExitCode(dismCode))
                 throw new InvalidOperationException($"dism.exe /online /enable-feature /featurename:Microsoft-Hyper-V-All /all /norestart failed ({dismCode})");
             Say("Restart your PC, then run this setup again.");
             return 0;
         }
-        var host = RunOut("powershell.exe", "-NoProfile -Command \"'{0} {1}' -f (Get-CimInstance Win32_ComputerSystem).HypervisorPresent, [bool](Get-VMSwitch -Name 'Default Switch' -ErrorAction SilentlyContinue)\"").Trim();
+        var host = RunOut(PowerShellExe, "-NoProfile -Command \"'{0} {1}' -f (Get-CimInstance Win32_ComputerSystem).HypervisorPresent, [bool](Get-VMSwitch -Name 'Default Switch' -ErrorAction SilentlyContinue)\"").Trim();
         if (host.StartsWith("False")) throw new InvalidOperationException("Hyper-V is installed but not running. Restart the PC; if that doesn't help, turn on virtualization in the PC's BIOS/UEFI settings.");
         if (host.EndsWith("False")) throw new InvalidOperationException("Hyper-V's 'Default Switch' is missing. vmlab needs it for the VMs' internet; Windows 10/11 creates it (Windows Server doesn't).");
 
         // Validate C:\ProgramData\vmlab ownership and absence of links before reading config or replaying reset journals.
         AssertDataDirTrusted();
-        // Recover any VM left with hidden standby Notes by an interrupted reset before inspecting VMs.
         RepairInterruptedResets();
-        // Rebuilding an image deletes the VMs made from it, which may be someone's running work: only when asked to.
-        var oldFile = Config.Load().Images.TryGetValue(imageName, out var existing) ? existing.File : null;
-        bool hadImageBeforeBuild = oldFile is not null;
-        if (rebuild && oldFile is null)
-        {
-            var targetPath = Path.Combine(Paths.Images, $"{imageName}.vhdx");
-            if (File.Exists(targetPath))
-                throw new InvalidOperationException($"unregistered file already exists at {targetPath}. Delete or move it first, then run setup again.");
-        }
-        var vms = rebuild && oldFile is not null ? VmlabVms(oldFile) : [];
-        if (vms.Length > 0 && !force)
-            throw new InvalidOperationException($"rebuilding image '{imageName}' deletes the {vms.Length} VMs made from it ({string.Join(", ", vms.Select(v => v.Name))}). Delete them first (vmlab rm), or run setup again with --force.");
-
         SecureData(sid);
         SweepOrphanSetupTemps(setupMutexName: "");
 
-        // Build the new image first, so a bad image leaves the current install working.
-        string? newImage = null, password = null, download = null, work = null, stagedProvision = null;
-        string? provisionName = provision is not null ? Path.GetFileName(provision.FullPath) : null;
-        try
-        {
-            // Stage the provision file into admin-only Paths.Data\tmp before Eval.Download starts so the user's file
-            // cannot be modified or swapped during a multi-minute ISO download.
-            if (provision is not null)
-            {
-                work = Path.Combine(Paths.Data, "tmp", "setup-" + Guid.NewGuid().ToString("N"));
-                stagedProvision = StageProvisionFile(provision.FullPath, work);
-            }
-            if (eval)
-            {
-                download = Eval.CacheDir;
-                image = Eval.Download(download);
-            }
-            if (image is not null)
-            {
-                Say("Building the base image from " + image + (provisionName is not null ? $" (provision: {provisionName})" : ""));
-                work ??= Path.Combine(Paths.Data, "tmp", "setup-" + Guid.NewGuid().ToString("N"));
-                ExtractScripts(work);
-                string buildInput;
-                using (var cts = new CancellationTokenSource())
-                {
-                    ConsoleCancelEventHandler onCancel = (_, e) => { e.Cancel = true; cts.Cancel(); };
-                    Console.CancelKeyPress += onCancel;
-                    try
-                    {
-                        buildInput = ResolveBuildImageInput(image, work, Say, cts.Token, reserveFreeBytes: 5L << 30);
-                    }
-                    catch (OperationCanceledException)
-                    {
-                        var hint = download is not null ? $" The verified ISO was kept in {download} for the next --eval retry (delete it to free space)." : "";
-                        throw new InvalidOperationException($"cancelled while extracting the Windows ISO. Nothing was changed.{hint}");
-                    }
-                    catch (Exception e) when (e is FileNotFoundException or IOException or InvalidOperationException)
-                    {
-                        var hint = download is not null ? $" The verified ISO was kept in {download} for the next --eval retry (delete it to free space)." : "";
-                        throw new InvalidOperationException($"couldn't extract the Windows install image from {image}: {e.Message} Nothing was changed.{hint}", e);
-                    }
-                    finally
-                    {
-                        Console.CancelKeyPress -= onCancel;
-                    }
-                }
-                bool deleteExtractedSource = !string.Equals(buildInput, image, StringComparison.OrdinalIgnoreCase);
-                // Leading '.' is disallowed by Config.ValidName, so this staging file can never collide with a registered image.
-                newImage = Path.Combine(Paths.Images, $".{imageName}.{Guid.NewGuid():N}.tmp.vhdx");
-                password = "Vm!" + Convert.ToHexString(RandomNumberGenerator.GetBytes(12));
-                // The password goes in a file only SYSTEM and Administrators can read, not on a command line.
-                var pwFile = Path.Combine(work, "password.txt");
-                File.WriteAllText(pwFile, password);
-                var code = Run("powershell.exe", BuildImageArgs(Path.Combine(work, "build-image.ps1"), buildInput, newImage, pwFile, stagedProvision, provisionName, deleteExtractedSource), check: false, echo: true);
-                if (code != 0)
-                {
-                    TryDelete(newImage);
-                    var hint = download is not null ? $" The verified ISO was kept in {download} for the next --eval retry (delete it to free space)." : "";
-                    throw new InvalidOperationException($"building the base image failed (see above). Nothing was changed.{hint}");
-                }
-            }
-        }
-        finally
-        {
-            if (work is not null) try { Directory.Delete(work, true); } catch { }
-        }
-        if (newImage is not null)
-        {
-            // Re-check config after the build: a concurrent 'vmlab image save' may have created this image name
-            // (or someone may have created VMs from it) while the image was being built.
-            oldFile = Config.Load().Images.TryGetValue(imageName, out var existingAfterBuild) ? existingAfterBuild.File : null;
-            if (!hadImageBeforeBuild && oldFile is not null)
-            {
-                TryDelete(newImage);
-                throw new InvalidOperationException($"image '{imageName}' was created while setup was running. Nothing was changed; run setup again to replace it (with --force if it has VMs).");
-            }
-            if (!force && oldFile is not null)
-            {
-                try
-                {
-                    RepairInterruptedResets();
-                    if (VmlabVms(oldFile) is { Length: > 0 } made)
-                        throw new InvalidOperationException($"VMs were created while the image was being built ({string.Join(", ", made.Select(v => v.Name))}). Nothing was changed; delete them or use --force.");
-                }
-                catch { TryDelete(newImage); throw; }
-            }
-        }
-
-        // The service only stops when its exe or an existing image changes (setup --user / --standby / new named image don't interrupt anyone).
+        // The service only stops when its exe changes (setup --user / --standby don't interrupt running VMs).
         var self = Environment.ProcessPath!;
         bool newExe = !SameFile(self, Paths.Exe);
-        bool serviceWasRunning = ServiceExists("vmlab") && RunOut("sc.exe", "query vmlab").Contains("RUNNING");
+        bool serviceWasRunning = ServiceExists("vmlab") && RunOut(SysExe("sc.exe"), "query vmlab").Contains("RUNNING");
         bool stoppedService = false;
-        if (ServiceExists("vmlab") && (newExe || (newImage is not null && oldFile is not null)))
+        if (ServiceExists("vmlab") && newExe)
         {
             Say("Stopping the vmlab service");
-            Run("sc.exe", "stop vmlab", check: false);
+            Run(SysExe("sc.exe"), "stop vmlab", check: false);
             if (!WaitFor("STOPPED"))
-            {
-                if (newImage is not null) TryDelete(newImage);
                 throw new InvalidOperationException("the vmlab service didn't stop, so nothing was changed. Try again in a minute.");
-            }
             stoppedService = true;
             serviceWasRunning = false;
         }
@@ -371,8 +134,6 @@ static partial class Setup
         Config cfg;
         try
         {
-            // Stopping the service may have interrupted an active 'vmlab reset' worker; recover inside try/finally
-            // so any failure still restarts the service and cleans up newImage.
             if (stoppedService) RepairInterruptedResets();
             Directory.CreateDirectory(Paths.Program);
             if (newExe)
@@ -385,11 +146,6 @@ static partial class Setup
                 File.Copy(self, Paths.Exe, true);
             }
             ExtractScripts(Paths.Scripts);
-            if (newImage is not null)
-            {
-                SwapImage(imageName, newImage, new ImageInfo { File = $"{imageName}.vhdx", Password = password!, AdminUser = ImageInfo.CurrentAdminUser, EvalExpires = eval ? DateTime.Today.AddDays(Eval.Days).ToString("yyyy-MM-dd") : null, Owner = sid }, force, serviceWasRunning, allowReplace: hadImageBeforeBuild);
-                if (download is not null) Eval.ClearCache(download);
-            }
             // Reload and merge delta under cross-process config lock so concurrent live-service image changes are never clobbered.
             cfg = Config.Update(c =>
             {
@@ -397,30 +153,25 @@ static partial class Setup
                 if (standbySetting.HasValue) c.Standby = standbySetting.Value;
             });
             // Only remove standby VMs directly when the service is stopped/not running; otherwise reconcile via the live service.
-            if (!serviceWasRunning && (newExe || newImage is not null || !cfg.EffectiveStandby))
+            if (!serviceWasRunning && (newExe || !cfg.EffectiveStandby))
                 RemoveStandbyVms();
-        }
-        catch
-        {
-            if (newImage is not null) TryDelete(newImage);
-            throw;
         }
         finally
         {
             // Whatever happened, leave the service running (the old version, if the update failed).
             if (!ServiceExists("vmlab") && File.Exists(Paths.Exe))
             {
-                Run("sc.exe", $"create vmlab binPath= \"\\\"{Paths.Exe}\\\" service\" start= auto DisplayName= \"vmlab\"");
-                Run("sc.exe", "description vmlab \"Creates and runs throwaway Windows VMs for allowed users.\"");
-                Run("sc.exe", "failure vmlab reset= 86400 actions= restart/5000/restart/5000/restart/30000");
+                Run(SysExe("sc.exe"), $"create vmlab binPath= \"\\\"{Paths.Exe}\\\" service\" start= auto DisplayName= \"vmlab\"");
+                Run(SysExe("sc.exe"), "description vmlab \"Creates and runs throwaway Windows VMs for allowed users.\"");
+                Run(SysExe("sc.exe"), "failure vmlab reset= 86400 actions= restart/5000/restart/5000/restart/30000");
             }
-            if (ServiceExists("vmlab") && !RunOut("sc.exe", "query vmlab").Contains("RUNNING")) { Say("Starting the vmlab service"); Run("sc.exe", "start vmlab", check: false); }
+            if (ServiceExists("vmlab") && !RunOut(SysExe("sc.exe"), "query vmlab").Contains("RUNNING")) { Say("Starting the vmlab service"); Run(SysExe("sc.exe"), "start vmlab", check: false); }
         }
         if (!WaitFor("RUNNING")) throw new InvalidOperationException("the vmlab service didn't start. See C:\\ProgramData\\vmlab\\logs\\service.log");
         // The service builds each pipe instance's access list when it creates it; one request makes it create a new one
         // that lets the new user in, without a restart.
         if (newUser) try { Client.Call(new System.Text.Json.Nodes.JsonObject { ["verb"] = "ping" }, 10).Wait(); } catch { }
-        if (!stoppedService && serviceWasRunning && (standbySetting.HasValue || !cfg.EffectiveStandby || newImage is not null))
+        if (!stoppedService && serviceWasRunning && (standbySetting.HasValue || !cfg.EffectiveStandby))
         {
             try { Client.Check(Client.Call(new System.Text.Json.Nodes.JsonObject { ["verb"] = "standby-reconcile" }, 15).GetAwaiter().GetResult()); }
             catch (Exception e) { Say($"Warning: couldn't notify the running service to reconcile standby ({e.Message})"); }
@@ -428,138 +179,50 @@ static partial class Setup
         AddToPath();
         if (standbySetting.HasValue)
             Say($"Standby VM is now {(cfg.EffectiveStandby ? "on" : "off")}.");
-        if (newImage is not null) Say($"Image '{imageName}' is ready{(string.Equals(cfg.DefaultImage, imageName, StringComparison.OrdinalIgnoreCase) ? " (the default)" : $". Use it with: vmlab new --image {imageName}")}");
-        if (eval)
-        {
-            Say($"It is Microsoft's Windows 11 Enterprise evaluation, which expires on {cfg.Images[imageName].EvalExpires} ({Eval.Days} days from now).");
-            Say($"After that, Windows in its VMs shuts down every hour. To start a new 90 days: vmlab setup --eval{(imageName == Config.DefaultName ? "" : $" --name {imageName}")} --force  (this deletes its VMs)");
-        }
-        if (standbySetting.HasValue && newImage is null && !newExe && !newUser)
+        if (standbySetting.HasValue && !newExe && !newUser)
             return 0;
-        Say("Done. Open a new terminal and try:  vmlab new");
+        Say(NextStepMessage(cfg.Images.Count, Help.IsArm64(), sharedPc: cfg.AllowedSids.Count > 1));
         return 0;
     }
 
-    // Deletes the VMs made from the image being replaced (and their disks), then puts the new image in place. The old
-    // image is kept until the new one and its password are both saved, and put back if anything fails.
-    internal static void SwapImage(
-        string name,
-        string newImage,
-        ImageInfo info,
-        bool force,
-        bool serviceRunning,
-        bool allowReplace = true,
-        string? imagesDir = null,
-        Func<Config>? loadConfig = null,
-        Func<Action<Config>, Config>? updateConfig = null,
-        Func<string, (Guid Id, string Name)[]>? getVmlabVms = null,
-        Func<string, (Guid Id, string Name)[]>? getStandbyVms = null,
-        Action<Guid, bool>? removeVm = null)
-    {
-        loadConfig ??= Config.Load;
-        updateConfig ??= Config.Update;
-        getVmlabVms ??= VmlabVms;
-        getStandbyVms ??= StandbyVms;
-        removeVm ??= RemoveVmById;
-        string PathOf(ImageInfo i) => imagesDir is not null ? Path.Combine(imagesDir, i.File) : i.Path;
-        var target = PathOf(info);
-
-        if (serviceRunning)
-        {
-            // Service stayed running because this image name did not exist before the swap. Re-check inside Config.Update
-            // under the cross-process config lock before moving the file so a concurrent 'vmlab image save' cannot bypass
-            // --force or service-stop checks.
-            bool moved = false;
-            try
-            {
-                updateConfig(c =>
-                {
-                    if (c.Images.ContainsKey(name))
-                        throw new InvalidOperationException($"image '{name}' was created while setup was running. Nothing was changed; run setup again to replace it (with --force if it has VMs).");
-                    if (File.Exists(target))
-                        throw new InvalidOperationException($"unregistered file already exists at {target}. Delete or move it first, then run setup again.");
-                    File.Move(newImage, target);
-                    moved = true;
-                    c.Images[name] = info;
-                    if (!c.Images.ContainsKey(c.DefaultImage)) c.DefaultImage = name;
-                });
-            }
-            catch
-            {
-                if (moved) TryDelete(target);
-                TryDelete(newImage);
-                throw;
-            }
-            return;
-        }
-
-        // Service is stopped (or not installed); re-check config and enforce --force / allowReplace before deleting any VMs.
-        loadConfig().Images.TryGetValue(name, out var before);
-        if (!allowReplace && before is not null)
-        {
-            TryDelete(newImage);
-            throw new InvalidOperationException($"image '{name}' was created while setup was running. Nothing was changed; run setup again to replace it (with --force if it has VMs).");
-        }
-        if (!allowReplace && File.Exists(target))
-        {
-            TryDelete(newImage);
-            throw new InvalidOperationException($"unregistered file already exists at {target}. Delete or move it first, then run setup again.");
-        }
-        if (before is not null)
-        {
-            var vms = getVmlabVms(before.File);
-            if (vms.Length > 0 && !force)
-            {
-                TryDelete(newImage);
-                throw new InvalidOperationException($"rebuilding image '{name}' deletes the {vms.Length} VMs made from it ({string.Join(", ", vms.Select(v => v.Name))}). Delete them first (vmlab rm), or run setup again with --force.");
-            }
-            foreach (var vm in vms) removeVm(vm.Id, false);
-            foreach (var vm in getStandbyVms(before.File)) removeVm(vm.Id, true);
-            var left = getVmlabVms(before.File).Concat(getStandbyVms(before.File)).Select(v => v.Name).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
-            if (left.Length > 0)
-            {
-                TryDelete(newImage);
-                throw new InvalidOperationException($"couldn't delete {string.Join(", ", left)}; the old image is still in place.");
-            }
-        }
-        var oldPath = before is not null ? PathOf(before) : null;
-        var backup = target + ".old";
-        TryDelete(backup);
-        if (oldPath is not null && File.Exists(oldPath)) { File.SetAttributes(oldPath, FileAttributes.Normal); File.Move(oldPath, backup); }
-        string? defaultBefore = null;
-        bool movedStopped = false;
-        try
-        {
-            File.Move(newImage, target);
-            movedStopped = true;
-            updateConfig(c =>
-            {
-                c.Images.TryGetValue(name, out var nowBefore);
-                if (!string.Equals(nowBefore?.File, before?.File, StringComparison.OrdinalIgnoreCase))
-                    throw new InvalidOperationException($"image '{name}' changed while setup was running. Nothing was changed; run setup again.");
-                defaultBefore = c.DefaultImage;
-                c.Images[name] = info;
-                // The first image becomes the default.
-                if (!c.Images.ContainsKey(c.DefaultImage)) c.DefaultImage = name;
-            });
-        }
-        catch
-        {
-            if (movedStopped) TryDelete(target);
-            if (File.Exists(backup)) File.Move(backup, oldPath!);
-            if (defaultBefore is not null)
-            {
-                updateConfig(c =>
-                {
-                    if (before is not null) c.Images[name] = before; else c.Images.Remove(name);
-                    c.DefaultImage = defaultBefore;
-                });
-            }
-            TryDelete(newImage);
-            throw;
-        }
-        TryDelete(backup);
-    }
+    internal const string UninstallBuildCleanupScript =
+        "$data=$env:VMLAB_DATA; " +
+        "$imgPrefix=[IO.Path]::GetFullPath((Join-Path $data 'images')).TrimEnd('\\') + '\\'; " +
+        "$tmpPrefix=[IO.Path]::GetFullPath((Join-Path $data 'tmp')).TrimEnd('\\') + '\\'; " +
+        "if (-not (Test-Path Function:\\Invoke-VmlabRegUnload)) { function Invoke-VmlabRegUnload([string]$k) { & (Join-Path $env:SystemRoot 'System32\\reg.exe') unload $k 2>$null | Out-Null; $LASTEXITCODE } }; " +
+        "if (-not (Test-Path Function:\\Get-VmlabMountedHives)) { " +
+        "  function Get-VmlabMountedHives { " +
+        "    $found=@(); " +
+        "    foreach ($n in @([Microsoft.Win32.Registry]::LocalMachine.GetSubKeyNames())) { if ($n -match '^VMLAB_IMG_[0-9a-fA-F]{8}$') { $found += \"HKLM\\$n\" } }; " +
+        "    foreach ($n in @([Microsoft.Win32.Registry]::Users.GetSubKeyNames())) { if ($n -match '^VMLAB_DEF_[0-9a-fA-F]{8}$') { $found += \"HKU\\$n\" } }; " +
+        "    $found " +
+        "  } " +
+        "}; " +
+        "Get-VM -Name 'vmlab-image-build-*' -EA SilentlyContinue | ? { [string]::IsNullOrEmpty($_.Notes) } | % { " +
+        "  $v = $_; " +
+        "  $disks = @(Get-VMHardDiskDrive -VM $v -EA SilentlyContinue | % Path | ? { $_ }); " +
+        "  $diskOk = ($disks.Count -gt 0) -and (@($disks | ? { $p=[IO.Path]::GetFullPath($_); -not ($p.StartsWith($imgPrefix,'OrdinalIgnoreCase') -or $p.StartsWith($tmpPrefix,'OrdinalIgnoreCase')) }).Count -eq 0); " +
+        "  if ($diskOk) { " +
+        "    $t=[Diagnostics.Stopwatch]::StartNew(); " +
+        "    while ($t.Elapsed.TotalSeconds -lt 15 -and $v -and $v.State.ToString() -in 'Stopping','Saving','Pausing','Reset','Starting','Resuming','FastSaving','ForceShutdown','ForceReboot') { Start-Sleep -Milliseconds 200; $v=Get-VM -Name $v.Name -EA SilentlyContinue | Select-Object -First 1 }; " +
+        "    if ($v) { if ($v.State -ne 'Off') { Stop-VM -VM $v -TurnOff -Force -EA SilentlyContinue }; Remove-VM -VM $v -Force -EA SilentlyContinue } " +
+        "  } " +
+        "}; " +
+        "foreach ($k in @(Get-VmlabMountedHives)) { " +
+        "  for ($i=0; $i -lt 5; $i++) { if ((Invoke-VmlabRegUnload $k) -eq 0) { break }; [gc]::Collect(); [gc]::WaitForPendingFinalizers(); Start-Sleep -Milliseconds 300 } " +
+        "}; " +
+        "$tmp = Join-Path $data 'tmp'; if (Test-Path -LiteralPath $tmp) { " +
+        "  $evalIso = Join-Path $tmp 'setup-eval-cache\\windows11-enterprise-eval.iso'; if (Test-Path -LiteralPath $evalIso) { try { Dismount-DiskImage -ImagePath $evalIso -EA SilentlyContinue | Out-Null } catch { } }; " +
+        "  Get-ChildItem -LiteralPath $tmp -Filter 'imgbuild-*' -Directory -EA SilentlyContinue | % { " +
+        "    Get-ChildItem -LiteralPath $_.FullName -Recurse -File -EA SilentlyContinue | % { " +
+        "      if ($_.Extension -ieq '.iso') { try { Dismount-DiskImage -ImagePath $_.FullName -EA SilentlyContinue | Out-Null } catch { } } " +
+        "      elseif ($_.Extension -ieq '.vhdx') { try { Dismount-VHD -Path $_.FullName -EA SilentlyContinue } catch { } } " +
+        "    }; Remove-Item -LiteralPath $_.FullName -Recurse -Force -EA SilentlyContinue " +
+        "  } " +
+        "}; " +
+        "$imgs = Join-Path $data 'images'; if (Test-Path -LiteralPath $imgs) { " +
+        "  Get-ChildItem -LiteralPath $imgs -Filter '.*.tmp.vhdx' -File -EA SilentlyContinue | % { try { Dismount-VHD -Path $_.FullName -EA SilentlyContinue } catch { } } " +
+        "}";
 
     public static int Uninstall(string[] a)
     {
@@ -572,7 +235,7 @@ static partial class Setup
         if (vms.Length > 0 && !force)
             throw new InvalidOperationException($"uninstalling deletes all {vms.Length} vmlab VMs on this PC ({string.Join(", ", vms.Select(v => v.Name))}). Delete them first (vmlab rm), or run again with --force.");
         bool hadService = ServiceExists("vmlab");
-        if (hadService) { Run("sc.exe", "stop vmlab", check: false); WaitFor("STOPPED"); }
+        if (hadService) { Run(SysExe("sc.exe"), "stop vmlab", check: false); WaitFor("STOPPED"); }
         // Stopping the service may have interrupted an active reset worker; recover any journaled Notes and re-check VMs
         // inside try/catch so any failure restarts the service rather than leaving it stopped.
         try
@@ -584,12 +247,13 @@ static partial class Setup
         }
         catch
         {
-            if (hadService) Run("sc.exe", "start vmlab", check: false);
+            if (hadService) Run(SysExe("sc.exe"), "start vmlab", check: false);
             throw;
         }
-        if (hadService) Run("sc.exe", "delete vmlab", check: false);
+        if (hadService) Run(SysExe("sc.exe"), "delete vmlab", check: false);
         foreach (var vm in vms) RemoveVmById(vm.Id, requireStandby: false);
         foreach (var vm in StandbyVms()) RemoveVmById(vm.Id, requireStandby: true);
+        try { RunPsWithEnv(UninstallBuildCleanupScript, new() { ["VMLAB_DATA"] = Paths.Data }); } catch { }
         RemoveFromPath();
         var clonesDir = Path.Combine(Paths.Data, "clones");
         foreach (var f in Directory.Exists(clonesDir) ? Directory.GetFiles(clonesDir) : []) TryDelete(f);
@@ -602,7 +266,7 @@ static partial class Setup
             Directory.Delete(Paths.Data, true);
         }
         // The running exe may be the installed one; remove the folder after we exit.
-        Process.Start(new ProcessStartInfo("cmd.exe", $"/c timeout /t 2 >nul & rmdir /s /q \"{Paths.Program}\"") { CreateNoWindow = true, UseShellExecute = false });
+        Process.Start(new ProcessStartInfo(SysExe("cmd.exe"), $"/c timeout /t 2 >nul & rmdir /s /q \"{Paths.Program}\"") { CreateNoWindow = true, UseShellExecute = false });
         Say(a.Contains("--purge") ? "vmlab removed (including the base image)." : $"vmlab removed. The base image is kept in {Paths.Data} (use --purge to delete it).");
         return 0;
     }
@@ -709,7 +373,7 @@ static partial class Setup
             acl.AddAccessRule(new FileSystemAccessRule(new SecurityIdentifier(who, null), FileSystemRights.FullControl, InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit, PropagationFlags.None, AccessControlType.Allow));
         new DirectoryInfo(Paths.Data).SetAccessControl(acl);
         foreach (var d in new[] { "tmp", "clones", "images", "logs" }) Directory.CreateDirectory(Path.Combine(Paths.Data, d));
-        Run("icacls.exe", $"\"{Path.Combine(Paths.Data, "logs")}\" /grant *{sid}:(OI)(CI)RX");
+        Run(SysExe("icacls.exe"), $"\"{Path.Combine(Paths.Data, "logs")}\" /grant *{sid}:(OI)(CI)RX");
     }
 
     static string? FindLink(string dir)
@@ -752,7 +416,7 @@ static partial class Setup
 
     internal static ProcessStartInfo CreatePsWithEnvStartInfo(string script, Dictionary<string, string> env)
     {
-        var psi = new ProcessStartInfo("powershell.exe") { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true };
+        var psi = new ProcessStartInfo(PowerShellExe) { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true };
         psi.ArgumentList.Add("-NoProfile");
         psi.ArgumentList.Add("-NonInteractive");
         psi.ArgumentList.Add("-Command");
@@ -778,9 +442,10 @@ static partial class Setup
     internal const string StandbyVmFilter = "$_.Name -like 'vmlab-standby-*' -and ($_.Notes -like 'vmlab-standby*' -or (" + StrandedClaimPred + "))";
 
     internal const string RepairResetScript =
-        "$data=$env:VMLAB_DATA; $mName=$env:VMLAB_MUTEX; $mtx=$null; $locked=$false; " +
+        "$data=$env:VMLAB_DATA; $mName=$env:VMLAB_MUTEX; $skipMtx=$env:VMLAB_SKIP_MUTEX -eq '1'; $mtx=$null; $locked=$false; " +
         "function Test-Busy($vm) { if (-not $vm) { return $false }; if ($vm.State.ToString() -in 'Stopping','Saving','Pausing','Reset','Starting','Resuming','FastSaving','ForceShutdown','ForceReboot') { return $true }; foreach ($op in @($vm.OperationalStatus | ? { $_ } | % { $_.ToString() })) { if ($op -in 'ApplyingSnapshot','CreatingSnapshot','DeletingSnapshot','MergingDisks') { return $true } }; $false }; " +
         "try { " +
+        "if (-not $skipMtx) { " +
         "if ($mName -like 'Global\\*') { " +
         "$ms=New-Object System.Security.AccessControl.MutexSecurity; " +
         "$ms.AddAccessRule((New-Object System.Security.AccessControl.MutexAccessRule((New-Object System.Security.Principal.SecurityIdentifier 'S-1-5-18'),[System.Security.AccessControl.MutexRights]::FullControl,[System.Security.AccessControl.AccessControlType]::Allow))); " +
@@ -789,6 +454,7 @@ static partial class Setup
         "} else { $mtx=New-Object System.Threading.Mutex($false,$mName) }; " +
         "try { $locked=$mtx.WaitOne(30000) } catch [System.Threading.AbandonedMutexException] { $locked=$true }; " +
         "if (-not $locked) { return }; " +
+        "}; " +
         "foreach ($f in @([IO.Directory]::GetFiles($data,'reset-*.notes'))) { try { " +
         "if (([IO.File]::GetAttributes($f) -band [IO.FileAttributes]::ReparsePoint) -ne 0) { continue }; " +
         "$leaf=[IO.Path]::GetFileName($f); if ($leaf -notmatch '^reset-([0-9a-fA-F-]{36})\\.notes$') { Remove-Item -LiteralPath $f -Force -EA SilentlyContinue; continue }; " +
@@ -813,11 +479,17 @@ static partial class Setup
         string? dataDir = null,
         Func<string, Dictionary<string, string>, string>? runPs = null,
         string mutexName = @"Global\vmlab-standby-claim",
-        bool failIfUnresolved = true)
+        bool failIfUnresolved = true,
+        bool alreadyLocked = false)
     {
         var dir = dataDir ?? Paths.Data;
         if (!Directory.Exists(dir) || Directory.GetFiles(dir, "reset-*.notes").Length == 0) return;
-        (runPs ?? RunPsWithEnv)(RepairResetScript, new() { ["VMLAB_DATA"] = dir, ["VMLAB_MUTEX"] = mutexName });
+        (runPs ?? RunPsWithEnv)(RepairResetScript, new()
+        {
+            ["VMLAB_DATA"] = dir,
+            ["VMLAB_MUTEX"] = mutexName,
+            ["VMLAB_SKIP_MUTEX"] = alreadyLocked ? "1" : "0",
+        });
         if (failIfUnresolved)
         {
             var remaining = Directory.GetFiles(dir, "reset-*.notes");
@@ -826,24 +498,12 @@ static partial class Setup
         }
     }
 
-    // vmlab VMs (of every user); with imageFile, walks parent VHD/AVHDX chains comparing canonical full paths against
-    // images\<imageFile>, failing closed if any VM's disk chain cannot be resolved to a base image.
-    static (Guid Id, string Name)[] VmlabVms(string? imageFile = null)
-    {
-        if (imageFile is null)
-            return ParseVmLines(RunPsWithEnv($"Get-VM | ? {{ {UserVmFilter} }} | % {{ \"$($_.Id)|$($_.Name)\" }}", [])
-                .Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries));
-        var lines = RunPsWithEnv(
-            $"$t=$env:VMLAB_TARGET; $imgDir=$env:VMLAB_IMGDIR; Get-VM | ? {{ {UserVmFilter} }} | % {{ $c=(@(Get-VMHardDiskDrive -VM $_)[0]).Path; $m=$false; $r=$false; for ($i=0; $i -lt 64 -and $c; $i++) {{ $p=(Get-VHD -Path $c -EA SilentlyContinue).ParentPath; if (-not $p) {{ break }}; $pf=[IO.Path]::GetFullPath($p); if ($pf -ieq $t) {{ $m=$true; $r=$true; break }}; if ($pf.StartsWith($imgDir,'OrdinalIgnoreCase')) {{ $r=$true; break }}; $c=$p }}; if ($m) {{ \"M:$($_.Id)|$($_.Name)\" }} elseif (-not $r) {{ \"U:$($_.Name)\" }} }}",
-            new() { ["VMLAB_TARGET"] = Path.GetFullPath(Path.Combine(Paths.Images, imageFile)), ["VMLAB_IMGDIR"] = Path.GetFullPath(Paths.Images).TrimEnd('\\') + "\\" })
-            .Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-        var unknown = lines.Where(l => l.StartsWith("U:")).Select(l => l[2..]).ToArray();
-        if (unknown.Length > 0)
-            throw new InvalidOperationException($"can't tell which image VM(s) use ({string.Join(", ", unknown)}); delete or fix them before replacing '{imageFile}'");
-        return ParseVmLines(lines.Where(l => l.StartsWith("M:")).Select(l => l[2..]));
-    }
+    // All vmlab user VMs (of every user).
+    static (Guid Id, string Name)[] VmlabVms() =>
+        ParseVmLines(RunPsWithEnv($"Get-VM | ? {{ {UserVmFilter} }} | % {{ \"$($_.Id)|$($_.Name)\" }}", [])
+            .Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries));
 
-    static (Guid Id, string Name)[] StandbyVms(string? imageFile = null)
+    internal static (Guid Id, string Name)[] StandbyVms(string? imageFile = null)
     {
         if (imageFile is null)
             return ParseVmLines(RunPsWithEnv($"Get-VM | ? {{ {StandbyVmFilter} }} | % {{ \"$($_.Id)|$($_.Name)\" }}", [])
@@ -860,10 +520,10 @@ static partial class Setup
     }
 
     internal const string RemoveVmByIdScript =
-        "$id=[guid]$env:VMLAB_VM_ID; $reqSb=$env:VMLAB_REQ_SB -eq '1'; $cl=[IO.Path]::GetFullPath($env:VMLAB_CLONES).TrimEnd('\\') + '\\'; " +
+        "$id=[guid]$env:VMLAB_VM_ID; $reqSb=$env:VMLAB_REQ_SB -eq '1'; $skipSbLock=$env:VMLAB_SKIP_SB_LOCK -eq '1'; $cl=[IO.Path]::GetFullPath($env:VMLAB_CLONES).TrimEnd('\\') + '\\'; " +
         "$mName=if($env:VMLAB_MUTEX){$env:VMLAB_MUTEX}else{'Global\\vmlab-standby-claim'}; $mtx=$null; $locked=$false; " +
         "try { " +
-        "if ($reqSb) { if ($mName -like 'Global\\*') { $ms=New-Object System.Security.AccessControl.MutexSecurity; $ms.AddAccessRule((New-Object System.Security.AccessControl.MutexAccessRule((New-Object System.Security.Principal.SecurityIdentifier 'S-1-5-18'),[System.Security.AccessControl.MutexRights]::FullControl,[System.Security.AccessControl.AccessControlType]::Allow))); $ms.AddAccessRule((New-Object System.Security.AccessControl.MutexAccessRule((New-Object System.Security.Principal.SecurityIdentifier 'S-1-5-32-544'),[System.Security.AccessControl.MutexRights]::FullControl,[System.Security.AccessControl.AccessControlType]::Allow))); $cn=$false; $mtx=New-Object System.Threading.Mutex($false,$mName,[ref]$cn,$ms) } else { $mtx=New-Object System.Threading.Mutex($false,$mName) }; try { $locked=$mtx.WaitOne(30000) } catch [System.Threading.AbandonedMutexException] { $locked=$true }; if (-not $locked) { return } }; " +
+        "if ($reqSb -and -not $skipSbLock) { if ($mName -like 'Global\\*') { $ms=New-Object System.Security.AccessControl.MutexSecurity; $ms.AddAccessRule((New-Object System.Security.AccessControl.MutexAccessRule((New-Object System.Security.Principal.SecurityIdentifier 'S-1-5-18'),[System.Security.AccessControl.MutexRights]::FullControl,[System.Security.AccessControl.AccessControlType]::Allow))); $ms.AddAccessRule((New-Object System.Security.AccessControl.MutexAccessRule((New-Object System.Security.Principal.SecurityIdentifier 'S-1-5-32-544'),[System.Security.AccessControl.MutexRights]::FullControl,[System.Security.AccessControl.AccessControlType]::Allow))); $cn=$false; $mtx=New-Object System.Threading.Mutex($false,$mName,[ref]$cn,$ms) } else { $mtx=New-Object System.Threading.Mutex($false,$mName) }; try { $locked=$mtx.WaitOne(30000) } catch [System.Threading.AbandonedMutexException] { $locked=$true }; if (-not $locked) { return } }; " +
         "$v=Get-VM -Id $id -EA SilentlyContinue; if (-not $v) { return }; " +
         "$isSb=$v.Name -like 'vmlab-standby-*' -and ($v.Notes -like 'vmlab-standby*' -or ($v.Notes -match '^vmlab(;|$)' -and $v.State -eq 'Saved' -and [bool](Get-VMSnapshot -VM $v -Name 'vmlab-clean' -EA SilentlyContinue))); " +
         "if ($reqSb -and -not $isSb) { return }; " +
@@ -877,21 +537,37 @@ static partial class Setup
 
     // Removes a VM strictly by Hyper-V VM Id (passed via environment, never interpolated into PowerShell),
     // confirming removal before deleting canonicalized clone disks.
-    static void RemoveVmById(Guid vmId, bool requireStandby)
+    internal static void RemoveVmById(Guid vmId, bool requireStandby, bool alreadyHoldsStandbyLock = false)
     {
         RunPsWithEnv(RemoveVmByIdScript, new()
         {
             ["VMLAB_VM_ID"] = vmId.ToString("D"),
             ["VMLAB_REQ_SB"] = requireStandby ? "1" : "0",
+            ["VMLAB_SKIP_SB_LOCK"] = alreadyHoldsStandbyLock ? "1" : "0",
             ["VMLAB_CLONES"] = Path.Combine(Paths.Data, "clones"),
         });
     }
 
-    static Mutex OneAtATime()
+    internal sealed class MutexLease(Mutex mutex) : IDisposable
     {
-        var m = new Mutex(false, @"Global\vmlab-setup");
-        try { if (m.WaitOne(0)) return m; } catch (AbandonedMutexException) { return m; }
-        throw new InvalidOperationException("another vmlab setup or uninstall is running");
+        Mutex? _mutex = mutex;
+        public void Dispose()
+        {
+            var m = Interlocked.Exchange(ref _mutex, null);
+            if (m is null) return;
+            try { m.ReleaseMutex(); } catch { }
+            m.Dispose();
+        }
+    }
+
+    internal static IDisposable OneAtATime(string mutexName = @"Global\vmlab-setup")
+    {
+        var m = mutexName.StartsWith(@"Global\", StringComparison.OrdinalIgnoreCase)
+            ? Config.CreateAdminMutex(mutexName)
+            : new Mutex(false, mutexName);
+        try { if (m.WaitOne(0)) return new MutexLease(m); } catch (AbandonedMutexException) { return new MutexLease(m); }
+        m.Dispose();
+        throw new InvalidOperationException("another vmlab setup, uninstall, or image build is running");
     }
 
     static bool SameFile(string a, string b)
@@ -929,14 +605,14 @@ static partial class Setup
 
     static string? Opt(string[] a, string name) { var i = Array.IndexOf(a, name); return i >= 0 && i + 1 < a.Length ? a[i + 1] : null; }
     internal static bool IsDismSuccessExitCode(int exitCode) => exitCode is 0 or 3010;
-    static bool IsAdmin() => new WindowsPrincipal(WindowsIdentity.GetCurrent()).IsInRole(WindowsBuiltInRole.Administrator);
+    internal static bool IsAdmin() => new WindowsPrincipal(WindowsIdentity.GetCurrent()).IsInRole(WindowsBuiltInRole.Administrator);
     static void Say(string m) => Console.WriteLine(m);
-    static void TryDelete(string f) { try { File.SetAttributes(f, FileAttributes.Normal); File.Delete(f); } catch { } }
-    static bool ServiceExists(string n) => RunOut("sc.exe", $"query {n}").Contains("SERVICE_NAME", StringComparison.OrdinalIgnoreCase);
+    internal static void TryDelete(string f) { try { File.SetAttributes(f, FileAttributes.Normal); File.Delete(f); } catch { } }
+    static bool ServiceExists(string n) => RunOut(SysExe("sc.exe"), $"query {n}").Contains("SERVICE_NAME", StringComparison.OrdinalIgnoreCase);
 
     static bool WaitFor(string state)
     {
-        for (int i = 0; i < 60; i++) { if (RunOut("sc.exe", "query vmlab").Contains(state)) return true; Thread.Sleep(500); }
+        for (int i = 0; i < 60; i++) { if (RunOut(SysExe("sc.exe"), "query vmlab").Contains(state)) return true; Thread.Sleep(500); }
         return false;
     }
 
@@ -1025,63 +701,6 @@ static partial class Setup
 
     internal static string WithoutDir(string path, string dir) =>
         string.Join(";", path.Split(';').Where(x => !x.TrimEnd('\\').Equals(dir, StringComparison.OrdinalIgnoreCase)));
-
-    const uint GENERIC_READ = 0x80000000;
-    const uint FILE_SHARE_READ = 0x00000001;
-    const uint OPEN_EXISTING = 3;
-    const uint FILE_ATTRIBUTE_NORMAL = 0x00000080;
-    const uint FILE_ATTRIBUTE_DIRECTORY = 0x00000010;
-    const uint VOLUME_NAME_DOS = 0x0;
-
-    [StructLayout(LayoutKind.Sequential)]
-    struct ByHandleFileInformation
-    {
-        public uint FileAttributes;
-        public ulong CreationTime, LastAccessTime, LastWriteTime;
-        public uint VolumeSerialNumber, FileSizeHigh, FileSizeLow, NumberOfLinks, FileIndexHigh, FileIndexLow;
-    }
-
-    static string GetFinalPath(Microsoft.Win32.SafeHandles.SafeFileHandle h)
-    {
-        var buf = new char[512];
-        uint n = GetFinalPathNameByHandleW(h, buf, (uint)buf.Length, VOLUME_NAME_DOS);
-        if (n >= buf.Length)
-        {
-            buf = new char[n + 1];
-            n = GetFinalPathNameByHandleW(h, buf, (uint)buf.Length, VOLUME_NAME_DOS);
-        }
-        if (n == 0 || n >= buf.Length)
-            throw new IOException($"could not verify provision file path (error {Marshal.GetLastWin32Error()})");
-        var s = new string(buf, 0, (int)n);
-        return s.StartsWith(@"\\?\", StringComparison.Ordinal) ? s[4..] : s;
-    }
-
-    static string GetLongPath(string path)
-    {
-        var buf = new char[512];
-        uint n = GetLongPathNameW(path, buf, (uint)buf.Length);
-        if (n >= buf.Length)
-        {
-            buf = new char[n + 1];
-            n = GetLongPathNameW(path, buf, (uint)buf.Length);
-        }
-        return n > 0 && n < buf.Length ? new string(buf, 0, (int)n) : path;
-    }
-
-    [LibraryImport("kernel32.dll", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
-    private static partial Microsoft.Win32.SafeHandles.SafeFileHandle CreateFileW(
-        string lpFileName, uint dwDesiredAccess, uint dwShareMode, nint lpSecurityAttributes,
-        uint dwCreationDisposition, uint dwFlagsAndAttributes, nint hTemplateFile);
-
-    [LibraryImport("kernel32.dll", SetLastError = true)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static partial bool GetFileInformationByHandle(Microsoft.Win32.SafeHandles.SafeFileHandle hFile, out ByHandleFileInformation lpFileInformation);
-
-    [LibraryImport("kernel32.dll", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
-    private static partial uint GetFinalPathNameByHandleW(Microsoft.Win32.SafeHandles.SafeFileHandle hFile, [Out] char[] lpszFilePath, uint cchFilePath, uint dwFlags);
-
-    [LibraryImport("kernel32.dll", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
-    private static partial uint GetLongPathNameW(string lpszShortPath, [Out] char[] lpszLongPath, uint cchBuffer);
 
     [LibraryImport("user32.dll", StringMarshalling = StringMarshalling.Utf16)]
     private static partial nint SendMessageTimeoutW(nint hwnd, uint msg, nint wParam, string lParam, uint flags, uint timeout, out nint result);

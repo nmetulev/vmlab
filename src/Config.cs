@@ -163,7 +163,9 @@ sealed partial class Config
 
     public ImageInfo Image(string name) =>
         Images.TryGetValue(name, out var i) ? i : throw new ArgumentException(
-            Images.Count == 0 ? "there are no images yet: vmlab setup --image <file> (as admin)" : $"no image named '{name}'. Images: {string.Join(", ", Images.Keys)}");
+            Images.Count == 0
+                ? "no base images yet. Create one first: vmlab image add --eval (x64) or vmlab image add --source <windows.iso>"
+                : $"no image named '{name}'. Images: {string.Join(", ", Images.Keys)}");
 
     public static bool ValidName(string n) => NameRx().IsMatch(n);
     [GeneratedRegex(@"^[A-Za-z0-9][A-Za-z0-9_.-]{1,39}$")] private static partial Regex NameRx();

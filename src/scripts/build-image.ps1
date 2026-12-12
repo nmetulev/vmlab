@@ -1,4 +1,4 @@
-# Builds the vmlab base image (master.vhdx) from a Windows VHDX, ISO, or install.wim/esd. Run as admin (vmlab setup does this).
+# Builds a vmlab base image from a Windows VHDX, ISO, or install.wim/esd. Run by the vmlab service (vmlab image add).
 #   1. Get a disk: copy the VHDX, or apply an install.wim/esd (direct or from a mounted ISO) to a new VHDX.
 #   2. Check the Windows architecture matches this PC (an x64 image can't boot on an Arm64 PC, and vice versa).
 #   3. Add the answer file (Standard User 'vmlab' auto sign-in, admin 'vmlab-admin', never locks, the image's language,
@@ -13,6 +13,9 @@ param(
   [Parameter(Mandatory)][string]$PasswordFile,
   [string]$Provision = '',
   [string]$ProvisionName = '',
+  [string]$BuildVmName = '',
+  [string]$HiveSuffix = '',
+  [switch]$AllowImageBcdboot,
   [switch]$DeleteExtractedSource
 )
 $ErrorActionPreference = 'Stop'
@@ -29,21 +32,21 @@ function Get-PeArch($file) {
   $b = [IO.File]::ReadAllBytes($file); $pe = [BitConverter]::ToInt32($b, 0x3C)
   switch ([BitConverter]::ToUInt16($b, $pe + 4)) { 0xAA64 { 'arm64' } 0x8664 { 'amd64' } default { 'other' } }
 }
-function Invoke-RegUnload([string]$Key, [int]$Attempts = 10, [switch]$ThrowOnFailure) {
+function Invoke-RegUnload([string]$Key, [int]$Attempts = 10, [switch]$ThrowOnFailure, [string]$RegExe = (Join-Path $env:SystemRoot 'System32\reg.exe')) {
   $prev = $ErrorActionPreference
   $ErrorActionPreference = 'Continue'
   try {
     $out = $null
     for ($i = 0; $i -lt $Attempts; $i++) {
-      if ($i -gt 0) { [gc]::Collect(); Start-Sleep 1 }
-      $out = & reg unload $Key 2>&1
+      if ($i -gt 0) { [gc]::Collect(); [gc]::WaitForPendingFinalizers(); Start-Sleep 1 }
+      $out = & $RegExe unload $Key 2>&1
       if ($LASTEXITCODE -eq 0) { return $true }
     }
     if ($ThrowOnFailure) { throw "reg unload $Key failed after $Attempts attempts ($LASTEXITCODE): $out" }
     return $false
   } finally { $ErrorActionPreference = $prev }
 }
-function Set-OfflineGuestPolicies([string]$SoftwareKey = 'HKLM\VMLAB_IMG') {
+function Set-OfflineGuestPolicies([string]$SoftwareKey = 'HKLM\VMLAB_IMG', [string]$RegExe = (Join-Path $env:SystemRoot 'System32\reg.exe')) {
   $policies = @(
     @{ SubKey = 'Policies\Microsoft\Dsh'; Name = 'AllowNewsAndInterests'; Value = 0 }
     @{ SubKey = 'Policies\Microsoft\Windows\GameDVR'; Name = 'AllowGameDVR'; Value = 0 }
@@ -51,16 +54,16 @@ function Set-OfflineGuestPolicies([string]$SoftwareKey = 'HKLM\VMLAB_IMG') {
     @{ SubKey = 'Policies\Microsoft\Windows\Windows Search'; Name = 'ConnectedSearchUseWeb'; Value = 0 }
   )
   foreach ($p in $policies) {
-    try { & reg add "$SoftwareKey\$($p.SubKey)" /v $p.Name /t REG_DWORD /d $p.Value /f 2>$null | Out-Null } catch { }
+    try { & $RegExe add "$SoftwareKey\$($p.SubKey)" /v $p.Name /t REG_DWORD /d $p.Value /f 2>$null | Out-Null } catch { }
   }
 }
-function Remove-OfflineDefaultOneDrive([string]$WinRoot, [string]$LoadedKey = '') {
+function Remove-OfflineDefaultOneDrive([string]$WinRoot, [string]$LoadedKey = '', [string]$RegExe = (Join-Path $env:SystemRoot 'System32\reg.exe')) {
   if ($LoadedKey) {
     $prev = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
     try {
       foreach ($val in 'OneDriveSetup', 'OneDrive') {
-        try { & reg delete "$LoadedKey\Software\Microsoft\Windows\CurrentVersion\Run" /v $val /f 2>$null | Out-Null } catch { }
+        try { & $RegExe delete "$LoadedKey\Software\Microsoft\Windows\CurrentVersion\Run" /v $val /f 2>$null | Out-Null } catch { }
       }
     } finally { $ErrorActionPreference = $prev }
     return
@@ -70,15 +73,15 @@ function Remove-OfflineDefaultOneDrive([string]$WinRoot, [string]$LoadedKey = ''
     if (Test-Path -LiteralPath $defaultHive) {
       $loaded = $false
       try {
-        & reg load HKU\VMLAB_DEF $defaultHive 2>$null | Out-Null
+        & $RegExe load HKU\VMLAB_DEF $defaultHive 2>$null | Out-Null
         if ($LASTEXITCODE -eq 0) {
           $loaded = $true
           foreach ($val in 'OneDriveSetup', 'OneDrive') {
-            try { & reg delete 'HKU\VMLAB_DEF\Software\Microsoft\Windows\CurrentVersion\Run' /v $val /f 2>$null | Out-Null } catch { }
+            try { & $RegExe delete 'HKU\VMLAB_DEF\Software\Microsoft\Windows\CurrentVersion\Run' /v $val /f 2>$null | Out-Null } catch { }
           }
         }
       } catch { } finally {
-        if ($loaded) { $null = Invoke-RegUnload 'HKU\VMLAB_DEF' }
+        if ($loaded) { $null = Invoke-RegUnload 'HKU\VMLAB_DEF' -RegExe $RegExe }
       }
     }
   } catch { }
@@ -345,6 +348,96 @@ function Mount-IsoImage {
     throw $finalError
   }
 }
+function Assert-NoReparseUnderRoot([string]$Root, [string[]]$RelPaths) {
+  $base = $Root.TrimEnd('\', '/')
+  foreach ($rel in $RelPaths) {
+    $cur = $base
+    foreach ($seg in ($rel.Trim('\', '/') -split '[\\/]+')) {
+      if (-not $seg) { continue }
+      $cur = "$cur\$seg"
+      if (-not (Test-Path -LiteralPath $cur)) { break }
+      $attr = [IO.File]::GetAttributes($cur)
+      if (($attr -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+        if (($attr -band [IO.FileAttributes]::Directory) -ne 0) {
+          throw "Refusing to trust reparse point inside mounted image: $cur"
+        }
+        # Lazily compile only when a regular file actually carries ReparsePoint; allow only CompactOS WOF (IO_REPARSE_TAG_WOF).
+        if (-not ('VmlabReparseProbe' -as [type])) {
+          Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public static class VmlabReparseProbe {
+    const uint IO_REPARSE_TAG_WOF = 0x80000017u;
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode, Pack = 4)]
+    public struct WIN32_FIND_DATAW {
+        public uint dwFileAttributes;
+        public long ftCreationTime, ftLastAccessTime, ftLastWriteTime;
+        public uint nFileSizeHigh, nFileSizeLow, dwReserved0, dwReserved1;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)] public string cFileName;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 14)]  public string cAlternateFileName;
+    }
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern IntPtr FindFirstFileW(string lpFileName, out WIN32_FIND_DATAW lpFindFileData);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool FindClose(IntPtr hFindFile);
+    public static bool IsCompactOsWofFile(string path) {
+        WIN32_FIND_DATAW d;
+        IntPtr h = FindFirstFileW(path, out d);
+        if (h == new IntPtr(-1)) return false;
+        try { return (d.dwFileAttributes & 0x410u) == 0x400u && d.dwReserved0 == IO_REPARSE_TAG_WOF; }
+        finally { FindClose(h); }
+    }
+}
+"@
+        }
+        if (-not [VmlabReparseProbe]::IsCompactOsWofFile($cur)) {
+          throw "Refusing to trust reparse point inside mounted image: $cur"
+        }
+      }
+    }
+  }
+}
+function Invoke-ImageBcdboot {
+  param(
+    [Parameter(Mandatory)][string]$WinDrive,
+    [Parameter(Mandatory)][string]$EfiDrive,
+    [switch]$AllowImageFallback,
+    [string]$HostBcd = (Join-Path $env:SystemRoot 'System32\bcdboot.exe'),
+    [string]$ImageBcd = ''
+  )
+  $bcdArgs = @("${WinDrive}:\Windows", '/s', "${EfiDrive}:", '/f', 'UEFI')
+  $prev = $ErrorActionPreference
+  $ErrorActionPreference = 'Continue'
+  $hostCode = -1; $hostOut = $null
+  try {
+    $global:LASTEXITCODE = 0
+    $hostOut = & $HostBcd @bcdArgs 2>&1
+    $hostCode = $global:LASTEXITCODE
+  } catch {
+    $hostOut = $_.Exception.Message
+    $hostCode = -1
+  } finally { $ErrorActionPreference = $prev }
+  if ($hostCode -eq 0) { return }
+  $hostErr = "host bcdboot failed ($hostCode): $hostOut"
+  $imgBcd = if ($ImageBcd) { $ImageBcd } else { "${WinDrive}:\Windows\System32\bcdboot.exe" }
+  if ($AllowImageFallback -and (Test-Path -LiteralPath $imgBcd)) {
+    if (-not $ImageBcd) { Assert-NoReparseUnderRoot "${WinDrive}:" @('Windows\System32\bcdboot.exe') }
+    $prev = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    $imgCode = -1; $imgOut = $null
+    try {
+      $global:LASTEXITCODE = 0
+      $imgOut = & $imgBcd @bcdArgs 2>&1
+      $imgCode = $global:LASTEXITCODE
+    } catch {
+      $imgOut = $_.Exception.Message
+      $imgCode = -1
+    } finally { $ErrorActionPreference = $prev }
+    if ($imgCode -eq 0) { return }
+    throw "image bcdboot failed ($imgCode): $imgOut (after $hostErr)"
+  }
+  throw $hostErr
+}
 function Remove-BuildVmAndDisk([guid]$VmId, [string]$DiskPath, [bool]$DeleteDisk) {
   Get-VM -Id $VmId -ErrorAction SilentlyContinue | Where-Object { $_ } | ForEach-Object {
     if ($_.State -ne 'Off') { Stop-VM -VM $_ -TurnOff -Force -ErrorAction SilentlyContinue }
@@ -384,7 +477,12 @@ function Invoke-WithWindowsImage {
 
 $provisionInfo = if ($Provision) { Resolve-ProvisionFile $Provision } else { $null }
 $Image = (Resolve-Path -LiteralPath $Image).Path
-if (Test-Path $Out) { Set-ItemProperty $Out IsReadOnly $false; Remove-Item $Out -Force }
+$sameInOut = [StringComparer]::OrdinalIgnoreCase.Equals([IO.Path]::GetFullPath($Image), [IO.Path]::GetFullPath($Out))
+if ($sameInOut -and $Image -notmatch '\.vhdx$') { throw 'Output path cannot match input image path.' }
+if (Test-Path -LiteralPath $Out) {
+  Set-ItemProperty -LiteralPath $Out -Name IsReadOnly -Value $false
+  if (-not $sameInOut) { Remove-Item -LiteralPath $Out -Force }
+}
 New-Item -ItemType Directory -Force (Split-Path $Out) | Out-Null
 
 if ($Image -match '\.(iso|wim|esd)$') {
@@ -411,66 +509,68 @@ if ($Image -match '\.(iso|wim|esd)$') {
     $w = (Get-Partition -DiskNumber $disk.Number -PartitionNumber $winP.PartitionNumber).DriveLetter
     Expand-WindowsImage -ImagePath $wim -Index $pick.ImageIndex -ApplyPath "${w}:\" | Out-Null
     if ($deleteAfterExpand) { Remove-Item -LiteralPath $wim -Force -ErrorAction SilentlyContinue }
-    # Use the image's own bcdboot when it works: the host's can fail on an older Windows (Windows 10 on a 26xxx host: 193),
-    # while on WDAC/Code Integrity hosts running the image's bcdboot can be blocked (0xC0E90002), so fall back to the host's.
-    $bcdArgs = "${w}:\Windows", '/s', "${s}:", '/f', 'UEFI'
-    $imgBcd = "${w}:\Windows\System32\bcdboot.exe"
-    $bcdOk = $false; $imgErr = $null
-    if (Test-Path $imgBcd) {
-      try {
-        $imgOut = & $imgBcd @bcdArgs 2>&1
-        if ($LASTEXITCODE -eq 0) { $bcdOk = $true } else { $imgErr = "image bcdboot failed ($LASTEXITCODE): $imgOut" }
-      } catch { $imgErr = "image bcdboot failed: $($_.Exception.Message)" }
-    }
-    if (-not $bcdOk) {
-      $bcdOut = & bcdboot @bcdArgs 2>&1
-      if ($LASTEXITCODE -ne 0) { throw ("bcdboot failed ($LASTEXITCODE): $bcdOut" + $(if ($imgErr) { " (after $imgErr)" })) }
-    }
+    # Try host System32\bcdboot.exe first (always host-only for --eval, Win 11 ISOs, and WDAC hosts).
+    # For admin-gated --source ISOs (-AllowImageBcdboot), fall back to reparse-checked image bcdboot on failure (Win 10 ISOs on 26xxx hosts).
+    Invoke-ImageBcdboot -WinDrive $w -EfiDrive $s -AllowImageFallback:$AllowImageBcdboot
     } finally { Dismount-VHD -Path $Out }
   }
-} elseif ($Image -match '\.vhdx?$') {
-  Say "Copying $Image"
-  Copy-Item $Image $Out
+} elseif ($Image -match '\.vhdx$') {
+  if (-not $sameInOut) {
+    Say "Copying $Image"
+    Copy-Item -LiteralPath $Image -Destination $Out
+  }
 } else { throw "Use a .vhdx, .iso, .wim, or .esd file." }
 
 Say 'Preparing the image'
 $disk = Mount-VHD -Path $Out -Passthru | Get-Disk
 try {
   $w = (Get-WinPartition $disk).DriveLetter
-  if (-not (Test-Path "${w}:\Windows\System32\ntoskrnl.exe")) { throw 'No Windows installation found on this disk.' }
+  Assert-NoReparseUnderRoot "${w}:" @(
+    'Windows\System32\ntoskrnl.exe',
+    'Windows\Setup\State\State.ini',
+    'Windows\Panther\unattend.xml',
+    'Windows\System32\config\SOFTWARE',
+    'Users\Default\NTUSER.DAT',
+    'vmlab\outbox',
+    'vmlab\guest-helper.ps1',
+    'vmlab\job-worker.ps1'
+  )
+  if (-not (Test-Path -LiteralPath "${w}:\Windows\System32\ntoskrnl.exe")) { throw 'No Windows installation found on this disk.' }
   $arch = Get-PeArch "${w}:\Windows\System32\ntoskrnl.exe"
   if ($arch -ne $hostArch) { throw "This image is $arch Windows, but this PC is $hostArch. Use an image made for $hostArch." }
-  $state = "$(Get-Content "${w}:\Windows\Setup\State\State.ini" -ErrorAction SilentlyContinue)"
+  $state = "$(Get-Content -LiteralPath "${w}:\Windows\Setup\State\State.ini" -ErrorAction SilentlyContinue)"
   if ($state -notmatch 'IMAGE_STATE_GENERALIZE_RESEAL_TO_OOBE|IMAGE_STATE_UNDEPLOYABLE' -and $state) { throw "This VHDX is an already set-up Windows (not generalized). Use a sysprepped VHDX or an ISO." }
   New-Item -ItemType Directory -Force "${w}:\Windows\Panther", "${w}:\vmlab\outbox" | Out-Null
   # Hyper-V gives VMs a clock in this PC's *system* time zone (on Cloud PCs often UTC, even when the user's session
   # shows local time), so the guest must use the same zone or its clock is off by hours.
   $tz = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\TimeZoneInformation').TimeZoneKeyName
   # Windows setup stops and waits for someone to pick a language if the answer file names one the image doesn't have.
-  $lang = if ("$(& dism.exe /English "/Image:${w}:\" /Get-Intl)" -match 'Default system UI language : ([A-Za-z]{2,3}-[A-Za-z0-9-]+)') { $Matches[1] } else { 'en-US' }
+  $dismExe = Join-Path $env:SystemRoot 'System32\dism.exe'
+  $regExe  = Join-Path $env:SystemRoot 'System32\reg.exe'
+  $lang = if ("$(& $dismExe /English "/Image:${w}:\" /Get-Intl)" -match 'Default system UI language : ([A-Za-z]{2,3}-[A-Za-z0-9-]+)') { $Matches[1] } else { 'en-US' }
   Say "Windows language: $lang"
   # Give the Standard User 'vmlab' its own random password so it never shares credentials with 'vmlab-admin'.
   $userPassword = New-RandomPassword
   New-Unattend (Get-Content (Join-Path $here 'unattend.xml') -Raw) $Password $userPassword $hostArch $tz $lang |
-    Set-Content "${w}:\Windows\Panther\unattend.xml" -Encoding UTF8
-  Copy-Item (Join-Path $here 'guest-helper.ps1') "${w}:\vmlab\guest-helper.ps1" -Force
-  Copy-Item (Join-Path $here 'job-worker.ps1') "${w}:\vmlab\job-worker.ps1" -Force
-  $hiveSuffix = [guid]::NewGuid().ToString('N').Substring(0, 8)
+    Set-Content -LiteralPath "${w}:\Windows\Panther\unattend.xml" -Encoding UTF8
+  Copy-Item -LiteralPath (Join-Path $here 'guest-helper.ps1') -Destination "${w}:\vmlab\guest-helper.ps1" -Force
+  Copy-Item -LiteralPath (Join-Path $here 'job-worker.ps1') -Destination "${w}:\vmlab\job-worker.ps1" -Force
+  $hiveSuffix = if ($HiveSuffix) { $HiveSuffix } else { [guid]::NewGuid().ToString('N').Substring(0, 8) }
   $imgHive = "HKLM\VMLAB_IMG_$hiveSuffix"
-  Invoke-NativeChecked 'reg.exe' @('load', $imgHive, "${w}:\Windows\System32\config\SOFTWARE")
+  Invoke-NativeChecked $regExe @('load', $imgHive, "${w}:\Windows\System32\config\SOFTWARE")
   try {
-    Invoke-NativeChecked 'reg.exe' @('add', "$imgHive\Microsoft\Windows\CurrentVersion\Run", '/v', 'vmlab-guest', '/t', 'REG_SZ', '/d', 'C:\Windows\System32\conhost.exe --headless powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\vmlab\guest-helper.ps1', '/f')
-    Invoke-NativeChecked 'reg.exe' @('add', "$imgHive\Microsoft\Windows\CurrentVersion\AppModelUnlock", '/v', 'AllowDevelopmentWithoutDevLicense', '/t', 'REG_DWORD', '/d', '1', '/f')
-    Invoke-NativeChecked 'reg.exe' @('add', "$imgHive\Policies\Microsoft\Windows\Personalization", '/v', 'NoLockScreen', '/t', 'REG_DWORD', '/d', '1', '/f')
+    Invoke-NativeChecked $regExe @('add', "$imgHive\Microsoft\Windows\CurrentVersion\Run", '/v', 'vmlab-guest', '/t', 'REG_SZ', '/d', 'C:\Windows\System32\conhost.exe --headless powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\vmlab\guest-helper.ps1', '/f')
+    Invoke-NativeChecked $regExe @('add', "$imgHive\Microsoft\Windows\CurrentVersion\AppModelUnlock", '/v', 'AllowDevelopmentWithoutDevLicense', '/t', 'REG_DWORD', '/d', '1', '/f')
+    Invoke-NativeChecked $regExe @('add', "$imgHive\Policies\Microsoft\Windows\Personalization", '/v', 'NoLockScreen', '/t', 'REG_DWORD', '/d', '1', '/f')
     Set-OfflineGuestPolicies $imgHive
   } finally { $null = Invoke-RegUnload $imgHive -ThrowOnFailure }
   # Load the default user hive once to disable screensaver (avoids FirstLogonCommands) and remove OneDrive Run entries.
   $defHive = "${w}:\Users\Default\NTUSER.DAT"
   if (Test-Path -LiteralPath $defHive) {
     $defKey = "HKU\VMLAB_DEF_$hiveSuffix"
-    Invoke-NativeChecked 'reg.exe' @('load', $defKey, $defHive)
+    Invoke-NativeChecked $regExe @('load', $defKey, $defHive)
     try {
-      Invoke-NativeChecked 'reg.exe' @('add', "$defKey\Control Panel\Desktop", '/v', 'ScreenSaveActive', '/t', 'REG_SZ', '/d', '0', '/f')
+      Invoke-NativeChecked $regExe @('add', "$defKey\Control Panel\Desktop", '/v', 'ScreenSaveActive', '/t', 'REG_SZ', '/d', '0', '/f')
       Remove-OfflineDefaultOneDrive "${w}:\" $defKey
     } finally { $null = Invoke-RegUnload $defKey -ThrowOnFailure }
   }
@@ -478,7 +578,7 @@ try {
 
 Say 'First boot: Windows setup and first sign-in (about 5-10 minutes)'
 # A name of its own, and only this VM (by its ID) is removed again, so no one else's VM is touched.
-$vm = 'vmlab-image-build-' + [guid]::NewGuid().ToString('N').Substring(0, 6)
+$vm = if ($BuildVmName) { $BuildVmName } else { 'vmlab-image-build-' + [guid]::NewGuid().ToString('N').Substring(0, 6) }
 $vmId = (New-VM -Name $vm -Generation 2 -MemoryStartupBytes 4GB -VHDPath $Out -SwitchName 'Default Switch').Id
 $buildSucceeded = $false
 try {

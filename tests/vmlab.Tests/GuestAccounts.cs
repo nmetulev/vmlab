@@ -126,16 +126,16 @@ public class GuestAccounts
               if ($script:calls -lt 3) { & cmd.exe /c 'echo Access is denied. 1>&2 & exit 1' }
               else { & cmd.exe /c 'exit 0' }
             }
-            $okUnload = Invoke-RegUnload 'HKU\TEST_HIVE' 5 -ThrowOnFailure
+            $okUnload = Invoke-RegUnload 'HKU\TEST_HIVE' 5 -ThrowOnFailure -RegExe 'reg'
             $retried = $script:calls; $retrySleeps = $script:sleeps
             # 4) Invoke-RegUnload -ThrowOnFailure throws when all attempts fail
             function reg { param([Parameter(ValueFromRemainingArguments)]$a) & cmd.exe /c 'echo busy 1>&2 & exit 1' }
             $exhausted = ''
-            try { $null = Invoke-RegUnload 'HKU\TEST_HIVE' 2 -ThrowOnFailure } catch { $exhausted = $_.Exception.Message }
+            try { $null = Invoke-RegUnload 'HKU\TEST_HIVE' 2 -ThrowOnFailure -RegExe 'reg' } catch { $exhausted = $_.Exception.Message }
             # 5) Remove-OfflineDefaultOneDrive with LoadedKey skips load/unload (single hive mount)
             $script:odCalls = [System.Collections.Generic.List[string]]::new()
             function reg { param([Parameter(ValueFromRemainingArguments)]$a) $script:odCalls.Add(($a -join ' ')); $global:LASTEXITCODE = 0 }
-            Remove-OfflineDefaultOneDrive 'X:\' 'HKU\VMLAB_DEF_TEST'
+            Remove-OfflineDefaultOneDrive 'X:\' 'HKU\VMLAB_DEF_TEST' -RegExe 'reg'
             $odNoLoad = ($script:odCalls.Count -eq 2) -and ($script:odCalls[0] -like 'delete HKU\VMLAB_DEF_TEST*') -and ($script:odCalls[1] -like 'delete HKU\VMLAB_DEF_TEST*')
             "okWarn=$okWarn;failCode=$($failMsg -like '*failed (5)*fatal-err*');okUnload=$okUnload;retried=$retried;sleeps=$retrySleeps;exhausted=$($exhausted -like '*failed after 2 attempts*');odNoLoad=$odNoLoad"
             """;

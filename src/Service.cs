@@ -8,6 +8,7 @@ using System.Security.Principal;
 using System.Text;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
+using System.Threading.Channels;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 
@@ -31,13 +32,13 @@ static class ServiceHost
 
 sealed partial class PipeServer : BackgroundService
 {
-    internal static readonly HashSet<string> Verbs = ["new", "start", "sleep", "reset", "exec", "exec-admin", "ui", "record-start", "record-stop", "cp-in", "cp-out", "screenshot", "rm", "list", "ping", "images", "image-rm", "image-default", "image-save", "stop", "console", "standby-reconcile"];
+    internal static readonly HashSet<string> Verbs = ["new", "start", "sleep", "reset", "exec", "exec-admin", "ui", "record-start", "record-stop", "cp-in", "cp-out", "screenshot", "rm", "list", "ping", "images", "image-add", "image-rm", "image-default", "image-save", "stop", "console", "standby-reconcile"];
     internal const long LowRamThresholdBytes = 16L << 30;
     internal static bool IsLowRamHost(long totalMemoryBytes) => totalMemoryBytes > 0 && totalMemoryBytes <= LowRamThresholdBytes;
     internal static bool ShouldCancelStandbyForVerb(string verb, long totalMemoryBytes) =>
-        IsLowRamHost(totalMemoryBytes) && verb is "new" or "start" or "reset";
+        IsLowRamHost(totalMemoryBytes) && verb is "new" or "start" or "reset" or "image-add";
     internal static bool ShouldBumpVmGen(string verb) => verb is "new" or "start" or "sleep" or "reset" or "stop" or "rm";
-    internal static bool ShouldScheduleStandbyReplenish(string verb) => verb is "new" or "rm" or "stop" or "sleep" or "image-rm";
+    internal static bool ShouldScheduleStandbyReplenish(string verb) => verb is "new" or "rm" or "stop" or "sleep" or "image-rm" or "image-add";
     internal static bool ShouldAcquireVmLock(string verb, string? vmName) =>
         vmName is not null && verb is not ("rm" or "screenshot");
     internal static string? WorkerAffinityVm(string verb, string? vmName) => verb == "screenshot" ? null : vmName;
@@ -48,11 +49,16 @@ sealed partial class PipeServer : BackgroundService
         if (dropAffinity) knownVms.Remove(vmName);
         else knownVms.Add(vmName);
     }
+    internal static readonly TimeSpan ImageBuildTimeout = TimeSpan.FromHours(2);
+    internal static bool NeedsSwapGate(string verb) => verb is "new" or "reset" or "image-save" or "image-rm" or "image-default";
     readonly ConcurrentDictionary<string, SemaphoreSlim> _vmLocks = new(StringComparer.OrdinalIgnoreCase);
     readonly ConcurrentDictionary<string, int> _vmGen = new(StringComparer.OrdinalIgnoreCase);
     readonly SemaphoreSlim _standbyGate = new(1, 1);
     readonly SemaphoreSlim _standbyClaimLock = new(1, 1);
+    readonly SemaphoreSlim _imageBuildLock = new(1, 1);
+    readonly SwapGate _swapGate = new();
     readonly StandbyPrepareTracker _standbyPrep = new();
+    TaskCompletionSource? _activeImageBuildTcs;
     int _activeRequests;
     long _lastActivityTicks = Environment.TickCount64;
     readonly string _tmp = Path.Combine(Paths.Data, "tmp");
@@ -91,6 +97,16 @@ sealed partial class PipeServer : BackgroundService
             catch (OperationCanceledException) { pipe.Dispose(); break; }
             _ = Task.Run(() => HandleAsync(pipe, stop), stop);
         }
+        // Allow an active image build to finish CleanupBuildArtifacts before service exit.
+        await WaitForActiveImageBuildAsync(TimeSpan.FromSeconds(30));
+    }
+
+    internal async Task WaitForActiveImageBuildAsync(TimeSpan timeout)
+    {
+        if (Volatile.Read(ref _activeImageBuildTcs) is { } activeTcs)
+        {
+            try { await activeTcs.Task.WaitAsync(timeout); } catch { }
+        }
     }
 
     static PipeSecurity Security()
@@ -107,10 +123,10 @@ sealed partial class PipeServer : BackgroundService
     {
         string caller = "?"; var sw = Stopwatch.StartNew(); JsonObject res;
         var write = new SemaphoreSlim(1, 1);
-        async Task Send(JsonObject m)
+        async Task Send(JsonObject m, CancellationToken writeCancel)
         {
-            await write.WaitAsync(stop);
-            try { await pipe.WriteAsync(Encoding.UTF8.GetBytes(m.ToJsonString() + "\n"), stop); await pipe.FlushAsync(stop); }
+            await write.WaitAsync(writeCancel);
+            try { await pipe.WriteAsync(Encoding.UTF8.GetBytes(m.ToJsonString() + "\n"), writeCancel); await pipe.FlushAsync(writeCancel); }
             finally { write.Release(); }
         }
         // The client sends nothing after its request, so a read that ends means it went away (Ctrl+C, closed terminal).
@@ -122,15 +138,21 @@ sealed partial class PipeServer : BackgroundService
             try { caller = pipe.GetImpersonationUserName(); } catch { }
             var req = JsonNode.Parse(line)!.AsObject();
             _ = Task.Run(async () => { try { var b = new byte[1]; while (await pipe.ReadAsync(b, stop) > 0) { } } catch { } try { gone.Cancel(); } catch { } }, stop);
-            res = await ProcessAsync(pipe, req, async m => { try { await Send(new JsonObject { ["progress"] = m }); } catch { } }, gone.Token, stop);
-            Log($"{caller} {req["verb"]} {req["name"]} ok={res["ok"]} {sw.Elapsed.TotalSeconds:F1}s{(gone.IsCancellationRequested ? " (caller left)" : "")}{(res["error"] is { } err ? $" error: {err}" : "")}");
+            res = await ProcessAsync(pipe, req, async m =>
+            {
+                if (gone.IsCancellationRequested) return;
+                using var pw = CancellationTokenSource.CreateLinkedTokenSource(stop, gone.Token);
+                pw.CancelAfter(5_000);
+                try { await Send(new JsonObject { ["progress"] = m }, pw.Token); } catch { }
+            }, gone.Token, stop);
+            Log($"{caller} {req["verb"]} {req["name"] ?? req["image"]} ok={res["ok"]} {sw.Elapsed.TotalSeconds:F1}s{(gone.IsCancellationRequested ? " (caller left)" : "")}{(res["error"] is { } err ? $" error: {err}" : "")}");
         }
         catch (Exception e)
         {
             res = new JsonObject { ["ok"] = false, ["error"] = e.Message };
             Log($"{caller} error: {e.Message}");
         }
-        try { await Send(res); pipe.WaitForPipeDrain(); }
+        try { await Send(res, stop); pipe.WaitForPipeDrain(); }
         catch { }
         finally { pipe.Dispose(); }
     }
@@ -169,7 +191,7 @@ sealed partial class PipeServer : BackgroundService
         if (name is not null && !NameRx().IsMatch(name)) throw new ArgumentException("VM names are 2-40 letters, digits, '.', '_' or '-'");
         if (name is not null && name.StartsWith("vmlab-standby", StringComparison.OrdinalIgnoreCase))
             throw new ArgumentException("VM names starting with 'vmlab-standby' are reserved for internal standby VMs");
-        if (name is null && verb is not ("new" or "list" or "images" or "image-rm" or "image-default" or "standby-reconcile")) throw new ArgumentException("missing VM name");
+        if (name is null && verb is not ("new" or "list" or "images" or "image-add" or "image-rm" or "image-default" or "standby-reconcile")) throw new ArgumentException("missing VM name");
         var image = req["image"]?.GetValue<string>();
         if (image is not null && !Config.ValidName(image)) throw new ArgumentException("image names are 2-40 letters, digits, '.', '_' or '-'");
 
@@ -179,6 +201,8 @@ sealed partial class PipeServer : BackgroundService
         string owner = ""; bool admin = false;
         pipe.RunAsClient(() => { using var id = WindowsIdentity.GetCurrent(); owner = id.User!.Value; admin = new WindowsPrincipal(id).IsInRole(WindowsBuiltInRole.Administrator); });
         args.AddRange(["-Owner", owner, "-Admin", admin ? "true" : "false"]);
+        if (verb == "image-add")
+            return await HandleImageAddAsync(pipe, req, image ?? Config.DefaultName, owner, admin, progress, gone, stop);
         if (verb == "standby-reconcile")
         {
             if (!admin) throw new UnauthorizedAccessException("only an administrator can reconcile standby");
@@ -189,10 +213,11 @@ sealed partial class PipeServer : BackgroundService
                 ScheduleStandbyReplenish(stop, startupDelayMs: 5_000, idleDelayMs: 60_000);
             return new JsonObject { ["ok"] = true, ["standbyEnabled"] = cfg.EffectiveStandby };
         }
+        using var imageOpLease = NeedsSwapGate(verb) ? await _swapGate.EnterRequestAsync(gone) : null;
         if (verb == "image-default")
         {
             // The image 'vmlab new' uses when none is named, for every user of this PC.
-            Config.Update(c => { c.Image(image ?? throw new ArgumentException("missing image")); c.DefaultImage = image; });
+            Config.Update(c => ApplyImageDefault(c, image, owner, admin));
             _ = Task.Run(async () =>
             {
                 try { await RunCoreAsync(["-Verb", "standby-prune"], 120, null, stop); } catch { }
@@ -511,6 +536,247 @@ sealed partial class PipeServer : BackgroundService
         {
             lk?.Release();
         }
+    }
+
+    internal static void ApplyImageDefault(Config c, string? image, string owner, bool admin)
+    {
+        if (!admin && !ImageBuilder.IsSingleUserForCaller(c, owner))
+            throw new UnauthorizedAccessException("on a shared multi-user PC, changing the machine-wide default image requires an elevated administrator terminal");
+        c.Image(image ?? throw new ArgumentException("missing image"));
+        c.DefaultImage = image;
+    }
+
+    internal static ImageBuilder.ProvisionPayload? ParseProvisionFromRequest(JsonObject req)
+    {
+        var name = req["provisionName"]?.GetValue<string>();
+        var ext = req["provisionExt"]?.GetValue<string>();
+        var b64 = req["provisionContentBase64"]?.GetValue<string>();
+        if (name is null && ext is null && b64 is null) return null;
+        if (string.IsNullOrWhiteSpace(name) || string.IsNullOrWhiteSpace(ext) || b64 is null)
+            throw new ArgumentException("incomplete --provision payload");
+        return new ImageBuilder.ProvisionPayload(name, ext, b64);
+    }
+
+    internal Task<JsonObject> HandleImageAddAsync(
+        NamedPipeServerStream? pipe,
+        JsonObject req,
+        string imageName,
+        string owner,
+        bool admin,
+        Func<string, Task> progress,
+        CancellationToken gone,
+        CancellationToken stop,
+        Func<Action<string>, CancellationToken, ImageBuilder.ImageAddResult>? runner = null,
+        TimeSpan? timeoutOverride = null,
+        Func<Config>? loadConfig = null)
+    {
+        bool eval = req["eval"]?.GetValue<bool>() == true;
+        string? source = req["source"]?.GetValue<string>();
+        bool force = req["force"]?.GetValue<bool>() == true;
+        var provision = ParseProvisionFromRequest(req);
+
+        ImageBuilder.AuthorizeImageAdd((loadConfig ?? Config.Load)(), eval, source is not null, imageName, force, owner, admin, hasProvision: provision is not null);
+
+        if (!_imageBuildLock.Wait(0))
+            throw new InvalidOperationException("another image build is already running");
+
+        var buildDone = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        Volatile.Write(ref _activeImageBuildTcs, buildDone);
+        return RunImageAddLockedAsync(pipe, eval, source, imageName, provision, force, owner, admin, progress, gone, stop, runner, timeoutOverride, buildDone);
+    }
+
+    async Task<JsonObject> RunImageAddLockedAsync(
+        NamedPipeServerStream? pipe,
+        bool eval,
+        string? source,
+        string imageName,
+        ImageBuilder.ProvisionPayload? provision,
+        bool force,
+        string owner,
+        bool admin,
+        Func<string, Task> progress,
+        CancellationToken gone,
+        CancellationToken stop,
+        Func<Action<string>, CancellationToken, ImageBuilder.ImageAddResult>? runner,
+        TimeSpan? timeoutOverride,
+        TaskCompletionSource buildDone)
+    {
+        Interlocked.Increment(ref _activeRequests);
+        Interlocked.Exchange(ref _lastActivityTicks, Environment.TickCount64);
+        var limit = timeoutOverride ?? ImageBuildTimeout;
+        using var buildCts = CancellationTokenSource.CreateLinkedTokenSource(gone, stop);
+        buildCts.CancelAfter(limit);
+        // Bounded channel keeps the build thread completely decoupled from slow or stalled pipe readers.
+        var progressChannel = Channel.CreateBounded<string>(new BoundedChannelOptions(32)
+        {
+            FullMode = BoundedChannelFullMode.DropOldest,
+            SingleReader = true,
+            SingleWriter = false,
+        });
+        var drainTask = Task.Run(async () =>
+        {
+            try
+            {
+                await foreach (var msg in progressChannel.Reader.ReadAllAsync(buildCts.Token))
+                    await progress(msg);
+            }
+            catch { }
+        }, CancellationToken.None);
+        try
+        {
+            if (ShouldCancelStandbyForVerb("image-add", GC.GetGCMemoryInfo().TotalAvailableMemoryBytes))
+                await _standbyPrep.CancelAndWaitAsync(buildCts.Token);
+
+            ImageBuilder.ImageAddResult res;
+            try
+            {
+                res = await Task.Factory.StartNew(
+                    () => runner is not null
+                        ? runner(m => progressChannel.Writer.TryWrite(m), buildCts.Token)
+                        : ImageBuilder.AddImage(
+                            pipe!, eval, source, imageName, provision, force, owner, admin,
+                            progress: m => progressChannel.Writer.TryWrite(m),
+                            runSwapExclusive: (swapAction, cancel) =>
+                            {
+                                using var ex = _swapGate.EnterExclusive(cancel);
+                                _standbyPrep.CancelAndWaitAsync(cancel).GetAwaiter().GetResult();
+                                StopIdleWorkers();
+                                swapAction();
+                            },
+                            cancel: buildCts.Token),
+                    CancellationToken.None,
+                    TaskCreationOptions.LongRunning,
+                    TaskScheduler.Default);
+            }
+            catch (OperationCanceledException) when (buildCts.IsCancellationRequested && !gone.IsCancellationRequested && !stop.IsCancellationRequested)
+            {
+                throw new TimeoutException($"image build timed out after {Math.Max(1, (int)Math.Round(limit.TotalMinutes))} minutes");
+            }
+
+            if (runner is null && ShouldScheduleStandbyReplenish("image-add"))
+                ScheduleStandbyReplenish(stop, startupDelayMs: 60_000, idleDelayMs: 60_000);
+
+            return new JsonObject
+            {
+                ["ok"] = true,
+                ["image"] = res.ImageName,
+                ["default"] = res.IsDefault,
+                ["evalExpires"] = res.EvalExpires,
+                ["replaced"] = res.Replaced,
+            };
+        }
+        finally
+        {
+            progressChannel.Writer.TryComplete();
+            try { await drainTask.WaitAsync(TimeSpan.FromSeconds(2)); } catch { }
+            Interlocked.Exchange(ref _lastActivityTicks, Environment.TickCount64);
+            Interlocked.Decrement(ref _activeRequests);
+            Interlocked.CompareExchange(ref _activeImageBuildTcs, null, buildDone);
+            buildDone.TrySetResult();
+            _imageBuildLock.Release();
+        }
+    }
+
+    // Coordinates image-using requests (new/reset/image-save/image-rm/image-default) against an exclusive image swap so
+    // live-service --force replacement drains in-flight image operations and blocks new ones until SwapImage completes.
+    internal sealed class SwapGate
+    {
+        readonly object _lock = new();
+        int _activeRequests;
+        int _exclusivePending;
+        bool _exclusiveActive;
+        readonly List<TaskCompletionSource> _requestWaiters = [];
+
+        internal bool HasExclusivePending { get { lock (_lock) return _exclusivePending > 0; } }
+
+        public async Task<IDisposable> EnterRequestAsync(CancellationToken cancel)
+        {
+            while (true)
+            {
+                TaskCompletionSource? wait = null;
+                lock (_lock)
+                {
+                    if (_exclusivePending == 0 && !_exclusiveActive)
+                    {
+                        _activeRequests++;
+                        return new Lease(this, exclusive: false);
+                    }
+                    wait = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                    _requestWaiters.Add(wait);
+                }
+                await wait.Task.WaitAsync(cancel);
+            }
+        }
+
+        public IDisposable EnterExclusive(CancellationToken cancel)
+        {
+            cancel.ThrowIfCancellationRequested();
+            // Register and dispose outside lock (_lock) so CancellationTokenRegistration.Dispose() can never deadlock
+            // against a concurrent callback waiting for _lock.
+            using var reg = cancel.Register(() => { lock (_lock) Monitor.PulseAll(_lock); });
+            lock (_lock)
+            {
+                cancel.ThrowIfCancellationRequested();
+                _exclusivePending++;
+                try
+                {
+                    while (_activeRequests > 0 || _exclusiveActive)
+                    {
+                        cancel.ThrowIfCancellationRequested();
+                        Monitor.Wait(_lock);
+                    }
+                    _exclusiveActive = true;
+                    return new Lease(this, exclusive: true);
+                }
+                finally
+                {
+                    _exclusivePending--;
+                    if (!_exclusiveActive && _exclusivePending == 0)
+                        WakeRequestsLocked();
+                }
+            }
+        }
+
+        void Release(bool exclusive)
+        {
+            lock (_lock)
+            {
+                if (exclusive)
+                {
+                    _exclusiveActive = false;
+                    Monitor.PulseAll(_lock);
+                    if (_exclusivePending == 0) WakeRequestsLocked();
+                }
+                else
+                {
+                    _activeRequests--;
+                    if (_activeRequests == 0) Monitor.PulseAll(_lock);
+                }
+            }
+        }
+
+        void WakeRequestsLocked()
+        {
+            foreach (var w in _requestWaiters) w.TrySetResult();
+            _requestWaiters.Clear();
+        }
+
+        sealed class Lease(SwapGate gate, bool exclusive) : IDisposable
+        {
+            SwapGate? _gate = gate;
+            public void Dispose() => Interlocked.Exchange(ref _gate, null)?.Release(exclusive);
+        }
+    }
+
+    void StopIdleWorkers()
+    {
+        List<Worker> toStop;
+        lock (_idleLock)
+        {
+            toStop = [.. _idle];
+            _idle.Clear();
+        }
+        foreach (var w in toStop) w.Stop();
     }
 
     void ReturnWorker(Worker w, string? vmName, bool dropAffinity = false)

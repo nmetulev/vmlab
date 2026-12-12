@@ -4,19 +4,20 @@ This guide covers managing multiple base images, saving derived images, resettin
 
 ## Base images
 
-A base image is the read-only Windows disk that new VMs start from. `vmlab setup` creates the first image named `default`. You can add more images — for example, to test on another Windows version:
+A base image is the read-only Windows disk that new VMs start from. After `vmlab setup` installs the service, build your first image (named `default` by default) or add more images with `vmlab image add` (`--eval` runs without admin on x64; `--source` requires an Administrator terminal):
 ```powershell
-vmlab setup --image C:\iso\win10-ltsc-2021.iso --name win10-ltsc    # as admin; builds a second image
-vmlab new t1 --image win10-ltsc                                     # omit --image to use the default
-vmlab images
+vmlab image add --eval                                                    # x64: free 90-day Windows 11 Eval (no admin)
+vmlab image add --source C:\iso\win10-ltsc-2021.iso --name win10-ltsc     # add a second image (Administrator terminal)
+vmlab new t1 --image win10-ltsc                                           # omit --image to use the default
+vmlab image list                                                          # (same as 'vmlab images')
 #   default        * Windows 11 Enterprise, 26100.1742                 19.9 GB  2 VMs
 #   win10-ltsc       Windows 10 Enterprise LTSC Evaluation, 19044.1288  8.3 GB  2 VMs
 ```
 
 - `*` marks the default image used by `vmlab new`.
 - `vmlab list`, `vmlab new`, and MCP `vm_new` report each VM's image name and Windows build so test results can be traced back.
-- Rebuilding an image (`vmlab setup --image <file> --name <name>`) deletes only the VMs created from that image, and only when you pass `--force`. VMs from other images are untouched.
-- Base images built before the Standard User split keep working unchanged and are marked `(legacy admin desktop)` in `vmlab images`. Rebuild them with `vmlab setup --image/--eval --force` to adopt the Standard User `vmlab` desktop.
+- Rebuilding an existing image (`vmlab image add --source <file> --name <name> --force` or `--eval --force`) deletes only the VMs created from that image. VMs from other images are untouched. On multi-user PCs, non-admin users cannot overwrite another user's image or delete another user's VMs.
+- Base images built before the Standard User split keep working unchanged and are marked `(legacy admin desktop)` in `vmlab images`. Rebuild them with `vmlab image add --source/--eval --force` to adopt the Standard User `vmlab` desktop.
 
 ### Save a prepared VM as an image
 
@@ -30,7 +31,7 @@ vmlab image save prep --name with-tools
 New VMs from `with-tools` start with everything saved on `prep`'s disk.
 - The VM must be stopped cleanly with `vmlab stop` first so Windows flushes all writes to disk.
 - Saved images are not sysprepped: they keep the same guest accounts and password as the source image.
-- Use `vmlab image save` for per-user `vmlab` desktop customizations or fast derived images. For repeatable automated builds from an ISO/VHDX with machine-wide settings, use `vmlab setup --provision` (see [Setup guide](setup.md#provisioning-base-images)).
+- Use `vmlab image save` for per-user `vmlab` desktop customizations or fast derived images. For repeatable automated builds from an ISO/VHDX with machine-wide settings, use `vmlab image add --provision` (see [Setup guide](setup.md#provisioning-base-images)).
 
 ### Switch default or remove an image
 

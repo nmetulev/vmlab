@@ -1464,6 +1464,7 @@ try {
       $needGB = [int]($memCfg.StartupBytes / 1GB) + 2
       if ($freeGB -lt $needGB) { throw ('not enough free memory for a {0} GB VM ({1:N1} GB free, {2} GB needed). Delete VMs you no longer need: vmlab list' -f $MemGB, $freeGB, $needGB) }
       if (-not $Image) { $Image = $defaultImage }
+      if ($imageInfo.Count -eq 0) { throw 'no base images yet. Create one first: vmlab image add --eval (x64) or vmlab image add --source <windows.iso>' }
       if (-not $imageInfo[$Image]) { throw "no image named '$Image'. Images: $($imageInfo.Keys -join ', ') (see: vmlab images)" }
       $base = Join-Path $images $imageInfo[$Image].file
       if (-not (Test-Path -LiteralPath $base)) { throw "the file of image '$Image' is missing: $base" }

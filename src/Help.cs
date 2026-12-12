@@ -242,24 +242,55 @@ static class Help
               vmlab image default win10
             """),
 
-        new("Images & setup", "image", "Save a stopped VM as an image, set the default, or remove one", (_, _) => """
-            Save a stopped VM as a base image, set the default, or delete an image.
+        new("Images & setup", "image", "Add, list, save, set default, or remove base images", (_, isArm64) => isArm64
+            ? """
+              Build, list, save, set default, or delete base images.
 
-            Usage:
-              vmlab image save <vm> --name <image>
-              vmlab image default <image>
-              vmlab image rm <image>
+              Usage:
+                vmlab image add (--source <iso|vhdx> | --eval) [options]
+                vmlab image list
+                vmlab image save <vm> --name <image>
+                vmlab image default <image>
+                vmlab image rm <image>
 
-            Options:
-              save <vm> --name <image>   Turn a stopped VM into a new base image
-              default <image>            Set the default image for 'vmlab new'
-              rm <image>                 Remove an unused base image
+              Options:
+                --source <iso|vhdx>    Build from local Arm64 ISO/VHDX (admin terminal)
+                --eval                 Download Windows 11 Eval (x64 PCs only)
+                --name <image>         Name for the image (default: default)
+                --provision <file>     Run .ps1 or WinGet YAML as vmlab-admin
+                --force                Replace an existing image (deletes its VMs)
 
-            Examples:
-              vmlab image save myvm --name dev-base
-              vmlab image default dev-base
-              vmlab image rm old-base
-            """),
+              Examples:
+                vmlab image add --source .\win11-arm64.iso
+                vmlab image add --source .\win11-arm64.iso --provision .\tools.ps1
+                vmlab image save myvm --name dev-base
+                vmlab image default dev-base
+                vmlab image rm old-base
+              """
+            : """
+              Build, list, save, set default, or delete base images.
+
+              Usage:
+                vmlab image add (--eval | --source <iso|vhdx>) [options]
+                vmlab image list
+                vmlab image save <vm> --name <image>
+                vmlab image default <image>
+                vmlab image rm <image>
+
+              Options:
+                --eval                 Download free 90-day Windows 11 (x64, no admin)
+                --source <iso|vhdx>    Build from local ISO/VHDX (admin terminal)
+                --name <image>         Name for the image (default: default)
+                --provision <file>     Run .ps1 or WinGet YAML as vmlab-admin
+                --force                Replace an existing image (deletes its VMs)
+
+              Examples:
+                vmlab image add --eval
+                vmlab image add --source .\win11.iso --name win11 --provision .\tools.ps1
+                vmlab image save myvm --name dev-base
+                vmlab image default dev-base
+                vmlab image rm old-base
+              """),
 
         new("Images & setup", "status", "Show service health, active VMs, standby pool, and image count", (_, _) => """
             Show service health, running and sleeping VMs, standby pool, and image count.
@@ -275,47 +306,25 @@ static class Help
               vmlab list
             """),
 
-        new("Images & setup", "setup", "Install or update vmlab, add images, configure standby or users", (setupExe, isArm64) => isArm64
-            ? $"""
-                Install or update vmlab, build images, or configure standby/users (as admin).
+        new("Images & setup", "setup", "Install or update vmlab, configure standby or users (as admin)", (setupExe, isArm64) => $"""
+            Install or update vmlab, start the service, or configure standby/users.
 
-                Usage:
-                  {setupExe} setup [options]
+            Usage:
+              {setupExe} setup [options]
 
-                Options:
-                  --image <vhdx|iso>     Build a base image from a local Arm64 VHDX or ISO
-                  --name <image>         Name for the image (default: default)
-                  --provision <file>     Run .ps1 or WinGet YAML as vmlab-admin before sealing
-                  --eval                 Download Windows 11 Eval (x64 PCs only)
-                  --standby on|off       Turn the warm standby VM pool on or off
-                  --user <DOMAIN\name>   Allow another user to create and run VMs
-                  --force                Rebuild an image even if VMs use it (deletes VMs)
+            Options:
+              --standby on|off       Turn the warm standby VM pool on or off
+              --user <DOMAIN\name>   Allow another user to create and run VMs
 
-                Examples:
-                  {setupExe} setup --image .\win11-arm64.iso
-                  {setupExe} setup --image .\win11-arm64.iso --provision .\tools.ps1
-                  vmlab setup --standby off
-                """
-            : $"""
-                Install or update vmlab, build images, or configure standby/users (as admin).
+            {(isArm64
+                ? "After setup, create images with 'vmlab image add --source <iso>' (as admin)."
+                : "After setup, run 'vmlab image add --eval' (no admin) or '--source' (admin).")}
 
-                Usage:
-                  {setupExe} setup [options]
-
-                Options:
-                  --eval                 Download Microsoft's free 90-day Windows 11 (x64)
-                  --image <vhdx|iso>     Build a base image from a local VHDX or ISO
-                  --name <image>         Name for the image (default: default)
-                  --provision <file>     Run .ps1 or WinGet YAML as vmlab-admin before sealing
-                  --standby on|off       Turn the warm standby VM pool on or off
-                  --user <DOMAIN\name>   Allow another user to create and run VMs
-                  --force                Rebuild an image even if VMs use it (deletes VMs)
-
-                Examples:
-                  {setupExe} setup --eval
-                  {setupExe} setup --image .\win11.iso --name win11 --provision .\tools.ps1
-                  vmlab setup --standby off
-                """),
+            Examples:
+              {setupExe} setup
+              vmlab setup --standby off
+              vmlab setup --user DOMAIN\alice
+            """),
 
         new("Images & setup", "uninstall", "Remove the vmlab service and VMs (--purge deletes base images)", (_, _) => """
             Remove the vmlab service, binaries, and VMs (requires Administrator).
@@ -409,11 +418,12 @@ static class Help
     {
         var setupExe = SetupExecutable(processPath);
         var isArm64 = IsArm64(processPath, osArch);
-        var setupCmd = isArm64 ? $"{setupExe} setup --image <iso>" : $"{setupExe} setup --eval";
-        var setupDesc = isArm64
-            ? "Install vmlab from a Windows Arm64 ISO"
-            : "Install vmlab and a free 90-day Windows 11 image";
-        var stepCol = Math.Max(30, setupCmd.Length + 2);
+        var setupCmd = $"{setupExe} setup";
+        var addCmd = isArm64 ? "vmlab image add --source <iso>" : "vmlab image add --eval";
+        var addDesc = isArm64
+            ? "Create a base image from a Windows Arm64 ISO"
+            : "Create a free 90-day Windows 11 base image";
+        var stepCol = Math.Max(30, Math.Max(setupCmd.Length, addCmd.Length) + 2);
         var cmdCol = Entries.Max(e => e.Name.Length) + 3;
         static string Row(string left, int width, string desc) => $"  {left.PadRight(width)}{desc}";
 
@@ -422,7 +432,8 @@ static class Help
             $"vmlab {Program.Version} - throwaway Windows VMs on Hyper-V",
             "",
             "Get started:",
-            Row(setupCmd, stepCol, setupDesc),
+            Row(setupCmd, stepCol, "Install vmlab and start the service (once)"),
+            Row(addCmd, stepCol, addDesc),
             Row("vmlab new myvm", stepCol, "Create a ready Windows VM (prints its name)"),
             Row("vmlab exec myvm -- \"whoami\"", stepCol, "Run a PowerShell command on the VM desktop"),
             Row("vmlab rm myvm", stepCol, "Delete the VM when done"),

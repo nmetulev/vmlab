@@ -14,23 +14,42 @@ static partial class Client
     public const string PipeName = "vmlab";
 
     // Lines with a "progress" field arrive while the request runs; the last line is the result.
-    public static async Task<JsonObject> Call(JsonObject req, int timeoutSec = 900, Action<string>? progress = null)
+    // When resetTimeoutOnProgress is true, timeoutSec acts as an inactivity timeout rather than a fixed wall-clock limit.
+    public static async Task<JsonObject> Call(JsonObject req, int timeoutSec = 900, Action<string>? progress = null, bool resetTimeoutOnProgress = false)
     {
         using var pipe = new NamedPipeClientStream(".", PipeName, PipeDirection.InOut, PipeOptions.Asynchronous, TokenImpersonationLevel.Impersonation);
         try { await pipe.ConnectAsync(3000); }
-        catch (TimeoutException) { throw new InvalidOperationException("the vmlab service isn't running. Run 'vmlab setup --image <file>' as admin first."); }
+        catch (TimeoutException) { throw new InvalidOperationException("the vmlab service isn't running. Run 'vmlab setup' first."); }
         catch (UnauthorizedAccessException) { throw new InvalidOperationException("you aren't allowed to use vmlab on this PC. An admin can run 'vmlab setup --user <you>'."); }
         CheckServer(pipe, "vmlab");
 
         await pipe.WriteAsync(Encoding.UTF8.GetBytes(req.ToJsonString() + "\n"));
         await pipe.FlushAsync();
-        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(timeoutSec));
+        var timeout = TimeSpan.FromSeconds(timeoutSec);
+        using var cts = new CancellationTokenSource(timeout);
         using var reader = new StreamReader(pipe, Encoding.UTF8);
+        return await ReadResponseAsync(reader, timeout, progress, resetTimeoutOnProgress, cts);
+    }
+
+    internal static async Task<JsonObject> ReadResponseAsync(
+        TextReader reader,
+        TimeSpan timeout,
+        Action<string>? progress,
+        bool resetTimeoutOnProgress,
+        CancellationTokenSource? cts = null)
+    {
+        using var ownedCts = cts is null ? new CancellationTokenSource(timeout) : null;
+        var activeCts = cts ?? ownedCts!;
         while (true)
         {
-            var line = await reader.ReadLineAsync(cts.Token) ?? throw new InvalidOperationException("the vmlab service closed the connection");
+            var line = await reader.ReadLineAsync(activeCts.Token) ?? throw new InvalidOperationException("the vmlab service closed the connection");
             var msg = JsonNode.Parse(line)!.AsObject();
-            if (msg["progress"]?.GetValue<string>() is { } p) { progress?.Invoke(p); continue; }
+            if (msg["progress"]?.GetValue<string>() is { } p)
+            {
+                if (resetTimeoutOnProgress) activeCts.CancelAfter(timeout);
+                progress?.Invoke(p);
+                continue;
+            }
             return msg;
         }
     }

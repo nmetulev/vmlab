@@ -245,9 +245,152 @@ public class CliArgs
         Assert.Throws<ArgumentException>(() => Cli.ParseRmArgs(["rm", "--all", "vm1"]));
         Assert.Throws<ArgumentException>(() => Cli.ParseRmArgs(["rm", "vm1", "--all"]));
 
-        var (verb, target, newImg) = Cli.ParseImageArgs(["image", "save", "vm1", "--name", "myimg"]);
-        Assert.Equal(("image-save", "vm1", "myimg"), (verb, target, newImg));
+        var imgSave = Cli.ParseImageArgs(["image", "save", "vm1", "--name", "myimg"]);
+        Assert.Equal(("image-save", "vm1", "myimg"), (imgSave.Verb, imgSave.Target, imgSave.NewImage));
+        var imgList = Cli.ParseImageArgs(["image", "list"]);
+        Assert.Equal("images", imgList.Verb);
+        Assert.Contains("usage:", Assert.Throws<ArgumentException>(() => Cli.ParseImageArgs(["image", "list", "extra"])).Message);
+        Assert.Contains("usage:", Assert.Throws<ArgumentException>(() => Cli.ParseImageArgs(["image", "list", "--json"])).Message);
         Assert.Contains("usage:", Assert.Throws<ArgumentException>(() => Cli.ParseImageArgs(["image", "rm", "img1", "extra"])).Message);
+    }
+
+    [Fact]
+    public void ImageAddArgsParseValidOptionsAndRejectInvalidCombinations()
+    {
+        var evalDefault = Cli.ParseImageArgs(["image", "add", "--eval"]);
+        Assert.Equal("image-add", evalDefault.Verb);
+        Assert.Equal("default", evalDefault.Target);
+        Assert.True(evalDefault.Eval);
+        Assert.Null(evalDefault.Source);
+        Assert.Null(evalDefault.Provision);
+        Assert.False(evalDefault.Force);
+
+        var full = Cli.ParseImageArgs(["image", "add", "--source", @".\win11.iso", "--name", "win11", "--provision", @".\tools.ps1", "--force"]);
+        Assert.Equal("image-add", full.Verb);
+        Assert.Equal("win11", full.Target);
+        Assert.False(full.Eval);
+        Assert.Equal(@".\win11.iso", full.Source);
+        Assert.Equal(@".\tools.ps1", full.Provision);
+        Assert.True(full.Force);
+
+        // Both --eval and --source rejected
+        Assert.Contains("not both", Assert.Throws<ArgumentException>(() => Cli.ParseImageArgs(["image", "add", "--eval", "--source", "a.iso"])).Message);
+        // Neither --eval nor --source rejected
+        Assert.Contains("--eval or --source", Assert.Throws<ArgumentException>(() => Cli.ParseImageArgs(["image", "add", "--name", "foo"])).Message);
+        // Legacy --image flag gets helpful hint
+        Assert.Contains("--source", Assert.Throws<ArgumentException>(() => Cli.ParseImageArgs(["image", "add", "--image", "a.iso"])).Message);
+        // Missing values & invalid names
+        Assert.Throws<ArgumentException>(() => Cli.ParseImageArgs(["image", "add", "--source"]));
+        Assert.Throws<ArgumentException>(() => Cli.ParseImageArgs(["image", "add", "--source", "--force"]));
+        Assert.Throws<ArgumentException>(() => Cli.ParseImageArgs(["image", "add", "--eval", "--name"]));
+        Assert.Throws<ArgumentException>(() => Cli.ParseImageArgs(["image", "add", "--eval", "--name", "x"]));
+        Assert.Throws<ArgumentException>(() => Cli.ParseImageArgs(["image", "add", "--eval", "--provision"]));
+        Assert.Throws<ArgumentException>(() => Cli.ParseImageArgs(["image", "add", "--eval", "--bogus"]));
+        Assert.Throws<ArgumentException>(() => Cli.ParseImageArgs(["image", "add", "--eval", "extra"]));
+
+        // Request builder checks Arm64 --eval, requires admin for --source, resolves source, and loads provision payload client-side
+        var armEx = Assert.Throws<ArgumentException>(() => Cli.BuildImageAddRequest(evalDefault, osArch: Architecture.Arm64));
+        Assert.Contains("x64", armEx.Message, StringComparison.OrdinalIgnoreCase);
+
+        var nonAdminSrc = Assert.Throws<UnauthorizedAccessException>(() =>
+            Cli.BuildImageAddRequest(full, osArch: Architecture.X64, isAdmin: false));
+        Assert.Contains("administrator", nonAdminSrc.Message, StringComparison.OrdinalIgnoreCase);
+
+        var req = Cli.BuildImageAddRequest(
+            full,
+            osArch: Architecture.X64,
+            readProvision: _ => new ImageBuilder.ProvisionPayload("tools.ps1", ".ps1", "dGVzdA=="),
+            validateSource: _ => @"C:\iso\win11.iso",
+            isAdmin: true);
+        Assert.Equal("image-add", req["verb"]?.GetValue<string>());
+        Assert.Equal("win11", req["image"]?.GetValue<string>());
+        Assert.Equal(@"C:\iso\win11.iso", req["source"]?.GetValue<string>());
+        Assert.Equal("tools.ps1", req["provisionName"]?.GetValue<string>());
+        Assert.Equal(".ps1", req["provisionExt"]?.GetValue<string>());
+        Assert.Equal("dGVzdA==", req["provisionContentBase64"]?.GetValue<string>());
+        Assert.True(req["force"]?.GetValue<bool>());
+
+        // Success formatting for default eval and named non-eval images (no duplicate 'vmlab new --image' line).
+        var evalOut = Cli.FormatImageAddSuccess(new JsonObject { ["image"] = "default", ["default"] = true, ["evalExpires"] = "2027-03-05" });
+        Assert.Contains("Image 'default' is ready (the default).", evalOut);
+        Assert.Contains("expires on 2027-03-05", evalOut);
+        Assert.Contains("vmlab image add --eval --force", evalOut);
+        Assert.Contains("Try: vmlab new", evalOut);
+
+        var namedOut = Cli.FormatImageAddSuccess(new JsonObject { ["image"] = "win10", ["default"] = false });
+        Assert.Contains("Image 'win10' is ready.", namedOut);
+        Assert.DoesNotContain("evaluation", namedOut);
+        Assert.Contains("Try: vmlab new --image win10", namedOut);
+        Assert.Single(namedOut.Split("vmlab new --image win10"), s => s.Contains("Image 'win10' is ready."));
+
+        // FormatImageList handles 0 images cleanly for both x64 and Arm64, and lists existing images.
+        var emptyX64 = Cli.FormatImageList([], isArm64: false);
+        Assert.Contains("vmlab image add --eval", emptyX64);
+        Assert.Contains("vmlab image add --source", emptyX64);
+        var emptyArm = Cli.FormatImageList([], isArm64: true);
+        Assert.Contains("vmlab image add --source <windows-arm64.iso>", emptyArm);
+        Assert.DoesNotContain("--eval", emptyArm);
+        var nonEmpty = Cli.FormatImageList(new JsonArray(new JsonObject { ["name"] = "default", ["default"] = true, ["windows"] = "Win 11", ["sizeGB"] = 18.0, ["vms"] = 1, ["adminUser"] = "vmlab-admin", ["exists"] = true }), isArm64: false);
+        Assert.Contains("default", nonEmpty);
+
+        // MCP vm_images with 0 images points to vmlab image add.
+        var (mcpZeroText, mcpZeroErr) = Mcp.Format("vm_images", new JsonObject(), new JsonObject { ["ok"] = true, ["images"] = new JsonArray() });
+        Assert.False(mcpZeroErr);
+        Assert.Contains("vmlab image add", mcpZeroText);
+    }
+
+    [Fact]
+    public void DoubleClickConsoleDetectionAndInteractiveInstallPromptWorkCleanly()
+    {
+        // Only no-args + non-redirected + single console process triggers interactive install.
+        Assert.True(Program.ShouldPromptInteractiveInstall([], isInputRedirected: false, isOutputRedirected: false, () => 1));
+        Assert.False(Program.ShouldPromptInteractiveInstall([], isInputRedirected: false, isOutputRedirected: false, () => 2));
+        Assert.False(Program.ShouldPromptInteractiveInstall([], isInputRedirected: false, isOutputRedirected: false, () => 0));
+        Assert.False(Program.ShouldPromptInteractiveInstall([], isInputRedirected: true, isOutputRedirected: false, () => 1));
+        Assert.False(Program.ShouldPromptInteractiveInstall([], isInputRedirected: false, isOutputRedirected: true, () => 1));
+
+        bool queriedConsole = false;
+        Assert.False(Program.ShouldPromptInteractiveInstall(["--help"], false, false, () => { queriedConsole = true; return 1; }));
+        Assert.False(Program.ShouldPromptInteractiveInstall(["list"], false, false, () => { queriedConsole = true; return 1; }));
+        Assert.False(queriedConsole);
+
+        // Enter (default Y) runs setup([]) and pauses before closing.
+        int setupCalls = 0;
+        var stdout = new StringWriter();
+        var stderr = new StringWriter();
+        int codeEnter = Program.RunInteractiveInstall(new StringReader("\n\n"), stdout, stderr, a => { setupCalls++; Assert.Empty(a); return 0; });
+        Assert.Equal(0, codeEnter);
+        Assert.Equal(1, setupCalls);
+        Assert.Contains($"vmlab {Program.Version}", stdout.ToString());
+        Assert.Contains("Install vmlab to", stdout.ToString());
+        Assert.Contains("Press Enter to close...", stdout.ToString());
+        Assert.Equal("", stderr.ToString());
+
+        // 'y' and 'YES' run setup; 'n' and EOF cancel without calling setup.
+        setupCalls = 0;
+        Assert.Equal(0, Program.RunInteractiveInstall(new StringReader("YES\n\n"), new StringWriter(), new StringWriter(), _ => { setupCalls++; return 0; }));
+        Assert.Equal(1, setupCalls);
+
+        setupCalls = 0;
+        var cancelOut = new StringWriter();
+        Assert.Equal(0, Program.RunInteractiveInstall(new StringReader("n\n\n"), cancelOut, new StringWriter(), _ => { setupCalls++; return 0; }));
+        Assert.Equal(0, setupCalls);
+        Assert.Contains("Canceled. Nothing was changed.", cancelOut.ToString());
+        Assert.Contains("Press Enter to close...", cancelOut.ToString());
+
+        setupCalls = 0;
+        var eofOut = new StringWriter();
+        Assert.Equal(0, Program.RunInteractiveInstall(new StringReader(""), eofOut, new StringWriter(), _ => { setupCalls++; return 0; }));
+        Assert.Equal(0, setupCalls);
+        Assert.Contains("Canceled. Nothing was changed.", eofOut.ToString());
+
+        // Setup failure prints error to stderr and still waits at 'Press Enter to close...'.
+        var errOut = new StringWriter();
+        var errErr = new StringWriter();
+        int failCode = Program.RunInteractiveInstall(new StringReader("y\n\n"), errOut, errErr, _ => throw new InvalidOperationException("administrator permission is needed for setup"));
+        Assert.Equal(1, failCode);
+        Assert.Contains("administrator permission is needed for setup", errErr.ToString());
+        Assert.Contains("Press Enter to close...", errOut.ToString());
     }
 
     [Fact]
@@ -335,7 +478,8 @@ public class CliHelpAndFormatting
         var installedX64 = Help.Root(@"C:\Program Files\vmlab\vmlab.exe", Architecture.X64);
         Assert.StartsWith($"vmlab {Program.Version} - throwaway Windows VMs on Hyper-V", installedX64);
         Assert.Contains("Get started:", installedX64);
-        Assert.Contains("  vmlab setup --eval", installedX64);
+        Assert.Contains("  vmlab setup", installedX64);
+        Assert.Contains("  vmlab image add --eval", installedX64);
         Assert.Contains("Work in a VM:", installedX64);
         Assert.Contains("Manage VMs:", installedX64);
         Assert.Contains("Images & setup:", installedX64);
@@ -343,17 +487,20 @@ public class CliHelpAndFormatting
 
         // Uninstalled downloaded x64 binary uses its own exe name in the setup step.
         var portableX64 = Help.Root(@"C:\Users\alice\Downloads\vmlab-x64.exe", Architecture.X64);
-        Assert.Contains(@"  .\vmlab-x64.exe setup --eval", portableX64);
+        Assert.Contains(@"  .\vmlab-x64.exe setup", portableX64);
+        Assert.Contains("  vmlab image add --eval", portableX64);
         Assert.Contains("  vmlab new myvm", portableX64);
 
-        // H2: Arm64 (by binary name or OS architecture) leads with --image instead of x64-only --eval.
+        // Arm64 (by binary name or OS architecture) leads with 'image add --source' instead of x64-only '--eval'.
         var portableArm = Help.Root(@"C:\Users\alice\Downloads\vmlab-arm64.exe", Architecture.X64);
-        Assert.Contains(@"  .\vmlab-arm64.exe setup --image <iso>", portableArm);
-        Assert.DoesNotContain("setup --eval", portableArm);
+        Assert.Contains(@"  .\vmlab-arm64.exe setup", portableArm);
+        Assert.Contains("  vmlab image add --source <iso>", portableArm);
+        Assert.DoesNotContain("image add --eval", portableArm);
 
         var installedArm = Help.Root(@"C:\Program Files\vmlab\vmlab.exe", Architecture.Arm64);
-        Assert.Contains("  vmlab setup --image <iso>", installedArm);
-        Assert.DoesNotContain("setup --eval", installedArm);
+        Assert.Contains("  vmlab setup", installedArm);
+        Assert.Contains("  vmlab image add --source <iso>", installedArm);
+        Assert.DoesNotContain("image add --eval", installedArm);
 
         // Non-vmlab hosts (e.g. dotnet/testhost) fall back to 'vmlab'.
         Assert.Equal("vmlab", Help.SetupExecutable(@"C:\Program Files\dotnet\dotnet.exe"));
@@ -403,19 +550,27 @@ public class CliHelpAndFormatting
 
         // Multi-argument help routing resolves to the command's help page (L5).
         Assert.Equal(Help.ForCommand("image"), Help.ForArgs(["image", "save", "--help"]));
+        Assert.Equal(Help.ForCommand("image"), Help.ForArgs(["image", "add", "--help"]));
         Assert.Equal(Help.ForCommand("cp"), Help.ForArgs(["cp", "--json", "--help"]));
 
-        // Setup per-command help adapts to uninstalled binary name, documents --provision, and leads with --image on Arm64 (H2).
+        // Setup per-command help adapts to uninstalled binary name and focuses on host install/standby/user.
         var setupPortableX64 = Help.ForArgs(["setup", "--help"], @"C:\Downloads\vmlab-x64.exe", Architecture.X64);
-        Assert.Contains(@".\vmlab-x64.exe setup --eval", setupPortableX64);
-        Assert.Contains("--provision <file>", setupPortableX64);
+        Assert.Contains(@".\vmlab-x64.exe setup", setupPortableX64);
+        Assert.Contains("vmlab image add", setupPortableX64);
+        Assert.DoesNotContain("--provision", setupPortableX64);
 
-        var setupPortableArm = Help.ForArgs(["setup", "--help"], @"C:\Downloads\vmlab-arm64.exe", Architecture.Arm64);
-        Assert.Contains(@".\vmlab-arm64.exe setup --image .\win11-arm64.iso", setupPortableArm);
-        Assert.Contains("--provision <file>", setupPortableArm);
-        Assert.DoesNotContain(@".\vmlab-arm64.exe setup --eval", setupPortableArm);
-        foreach (var line in setupPortableArm.Split('\n'))
-            Assert.True(line.TrimEnd('\r').Length <= 85, $"Arm64 setup help line exceeds 85 columns ({line.TrimEnd('\r').Length}): {line}");
+        // Image per-command help documents image add, --provision, --force, and adapts to Arm64.
+        var imageX64 = Help.ForArgs(["image", "--help"], @"C:\Program Files\vmlab\vmlab.exe", Architecture.X64);
+        Assert.Contains("vmlab image add --eval", imageX64);
+        Assert.Contains("--provision <file>", imageX64);
+        Assert.Contains("vmlab image list", imageX64);
+
+        var imageArm = Help.ForArgs(["image", "--help"], @"C:\Downloads\vmlab-arm64.exe", Architecture.Arm64);
+        Assert.Contains(@"vmlab image add --source .\win11-arm64.iso", imageArm);
+        Assert.Contains("--provision <file>", imageArm);
+        Assert.DoesNotContain("vmlab image add --eval", imageArm);
+        foreach (var line in imageArm.Split('\n'))
+            Assert.True(line.TrimEnd('\r').Length <= 85, $"Arm64 image help line exceeds 85 columns ({line.TrimEnd('\r').Length}): {line}");
 
         // M5: record --help does not claim click highlights (disabled in Recorder).
         var recordHelp = Help.ForArgs(["record", "--help"]);
@@ -621,9 +776,9 @@ public class CliHelpAndFormatting
         Assert.Equal("Images:   2 installed (default: default; see 'vmlab images')", lines[3]);
         Assert.Equal("", lines[4]);
         Assert.Contains("Image 'default' eval has 85 days left (until 2027-03-05)", output);
-        Assert.Contains("Renew: vmlab setup --eval --force", output);
+        Assert.Contains("Renew: vmlab image add --eval --force", output);
         Assert.Contains("Image 'old-eval' eval expired on 2026-12-01", output);
-        Assert.Contains("Renew: vmlab setup --eval --name old-eval --force", output);
+        Assert.Contains("Renew: vmlab image add --eval --name old-eval --force", output);
         Assert.DoesNotContain("CLI is", output);
 
         // L3: Version mismatch adapts to portable binary name; clean status with no eval/mismatch has exactly 4 lines.
@@ -640,11 +795,16 @@ public class CliHelpAndFormatting
         var matched = Cli.FormatStatus(cleanPing, cleanList, cliVersion: "0.4.0", today: new DateTime(2026, 12, 10));
         Assert.Equal(4, matched.Split(Environment.NewLine).Length);
 
-        // M8: 0 images, standbyEnabled fallback (true/false), preparing, paused-low-ram, and 1-day/0-day eval expiry.
+        // M8: 0 images shows waiting-for-first-image standby and adapts Images hint for x64 vs Arm64.
         var zeroImagesPing = new JsonObject { ["version"] = "0.5.0", ["standbyEnabled"] = true, ["images"] = new JsonArray() };
-        var fallbackOn = Cli.FormatStatus(zeroImagesPing, new JsonObject { ["vms"] = new JsonArray() }, cliVersion: "0.5.0");
-        Assert.Contains("Standby:  on (prepares when idle)", fallbackOn);
-        Assert.Contains("Images:   0 installed (run 'vmlab setup --eval' or 'vmlab setup --image <file>')", fallbackOn);
+        var fallbackOn = Cli.FormatStatus(zeroImagesPing, new JsonObject { ["vms"] = new JsonArray() }, cliVersion: "0.5.0", osArch: Architecture.X64);
+        Assert.Contains("Standby:  on (waiting for first image)", fallbackOn);
+        Assert.Contains("Images:   0 installed (run 'vmlab image add --eval' or 'vmlab image add --source <file>')", fallbackOn);
+
+        var fallbackArm = Cli.FormatStatus(zeroImagesPing, new JsonObject { ["vms"] = new JsonArray() }, cliVersion: "0.5.0", osArch: Architecture.Arm64);
+        Assert.Contains("Standby:  on (waiting for first image)", fallbackArm);
+        Assert.Contains("Images:   0 installed (run 'vmlab image add --source <windows-arm64.iso>' as admin)", fallbackArm);
+        Assert.DoesNotContain("--eval", fallbackArm);
 
         var fallbackOff = Cli.FormatStatus(
             new JsonObject { ["version"] = "0.5.0", ["standbyEnabled"] = false, ["images"] = new JsonArray() },
