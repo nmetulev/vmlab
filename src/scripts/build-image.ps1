@@ -12,7 +12,8 @@ param(
   [Parameter(Mandatory)][string]$Out,
   [Parameter(Mandatory)][string]$PasswordFile,
   [string]$Provision = '',
-  [string]$ProvisionName = ''
+  [string]$ProvisionName = '',
+  [switch]$DeleteExtractedSource
 )
 $ErrorActionPreference = 'Stop'
 $Password = (Get-Content -LiteralPath $PasswordFile -Raw).Trim(); Remove-Item -LiteralPath $PasswordFile -Force
@@ -355,27 +356,46 @@ function Remove-BuildVmAndDisk([guid]$VmId, [string]$DiskPath, [bool]$DeleteDisk
   }
 }
 
+function Invoke-WithWindowsImage {
+  param(
+    [Parameter(Mandatory)][string]$ImagePath,
+    [Parameter(Mandatory)][scriptblock]$Action,
+    [switch]$DeleteExtractedSource
+  )
+  if ($ImagePath -notmatch '\.(iso|wim|esd)$') {
+    throw "Use a .vhdx, .iso, .wim, or .esd file."
+  }
+  $mount = $null
+  try {
+    if ($ImagePath -match '\.iso$') {
+      $mount = Mount-IsoImage -ImagePath $ImagePath
+      $dl = $mount.DriveLetter
+      $wim = "${dl}:\sources\install.wim"
+      if (-not (Test-Path -LiteralPath $wim)) { $wim = "${dl}:\sources\install.esd" }
+    } else {
+      $wim = $ImagePath
+    }
+    $deleteAfterExpand = $DeleteExtractedSource.IsPresent -and ($ImagePath -match '\.(wim|esd)$')
+    & $Action $wim $deleteAfterExpand
+  } finally {
+    if ($mount -and $mount.ShouldDismount) { Dismount-DiskImage -ImagePath $ImagePath -ErrorAction SilentlyContinue | Out-Null }
+  }
+}
+
 $provisionInfo = if ($Provision) { Resolve-ProvisionFile $Provision } else { $null }
-$Image = (Resolve-Path $Image).Path
+$Image = (Resolve-Path -LiteralPath $Image).Path
 if (Test-Path $Out) { Set-ItemProperty $Out IsReadOnly $false; Remove-Item $Out -Force }
 New-Item -ItemType Directory -Force (Split-Path $Out) | Out-Null
 
 if ($Image -match '\.(iso|wim|esd)$') {
   Say "Reading $Image"
-  $mount = $null
-  try {
-    if ($Image -match '\.iso$') {
-      $mount = Mount-IsoImage -ImagePath $Image
-      $dl = $mount.DriveLetter
-      $wim = "${dl}:\sources\install.wim"; if (-not (Test-Path $wim)) { $wim = "${dl}:\sources\install.esd" }
-    } else {
-      $wim = $Image
-    }
+  Invoke-WithWindowsImage -ImagePath $Image -DeleteExtractedSource:$DeleteExtractedSource -Action {
+    param([string]$wim, [bool]$deleteAfterExpand)
     $all = Get-WindowsImage -ImagePath $wim
     $pick = ($all | Where-Object ImageName -match 'Enterprise(?! N)' | Select-Object -First 1), ($all | Where-Object ImageName -match 'Pro(?! N)' | Select-Object -First 1), $all[0] | Where-Object { $_ } | Select-Object -First 1
     $info = Get-WindowsImage -ImagePath $wim -Index $pick.ImageIndex
     $arch = switch ($info.Architecture) { 12 { 'arm64' } 9 { 'amd64' } default { "type $($info.Architecture)" } }
-    if ($arch -ne $hostArch) { throw "This image is $arch Windows, but this PC is $hostArch. Use an ISO or VHDX made for $hostArch." }
+    if ($arch -ne $hostArch) { throw "This image is $arch Windows, but this PC is $hostArch. Use a Windows image made for $hostArch." }
     Say "Applying '$($pick.ImageName)' to a new disk (a few minutes)"
     New-VHD -Path $Out -SizeBytes 80GB -Dynamic | Out-Null
     $disk = Mount-VHD -Path $Out -Passthru | Get-Disk
@@ -390,6 +410,7 @@ if ($Image -match '\.(iso|wim|esd)$') {
     $s = (Get-Partition -DiskNumber $disk.Number -PartitionNumber $efi.PartitionNumber).DriveLetter
     $w = (Get-Partition -DiskNumber $disk.Number -PartitionNumber $winP.PartitionNumber).DriveLetter
     Expand-WindowsImage -ImagePath $wim -Index $pick.ImageIndex -ApplyPath "${w}:\" | Out-Null
+    if ($deleteAfterExpand) { Remove-Item -LiteralPath $wim -Force -ErrorAction SilentlyContinue }
     # Use the image's own bcdboot when it works: the host's can fail on an older Windows (Windows 10 on a 26xxx host: 193),
     # while on WDAC/Code Integrity hosts running the image's bcdboot can be blocked (0xC0E90002), so fall back to the host's.
     $bcdArgs = "${w}:\Windows", '/s', "${s}:", '/f', 'UEFI'
@@ -406,7 +427,7 @@ if ($Image -match '\.(iso|wim|esd)$') {
       if ($LASTEXITCODE -ne 0) { throw ("bcdboot failed ($LASTEXITCODE): $bcdOut" + $(if ($imgErr) { " (after $imgErr)" })) }
     }
     } finally { Dismount-VHD -Path $Out }
-  } finally { if ($mount -and $mount.ShouldDismount) { Dismount-DiskImage -ImagePath $Image -ErrorAction SilentlyContinue | Out-Null } }
+  }
 } elseif ($Image -match '\.vhdx?$') {
   Say "Copying $Image"
   Copy-Item $Image $Out

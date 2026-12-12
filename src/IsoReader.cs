@@ -30,7 +30,8 @@ static class IsoReader
         string isoPath,
         string outputDir,
         Action<string>? progress = null,
-        CancellationToken cancel = default)
+        CancellationToken cancel = default,
+        long reserveFreeBytes = 0)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(isoPath);
         ArgumentException.ThrowIfNullOrWhiteSpace(outputDir);
@@ -40,7 +41,7 @@ static class IsoReader
             throw new FileNotFoundException($"ISO file not found: {isoPath}", isoPath);
 
         using var iso = new FileStream(isoPath, FileMode.Open, FileAccess.Read, FileShare.Read, 64 * 1024, FileOptions.RandomAccess);
-        return ExtractInstallImage(iso, outputDir, progress, cancel, overrideFreeBytes: null);
+        return ExtractInstallImage(iso, outputDir, progress, cancel, overrideFreeBytes: null, reserveFreeBytes: reserveFreeBytes);
     }
 
     internal static string ExtractInstallImage(
@@ -48,7 +49,8 @@ static class IsoReader
         string outputDir,
         Action<string>? progress = null,
         CancellationToken cancel = default,
-        long? overrideFreeBytes = null)
+        long? overrideFreeBytes = null,
+        long reserveFreeBytes = 0)
     {
         cancel.ThrowIfCancellationRequested();
         if (!iso.CanRead || !iso.CanSeek)
@@ -88,7 +90,7 @@ static class IsoReader
             }
         }
 
-        return WriteLocatedImage(iso, located, outputDir, progress, cancel, overrideFreeBytes);
+        return WriteLocatedImage(iso, located, outputDir, progress, cancel, overrideFreeBytes, reserveFreeBytes);
     }
 
     static string WriteLocatedImage(
@@ -97,33 +99,49 @@ static class IsoReader
         string outputDir,
         Action<string>? progress,
         CancellationToken cancel,
-        long? overrideFreeBytes)
+        long? overrideFreeBytes,
+        long reserveFreeBytes)
     {
         cancel.ThrowIfCancellationRequested();
         var fullOutputDir = Path.GetFullPath(outputDir);
+        if (Directory.Exists(fullOutputDir) && File.GetAttributes(fullOutputDir).HasFlag(FileAttributes.ReparsePoint))
+            throw new InvalidOperationException($"{fullOutputDir} is a link (junction or symlink), which vmlab never makes.");
         Directory.CreateDirectory(fullOutputDir);
 
-        long? availBytes = overrideFreeBytes;
-        if (availBytes is null && fullOutputDir.Length >= 3 && char.IsAsciiLetter(fullOutputDir[0]) && fullOutputDir[1] == ':')
+        var outputPath = Path.Combine(fullOutputDir, located.FileName);
+        if (File.Exists(outputPath) || Directory.Exists(outputPath))
         {
-            availBytes = new DriveInfo(fullOutputDir).AvailableFreeSpace;
-        }
-        if (availBytes.HasValue && (availBytes.Value < 0 || (ulong)availBytes.Value < located.FileSize))
-        {
-            var root = Path.GetPathRoot(fullOutputDir) ?? fullOutputDir;
-            throw new IOException(
-                $"Not enough free disk space on {root} to extract {located.FileName} " +
-                $"({FormatSize(located.FileSize)} needed, {FormatSize((ulong)Math.Max(0, availBytes.Value))} available).");
+            var existingAttr = File.GetAttributes(outputPath);
+            if (existingAttr.HasFlag(FileAttributes.ReparsePoint))
+                throw new InvalidOperationException($"{outputPath} is a link (junction or symlink), which vmlab never makes.");
+            throw new IOException($"Destination file already exists: {outputPath}");
         }
 
-        var outputPath = Path.Combine(fullOutputDir, located.FileName);
+        long? availBytes = overrideFreeBytes;
+        var driveProbePath = fullOutputDir.StartsWith(@"\\?\", StringComparison.Ordinal) ? fullOutputDir[4..] : fullOutputDir;
+        if (availBytes is null && driveProbePath.Length >= 3 && char.IsAsciiLetter(driveProbePath[0]) && driveProbePath[1] == ':')
+        {
+            availBytes = new DriveInfo(driveProbePath).AvailableFreeSpace;
+        }
+        ulong reserve = reserveFreeBytes > 0 ? (ulong)reserveFreeBytes : 0UL;
+        ulong requiredBytes = ulong.MaxValue - located.FileSize < reserve ? ulong.MaxValue : located.FileSize + reserve;
+        if (availBytes.HasValue && (availBytes.Value < 0 || (ulong)availBytes.Value < requiredBytes))
+        {
+            var root = Path.GetPathRoot(driveProbePath) ?? fullOutputDir;
+            throw new IOException(
+                $"Not enough free disk space on {root} to extract {located.FileName} " +
+                $"({FormatSize(requiredBytes)} needed, {FormatSize((ulong)Math.Max(0, availBytes.Value))} available).");
+        }
+
         var sizeLabel = FormatSize(located.FileSize);
         progress?.Invoke($"Extracting {located.FileName} ({sizeLabel})...");
 
+        bool created = false;
         try
         {
-            using (var dst = new FileStream(outputPath, FileMode.Create, FileAccess.Write, FileShare.None, 4096, FileOptions.SequentialScan))
+            using (var dst = new FileStream(outputPath, FileMode.CreateNew, FileAccess.Write, FileShare.None, 4096, FileOptions.SequentialScan))
             {
+                created = true;
                 ulong remaining = located.FileSize;
                 ulong written = 0;
                 int shownStep = 0;
@@ -206,7 +224,8 @@ static class IsoReader
         }
         catch
         {
-            try { if (File.Exists(outputPath)) File.Delete(outputPath); } catch { }
+            if (created)
+                try { if (File.Exists(outputPath)) File.Delete(outputPath); } catch { }
             throw;
         }
     }
@@ -297,7 +316,7 @@ static class IsoReader
         var volume = new UdfVolume(iso, partitions, lvd.Value, cancel);
 
         // Read File Set Descriptor (Tag 256).
-        var fsdBuf = volume.ReadLogicalBlock(lvd.Value.FsdPartRef, lvd.Value.FsdBlock);
+        var fsdBuf = volume.ReadLogicalBlock(lvd.Value.FsdPartRef, lvd.Value.FsdBlock, cancel);
         if (!IsValidUdfDescriptorTag(fsdBuf, expectedTagId: 256, expectedLocation: null, checkCrc: true))
             throw new InvalidDataException("Invalid UDF File Set Descriptor (Tag 256).");
 
@@ -392,6 +411,9 @@ static class IsoReader
                 ushort tagId = BinaryPrimitives.ReadUInt16LittleEndian(buf.AsSpan(0, 2));
                 if (tagId == 0 || tagId == 8) // Terminating Descriptor
                     break;
+
+                if (tagId is not (3 or 5 or 6))
+                    continue;
 
                 if (!VerifyDescriptorCrc(buf))
                     throw new InvalidDataException($"UDF descriptor (Tag {tagId}) at sector {curLoc + s} failed CRC check.");
@@ -509,10 +531,12 @@ static class IsoReader
 
     sealed class UdfVolume
     {
+        readonly record struct MetadataPartitionIndex(List<DataExtent> Extents, long[] CumulativeOffsets);
+
         readonly Stream _iso;
         readonly Dictionary<ushort, UdfPartition> _partitions;
         readonly UdfLvd _lvd;
-        readonly Dictionary<ushort, List<DataExtent>> _metadataPartitions = [];
+        readonly Dictionary<ushort, MetadataPartitionIndex> _metadataPartitions = [];
 
         public int BlockSize => _lvd.BlockSize;
 
@@ -534,17 +558,32 @@ static class IsoReader
                 UdfFileEntry? metaFe = null;
                 try
                 {
-                    metaFe = ReadPhysicalFileEntry(phys, map.MetadataFileLoc, partRef, cancel);
+                    metaFe = ReadPhysicalFileEntry(phys, map.MetadataFileLoc, cancel);
                 }
-                catch (InvalidDataException) when (map.MetadataMirrorLoc != map.MetadataFileLoc)
+                catch (InvalidDataException) when (map.MetadataMirrorLoc != uint.MaxValue && map.MetadataMirrorLoc != map.MetadataFileLoc)
                 {
-                    metaFe = ReadPhysicalFileEntry(phys, map.MetadataMirrorLoc, partRef, cancel);
+                    metaFe = ReadPhysicalFileEntry(phys, map.MetadataMirrorLoc, cancel);
                 }
 
                 if (metaFe is null || metaFe.InlineData is not null)
                     throw new InvalidDataException("Invalid UDF Metadata File entry.");
-                _metadataPartitions[partRef] = metaFe.Extents;
+                _metadataPartitions[partRef] = BuildMetadataIndex(metaFe.Extents);
             }
+        }
+
+        static MetadataPartitionIndex BuildMetadataIndex(List<DataExtent> extents)
+        {
+            var offsets = new long[extents.Count];
+            long cursor = 0;
+            for (int i = 0; i < extents.Count; i++)
+            {
+                offsets[i] = cursor;
+                long len = extents[i].Length;
+                if (len < 0 || long.MaxValue - cursor < len)
+                    throw new InvalidDataException("UDF Metadata Partition extent offsets overflow.");
+                cursor += len;
+            }
+            return new MetadataPartitionIndex(extents, offsets);
         }
 
         bool TryResolvePhysicalPartition(ushort partNum, out UdfPartition partition) =>
@@ -576,30 +615,36 @@ static class IsoReader
         {
             if (byteLength == 0) return;
 
-            if (_metadataPartitions.TryGetValue(partRef, out var metaExtents))
+            if (_metadataPartitions.TryGetValue(partRef, out var metaIndex))
             {
+                var metaExtents = metaIndex.Extents;
+                if (metaExtents.Count == 0)
+                    throw new InvalidDataException($"UDF metadata block {block} (length {byteLength}) exceeds empty metadata partition.");
+
                 long logicalStart = (long)block * BlockSize;
                 long remaining = byteLength;
-                long cursor = 0;
 
-                foreach (var mExt in metaExtents)
+                int idx = Array.BinarySearch(metaIndex.CumulativeOffsets, logicalStart);
+                if (idx < 0) idx = (~idx) - 1;
+                if (idx < 0) idx = 0;
+
+                for (int i = idx; i < metaExtents.Count && remaining > 0; i++)
                 {
+                    var mExt = metaExtents[i];
+                    long cursor = metaIndex.CumulativeOffsets[i];
                     long extEnd = cursor + mExt.Length;
-                    if (extEnd > logicalStart && remaining > 0)
-                    {
-                        long skip = Math.Max(0, logicalStart - cursor);
-                        long take = Math.Min(mExt.Length - skip, remaining);
-                        if (target.Count >= MaxExtents)
-                            throw new InvalidDataException($"UDF file exceeds maximum extent count ({MaxExtents}).");
-                        if (mExt.IsSparse)
-                            target.Add(new DataExtent(0, take, IsSparse: true));
-                        else
-                            target.Add(new DataExtent(mExt.Offset + skip, take, IsSparse: false));
-                        remaining -= take;
-                        logicalStart += take;
-                    }
-                    cursor = extEnd;
-                    if (remaining == 0) break;
+                    if (extEnd <= logicalStart) continue;
+
+                    long skip = Math.Max(0, logicalStart - cursor);
+                    long take = Math.Min(mExt.Length - skip, remaining);
+                    if (target.Count >= MaxExtents)
+                        throw new InvalidDataException($"UDF file exceeds maximum extent count ({MaxExtents}).");
+                    if (mExt.IsSparse)
+                        target.Add(new DataExtent(0, take, IsSparse: true));
+                    else
+                        target.Add(new DataExtent(mExt.Offset + skip, take, IsSparse: false));
+                    remaining -= take;
+                    logicalStart += take;
                 }
 
                 if (remaining > 0)
@@ -630,46 +675,30 @@ static class IsoReader
             return physOffset;
         }
 
-        public byte[] ReadLogicalBlock(ushort partRef, uint block) =>
-            ReadBytes(partRef, block, BlockSize);
+        public byte[] ReadLogicalBlock(ushort partRef, uint block, CancellationToken cancel) =>
+            ReadBytes(partRef, block, BlockSize, cancel);
 
-        public byte[] ReadBytes(ushort partRef, uint block, int length)
+        public byte[] ReadBytes(ushort partRef, uint block, int length, CancellationToken cancel)
         {
             var extents = new List<DataExtent>(2);
             AppendResolvedExtents(partRef, block, (uint)length, extents);
-            var buf = new byte[length];
-            int pos = 0;
-            foreach (var ext in extents)
-            {
-                int chunk = (int)ext.Length;
-                if (ext.IsSparse)
-                {
-                    buf.AsSpan(pos, chunk).Clear();
-                }
-                else
-                {
-                    if (!TryReadExact(_iso, ext.Offset, buf.AsSpan(pos, chunk)))
-                        throw new InvalidDataException($"Unexpected EOF reading UDF bytes at offset {ext.Offset}.");
-                }
-                pos += chunk;
-            }
-            return buf;
+            return ReadExtents(_iso, extents, length, "UDF block", cancel);
         }
 
-        UdfFileEntry ReadPhysicalFileEntry(UdfPartition pd, uint block, ushort logicalPartRef, CancellationToken cancel)
+        UdfFileEntry ReadPhysicalFileEntry(UdfPartition pd, uint block, CancellationToken cancel)
         {
             long physOffset = ComputePhysicalOffset(pd, block, BlockSize);
             var buf = new byte[BlockSize];
             if (!TryReadExact(_iso, physOffset, buf))
                 throw new InvalidDataException($"Unexpected EOF reading UDF Metadata File Entry at block {block}.");
 
-            // Metadata File's Short ADs refer to its physical partition, not to itself!
+            // Metadata File's allocation descriptors must be Short ADs referring to its physical partition (UDF 2.50 §2.2.13.1).
             return ParseFileEntryBuffer(buf, defaultPartRef: null, physicalOverride: pd, cancel);
         }
 
         public UdfFileEntry ReadFileEntry(ushort partRef, uint block, CancellationToken cancel)
         {
-            var buf = ReadLogicalBlock(partRef, block);
+            var buf = ReadLogicalBlock(partRef, block, cancel);
             return ParseFileEntryBuffer(buf, defaultPartRef: partRef, physicalOverride: null, cancel);
         }
 
@@ -704,6 +733,9 @@ static class IsoReader
             int adStart = baseOff + (int)lEa;
             int adLength = (int)lAd;
 
+            if (physicalOverride.HasValue && adType != 0)
+                throw new InvalidDataException($"UDF Metadata File Entry must use Short Allocation Descriptors (type 0), found type {adType}.");
+
             if (adType == 3) // Inline data
             {
                 if (infoLength > (ulong)adLength)
@@ -737,6 +769,7 @@ static class IsoReader
                 bool jumpedToAed = false;
                 for (int off = 0; off < currentLen; off += step)
                 {
+                    cancel.ThrowIfCancellationRequested();
                     var ad = currentBuf.AsSpan(currentOff + off, step);
                     uint rawLen = BinaryPrimitives.ReadUInt32LittleEndian(ad.Slice(0, 4));
                     uint extType = (rawLen >> 30) & 0x03u;
@@ -752,7 +785,7 @@ static class IsoReader
                             throw new InvalidDataException("Cyclic or overly deep UDF Allocation Extent Descriptor chain.");
 
                         byte[] aedBuf;
-                        if (usePhysicalOverride && adType == 0)
+                        if (usePhysicalOverride)
                         {
                             long aedOff = ComputePhysicalOffset(physicalOverride!.Value, extBlock, extLen);
                             aedBuf = new byte[extLen];
@@ -761,8 +794,7 @@ static class IsoReader
                         }
                         else
                         {
-                            aedBuf = ReadBytes(extPartRef, extBlock, (int)extLen);
-                            usePhysicalOverride = false;
+                            aedBuf = ReadBytes(extPartRef, extBlock, (int)extLen, cancel);
                         }
 
                         if (!IsValidUdfDescriptorTag(aedBuf, expectedTagId: 258, expectedLocation: null, checkCrc: true))
@@ -784,7 +816,7 @@ static class IsoReader
 
                     if (extType == 0)
                     {
-                        if (usePhysicalOverride && adType == 0)
+                        if (usePhysicalOverride)
                         {
                             long physOff = ComputePhysicalOffset(physicalOverride!.Value, extBlock, extLen);
                             if (extents.Count >= MaxExtents)
@@ -820,29 +852,7 @@ static class IsoReader
             if (dirFe.InlineData is not null)
                 return dirFe.InlineData;
 
-            var data = new byte[size];
-            int pos = 0;
-            foreach (var ext in dirFe.Extents)
-            {
-                cancel.ThrowIfCancellationRequested();
-                if (pos >= size) break;
-                int chunk = (int)Math.Min(ext.Length, size - pos);
-                if (ext.IsSparse)
-                {
-                    data.AsSpan(pos, chunk).Clear();
-                }
-                else
-                {
-                    if (!TryReadExact(_iso, ext.Offset, data.AsSpan(pos, chunk)))
-                        throw new InvalidDataException("Unexpected EOF while reading UDF directory stream.");
-                }
-                pos += chunk;
-            }
-
-            if (pos < size)
-                throw new InvalidDataException($"UDF directory extents ended {size - pos} bytes short of declared size ({size}).");
-
-            return data;
+            return ReadExtents(_iso, dirFe.Extents, size, "UDF directory", cancel);
         }
     }
 
@@ -920,7 +930,7 @@ static class IsoReader
     // ------------------------------------------------------------------------
 
     readonly record struct Iso9660Volume(int BlockSize, ulong RootLba, uint RootSize, bool IsJoliet);
-    sealed record Iso9660Entry(string Name, bool IsDirectory, ulong TotalLength, List<DataExtent> Extents);
+    sealed record Iso9660Entry(string Name, bool IsDirectory, bool IsInterleaved, ulong TotalLength, List<DataExtent> Extents);
 
     static bool TryReadIso9660Volumes(Stream iso, out Iso9660Volume? pvd, out Iso9660Volume? joliet, CancellationToken cancel)
     {
@@ -972,6 +982,8 @@ static class IsoReader
         var rootRec = buf.Slice(156, 34);
         if (rootRec[0] < 34)
             throw new InvalidDataException("Invalid ISO9660 root directory record.");
+        if (rootRec[26] != 0 || rootRec[27] != 0)
+            throw new NotSupportedException("ISO9660 interleaved root directory is not supported.");
 
         byte earLen = rootRec[1];
         uint lba = BinaryPrimitives.ReadUInt32LittleEndian(rootRec.Slice(2, 4));
@@ -1012,6 +1024,8 @@ static class IsoReader
             }
         }
         if (sources is null) return null;
+        if (sources.IsInterleaved)
+            throw new NotSupportedException("ISO9660 interleaved 'sources' directory is not supported.");
 
         var sourceEntries = ReadIso9660Directory(iso, vol, sources.Extents, sources.TotalLength, cancel);
         Iso9660Entry? wim = null;
@@ -1029,6 +1043,9 @@ static class IsoReader
         if (target is null) return null;
 
         string canonicalName = wim is not null ? "install.wim" : "install.esd";
+        if (target.IsInterleaved)
+            throw new NotSupportedException($"ISO9660 interleaved file 'sources\\{canonicalName}' is not supported.");
+
         ValidateLocatedFileSize(iso.Length, target.TotalLength, target.Extents, null, canonicalName);
         return new LocatedImage(canonicalName, target.TotalLength, target.Extents);
     }
@@ -1043,24 +1060,12 @@ static class IsoReader
         if (dirTotalLen > (ulong)MaxDirectoryBytes)
             throw new InvalidDataException($"ISO9660 directory size ({dirTotalLen} bytes) exceeds limit ({MaxDirectoryBytes} bytes).");
 
-        int size = (int)dirTotalLen;
-        var data = new byte[size];
-        int filled = 0;
-        foreach (var ext in dirExtents)
-        {
-            cancel.ThrowIfCancellationRequested();
-            if (filled >= size) break;
-            int chunk = (int)Math.Min(ext.Length, size - filled);
-            if (!TryReadExact(iso, ext.Offset, data.AsSpan(filled, chunk)))
-                throw new InvalidDataException("Unexpected EOF while reading ISO9660 directory.");
-            filled += chunk;
-        }
-        if (filled < size)
-            throw new InvalidDataException("ISO9660 directory data is truncated.");
+        var data = ReadExtents(iso, dirExtents, (int)dirTotalLen, "ISO9660 directory", cancel);
 
         var entries = new List<Iso9660Entry>();
         string? pendingName = null;
         bool pendingIsDir = false;
+        bool pendingInterleaved = false;
         ulong pendingTotal = 0;
         List<DataExtent>? pendingExtents = null;
 
@@ -1084,6 +1089,7 @@ static class IsoReader
             uint lba = BinaryPrimitives.ReadUInt32LittleEndian(rec.Slice(2, 4));
             uint dataLen = BinaryPrimitives.ReadUInt32LittleEndian(rec.Slice(10, 4));
             byte flags = rec[25];
+            bool interleaved = rec[26] != 0 || rec[27] != 0;
             byte idLen = rec[32];
             if (33 + idLen > recLen)
                 throw new InvalidDataException("ISO9660 directory record identifier exceeds record length.");
@@ -1091,6 +1097,8 @@ static class IsoReader
             var idBytes = rec.Slice(33, idLen);
             if (idLen == 1 && (idBytes[0] == 0x00 || idBytes[0] == 0x01))
                 continue; // '.' and '..'
+            if ((flags & 0x04) != 0)
+                continue; // Skip Associated File records (matches Windows CDFS)
 
             string rawName = vol.IsJoliet
                 ? ((idBytes.Length & 1) == 0 ? Encoding.BigEndianUnicode.GetString(idBytes) : throw new InvalidDataException("Truncated Joliet UTF-16BE filename."))
@@ -1099,7 +1107,7 @@ static class IsoReader
             bool isDir = (flags & 0x02) != 0;
             bool hasMoreExtents = (flags & 0x80) != 0;
 
-            var ext = MakeCheckedExtent(iso.Length, vol.BlockSize, (ulong)lba + earLen, dataLen);
+            var ext = interleaved ? default : MakeCheckedExtent(iso.Length, vol.BlockSize, (ulong)lba + earLen, dataLen);
 
             if (pendingExtents is not null)
             {
@@ -1108,15 +1116,17 @@ static class IsoReader
                 if (pendingExtents.Count >= MaxExtents)
                     throw new InvalidDataException($"ISO9660 file '{name}' exceeds maximum extent count ({MaxExtents}).");
                 pendingExtents.Add(ext);
+                pendingInterleaved |= interleaved;
                 if (ulong.MaxValue - pendingTotal < dataLen)
                     throw new InvalidDataException($"ISO9660 file '{name}' total length overflows.");
                 pendingTotal += dataLen;
 
                 if (!hasMoreExtents)
                 {
-                    entries.Add(new Iso9660Entry(pendingName!, pendingIsDir, pendingTotal, pendingExtents));
+                    entries.Add(new Iso9660Entry(pendingName!, pendingIsDir, pendingInterleaved, pendingTotal, pendingExtents));
                     pendingName = null;
                     pendingExtents = null;
+                    pendingInterleaved = false;
                     pendingTotal = 0;
                 }
             }
@@ -1124,12 +1134,13 @@ static class IsoReader
             {
                 pendingName = name;
                 pendingIsDir = isDir;
+                pendingInterleaved = interleaved;
                 pendingTotal = dataLen;
                 pendingExtents = [ext];
             }
             else
             {
-                entries.Add(new Iso9660Entry(name, isDir, dataLen, [ext]));
+                entries.Add(new Iso9660Entry(name, isDir, interleaved, dataLen, [ext]));
             }
         }
 
@@ -1252,6 +1263,33 @@ static class IsoReader
             table[i] = c;
         }
         return table;
+    }
+
+    static byte[] ReadExtents(Stream iso, List<DataExtent> extents, int size, string label, CancellationToken cancel)
+    {
+        var data = new byte[size];
+        int pos = 0;
+        foreach (var ext in extents)
+        {
+            cancel.ThrowIfCancellationRequested();
+            if (pos >= size) break;
+            int chunk = (int)Math.Min(ext.Length, size - pos);
+            if (ext.IsSparse)
+            {
+                data.AsSpan(pos, chunk).Clear();
+            }
+            else
+            {
+                if (!TryReadExact(iso, ext.Offset, data.AsSpan(pos, chunk)))
+                    throw new InvalidDataException($"Unexpected EOF while reading {label}.");
+            }
+            pos += chunk;
+        }
+
+        if (pos < size)
+            throw new InvalidDataException($"{label} extents ended {size - pos} bytes short of declared size ({size}).");
+
+        return data;
     }
 
     static bool TryReadExact(Stream stream, long offset, Span<byte> buffer)
