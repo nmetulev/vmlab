@@ -1,10 +1,15 @@
-# Builds the release binaries into .\dist: vmlab-x64.exe and vmlab-arm64.exe (Native AOT: one small exe, no .NET install needed;
-# each carries vmlab-ui.exe for 'vmlab ui', built first for the same CPU),
-# and SHA256SUMS.txt with their hashes, for the release notes and for users to check their download.
-# Needs the .NET 10 SDK and Visual Studio's "Desktop development with C++" with the x64 and ARM64 build tools.
-# -Step runs one part, so the release workflow can sign vmlab-ui.exe before it's embedded, and vmlab.exe before hashing:
-# Ui (out\ui-<arch>\vmlab-ui.exe), App (dist\vmlab-<arch>.exe, embeds the Ui output), Sums (dist\SHA256SUMS.txt).
-param([ValidateSet('All', 'Ui', 'App', 'Sums')] [string]$Step = 'All')
+# Builds the release artifacts into .\dist: vmlab-x64.exe, vmlab-arm64.exe (Native AOT: one small exe, no .NET install
+# needed; each carries vmlab-ui.exe for 'vmlab ui', built first for the same CPU), vmlab.msixbundle (universal x64 +
+# Arm64 MSIX installer with AppExecutionAlias), and SHA256SUMS.txt with their hashes.
+# Needs the .NET 10 SDK and Visual Studio's "Desktop development with C++" with the x64 and ARM64 build tools (and
+# Windows SDK makeappx.exe for the Msix step).
+# -Step runs one part, so the release workflow can sign vmlab-ui.exe before it's embedded, vmlab.exe before bundling,
+# and vmlab.msixbundle before hashing:
+# Ui (out\ui-<arch>\vmlab-ui.exe), App (dist\vmlab-<arch>.exe), Msix (dist\vmlab.msixbundle), Sums (dist\SHA256SUMS.txt).
+param(
+  [ValidateSet('All', 'Ui', 'App', 'Msix', 'Sums')] [string]$Step = 'All',
+  [string]$Publisher = 'CN=vmlab-dev'
+)
 $ErrorActionPreference = 'Stop'
 if ($Step -in 'All', 'App') { Remove-Item "$PSScriptRoot\dist" -Recurse -Force -ErrorAction SilentlyContinue }
 foreach ($arch in 'x64', 'arm64') {
@@ -19,9 +24,12 @@ foreach ($arch in 'x64', 'arm64') {
     Copy-Item "$PSScriptRoot\out\$arch\vmlab.exe" "$PSScriptRoot\dist\vmlab-$arch.exe"
   }
 }
+if ($Step -in 'All', 'Msix') {
+  & "$PSScriptRoot\packaging\msix\Build-MsixBundle.ps1" -Publisher $Publisher
+}
 if ($Step -in 'All', 'Sums') {
-  $exes = Get-ChildItem "$PSScriptRoot\dist\*.exe"
-  $exes | ForEach-Object { '{0}  {1}' -f (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant(), $_.Name } | Set-Content "$PSScriptRoot\dist\SHA256SUMS.txt" -Encoding ascii
-  $exes | ForEach-Object { '{0}  {1:N0} MB' -f $_.Name, ($_.Length / 1MB) }
+  $artifacts = Get-ChildItem "$PSScriptRoot\dist" -File | Where-Object { $_.Extension -in '.exe', '.msixbundle' } | Sort-Object Name
+  $artifacts | ForEach-Object { '{0}  {1}' -f (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant(), $_.Name } | Set-Content "$PSScriptRoot\dist\SHA256SUMS.txt" -Encoding ascii
+  $artifacts | ForEach-Object { '{0}  {1:N0} MB' -f $_.Name, ($_.Length / 1MB) }
   Get-Content "$PSScriptRoot\dist\SHA256SUMS.txt"
 }

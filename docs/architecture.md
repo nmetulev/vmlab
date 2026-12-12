@@ -196,14 +196,17 @@ the command ran (`ok`, `script_failed` with the script's own `exit`) or vmlab co
 ## 4. Build and release
 
 ```powershell
-.\build.ps1    # creates dist\vmlab-x64.exe, dist\vmlab-arm64.exe and dist\SHA256SUMS.txt
+.\build.ps1    # creates dist\vmlab-x64.exe, dist\vmlab-arm64.exe, dist\vmlab.msixbundle, and dist\SHA256SUMS.txt
 dotnet test tests\vmlab.Tests
 ```
 
-Release builds use Native AOT, so besides the .NET 10 SDK they need Visual Studio's "Desktop development with C++" with
-the x64 and ARM64 build tools. `dotnet build` alone does not need them.
+Release builds use Native AOT and MSIX packaging, so besides the .NET 10 SDK they need Visual Studio's "Desktop
+development with C++" with the x64 and ARM64 build tools and the Windows SDK (`makeappx.exe`). `dotnet build` alone
+does not need them. To build a single-architecture `.msix` locally on an x64-only dev machine, run
+`.\packaging\msix\Build-MsixBundle.ps1 -X64Exe <path-to-vmlab.exe> -SingleArch`.
 
 To release, set the version in `src/Program.cs` and `src/vmlab.csproj`, optionally write release notes in `docs/releases/<tag>.md`, and push a
 tag (`git tag v0.5.0; git push origin v0.5.0`; a tag with a `-`, such as `v0.5.0-rc1`, is published as a prerelease).
-The [release workflow](../.github/workflows/release.yml) tests and builds both binaries, waits for approval on the
-`release` environment, signs the exes with Azure Artifact Signing, and publishes the release with `SHA256SUMS.txt`.
+The [release workflow](../.github/workflows/release.yml) tests and builds both binaries and `vmlab.msixbundle`, waits
+for approval on the `release` environment, signs the exes and universal `vmlab.msixbundle` (using the signed exe's
+certificate subject as the MSIX `Publisher`) with Azure Artifact Signing, and publishes the release with `SHA256SUMS.txt`.

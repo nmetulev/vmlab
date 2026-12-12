@@ -14,7 +14,21 @@ namespace Vmlab;
 // vmlab uninstall [--purge] [--force]
 static partial class Setup
 {
-    internal sealed record SetupOptions(string? User, string? UserSid, bool? Standby);
+    internal sealed record SetupOptions(string? User, string? UserSid, bool? Standby, bool Packaged = false);
+
+    const int ErrorSuccess = 0;
+    const int ErrorInsufficientBuffer = 122;
+
+    // True when running with MSIX package identity (e.g. via the WindowsApps AppExecutionAlias or Start Menu).
+    internal static unsafe bool IsPackaged()
+    {
+        uint length = 0;
+        return GetCurrentPackageFullName(&length, null) is ErrorSuccess or ErrorInsufficientBuffer;
+    }
+
+    // Packaged MSIX installs put 'vmlab.exe' on PATH via WindowsApps AppExecutionAlias; adding Program Files
+    // to Machine PATH would leave two conflicting 'vmlab.exe' entries on PATH.
+    internal static bool ShouldModifyMachinePath(bool isPackaged) => !isPackaged;
 
     static string SysExe(string name) => Path.Combine(Environment.SystemDirectory, name);
     internal static readonly string PowerShellExe = Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe");
@@ -23,6 +37,7 @@ static partial class Setup
     {
         const string usage = "usage: vmlab setup [--user DOMAIN\\name] [--standby on|off]";
         string? user = null, userSid = null, standbyOpt = null;
+        bool packaged = false;
         for (int i = 0; i < a.Length; i++)
         {
             switch (a[i])
@@ -42,6 +57,8 @@ static partial class Setup
                 case "--user-sid":
                     if (i + 1 >= a.Length || a[i + 1].StartsWith('-')) throw new ArgumentException("--user-sid needs a SID");
                     userSid = a[++i]; break;
+                case "--packaged":
+                    packaged = true; break;
                 case "--log-pipe":
                 case "--log-pid":
                     if (i + 1 >= a.Length || a[i + 1].StartsWith('-')) throw new ArgumentException($"{a[i]} needs a value");
@@ -60,23 +77,42 @@ static partial class Setup
             "off" or "false" => false,
             _ => throw new ArgumentException("--standby must be 'on' or 'off'"),
         };
-        return new SetupOptions(user, userSid, standbySetting);
+        return new SetupOptions(user, userSid, standbySetting, packaged);
     }
 
-    internal static string NextStepMessage(int imageCount, bool isArm64, bool sharedPc = false)
+    internal static string NextStepMessage(int imageCount, bool isArm64, bool sharedPc = false, bool packaged = false)
     {
         if (imageCount > 0)
-            return "Done. Open a new terminal and try:  vmlab new";
+            return packaged
+                ? "Done. 'vmlab' is ready in your terminal — try:  vmlab new"
+                : "Done. Open a new terminal and try:  vmlab new";
         if (isArm64)
-            return """
-              vmlab is installed and added to PATH. Open an Administrator terminal and create your first base image:
-                vmlab image add --source <windows-arm64.iso>  (Windows 10/11 Arm64 ISO or VHDX)
-              """;
-        return sharedPc
+            return packaged
+                ? """
+                  vmlab service is ready. Open an Administrator terminal and create your first base image:
+                    vmlab image add --source <windows-arm64.iso>  (Windows 10/11 Arm64 ISO or VHDX)
+                  """
+                : """
+                  vmlab is installed and added to PATH. Open an Administrator terminal and create your first base image:
+                    vmlab image add --source <windows-arm64.iso>  (Windows 10/11 Arm64 ISO or VHDX)
+                  """;
+        if (sharedPc)
+            return packaged
+                ? """
+                  vmlab service is ready. Open an Administrator terminal and create the first base image:
+                    vmlab image add --eval                  (free 90-day Windows 11 Eval, x64)
+                    vmlab image add --source <windows.iso>  (local Windows ISO or VHDX)
+                  """
+                : """
+                  vmlab is installed and added to PATH. Open an Administrator terminal and create the first base image:
+                    vmlab image add --eval                  (free 90-day Windows 11 Eval, x64)
+                    vmlab image add --source <windows.iso>  (local Windows ISO or VHDX)
+                  """;
+        return packaged
             ? """
-              vmlab is installed and added to PATH. Open an Administrator terminal and create the first base image:
-                vmlab image add --eval                  (free 90-day Windows 11 Eval, x64)
-                vmlab image add --source <windows.iso>  (local Windows ISO or VHDX)
+              vmlab service is ready ('vmlab' is already on PATH). Create your first base image:
+                vmlab image add --eval                  (free 90-day Windows 11 Eval, x64, no admin)
+                vmlab image add --source <windows.iso>  (local Windows ISO or VHDX, run as admin)
               """
             : """
               vmlab is installed and added to PATH. Open a new terminal and create your first base image:
@@ -90,7 +126,14 @@ static partial class Setup
         var opts = ParseArgs(a);
         string? user = opts.User, userSid = opts.UserSid;
         bool? standbySetting = opts.Standby;
-        if (!IsAdmin()) return Elevate(["setup", .. a, "--user-sid", WindowsIdentity.GetCurrent().User!.Value]);
+        bool packaged = opts.Packaged || IsPackaged();
+        if (!IsAdmin())
+        {
+            string[] elevateArgs = packaged && !opts.Packaged
+                ? ["setup", .. a, "--user-sid", WindowsIdentity.GetCurrent().User!.Value, "--packaged"]
+                : ["setup", .. a, "--user-sid", WindowsIdentity.GetCurrent().User!.Value];
+            return Elevate(elevateArgs);
+        }
         using var one = OneAtATime();
 
         var sid = userSid ?? (user is not null ? new NTAccount(user).Translate(typeof(SecurityIdentifier)).Value : WindowsIdentity.GetCurrent().User!.Value);
@@ -176,12 +219,13 @@ static partial class Setup
             try { Client.Check(Client.Call(new System.Text.Json.Nodes.JsonObject { ["verb"] = "standby-reconcile" }, 15).GetAwaiter().GetResult()); }
             catch (Exception e) { Say($"Warning: couldn't notify the running service to reconcile standby ({e.Message})"); }
         }
-        AddToPath();
+        if (ShouldModifyMachinePath(packaged))
+            AddToPath();
         if (standbySetting.HasValue)
             Say($"Standby VM is now {(cfg.EffectiveStandby ? "on" : "off")}.");
         if (standbySetting.HasValue && !newExe && !newUser)
             return 0;
-        Say(NextStepMessage(cfg.Images.Count, Help.IsArm64(), sharedPc: cfg.AllowedSids.Count > 1));
+        Say(NextStepMessage(cfg.Images.Count, Help.IsArm64(), sharedPc: cfg.AllowedSids.Count > 1, packaged: packaged));
         return 0;
     }
 
@@ -226,7 +270,14 @@ static partial class Setup
 
     public static int Uninstall(string[] a)
     {
-        if (!IsAdmin()) return Elevate(["uninstall", .. a]);
+        bool packaged = IsPackaged() || a.Contains("--packaged");
+        if (!IsAdmin())
+        {
+            string[] elevateArgs = packaged && !a.Contains("--packaged")
+                ? ["uninstall", .. a, "--packaged"]
+                : ["uninstall", .. a];
+            return Elevate(elevateArgs);
+        }
         using var one = OneAtATime();
         bool force = a.Contains("--force");
         AssertDataDirTrusted();
@@ -268,6 +319,8 @@ static partial class Setup
         // The running exe may be the installed one; remove the folder after we exit.
         Process.Start(new ProcessStartInfo(SysExe("cmd.exe"), $"/c timeout /t 2 >nul & rmdir /s /q \"{Paths.Program}\"") { CreateNoWindow = true, UseShellExecute = false });
         Say(a.Contains("--purge") ? "vmlab removed (including the base image)." : $"vmlab removed. The base image is kept in {Paths.Data} (use --purge to delete it).");
+        if (packaged)
+            Say("To also remove the 'vmlab' command, uninstall vmlab from Windows Installed Apps.");
         return 0;
     }
 
@@ -701,6 +754,9 @@ static partial class Setup
 
     internal static string WithoutDir(string path, string dir) =>
         string.Join(";", path.Split(';').Where(x => !x.TrimEnd('\\').Equals(dir, StringComparison.OrdinalIgnoreCase)));
+
+    [LibraryImport("kernel32.dll")]
+    private static unsafe partial int GetCurrentPackageFullName(uint* packageFullNameLength, char* packageFullName);
 
     [LibraryImport("user32.dll", StringMarshalling = StringMarshalling.Utf16)]
     private static partial nint SendMessageTimeoutW(nint hwnd, uint msg, nint wParam, string lParam, uint flags, uint timeout, out nint result);

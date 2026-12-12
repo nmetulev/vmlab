@@ -1,8 +1,8 @@
 # Builds, signs and publishes a release when a v* tag is pushed, so releases don't depend on any one PC.
 #   git tag v0.5.0 && git push origin v0.5.0     (a tag with a '-', like v0.5.0-rc1, becomes a prerelease)
-# 1. build: tests and an unsigned build of both exes, so a broken tag fails before anyone is asked to approve.
-# 2. release: waits for approval on the 'release' environment, then rebuilds, signs with Azure Artifact Signing and
-#    creates the GitHub release with the exes and SHA256SUMS.txt.
+# 1. build: tests and an unsigned build of both exes and vmlab.msixbundle, so a broken tag fails before anyone is asked to approve.
+# 2. release: waits for approval on the 'release' environment, then rebuilds, signs the exes and universal vmlab.msixbundle
+#    with Azure Artifact Signing, and creates the GitHub release with the bundle, exes, and SHA256SUMS.txt.
 # Release notes come from docs/releases/<tag>.md if it exists, else the annotated tag's message, else GitHub's generated
 # notes; the hashes and how to check them are added at the end.
 # Signing uses OIDC, so there are no passwords or keys. The release environment holds the Azure client, tenant and
@@ -134,7 +134,8 @@ jobs:
           description-url: https://github.com/${{ github.repository }}
           exclude-environment-credential: true
           exclude-azure-cli-credential: false
-      - name: Check the signatures
+      - name: Check the exe signatures
+        id: exe_sig
         if: steps.signing.outputs.enabled == 'true'
         shell: pwsh
         run: |
@@ -144,6 +145,44 @@ jobs:
             "{0}: {1}, {2}, timestamped: {3}" -f $f, $s.Status, $s.SignerCertificate.Subject, [bool]$s.TimeStamperCertificate
             if ($s.Status -ne 'Valid' -or -not $s.TimeStamperCertificate) { throw "$f isn't validly signed and timestamped." }
           }
+          $subjectX64 = (Get-AuthenticodeSignature dist\vmlab-x64.exe).SignerCertificate.Subject
+          $subjectArm64 = (Get-AuthenticodeSignature dist\vmlab-arm64.exe).SignerCertificate.Subject
+          if ([string]::IsNullOrWhiteSpace($subjectX64) -or $subjectX64 -ne $subjectArm64) {
+            throw "Signed exe publisher subjects do not match: '$subjectX64' vs '$subjectArm64'."
+          }
+          if ($subjectX64 -match '[\r\n]') {
+            throw "Signed exe publisher subject contains unexpected newline characters."
+          }
+          "publisher=$subjectX64" >> $env:GITHUB_OUTPUT
+
+      - name: Build vmlab.msixbundle
+        shell: pwsh
+        env:
+          MSIX_PUBLISHER: ${{ steps.exe_sig.outputs.publisher }}
+        run: |
+          $publisher = if ([string]::IsNullOrWhiteSpace($env:MSIX_PUBLISHER)) { 'CN=vmlab-dev' } else { $env:MSIX_PUBLISHER }
+          ./build.ps1 -Step Msix -Publisher $publisher
+      - name: Sign vmlab.msixbundle
+        if: steps.signing.outputs.enabled == 'true'
+        uses: azure/artifact-signing-action@v2
+        with:
+          endpoint: ${{ vars.ARTIFACT_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ vars.ARTIFACT_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ vars.ARTIFACT_SIGNING_PROFILE }}
+          files: |
+            ${{ github.workspace }}\dist\vmlab.msixbundle
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+          exclude-environment-credential: true
+          exclude-azure-cli-credential: false
+      - name: Check vmlab.msixbundle signature
+        if: steps.signing.outputs.enabled == 'true'
+        shell: pwsh
+        run: |
+          $s = Get-AuthenticodeSignature dist\vmlab.msixbundle
+          "dist\vmlab.msixbundle: {0}, {1}, timestamped: {2}" -f $s.Status, $s.SignerCertificate.Subject, [bool]$s.TimeStamperCertificate
+          if ($s.Status -ne 'Valid' -or -not $s.TimeStamperCertificate) { throw "dist\vmlab.msixbundle isn't validly signed and timestamped." }
 
       - name: Hash
         shell: pwsh
@@ -165,9 +204,9 @@ jobs:
           }
           if ($env:SIGNED -eq 'true') {
             $subject = (Get-AuthenticodeSignature dist\vmlab-x64.exe).SignerCertificate.Subject
-            $signing = "The exes are code-signed (``$subject``). ``Get-AuthenticodeSignature .\vmlab-x64.exe`` should show **Valid**."
+            $signing = "The installer bundle and exes are code-signed (``$subject``). ``Get-AuthenticodeSignature .\vmlab.msixbundle`` and ``Get-AuthenticodeSignature .\vmlab-x64.exe`` should show **Valid**."
           } else {
-            $signing = "The exes aren't code-signed yet, so SmartScreen may warn the first time. If the hash matches, choose **More info → Run anyway**."
+            $signing = "The release files aren't code-signed yet, so SmartScreen may warn the first time. If the hash matches, choose **More info → Run anyway**."
           }
           $sums = (Get-Content dist\SHA256SUMS.txt) -join "`n"
           $run = "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
@@ -180,7 +219,7 @@ jobs:
           $sums
           ``````
           ``````powershell
-          Get-FileHash .\vmlab-x64.exe    # must match the line above (also in SHA256SUMS.txt)
+          Get-FileHash .\vmlab.msixbundle   # or .\vmlab-x64.exe — must match SHA256SUMS.txt
           ``````
           $signing
 
@@ -193,5 +232,5 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           $kind = @(if ($env:TAG.Contains('-')) { '--prerelease', '--latest=false' } else { '--latest' })
-          gh release create $env:TAG dist\vmlab-x64.exe dist\vmlab-arm64.exe dist\SHA256SUMS.txt `
+          gh release create $env:TAG dist\vmlab.msixbundle dist\vmlab-x64.exe dist\vmlab-arm64.exe dist\SHA256SUMS.txt `
             --verify-tag --title "vmlab $($env:TAG -replace '^v')" --notes-file release-notes.md @kind
