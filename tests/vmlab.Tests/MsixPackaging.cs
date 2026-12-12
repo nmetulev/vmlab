@@ -1,3 +1,5 @@
+using System.Buffers.Binary;
+using System.ComponentModel;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text.Json.Nodes;
@@ -17,44 +19,59 @@ public class MsixPackaging
     static string RunMsixFunctions(string[] functions, string call) =>
         Ps.RunFile(ScriptPath, functions, call, strict: true);
 
-    static string? TryFindMakeAppx()
+    static string? TryFindMakeAppxViaScript()
     {
-        var kits = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86), "Windows Kits", "10", "bin");
-        if (!Directory.Exists(kits)) return null;
-        return Directory.GetDirectories(kits)
-            .Select(d => (Dir: d, Ok: Version.TryParse(Path.GetFileName(d), out var v), Ver: v))
-            .Where(x => x.Ok)
-            .OrderByDescending(x => x.Ver)
-            .SelectMany(x => new[] { Path.Combine(x.Dir, "x64", "makeappx.exe"), Path.Combine(x.Dir, "arm64", "makeappx.exe") })
-            .FirstOrDefault(File.Exists);
+        var result = RunMsixFunctions(
+            ["Find-MakeAppx"],
+            "try { 'OK:' + (Find-MakeAppx) } catch { 'MISS:' + $_.Exception.Message }");
+        return result.StartsWith("OK:", StringComparison.Ordinal) ? result[3..] : null;
     }
 
     [Fact]
-    public void BuildScriptParsesCleanlyAndVisualAssetsExist()
+    public void BuildScriptParsesCleanlyAndVisualAssetsHaveRequiredDimensions()
     {
         var escaped = ScriptPath.Replace("'", "''");
         var parseErrors = Ps.RunCode($"$e = $null; [void][Management.Automation.Language.Parser]::ParseFile('{escaped}', [ref]$null, [ref]$e); $e.Count");
         Assert.Equal("0", parseErrors);
 
-        foreach (var png in new[] { "Square44x44Logo.png", "Square150x150Logo.png", "StoreLogo.png" })
+        var expectedAssets = new (string File, uint Width, uint Height)[]
+        {
+            ("Square44x44Logo.png", 44, 44),
+            ("Square150x150Logo.png", 150, 150),
+            ("StoreLogo.png", 50, 50),
+        };
+        foreach (var (png, expectedW, expectedH) in expectedAssets)
         {
             var path = Path.Combine(AssetsDir, png);
             Assert.True(File.Exists(path), $"Missing MSIX asset: {path}");
-            var header = File.ReadAllBytes(path);
-            Assert.True(header.Length > 8);
-            // Valid PNG signature: 89 50 4E 47 0D 0A 1A 0A
-            Assert.Equal(new byte[] { 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A }, header[..8]);
+            var bytes = File.ReadAllBytes(path);
+            Assert.True(bytes.Length >= 24);
+            // Valid PNG signature + IHDR chunk type + exact pixel dimensions.
+            Assert.Equal(new byte[] { 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A }, bytes[..8]);
+            Assert.Equal("IHDR"u8.ToArray(), bytes[12..16]);
+            Assert.Equal(expectedW, BinaryPrimitives.ReadUInt32BigEndian(bytes.AsSpan(16, 4)));
+            Assert.Equal(expectedH, BinaryPrimitives.ReadUInt32BigEndian(bytes.AsSpan(20, 4)));
         }
+
+        // Get-RepoVersion matches Program.Version.
+        var repoEscaped = RepoRoot.Replace("'", "''");
+        var repoVer = RunMsixFunctions(["Get-RepoVersion"], $"Get-RepoVersion -RepoRoot '{repoEscaped}'");
+        Assert.Equal(Program.Version, repoVer);
     }
 
     [Theory]
-    [InlineData("0.6.0", "0.6.0.0")]
-    [InlineData("v0.6.0", "0.6.0.0")]
-    [InlineData("0.7.0-rc1", "0.7.0.0")]
-    [InlineData("1.2.3+build.42", "1.2.3.0")]
-    [InlineData("2.1", "2.1.0.0")]
+    [InlineData("0.6.0", "0.6.0.10000")]
+    [InlineData("v0.6.0", "0.6.0.10000")]
+    [InlineData("0.7.0-preview.1", "0.7.0.2")]
+    [InlineData("0.7.0-alpha1", "0.7.0.1001")]
+    [InlineData("0.7.0-beta.2", "0.7.0.2002")]
+    [InlineData("0.7.0-rc1", "0.7.0.3001")]
+    [InlineData("0.7.0-rc2", "0.7.0.3002")]
+    [InlineData("0.7.0", "0.7.0.10000")]
+    [InlineData("1.2.3+build.42", "1.2.3.10000")]
+    [InlineData("2.1", "2.1.0.10000")]
     [InlineData("1.2.3.4", "1.2.3.4")]
-    public void ConvertToMsixVersionNormalizesToFourPartQuad(string raw, string expected)
+    public void ConvertToMsixVersionNormalizesAndOrdersPrereleasesBelowGa(string raw, string expected)
     {
         var actual = RunMsixFunctions(
             ["ConvertTo-MsixVersion"],
@@ -62,10 +79,37 @@ public class MsixPackaging
         Assert.Equal(expected, actual);
     }
 
+    [Fact]
+    public void PrereleaseToGaUpgradeSequenceIsStrictlyAscending()
+    {
+        var sequence = new[]
+        {
+            "v0.6.0",
+            "v0.7.0-preview.1",
+            "v0.7.0-alpha1",
+            "v0.7.0-beta1",
+            "v0.7.0-rc1",
+            "v0.7.0-rc2",
+            "v0.7.0",
+            "v0.7.1-rc1",
+            "v0.7.1",
+        };
+        Version? prev = null;
+        foreach (var tag in sequence)
+        {
+            var ver = Version.Parse(RunMsixFunctions(["ConvertTo-MsixVersion"], $"ConvertTo-MsixVersion -RawVersion '{tag}'"));
+            if (prev is not null)
+                Assert.True(ver > prev, $"Expected {tag} ({ver}) > previous ({prev}) for in-place MSIX upgrade.");
+            prev = ver;
+        }
+    }
+
     [Theory]
     [InlineData("0.6.70000")]
     [InlineData("1")]
     [InlineData("1.2.3.4.5")]
+    [InlineData("1.2.3.4-rc1")]
+    [InlineData("0.7.0-rc1000")]
     [InlineData("abc")]
     public void ConvertToMsixVersionRejectsInvalidVersions(string raw)
     {
@@ -90,7 +134,7 @@ public class MsixPackaging
     }
 
     [Fact]
-    public void FormatAppxManifestRendersValidXmlEscapesPublisherAndDeclaresExecutionAlias()
+    public void FormatAppxManifestRendersValidXmlEscapesPublisherAndDeclaresCapabilitiesAndAlias()
     {
         var tpl = TemplatePath.Replace("'", "''");
         const string trickyPublisher = "CN=Test & <Dev>, O=vmlab";
@@ -111,7 +155,7 @@ public class MsixPackaging
         var identity = doc.Root!.Element(f + "Identity")!;
         Assert.Equal("nmetulev.vmlab", (string?)identity.Attribute("Name"));
         Assert.Equal(trickyPublisher, (string?)identity.Attribute("Publisher"));
-        Assert.Equal("0.7.0.0", (string?)identity.Attribute("Version"));
+        Assert.Equal("0.7.0.3001", (string?)identity.Attribute("Version"));
         Assert.Equal("arm64", (string?)identity.Attribute("ProcessorArchitecture"));
 
         var props = doc.Root.Element(f + "Properties")!;
@@ -134,32 +178,119 @@ public class MsixPackaging
         var alias = aliasExt.Element(uap5 + "AppExecutionAlias")!.Element(uap5 + "ExecutionAlias")!;
         Assert.Equal("vmlab.exe", (string?)alias.Attribute("Alias"));
 
-        var cap = doc.Root.Element(f + "Capabilities")!.Element(rescap + "Capability")!;
-        Assert.Equal("runFullTrust", (string?)cap.Attribute("Name"));
+        var caps = doc.Root.Element(f + "Capabilities")!
+            .Elements(rescap + "Capability")
+            .Select(c => (string?)c.Attribute("Name"))
+            .ToHashSet(StringComparer.Ordinal);
+        Assert.Contains("runFullTrust", caps);
+        Assert.Contains("allowElevation", caps);
+
+        // Quoted X.500 Publisher and explicit -PublisherDisplayName escape and round-trip cleanly.
+        const string quotedPublisher = "CN=\"Example, Inc.\", O=Example";
+        var quotedXml = RunMsixFunctions(
+            ["ConvertTo-MsixVersion", "Get-PublisherDisplayName", "Format-AppxManifest"],
+            $"Format-AppxManifest -TemplatePath '{tpl}' -Version '0.7.0' -Arch 'x64' -Publisher '{quotedPublisher}' -PublisherDisplayName 'Custom & Co'");
+        Assert.Contains("&quot;", quotedXml);
+        var quotedDoc = XDocument.Parse(quotedXml);
+        Assert.Equal(quotedPublisher, (string?)quotedDoc.Root!.Element(f + "Identity")!.Attribute("Publisher"));
+        Assert.Equal("0.7.0.10000", (string?)quotedDoc.Root!.Element(f + "Identity")!.Attribute("Version"));
+        Assert.Equal("Custom & Co", (string?)quotedDoc.Root!.Element(f + "Properties")!.Element(f + "PublisherDisplayName"));
+
+        // Whitespace-only Publisher is rejected.
+        var emptyErr = RunMsixFunctions(
+            ["ConvertTo-MsixVersion", "Get-PublisherDisplayName", "Format-AppxManifest"],
+            $"try {{ Format-AppxManifest -TemplatePath '{tpl}' -Version '0.7.0' -Arch 'x64' -Publisher '   '; 'OK' }} catch {{ 'ERR:' + $_.Exception.Message }}");
+        Assert.StartsWith("ERR:", emptyErr);
     }
 
     [Fact]
-    public void PackagedModeSkipsMachinePathAndTailorsSetupPromptsAndStatus()
+    public void PackagedModeHandlesElevationPathMigrationSharedPcAndUninstallCleanly()
     {
         // Unpackaged test runner returns false cleanly via GetCurrentPackageFullName.
         Assert.False(Setup.IsPackaged());
 
-        Assert.False(Setup.ShouldModifyMachinePath(isPackaged: true));
-        Assert.True(Setup.ShouldModifyMachinePath(isPackaged: false));
+        // C1: Elevation target prefers verified APPEXECLINK alias when packaged and falls back safely.
+        const string winAppsExe = @"C:\Program Files\WindowsApps\nmetulev.vmlab_0.6.0.10000_x64__abc123\vmlab.exe";
+        const string localAppData = @"C:\Users\alice\AppData\Local";
+        const string expectedAlias = @"C:\Users\alice\AppData\Local\Microsoft\WindowsApps\vmlab.exe";
+        Assert.Equal(expectedAlias, Setup.ElevationTarget(packaged: true, winAppsExe, localAppData, p => p == expectedAlias));
+        Assert.Equal(winAppsExe, Setup.ElevationTarget(packaged: true, winAppsExe, localAppData, _ => false));
+        Assert.Equal(@"C:\Downloads\vmlab-x64.exe", Setup.ElevationTarget(packaged: false, @"C:\Downloads\vmlab-x64.exe", localAppData, _ => true));
 
+        // C1: AssertRealExecutable accepts a real binary; FormatElevationError distinguishes UAC cancel (1223) from other Win32 errors.
+        Setup.AssertRealExecutable(Environment.ProcessPath!);
+        Assert.False(Setup.IsAppExecLink(Environment.ProcessPath!));
+        Assert.False(Setup.IsAppExecLink(@"C:\nonexistent\vmlab.exe"));
+        var winAppsDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Microsoft", "WindowsApps");
+        var realAlias = Directory.Exists(winAppsDir)
+            ? Directory.GetFiles(winAppsDir, "*.exe").FirstOrDefault(Setup.IsAppExecLink)
+            : null;
+        if (realAlias is not null)
+            Assert.Contains("reparse point", Assert.Throws<InvalidOperationException>(() => Setup.AssertRealExecutable(realAlias)).Message);
+        var cancelErr = Setup.FormatElevationError(new Win32Exception(1223));
+        Assert.Equal("administrator permission is needed for setup", cancelErr.Message);
+        var deniedErr = Setup.FormatElevationError(new Win32Exception(5));
+        Assert.Contains("Win32 error 5", deniedErr.Message);
+        Assert.DoesNotContain("administrator permission is needed", deniedErr.Message);
+
+        // H1: Machine PATH decisions across standalone, fresh MSIX, single-user migration, and shared-PC MSIX.
+        Assert.Equal(Setup.MachinePathAction.Add, Setup.ResolveMachinePathAction(packaged: false, pathHasProgramDir: false, sharedPc: false));
+        Assert.Equal(Setup.MachinePathAction.Add, Setup.ResolveMachinePathAction(packaged: false, pathHasProgramDir: true, sharedPc: true));
+        Assert.Equal(Setup.MachinePathAction.None, Setup.ResolveMachinePathAction(packaged: true, pathHasProgramDir: false, sharedPc: false));
+        Assert.Equal(Setup.MachinePathAction.Remove, Setup.ResolveMachinePathAction(packaged: true, pathHasProgramDir: true, sharedPc: false));
+        Assert.Equal(Setup.MachinePathAction.KeepWarnShadowed, Setup.ResolveMachinePathAction(packaged: true, pathHasProgramDir: true, sharedPc: true));
+        Assert.True(Setup.PathContainsDir(@"%SystemRoot%\system32;C:\Program Files\vmlab\", @"C:\Program Files\vmlab"));
+        Assert.False(Setup.PathContainsDir(@"%SystemRoot%\system32", @"C:\Program Files\vmlab"));
+
+        // H4: Shared-PC per-user MSIX note appears when packaged on shared PC or with --user.
+        Assert.Null(Setup.PackagedSharedUserNote(packaged: false, addingUser: true, sharedPc: true));
+        Assert.Null(Setup.PackagedSharedUserNote(packaged: true, addingUser: false, sharedPc: false));
+        var addUserNote = Setup.PackagedSharedUserNote(packaged: true, addingUser: true, sharedPc: false);
+        Assert.NotNull(addUserNote);
+        Assert.Contains("per user", addUserNote);
+        Assert.Contains("Add-AppxProvisionedPackage", addUserNote);
+        Assert.Contains(Paths.Exe, addUserNote);
+        Assert.NotNull(Setup.PackagedSharedUserNote(packaged: true, addingUser: false, sharedPc: true));
+
+        // M4: Elevation arg forwarding appends --packaged once without duplicates, for both install and uninstall.
         Assert.True(Setup.ParseArgs(["--packaged"]).Packaged);
         Assert.False(Setup.ParseArgs([]).Packaged);
+        Assert.Equal(["setup", "--standby", "off", "--user-sid", "S-1-5-21-1", "--packaged"],
+            Setup.BuildInstallElevateArgs(["--standby", "off"], "S-1-5-21-1", packaged: true));
+        Assert.Equal(["setup", "--packaged", "--user-sid", "S-1-5-21-1"],
+            Setup.BuildInstallElevateArgs(["--packaged"], "S-1-5-21-1", packaged: true));
+        Assert.Equal(["setup", "--user-sid", "S-1-5-21-1"],
+            Setup.BuildInstallElevateArgs([], "S-1-5-21-1", packaged: false));
+        Assert.Equal(["uninstall", "--force", "--packaged"],
+            Setup.BuildUninstallElevateArgs(["--force"], packaged: true));
+        Assert.Equal(["uninstall", "--packaged"],
+            Setup.BuildUninstallElevateArgs(["--packaged"], packaged: true));
+        Assert.Equal(["uninstall", "--purge"],
+            Setup.BuildUninstallElevateArgs(["--purge"], packaged: false));
 
-        // NextStepMessage when packaged omits "Open a new terminal" and "added to PATH".
+        // M4 & L1: Uninstall completion message and --help note Installed Apps for MSIX installs.
+        Assert.Contains("Windows Installed Apps", Setup.UninstallMessage(purge: false, packaged: true));
+        Assert.Contains("Windows Installed Apps", Setup.UninstallMessage(purge: true, packaged: true));
+        Assert.DoesNotContain("Windows Installed Apps", Setup.UninstallMessage(purge: false, packaged: false));
+        Assert.Contains("Installed Apps", Help.ForCommand("uninstall")!);
+
+        // NextStepMessage: fresh MSIX omits "Open a new terminal", migrated MSIX (removedOldPath) advises opening a new terminal.
         var pkgWithImages = Setup.NextStepMessage(imageCount: 1, isArm64: false, sharedPc: false, packaged: true);
         Assert.Contains("vmlab new", pkgWithImages);
         Assert.DoesNotContain("Open a new terminal", pkgWithImages);
+
+        var pkgMigratedWithImages = Setup.NextStepMessage(imageCount: 1, isArm64: false, sharedPc: false, packaged: true, removedOldPath: true);
+        Assert.Contains("Open a new terminal", pkgMigratedWithImages);
+        Assert.Contains("replaces the old PATH entry", pkgMigratedWithImages);
 
         var pkgZeroX64 = Setup.NextStepMessage(imageCount: 0, isArm64: false, sharedPc: false, packaged: true);
         Assert.Contains("already on PATH", pkgZeroX64);
         Assert.Contains("vmlab image add --eval", pkgZeroX64);
         Assert.DoesNotContain("Open a new terminal", pkgZeroX64);
         Assert.DoesNotContain("added to PATH", pkgZeroX64);
+
+        var pkgMigratedZeroX64 = Setup.NextStepMessage(imageCount: 0, isArm64: false, sharedPc: false, packaged: true, removedOldPath: true);
+        Assert.Contains("Open a new terminal", pkgMigratedZeroX64);
 
         var pkgZeroArm = Setup.NextStepMessage(imageCount: 0, isArm64: true, sharedPc: false, packaged: true);
         Assert.Contains("vmlab image add --source <windows-arm64.iso>", pkgZeroArm);
@@ -190,8 +321,7 @@ public class MsixPackaging
         Assert.DoesNotContain("add 'vmlab' to PATH", stdout.ToString());
 
         // Packaged WindowsApps path resolves to 'vmlab' in Help.SetupExecutable and Cli.FormatStatus.
-        const string msixPath = @"C:\Program Files\WindowsApps\nmetulev.vmlab_0.6.0.0_x64__abc123def456\vmlab.exe";
-        Assert.Equal("vmlab", Help.SetupExecutable(msixPath));
+        Assert.Equal("vmlab", Help.SetupExecutable(winAppsExe));
 
         var ping = new JsonObject
         {
@@ -200,15 +330,43 @@ public class MsixPackaging
             ["images"] = new JsonArray(new JsonObject { ["name"] = "default" }),
         };
         var list = new JsonObject { ["standby"] = "off", ["vms"] = new JsonArray() };
-        var status = Cli.FormatStatus(ping, list, cliVersion: "0.7.0", today: new DateTime(2026, 12, 11), processPath: msixPath, osArch: Architecture.X64);
+        var status = Cli.FormatStatus(ping, list, cliVersion: "0.7.0", today: new DateTime(2026, 12, 11), processPath: winAppsExe, osArch: Architecture.X64);
         Assert.Contains("Note: CLI is 0.7.0 but service is 0.6.0. Update with: vmlab setup", status);
+    }
+
+    [Fact]
+    public void BuildScriptRejectsMissingExeInvalidMakeAppxAndSingleArchWithoutFlag()
+    {
+        // M2: Invalid -ExplicitPath in Find-MakeAppx fails cleanly.
+        var badMakeAppx = RunMsixFunctions(
+            ["Find-MakeAppx"],
+            @"try { Find-MakeAppx -ExplicitPath 'C:\nonexistent\makeappx.exe'; 'OK' } catch { 'ERR:' + $_.Exception.Message }");
+        Assert.StartsWith("ERR:", badMakeAppx);
+        Assert.Contains("not found", badMakeAppx, StringComparison.OrdinalIgnoreCase);
+
+        // M3: Missing -X64Exe path fails cleanly.
+        var missingRes = RunScriptAllowFailure(ScriptPath, ["-X64Exe", @"C:\nonexistent\vmlab-x64.exe", "-SingleArch"]);
+        Assert.NotEqual(0, missingRes.ExitCode);
+        Assert.Contains("x64 executable not found", missingRes.Output, StringComparison.OrdinalIgnoreCase);
+
+        // M3: Single-arch without -SingleArch fails with the universal-bundle error.
+        var singleWithoutFlag = RunScriptAllowFailure(ScriptPath, ["-X64Exe", Environment.ProcessPath!]);
+        Assert.NotEqual(0, singleWithoutFlag.ExitCode);
+        Assert.Contains("Universal bundle requires both x64 and arm64", singleWithoutFlag.Output, StringComparison.OrdinalIgnoreCase);
     }
 
     [Fact]
     public void MakeAppxPacksAndBundlesValidMsixAndUnpacksCleanly()
     {
-        var makeAppx = TryFindMakeAppx();
-        if (makeAppx is null) return;
+        // M2: Reuse Find-MakeAppx from Build-MsixBundle.ps1; fail in CI if makeappx.exe is missing.
+        var makeAppx = TryFindMakeAppxViaScript();
+        bool inCi = !string.IsNullOrEmpty(Environment.GetEnvironmentVariable("CI"))
+            || !string.IsNullOrEmpty(Environment.GetEnvironmentVariable("GITHUB_ACTIONS"));
+        if (makeAppx is null)
+        {
+            Assert.False(inCi, "Windows SDK makeappx.exe must be available on CI runners.");
+            return;
+        }
 
         var tmp = Path.Combine(Path.GetTempPath(), "vmlab-msix-test-" + Guid.NewGuid().ToString("N"));
         try
@@ -226,9 +384,9 @@ public class MsixPackaging
             var workSingle = Path.Combine(tmp, "work-single");
             var workBundle = Path.Combine(tmp, "work-bundle");
 
-            // 1. Single-arch .msix build
+            // 1. Single-arch .msix build with explicit -MakeAppxPath
             RunScript(ScriptPath, [
-                "-Version", "0.6.0",
+                "-Version", "0.7.0-rc1",
                 "-Publisher", "CN=vmlab-test",
                 "-X64Exe", x64Exe,
                 "-OutDir", singleOut,
@@ -247,15 +405,14 @@ public class MsixPackaging
             Assert.True(File.Exists(Path.Combine(unpackedSingle, "Assets", "Square150x150Logo.png")));
             Assert.True(File.Exists(Path.Combine(unpackedSingle, "Assets", "StoreLogo.png")));
 
-            // 2. Universal x64 + arm64 .msixbundle build
+            // 2. Universal x64 + arm64 .msixbundle build omitting -MakeAppxPath so Find-MakeAppx auto-discovery is tested end-to-end.
             RunScript(ScriptPath, [
-                "-Version", "0.6.0",
+                "-Version", "0.7.0",
                 "-Publisher", "CN=vmlab-test",
                 "-X64Exe", x64Exe,
                 "-Arm64Exe", arm64Exe,
                 "-OutDir", bundleOut,
                 "-WorkDir", workBundle,
-                "-MakeAppxPath", makeAppx,
             ]);
             var bundlePath = Path.Combine(bundleOut, "vmlab.msixbundle");
             Assert.True(File.Exists(bundlePath));
@@ -281,7 +438,7 @@ public class MsixPackaging
         }
     }
 
-    static void RunScript(string script, string[] args)
+    static (int ExitCode, string Output) RunScriptAllowFailure(string script, string[] args)
     {
         var psi = new ProcessStartInfo("powershell.exe") { UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true };
         psi.Environment.Remove("PSModulePath");
@@ -293,7 +450,13 @@ public class MsixPackaging
         var stdout = p.StandardOutput.ReadToEnd();
         var stderr = errTask.GetAwaiter().GetResult();
         p.WaitForExit();
-        Assert.True(p.ExitCode == 0, $"Script failed (exit {p.ExitCode}):\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}");
+        return (p.ExitCode, stdout + "\n" + stderr);
+    }
+
+    static void RunScript(string script, string[] args)
+    {
+        var (exitCode, output) = RunScriptAllowFailure(script, args);
+        Assert.True(exitCode == 0, $"Script failed (exit {exitCode}):\n{output}");
     }
 
     static void RunTool(string exe, string[] args)

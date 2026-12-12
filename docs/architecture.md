@@ -9,7 +9,7 @@ without admin through the service's fixed set of commands.
 
 ```mermaid
 flowchart TD
-    A["Double-click vmlab-x64.exe<br/>or run: vmlab-x64.exe setup"] --> B["One UAC prompt:<br/>enable Hyper-V if needed,<br/>install exe + scripts,<br/>start 'vmlab' service, add to PATH"]
+    A["Install vmlab.msixbundle (instant WindowsApps PATH)<br/>or double-click vmlab-x64.exe / run setup"] --> B["One UAC prompt:<br/>enable Hyper-V if needed,<br/>install service exe + scripts,<br/>start 'vmlab' service (update PATH for standalone)"]
     B --> C["Create a base image:<br/>vmlab image add --eval (x64, no UAC)<br/>or --source win.iso (admin terminal)"]
     C --> D["Service checks ownership & locks;<br/>stages --source as caller or downloads<br/>Microsoft Eval ISO + checks SHA-256"]
     D --> E["Apply ISO or copy VHDX;<br/>add answer file (vmlab + vmlab-admin),<br/>guest helper, policies offline"]
@@ -17,13 +17,17 @@ flowchart TD
     F --> G["Atomic swap under Global\vmlab-config;<br/>ready for: vmlab new"]
 ```
 
-**Install (`vmlab setup`, admin once, ~3 seconds):** Double-click `vmlab-x64.exe` (or `vmlab-arm64.exe`) from File
-Explorer — which detects its fresh standalone console and prompts to install — or run `.\vmlab-x64.exe setup` in a
-terminal. Setup elevates once, enables Hyper-V if needed (asking for a restart if it just turned Hyper-V on), secures
-`C:\ProgramData\vmlab` (`SYSTEM` and `Administrators` only; refusing a folder created by another user or containing
-links), copies itself to `C:\Program Files\vmlab\vmlab.exe` along with its embedded scripts, writes `config.json`
-(initially with 0 images), starts the `vmlab` Windows service, and adds `C:\Program Files\vmlab` to Machine `PATH`.
-Running `vmlab setup` again updates binaries or toggles `--standby` / `--user` without touching existing images.
+**Install (`vmlab setup`, admin once, ~3 seconds):** Install the universal `vmlab.msixbundle` (which registers
+`vmlab.exe` in `%LOCALAPPDATA%\Microsoft\WindowsApps` for immediate `PATH` access in already-open terminals) and run
+`vmlab setup` (or open **vmlab** from the Start Menu), or double-click a standalone `vmlab-x64.exe` / `vmlab-arm64.exe`
+from File Explorer (which detects its fresh standalone console and prompts to install). Setup elevates once, enables
+Hyper-V if needed (asking for a restart if it just turned Hyper-V on), secures `C:\ProgramData\vmlab` (`SYSTEM` and
+`Administrators` only; refusing a folder created by another user or containing links), copies itself to
+`C:\Program Files\vmlab\vmlab.exe` along with its embedded scripts, writes `config.json` (initially with 0 images), and
+starts the `vmlab` Windows service. Standalone `.exe` / `install.ps1` installs add `C:\Program Files\vmlab` to Machine
+`PATH`; packaged MSIX installs rely on the `WindowsApps` execution alias instead (and remove any stale
+`C:\Program Files\vmlab` Machine `PATH` entry on single-user PCs so it does not shadow the alias). Running `vmlab setup`
+again updates binaries or toggles `--standby` / `--user` without touching existing images.
 
 **Build a base image (`vmlab image add`):** Once the service is running, `vmlab image add --eval` (no admin needed on
 single-user x64 PCs) or `vmlab image add --source <windows.iso | windows.vhdx>` (elevated Administrator terminal) builds

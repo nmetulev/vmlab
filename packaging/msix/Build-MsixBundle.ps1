@@ -25,12 +25,16 @@ $ErrorActionPreference = 'Stop'
 
 function ConvertTo-MsixVersion {
     param([Parameter(Mandatory)][string]$RawVersion)
-    $clean = $RawVersion.Trim() -replace '^[vV]', ''
-    $clean = ($clean -split '[-+]', 2)[0]
-    if ([string]::IsNullOrWhiteSpace($clean)) {
+    $trimmed = $RawVersion.Trim() -replace '^[vV]', ''
+    $withoutBuild = ($trimmed -split '\+', 2)[0]
+    $splitPre = $withoutBuild -split '-', 2
+    $core = $splitPre[0]
+    $pre = if ($splitPre.Count -gt 1) { $splitPre[1] } else { $null }
+
+    if ([string]::IsNullOrWhiteSpace($core)) {
         throw "Version '$RawVersion' is empty after stripping prerelease metadata."
     }
-    $parts = @($clean.Split('.'))
+    $parts = @($core.Split('.'))
     if ($parts.Count -lt 2 -or $parts.Count -gt 4) {
         throw "Version '$RawVersion' must have 2 to 4 numeric parts (e.g. 0.6.0 or 0.6.0.0)."
     }
@@ -45,7 +49,38 @@ function ConvertTo-MsixVersion {
         }
         $nums += $n
     }
-    while ($nums.Count -lt 4) { $nums += 0 }
+
+    if ($null -ne $pre) {
+        if ($parts.Count -eq 4) {
+            throw "Version '$RawVersion' cannot combine a 4-part version with prerelease label '-$pre'."
+        }
+        while ($nums.Count -lt 3) { $nums += 0 }
+        # Map prerelease labels into strictly ascending revision bands below GA (10000):
+        # other prereleases: 1..999, alpha: 1000..1999, beta: 2000..2999, rc: 3000..3999.
+        $rev = if ($pre -match '^(?i)alpha\.?(\d+)?$') {
+            $n = if ($Matches[1]) { [int]$Matches[1] } else { 0 }
+            if ($n -gt 999) { throw "Prerelease number '$n' in '$RawVersion' must be <= 999." }
+            1000 + $n
+        } elseif ($pre -match '^(?i)beta\.?(\d+)?$') {
+            $n = if ($Matches[1]) { [int]$Matches[1] } else { 0 }
+            if ($n -gt 999) { throw "Prerelease number '$n' in '$RawVersion' must be <= 999." }
+            2000 + $n
+        } elseif ($pre -match '^(?i)rc\.?(\d+)?$') {
+            $n = if ($Matches[1]) { [int]$Matches[1] } else { 0 }
+            if ($n -gt 999) { throw "Prerelease number '$n' in '$RawVersion' must be <= 999." }
+            3000 + $n
+        } elseif ($pre -match '(\d+)$') {
+            $n = [int]$Matches[1]
+            if ($n -gt 998) { throw "Prerelease number '$n' in '$RawVersion' must be <= 998." }
+            1 + $n
+        } else {
+            1
+        }
+        $nums += $rev
+    } elseif ($nums.Count -lt 4) {
+        while ($nums.Count -lt 3) { $nums += 0 }
+        $nums += 10000
+    }
     return ($nums -join '.')
 }
 

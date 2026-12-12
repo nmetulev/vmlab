@@ -8,7 +8,8 @@
 # Ui (out\ui-<arch>\vmlab-ui.exe), App (dist\vmlab-<arch>.exe), Msix (dist\vmlab.msixbundle), Sums (dist\SHA256SUMS.txt).
 param(
   [ValidateSet('All', 'Ui', 'App', 'Msix', 'Sums')] [string]$Step = 'All',
-  [string]$Publisher = 'CN=vmlab-dev'
+  [string]$Publisher = 'CN=vmlab-dev',
+  [string]$Version
 )
 $ErrorActionPreference = 'Stop'
 if ($Step -in 'All', 'App') { Remove-Item "$PSScriptRoot\dist" -Recurse -Force -ErrorAction SilentlyContinue }
@@ -25,7 +26,9 @@ foreach ($arch in 'x64', 'arm64') {
   }
 }
 if ($Step -in 'All', 'Msix') {
-  & "$PSScriptRoot\packaging\msix\Build-MsixBundle.ps1" -Publisher $Publisher
+  $msixArgs = @{ Publisher = $Publisher }
+  if (-not [string]::IsNullOrWhiteSpace($Version)) { $msixArgs['Version'] = $Version }
+  & "$PSScriptRoot\packaging\msix\Build-MsixBundle.ps1" @msixArgs
 }
 if ($Step -in 'All', 'Sums') {
   $artifacts = Get-ChildItem "$PSScriptRoot\dist" -File | Where-Object { $_.Extension -in '.exe', '.msixbundle' } | Sort-Object Name

@@ -43,7 +43,15 @@ jobs:
         run: dotnet test tests/vmlab.Tests -c Release
       - name: Build (unsigned)
         shell: pwsh
-        run: ./build.ps1
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          if ($env:REF_TYPE -eq 'tag') {
+            ./build.ps1 -Version $env:TAG
+          } else {
+            ./build.ps1
+          }
       - uses: actions/upload-artifact@v7
         with:
           name: vmlab-unsigned
@@ -156,12 +164,11 @@ jobs:
           "publisher=$subjectX64" >> $env:GITHUB_OUTPUT
 
       - name: Build vmlab.msixbundle
+        if: steps.signing.outputs.enabled == 'true'
         shell: pwsh
         env:
           MSIX_PUBLISHER: ${{ steps.exe_sig.outputs.publisher }}
-        run: |
-          $publisher = if ([string]::IsNullOrWhiteSpace($env:MSIX_PUBLISHER)) { 'CN=vmlab-dev' } else { $env:MSIX_PUBLISHER }
-          ./build.ps1 -Step Msix -Publisher $publisher
+        run: ./build.ps1 -Step Msix -Publisher $env:MSIX_PUBLISHER -Version $env:TAG
       - name: Sign vmlab.msixbundle
         if: steps.signing.outputs.enabled == 'true'
         uses: azure/artifact-signing-action@v2
@@ -204,9 +211,11 @@ jobs:
           }
           if ($env:SIGNED -eq 'true') {
             $subject = (Get-AuthenticodeSignature dist\vmlab-x64.exe).SignerCertificate.Subject
+            $verifyCmd = 'Get-FileHash .\vmlab.msixbundle   # or .\vmlab-x64.exe — must match SHA256SUMS.txt'
             $signing = "The installer bundle and exes are code-signed (``$subject``). ``Get-AuthenticodeSignature .\vmlab.msixbundle`` and ``Get-AuthenticodeSignature .\vmlab-x64.exe`` should show **Valid**."
           } else {
-            $signing = "The release files aren't code-signed yet, so SmartScreen may warn the first time. If the hash matches, choose **More info → Run anyway**."
+            $verifyCmd = 'Get-FileHash .\vmlab-x64.exe    # must match the line above (also in SHA256SUMS.txt)'
+            $signing = "The exes aren't code-signed yet, so SmartScreen may warn the first time. If the hash matches, choose **More info → Run anyway**. (``vmlab.msixbundle`` is omitted from unsigned releases because Windows App Installer requires a trusted signature.)"
           }
           $sums = (Get-Content dist\SHA256SUMS.txt) -join "`n"
           $run = "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
@@ -219,7 +228,7 @@ jobs:
           $sums
           ``````
           ``````powershell
-          Get-FileHash .\vmlab.msixbundle   # or .\vmlab-x64.exe — must match SHA256SUMS.txt
+          $verifyCmd
           ``````
           $signing
 
@@ -230,7 +239,10 @@ jobs:
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
+          SIGNED: ${{ steps.signing.outputs.enabled }}
         run: |
           $kind = @(if ($env:TAG.Contains('-')) { '--prerelease', '--latest=false' } else { '--latest' })
-          gh release create $env:TAG dist\vmlab.msixbundle dist\vmlab-x64.exe dist\vmlab-arm64.exe dist\SHA256SUMS.txt `
+          $assets = @('dist\vmlab-x64.exe', 'dist\vmlab-arm64.exe', 'dist\SHA256SUMS.txt')
+          if ($env:SIGNED -eq 'true') { $assets = @('dist\vmlab.msixbundle') + $assets }
+          gh release create $env:TAG @assets `
             --verify-tag --title "vmlab $($env:TAG -replace '^v')" --notes-file release-notes.md @kind
