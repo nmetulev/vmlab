@@ -62,7 +62,9 @@ public class MsixPackaging
     [Theory]
     [InlineData("0.6.0", "0.6.0.10000")]
     [InlineData("v0.6.0", "0.6.0.10000")]
+    [InlineData("0.7.0-preview", "0.7.0.1")]
     [InlineData("0.7.0-preview.1", "0.7.0.2")]
+    [InlineData("0.7.0-preview.2", "0.7.0.3")]
     [InlineData("0.7.0-alpha1", "0.7.0.1001")]
     [InlineData("0.7.0-beta.2", "0.7.0.2002")]
     [InlineData("0.7.0-rc1", "0.7.0.3001")]
@@ -110,6 +112,10 @@ public class MsixPackaging
     [InlineData("1.2.3.4.5")]
     [InlineData("1.2.3.4-rc1")]
     [InlineData("0.7.0-rc1000")]
+    [InlineData("0.7.0-preview999")]
+    [InlineData("0.7.0-preview.2.1")]
+    [InlineData("0.7.0-preview.")]
+    [InlineData("0.7.0-dev.1")]
     [InlineData("abc")]
     public void ConvertToMsixVersionRejectsInvalidVersions(string raw)
     {
@@ -204,43 +210,148 @@ public class MsixPackaging
     }
 
     [Fact]
+    public void Win32FindDataLayoutAndAppExecLinkVerificationWorkCorrectly()
+    {
+        // C1 & H1: Deterministic Win32 struct layout check (prevents 4-byte FILETIME alignment drift).
+        Assert.Equal(592, Marshal.SizeOf<Setup.Win32FindDataW>());
+        Assert.Equal(36, (int)Marshal.OffsetOf<Setup.Win32FindDataW>(nameof(Setup.Win32FindDataW.dwReserved0)));
+
+        // Synthetic APPEXECLINK reparse buffer parsing (valid + negative cases).
+        static byte[] BuildAppExecLinkBuffer(uint tag, uint version, string pfn, string aumid, string target)
+        {
+            var payloadChars = $"{pfn}\0{aumid}\0{target}\0";
+            var payloadBytes = System.Text.Encoding.Unicode.GetBytes(payloadChars);
+            int dataLen = 4 + payloadBytes.Length;
+            var buf = new byte[8 + dataLen];
+            BinaryPrimitives.WriteUInt32LittleEndian(buf.AsSpan(0, 4), tag);
+            BinaryPrimitives.WriteUInt16LittleEndian(buf.AsSpan(4, 2), (ushort)dataLen);
+            BinaryPrimitives.WriteUInt32LittleEndian(buf.AsSpan(8, 4), version);
+            payloadBytes.CopyTo(buf, 12);
+            return buf;
+        }
+
+        const string pfn = "nmetulev.vmlab_abc123def456";
+        const string winAppsExe = @"C:\Program Files\WindowsApps\nmetulev.vmlab_0.6.0.10000_x64__abc123def456\vmlab.exe";
+        var validBuf = BuildAppExecLinkBuffer(0x8000001B, 3, pfn, $"{pfn}!vmlab", winAppsExe);
+        var parsed = Setup.ParseAppExecLinkReparseBuffer(validBuf);
+        Assert.NotNull(parsed);
+        Assert.Equal(pfn, parsed!.PackageFamilyName);
+        Assert.Equal($"{pfn}!vmlab", parsed.AppUserModelId);
+        Assert.Equal(winAppsExe, parsed.TargetPath);
+        Assert.Null(Setup.ParseAppExecLinkReparseBuffer(BuildAppExecLinkBuffer(0xA0000003, 3, pfn, $"{pfn}!vmlab", winAppsExe)));
+        Assert.Null(Setup.ParseAppExecLinkReparseBuffer(BuildAppExecLinkBuffer(0x8000001B, 2, pfn, $"{pfn}!vmlab", winAppsExe)));
+        Assert.Null(Setup.ParseAppExecLinkReparseBuffer(validBuf.AsSpan(0, 10)));
+
+        // H1: Unconditional NTFS directory junction test (non-APPEXECLINK reparse point, no admin required).
+        var tmp = Path.Combine(Path.GetTempPath(), "vmlab-junction-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var targetDir = Path.Combine(tmp, "target");
+            var junctionDir = Path.Combine(tmp, "link");
+            Directory.CreateDirectory(targetDir);
+            RunTool(Path.Combine(Environment.SystemDirectory, "cmd.exe"), ["/c", "mklink", "/J", junctionDir, targetDir]);
+            Assert.True(File.GetAttributes(junctionDir).HasFlag(FileAttributes.ReparsePoint));
+            Assert.False(Setup.IsAppExecLink(junctionDir));
+            Assert.Null(Setup.ReadAppExecLink(junctionDir));
+            Assert.Contains("reparse point", Assert.Throws<InvalidOperationException>(() => Setup.AssertRealExecutable(junctionDir)).Message);
+        }
+        finally
+        {
+            try { Directory.Delete(tmp, true); } catch { }
+        }
+
+        // H1: Non-circular discovery of live WindowsApps APPEXECLINK reparse points via FileAttributes.ReparsePoint.
+        Setup.AssertRealExecutable(Environment.ProcessPath!);
+        Assert.False(Setup.IsAppExecLink(Environment.ProcessPath!));
+        Assert.Null(Setup.ReadAppExecLink(Environment.ProcessPath!));
+        Assert.False(Setup.IsAppExecLink(@"C:\nonexistent\vmlab.exe"));
+
+        var winAppsDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Microsoft", "WindowsApps");
+        if (Directory.Exists(winAppsDir))
+        {
+            var liveAliases = Directory.GetFiles(winAppsDir, "*.exe")
+                .Where(f => File.GetAttributes(f).HasFlag(FileAttributes.ReparsePoint))
+                .Take(5)
+                .ToArray();
+            foreach (var alias in liveAliases)
+            {
+                Assert.True(Setup.IsAppExecLink(alias), $"Expected IsAppExecLink=true for real WindowsApps alias: {alias}");
+                var info = Setup.ReadAppExecLink(alias);
+                Assert.NotNull(info);
+                Assert.False(string.IsNullOrWhiteSpace(info!.PackageFamilyName));
+                Assert.False(string.IsNullOrWhiteSpace(info.AppUserModelId));
+                Assert.EndsWith(".exe", info.TargetPath, StringComparison.OrdinalIgnoreCase);
+                Assert.Contains("reparse point", Assert.Throws<InvalidOperationException>(() => Setup.AssertRealExecutable(alias)).Message);
+            }
+        }
+    }
+
+    [Fact]
     public void PackagedModeHandlesElevationPathMigrationSharedPcAndUninstallCleanly()
     {
         // Unpackaged test runner returns false cleanly via GetCurrentPackageFullName.
         Assert.False(Setup.IsPackaged());
+        Assert.Null(Setup.CurrentPackageFamilyName());
 
-        // C1: Elevation target prefers verified APPEXECLINK alias when packaged and falls back safely.
-        const string winAppsExe = @"C:\Program Files\WindowsApps\nmetulev.vmlab_0.6.0.10000_x64__abc123\vmlab.exe";
+        // C1 & H2: Elevation target prefers package-family-scoped verified APPEXECLINK, rejects spoofed aliases, and never redirects unpackaged binaries.
+        const string pfn = "nmetulev.vmlab_abc123def456";
+        const string winAppsExe = @"C:\Program Files\WindowsApps\nmetulev.vmlab_0.6.0.10000_x64__abc123def456\vmlab.exe";
         const string localAppData = @"C:\Users\alice\AppData\Local";
-        const string expectedAlias = @"C:\Users\alice\AppData\Local\Microsoft\WindowsApps\vmlab.exe";
-        Assert.Equal(expectedAlias, Setup.ElevationTarget(packaged: true, winAppsExe, localAppData, p => p == expectedAlias));
-        Assert.Equal(winAppsExe, Setup.ElevationTarget(packaged: true, winAppsExe, localAppData, _ => false));
-        Assert.Equal(@"C:\Downloads\vmlab-x64.exe", Setup.ElevationTarget(packaged: false, @"C:\Downloads\vmlab-x64.exe", localAppData, _ => true));
+        const string scopedAlias = @"C:\Users\alice\AppData\Local\Microsoft\WindowsApps\nmetulev.vmlab_abc123def456\vmlab.exe";
+        const string sharedAlias = @"C:\Users\alice\AppData\Local\Microsoft\WindowsApps\vmlab.exe";
+        var validInfo = new Setup.AppExecLinkInfo(pfn, $"{pfn}!vmlab", winAppsExe);
+        var spoofedPfn = new Setup.AppExecLinkInfo("other.pkg_999999999999", "other.pkg_999999999999!evil", winAppsExe);
+        var spoofedTarget = new Setup.AppExecLinkInfo(pfn, $"{pfn}!vmlab", @"C:\Evil\vmlab.exe");
 
-        // C1: AssertRealExecutable accepts a real binary; FormatElevationError distinguishes UAC cancel (1223) from other Win32 errors.
-        Setup.AssertRealExecutable(Environment.ProcessPath!);
-        Assert.False(Setup.IsAppExecLink(Environment.ProcessPath!));
-        Assert.False(Setup.IsAppExecLink(@"C:\nonexistent\vmlab.exe"));
-        var winAppsDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Microsoft", "WindowsApps");
-        var realAlias = Directory.Exists(winAppsDir)
-            ? Directory.GetFiles(winAppsDir, "*.exe").FirstOrDefault(Setup.IsAppExecLink)
-            : null;
-        if (realAlias is not null)
-            Assert.Contains("reparse point", Assert.Throws<InvalidOperationException>(() => Setup.AssertRealExecutable(realAlias)).Message);
-        var cancelErr = Setup.FormatElevationError(new Win32Exception(1223));
+        Assert.Equal(scopedAlias, Setup.ElevationTarget(livePackaged: true, winAppsExe, pfn, localAppData, p => p == scopedAlias ? validInfo : null));
+        Assert.Equal(sharedAlias, Setup.ElevationTarget(livePackaged: true, winAppsExe, pfn, localAppData, p => p == sharedAlias ? validInfo : null));
+        Assert.Equal(winAppsExe, Setup.ElevationTarget(livePackaged: true, winAppsExe, pfn, localAppData, _ => spoofedPfn));
+        Assert.Equal(winAppsExe, Setup.ElevationTarget(livePackaged: true, winAppsExe, pfn, localAppData, _ => spoofedTarget));
+        Assert.Equal(winAppsExe, Setup.ElevationTarget(livePackaged: true, winAppsExe, pfn, localAppData, _ => null));
+        Assert.Equal(@"C:\Downloads\vmlab-x64.exe", Setup.ElevationTarget(livePackaged: false, @"C:\Downloads\vmlab-x64.exe", pfn, localAppData, _ => validInfo));
+
+        // C1 & L1: FormatElevationError distinguishes UAC cancel (1223), OTS per-user MSIX failures (5 / 1920), and generic Win32 errors.
+        var cancelErr = Setup.FormatElevationError(new Win32Exception(1223), packaged: true);
         Assert.Equal("administrator permission is needed for setup", cancelErr.Message);
-        var deniedErr = Setup.FormatElevationError(new Win32Exception(5));
-        Assert.Contains("Win32 error 5", deniedErr.Message);
-        Assert.DoesNotContain("administrator permission is needed", deniedErr.Message);
+        var otsDenied = Setup.FormatElevationError(new Win32Exception(5), packaged: true);
+        Assert.Contains("Win32 error 5", otsDenied.Message);
+        Assert.Contains("Add-AppxProvisionedPackage", otsDenied.Message);
+        Assert.Contains("install.ps1", otsDenied.Message);
+        var otsCantAccess = Setup.FormatElevationError(new Win32Exception(1920), packaged: true);
+        Assert.Contains("Win32 error 1920", otsCantAccess.Message);
+        Assert.Contains("Add-AppxProvisionedPackage", otsCantAccess.Message);
+        var unpackagedDenied = Setup.FormatElevationError(new Win32Exception(5), packaged: false);
+        Assert.Contains("Win32 error 5", unpackagedDenied.Message);
+        Assert.DoesNotContain("Add-AppxProvisionedPackage", unpackagedDenied.Message);
 
-        // H1: Machine PATH decisions across standalone, fresh MSIX, single-user migration, and shared-PC MSIX.
+        // H1 & M2: Machine PATH decisions across standalone, fresh MSIX, single-user migration (alias ready vs disabled), and shared-PC MSIX.
         Assert.Equal(Setup.MachinePathAction.Add, Setup.ResolveMachinePathAction(packaged: false, pathHasProgramDir: false, sharedPc: false));
         Assert.Equal(Setup.MachinePathAction.Add, Setup.ResolveMachinePathAction(packaged: false, pathHasProgramDir: true, sharedPc: true));
         Assert.Equal(Setup.MachinePathAction.None, Setup.ResolveMachinePathAction(packaged: true, pathHasProgramDir: false, sharedPc: false));
-        Assert.Equal(Setup.MachinePathAction.Remove, Setup.ResolveMachinePathAction(packaged: true, pathHasProgramDir: true, sharedPc: false));
-        Assert.Equal(Setup.MachinePathAction.KeepWarnShadowed, Setup.ResolveMachinePathAction(packaged: true, pathHasProgramDir: true, sharedPc: true));
+        Assert.Equal(Setup.MachinePathAction.Remove, Setup.ResolveMachinePathAction(packaged: true, pathHasProgramDir: true, sharedPc: false, aliasReady: true));
+        Assert.Equal(Setup.MachinePathAction.KeepWarnShadowed, Setup.ResolveMachinePathAction(packaged: true, pathHasProgramDir: true, sharedPc: false, aliasReady: false));
+        Assert.Equal(Setup.MachinePathAction.KeepWarnShadowed, Setup.ResolveMachinePathAction(packaged: true, pathHasProgramDir: true, sharedPc: true, aliasReady: true));
         Assert.True(Setup.PathContainsDir(@"%SystemRoot%\system32;C:\Program Files\vmlab\", @"C:\Program Files\vmlab"));
         Assert.False(Setup.PathContainsDir(@"%SystemRoot%\system32", @"C:\Program Files\vmlab"));
+
+        // M2: User alias readiness checks both WindowsApps on User PATH and verified shared alias.
+        var userPathWithApps = $@"{localAppData}\Microsoft\WindowsApps;C:\tools";
+        Assert.True(Setup.IsWindowsAppsInUserPath(userPathWithApps, localAppData));
+        Assert.True(Setup.IsWindowsAppsInUserPath($@"{localAppData}\Microsoft\WindowsApps\", localAppData));
+        Assert.False(Setup.IsWindowsAppsInUserPath(@"C:\tools", localAppData));
+        Assert.True(Setup.IsUserAliasReady(winAppsExe, pfn, localAppData, userPathWithApps, p => p == sharedAlias ? validInfo : null));
+        Assert.False(Setup.IsUserAliasReady(winAppsExe, pfn, localAppData, @"C:\tools", p => p == sharedAlias ? validInfo : null));
+        Assert.False(Setup.IsUserAliasReady(winAppsExe, pfn, localAppData, userPathWithApps, _ => spoofedPfn));
+        Assert.False(Setup.IsUserAliasReady(winAppsExe, pfn, localAppData, userPathWithApps, _ => null));
+
+        // M1: Shadowed Machine PATH warnings never advise running unqualified 'vmlab setup'.
+        var sharedWarn = Setup.ShadowedMachinePathWarning(sharedPc: true, aliasReady: true);
+        Assert.Contains("Start Menu", sharedWarn);
+        Assert.Contains(@"Microsoft\WindowsApps\vmlab.exe", sharedWarn);
+        Assert.DoesNotContain("'vmlab setup'", sharedWarn);
+        var disabledAliasWarn = Setup.ShadowedMachinePathWarning(sharedPc: false, aliasReady: false);
+        Assert.Contains("Start Menu", disabledAliasWarn);
+        Assert.Contains("execution alias", disabledAliasWarn);
 
         // H4: Shared-PC per-user MSIX note appears when packaged on shared PC or with --user.
         Assert.Null(Setup.PackagedSharedUserNote(packaged: false, addingUser: true, sharedPc: true));

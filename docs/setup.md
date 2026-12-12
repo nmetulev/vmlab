@@ -128,7 +128,7 @@ Standby defaults to **on** on single-user PCs and **off** on multi-user/shared h
 ## Updating vmlab and rebuilding images
 
 - **Update `vmlab` without touching images:**
-  - If installed via `vmlab.msixbundle`: install the new `vmlab.msixbundle`, then run `vmlab setup` to update the background service (`vmlab status` also reminds you if the CLI is newer than the service).
+  - If installed via `vmlab.msixbundle`: install the new `vmlab.msixbundle`, then run `vmlab setup` to update the background service (`vmlab status` also reminds you if the CLI is newer than the service). On a shared PC where `C:\Program Files\vmlab` is still in Machine `PATH`, open **vmlab** from the Start Menu or run `& "$env:LOCALAPPDATA\Microsoft\WindowsApps\vmlab.exe" setup` so the new MSIX binary runs instead of the old one.
   - Otherwise: run `irm https://raw.githubusercontent.com/nmetulev/vmlab/main/install.ps1 | iex`, or download the new `.exe` and run `.\vmlab-x64.exe setup`.
 - **Rebuild an image:** Run `vmlab image add --source <file> --force` (or `--eval --force`) with `--name <name>` for any image other than `default`. Rebuilding deletes only the VMs made from that image.
 - **Check evaluation expiry:** Run `vmlab status` to see days remaining on an evaluation image.

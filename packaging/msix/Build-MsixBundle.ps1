@@ -55,26 +55,26 @@ function ConvertTo-MsixVersion {
             throw "Version '$RawVersion' cannot combine a 4-part version with prerelease label '-$pre'."
         }
         while ($nums.Count -lt 3) { $nums += 0 }
-        # Map prerelease labels into strictly ascending revision bands below GA (10000):
-        # other prereleases: 1..999, alpha: 1000..1999, beta: 2000..2999, rc: 3000..3999.
-        $rev = if ($pre -match '^(?i)alpha\.?(\d+)?$') {
+        # Map explicit prerelease labels into strictly ascending revision bands below GA (10000):
+        # preview[.<N>]: 1..999, alpha[.<N>]: 1000..1999, beta[.<N>]: 2000..2999, rc[.<N>]: 3000..3999.
+        $rev = if ($pre -match '^(?i)preview(?:\.?(\d+))?$') {
+            $n = if ($Matches[1]) { [int]$Matches[1] } else { 0 }
+            if ($n -gt 998) { throw "Prerelease number '$n' in '$RawVersion' must be <= 998." }
+            1 + $n
+        } elseif ($pre -match '^(?i)alpha(?:\.?(\d+))?$') {
             $n = if ($Matches[1]) { [int]$Matches[1] } else { 0 }
             if ($n -gt 999) { throw "Prerelease number '$n' in '$RawVersion' must be <= 999." }
             1000 + $n
-        } elseif ($pre -match '^(?i)beta\.?(\d+)?$') {
+        } elseif ($pre -match '^(?i)beta(?:\.?(\d+))?$') {
             $n = if ($Matches[1]) { [int]$Matches[1] } else { 0 }
             if ($n -gt 999) { throw "Prerelease number '$n' in '$RawVersion' must be <= 999." }
             2000 + $n
-        } elseif ($pre -match '^(?i)rc\.?(\d+)?$') {
+        } elseif ($pre -match '^(?i)rc(?:\.?(\d+))?$') {
             $n = if ($Matches[1]) { [int]$Matches[1] } else { 0 }
             if ($n -gt 999) { throw "Prerelease number '$n' in '$RawVersion' must be <= 999." }
             3000 + $n
-        } elseif ($pre -match '(\d+)$') {
-            $n = [int]$Matches[1]
-            if ($n -gt 998) { throw "Prerelease number '$n' in '$RawVersion' must be <= 998." }
-            1 + $n
         } else {
-            1
+            throw "Unsupported prerelease label '-$pre' in '$RawVersion'. Supported prerelease formats are preview[.<N>], alpha[.<N>], beta[.<N>], and rc[.<N>]."
         }
         $nums += $rev
     } elseif ($nums.Count -lt 4) {
