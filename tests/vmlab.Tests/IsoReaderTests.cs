@@ -524,7 +524,7 @@ public class IsoReaderTests
     }
 
     [Fact]
-    public async Task SweepOrphanSetupTempsDeletesOnlyGuidFoldersAndRespectsMutex()
+    public void SweepOrphanSetupTempsDeletesOnlyGuidFoldersAndRespectsMutex()
     {
         using var tmp = new TempDir();
         var orphan1 = Path.Combine(tmp.Path, "setup-" + Guid.NewGuid().ToString("N"));
@@ -542,16 +542,22 @@ public class IsoReaderTests
         var mutexName = "Local\\vmlab-test-setup-sweep-" + Guid.NewGuid().ToString("N");
         using var held = new ManualResetEventSlim(false);
         using var release = new ManualResetEventSlim(false);
-        var holder = Task.Run(() =>
+        Exception? holderError = null;
+        var holder = new Thread(() =>
         {
-            using var m = new Mutex(false, mutexName);
-            m.WaitOne();
-            try { held.Set(); release.Wait(); }
-            finally { m.ReleaseMutex(); }
-        });
-        Assert.True(held.Wait(TimeSpan.FromSeconds(5)));
+            try
+            {
+                using var m = new Mutex(false, mutexName);
+                if (!m.WaitOne(TimeSpan.FromSeconds(15))) return;
+                try { held.Set(); release.Wait(TimeSpan.FromSeconds(30)); }
+                finally { m.ReleaseMutex(); }
+            }
+            catch (Exception ex) { holderError = ex; }
+        }) { IsBackground = true };
+        holder.Start();
         try
         {
+            Assert.True(held.Wait(TimeSpan.FromSeconds(15)));
             Setup.SweepOrphanSetupTemps(tmp.Path, mutexName);
             Assert.True(Directory.Exists(orphan1));
             Assert.True(Directory.Exists(orphan2));
@@ -559,8 +565,9 @@ public class IsoReaderTests
         finally
         {
             release.Set();
-            await holder;
+            Assert.True(holder.Join(TimeSpan.FromSeconds(10)));
         }
+        Assert.Null(holderError);
 
         // Once mutex is free, sweep removes setup-<32hex> dirs while preserving setup-eval-cache and unrelated dirs.
         Setup.SweepOrphanSetupTemps(tmp.Path, mutexName);
