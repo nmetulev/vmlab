@@ -242,6 +242,45 @@ public class MsixPackaging
         Assert.Null(Setup.ParseAppExecLinkReparseBuffer(BuildAppExecLinkBuffer(0x8000001B, 2, pfn, $"{pfn}!vmlab", winAppsExe)));
         Assert.Null(Setup.ParseAppExecLinkReparseBuffer(validBuf.AsSpan(0, 10)));
 
+        // L2: Boundary & malformed payload guards in ParseAppExecLinkReparseBuffer.
+        var badDataLenBuf = (byte[])validBuf.Clone();
+        BinaryPrimitives.WriteUInt16LittleEndian(badDataLenBuf.AsSpan(4, 2), (ushort)(validBuf.Length + 10));
+        Assert.Null(Setup.ParseAppExecLinkReparseBuffer(badDataLenBuf));
+
+        var tinyDataLenBuf = new byte[12];
+        BinaryPrimitives.WriteUInt32LittleEndian(tinyDataLenBuf.AsSpan(0, 4), 0x8000001B);
+        BinaryPrimitives.WriteUInt16LittleEndian(tinyDataLenBuf.AsSpan(4, 2), 2);
+        Assert.Null(Setup.ParseAppExecLinkReparseBuffer(tinyDataLenBuf));
+
+        var oddPayloadBuf = new byte[15];
+        BinaryPrimitives.WriteUInt32LittleEndian(oddPayloadBuf.AsSpan(0, 4), 0x8000001B);
+        BinaryPrimitives.WriteUInt16LittleEndian(oddPayloadBuf.AsSpan(4, 2), 7);
+        BinaryPrimitives.WriteUInt32LittleEndian(oddPayloadBuf.AsSpan(8, 4), 3);
+        Assert.Null(Setup.ParseAppExecLinkReparseBuffer(oddPayloadBuf));
+
+        Assert.Null(Setup.ParseAppExecLinkReparseBuffer(BuildAppExecLinkBuffer(0x8000001B, 3, "", $"{pfn}!vmlab", winAppsExe)));
+        Assert.Null(Setup.ParseAppExecLinkReparseBuffer(BuildAppExecLinkBuffer(0x8000001B, 3, pfn, "", winAppsExe)));
+        Assert.Null(Setup.ParseAppExecLinkReparseBuffer(BuildAppExecLinkBuffer(0x8000001B, 3, pfn, $"{pfn}!vmlab", "")));
+
+        var missingNulPayload = System.Text.Encoding.Unicode.GetBytes($"{pfn}\0{pfn}!vmlab\0{winAppsExe}");
+        var missingNulBuf = new byte[12 + missingNulPayload.Length];
+        BinaryPrimitives.WriteUInt32LittleEndian(missingNulBuf.AsSpan(0, 4), 0x8000001B);
+        BinaryPrimitives.WriteUInt16LittleEndian(missingNulBuf.AsSpan(4, 2), (ushort)(4 + missingNulPayload.Length));
+        BinaryPrimitives.WriteUInt32LittleEndian(missingNulBuf.AsSpan(8, 4), 3);
+        missingNulPayload.CopyTo(missingNulBuf, 12);
+        Assert.Null(Setup.ParseAppExecLinkReparseBuffer(missingNulBuf));
+
+        // H1: Benign file-backing reparse tags (WOF + OneDrive cloud files) are allowed; links/APPEXECLINK/unknown tags fail closed.
+        Assert.True(Setup.IsBenignFileReparseTag(0x80000017));  // IO_REPARSE_TAG_WOF
+        Assert.True(Setup.IsBenignFileReparseTag(0x9000001A));  // IO_REPARSE_TAG_CLOUD
+        Assert.True(Setup.IsBenignFileReparseTag(0x9000601A));  // IO_REPARSE_TAG_CLOUD_6 (OneDrive)
+        Assert.True(Setup.IsBenignFileReparseTag(0x9000F01A));  // IO_REPARSE_TAG_CLOUD_F
+        Assert.False(Setup.IsBenignFileReparseTag(0x8000001B)); // IO_REPARSE_TAG_APPEXECLINK
+        Assert.False(Setup.IsBenignFileReparseTag(0xA0000003)); // IO_REPARSE_TAG_MOUNT_POINT
+        Assert.False(Setup.IsBenignFileReparseTag(0xA000000C)); // IO_REPARSE_TAG_SYMLINK
+        Assert.False(Setup.IsBenignFileReparseTag(0x80000001));
+        Assert.False(Setup.IsBenignFileReparseTag(0));
+
         // H1: Unconditional NTFS directory junction test (non-APPEXECLINK reparse point, no admin required).
         var tmp = Path.Combine(Path.GetTempPath(), "vmlab-junction-" + Guid.NewGuid().ToString("N"));
         try
@@ -251,7 +290,9 @@ public class MsixPackaging
             Directory.CreateDirectory(targetDir);
             RunTool(Path.Combine(Environment.SystemDirectory, "cmd.exe"), ["/c", "mklink", "/J", junctionDir, targetDir]);
             Assert.True(File.GetAttributes(junctionDir).HasFlag(FileAttributes.ReparsePoint));
-            Assert.False(Setup.IsAppExecLink(junctionDir));
+            Assert.True(Setup.TryGetReparseTag(junctionDir, out var junctionTag));
+            Assert.Equal(0xA0000003u, junctionTag);
+            Assert.False(Setup.IsBenignFileReparseTag(junctionTag));
             Assert.Null(Setup.ReadAppExecLink(junctionDir));
             Assert.Contains("reparse point", Assert.Throws<InvalidOperationException>(() => Setup.AssertRealExecutable(junctionDir)).Message);
         }
@@ -262,9 +303,9 @@ public class MsixPackaging
 
         // H1: Non-circular discovery of live WindowsApps APPEXECLINK reparse points via FileAttributes.ReparsePoint.
         Setup.AssertRealExecutable(Environment.ProcessPath!);
-        Assert.False(Setup.IsAppExecLink(Environment.ProcessPath!));
+        Assert.False(Setup.TryGetReparseTag(Environment.ProcessPath!, out _));
         Assert.Null(Setup.ReadAppExecLink(Environment.ProcessPath!));
-        Assert.False(Setup.IsAppExecLink(@"C:\nonexistent\vmlab.exe"));
+        Assert.False(Setup.TryGetReparseTag(@"C:\nonexistent\vmlab.exe", out _));
 
         var winAppsDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Microsoft", "WindowsApps");
         if (Directory.Exists(winAppsDir))
@@ -275,7 +316,8 @@ public class MsixPackaging
                 .ToArray();
             foreach (var alias in liveAliases)
             {
-                Assert.True(Setup.IsAppExecLink(alias), $"Expected IsAppExecLink=true for real WindowsApps alias: {alias}");
+                Assert.True(Setup.TryGetReparseTag(alias, out var aliasTag), $"Expected TryGetReparseTag=true for real WindowsApps alias: {alias}");
+                Assert.Equal(0x8000001Bu, aliasTag);
                 var info = Setup.ReadAppExecLink(alias);
                 Assert.NotNull(info);
                 Assert.False(string.IsNullOrWhiteSpace(info!.PackageFamilyName));
@@ -310,9 +352,11 @@ public class MsixPackaging
         Assert.Equal(winAppsExe, Setup.ElevationTarget(livePackaged: true, winAppsExe, pfn, localAppData, _ => null));
         Assert.Equal(@"C:\Downloads\vmlab-x64.exe", Setup.ElevationTarget(livePackaged: false, @"C:\Downloads\vmlab-x64.exe", pfn, localAppData, _ => validInfo));
 
-        // C1 & L1: FormatElevationError distinguishes UAC cancel (1223), OTS per-user MSIX failures (5 / 1920), and generic Win32 errors.
+        // C1 & L1: FormatElevationError distinguishes UAC cancel (1223), OTS per-user MSIX failures (5 / 1920) for setup vs uninstall, and generic Win32 errors.
         var cancelErr = Setup.FormatElevationError(new Win32Exception(1223), packaged: true);
         Assert.Equal("administrator permission is needed for setup", cancelErr.Message);
+        var cancelUninstall = Setup.FormatElevationError(new Win32Exception(1223), packaged: true, action: "uninstall");
+        Assert.Equal("administrator permission is needed for uninstall", cancelUninstall.Message);
         var otsDenied = Setup.FormatElevationError(new Win32Exception(5), packaged: true);
         Assert.Contains("Win32 error 5", otsDenied.Message);
         Assert.Contains("Add-AppxProvisionedPackage", otsDenied.Message);
@@ -320,6 +364,11 @@ public class MsixPackaging
         var otsCantAccess = Setup.FormatElevationError(new Win32Exception(1920), packaged: true);
         Assert.Contains("Win32 error 1920", otsCantAccess.Message);
         Assert.Contains("Add-AppxProvisionedPackage", otsCantAccess.Message);
+        var otsUninstall = Setup.FormatElevationError(new Win32Exception(5), packaged: true, action: "uninstall");
+        Assert.Contains("elevated uninstall", otsUninstall.Message);
+        Assert.Contains(Paths.Exe, otsUninstall.Message);
+        Assert.Contains("Windows Installed Apps", otsUninstall.Message);
+        Assert.DoesNotContain("install.ps1", otsUninstall.Message);
         var unpackagedDenied = Setup.FormatElevationError(new Win32Exception(5), packaged: false);
         Assert.Contains("Win32 error 5", unpackagedDenied.Message);
         Assert.DoesNotContain("Add-AppxProvisionedPackage", unpackagedDenied.Message);
@@ -334,15 +383,25 @@ public class MsixPackaging
         Assert.True(Setup.PathContainsDir(@"%SystemRoot%\system32;C:\Program Files\vmlab\", @"C:\Program Files\vmlab"));
         Assert.False(Setup.PathContainsDir(@"%SystemRoot%\system32", @"C:\Program Files\vmlab"));
 
-        // M2: User alias readiness checks both WindowsApps on User PATH and verified shared alias.
+        // M2 & L2: User alias readiness checks both expanded and unexpanded REG_EXPAND_SZ WindowsApps entries on User PATH.
         var userPathWithApps = $@"{localAppData}\Microsoft\WindowsApps;C:\tools";
         Assert.True(Setup.IsWindowsAppsInUserPath(userPathWithApps, localAppData));
         Assert.True(Setup.IsWindowsAppsInUserPath($@"{localAppData}\Microsoft\WindowsApps\", localAppData));
+        var currentLocalAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        Assert.True(Setup.IsWindowsAppsInUserPath(@"%LOCALAPPDATA%\Microsoft\WindowsApps;C:\tools", currentLocalAppData));
         Assert.False(Setup.IsWindowsAppsInUserPath(@"C:\tools", localAppData));
         Assert.True(Setup.IsUserAliasReady(winAppsExe, pfn, localAppData, userPathWithApps, p => p == sharedAlias ? validInfo : null));
         Assert.False(Setup.IsUserAliasReady(winAppsExe, pfn, localAppData, @"C:\tools", p => p == sharedAlias ? validInfo : null));
         Assert.False(Setup.IsUserAliasReady(winAppsExe, pfn, localAppData, userPathWithApps, _ => spoofedPfn));
         Assert.False(Setup.IsUserAliasReady(winAppsExe, pfn, localAppData, userPathWithApps, _ => null));
+
+        // M2: NextStepMessage omits "already on PATH" when aliasReady is false on fresh packaged setup.
+        var pkgNoAliasZero = Setup.NextStepMessage(imageCount: 0, isArm64: false, sharedPc: false, packaged: true, aliasReady: false);
+        Assert.DoesNotContain("already on PATH", pkgNoAliasZero);
+        Assert.Contains("vmlab image add --eval", pkgNoAliasZero);
+        var pkgNoAliasImages = Setup.NextStepMessage(imageCount: 1, isArm64: false, sharedPc: false, packaged: true, aliasReady: false);
+        Assert.DoesNotContain("ready in your terminal", pkgNoAliasImages);
+        Assert.Contains("vmlab new", pkgNoAliasImages);
 
         // M1: Shadowed Machine PATH warnings never advise running unqualified 'vmlab setup'.
         var sharedWarn = Setup.ShadowedMachinePathWarning(sharedPc: true, aliasReady: true);
@@ -542,6 +601,15 @@ public class MsixPackaging
                 .ToHashSet(StringComparer.OrdinalIgnoreCase);
             Assert.Contains("x64", arches);
             Assert.Contains("arm64", arches);
+
+            // M3: Relative -WorkDir and -OutDir work even when PowerShell $PWD differs from [Environment]::CurrentDirectory.
+            var relSubdir = Path.Combine(tmp, "rel-cwd");
+            Directory.CreateDirectory(relSubdir);
+            var scriptEsc = ScriptPath.Replace("'", "''");
+            var x64Esc = x64Exe.Replace("'", "''");
+            var relCwdEsc = relSubdir.Replace("'", "''");
+            Ps.RunCode($"Set-Location -LiteralPath '{relCwdEsc}'; & '{scriptEsc}' -Version '0.7.0' -Publisher 'CN=vmlab-test' -X64Exe '{x64Esc}' -OutDir 'rel-out' -WorkDir 'rel-work' -SingleArch | Out-Null");
+            Assert.True(File.Exists(Path.Combine(relSubdir, "rel-out", "vmlab-x64.msix")));
         }
         finally
         {

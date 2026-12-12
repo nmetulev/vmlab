@@ -8,7 +8,7 @@ Think of it as Windows Sandbox, except you can run several VMs at once, script t
 Requires Windows 10 or 11 Pro, Enterprise, or Education (x64 or Arm64) with Hyper-V.
 
 1. **Install vmlab** (~3 seconds, one UAC prompt):
-   - **Universal installer (x64 & Arm64, instant `PATH`):** Download `vmlab.msixbundle` from [Releases](https://github.com/nmetulev/vmlab/releases), double-click to install (adds `vmlab` to `PATH` in already-open terminals), then run `vmlab setup` (or open **vmlab** from Start Menu) to start the service.
+   - **Universal installer (x64 & Arm64, instant `PATH`, signed releases):** Download `vmlab.msixbundle` from [Releases](https://github.com/nmetulev/vmlab/releases), double-click to install (adds `vmlab` to `PATH` in already-open terminals), then run `vmlab setup` (or open **vmlab** from Start Menu) to start the service.
    - **PowerShell one-liner** (any PowerShell terminal; prompts once for UAC and refreshes `PATH` in your current shell):
      ```powershell
      irm https://raw.githubusercontent.com/nmetulev/vmlab/main/install.ps1 | iex

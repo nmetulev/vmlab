@@ -186,6 +186,9 @@ function New-MsixPackage {
         [Parameter(Mandatory)][string]$StageDir,
         [Parameter(Mandatory)][string]$OutMsix
     )
+    $StageDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($StageDir)
+    $TemplatePath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($TemplatePath)
+    $OutMsix = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutMsix)
     if (Test-Path -LiteralPath $StageDir) { Remove-Item -LiteralPath $StageDir -Recurse -Force }
     New-Item -ItemType Directory -Force -Path (Join-Path $StageDir 'Assets') | Out-Null
     Copy-Item -LiteralPath $ExePath -Destination (Join-Path $StageDir 'vmlab.exe') -Force
@@ -208,6 +211,8 @@ function New-MsixBundle {
         [Parameter(Mandatory)][string]$Version,
         [Parameter(Mandatory)][string]$OutBundle
     )
+    $PackagesDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($PackagesDir)
+    $OutBundle = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutBundle)
     $msixVersion = ConvertTo-MsixVersion -RawVersion $Version
     New-Item -ItemType Directory -Force -Path (Split-Path -Parent $OutBundle) | Out-Null
     $output = & $MakeAppx bundle /d $PackagesDir /p $OutBundle /bv $msixVersion /o 2>&1
@@ -222,8 +227,16 @@ function Invoke-MsixBuild {
     $assetsDir = Join-Path $PSScriptRoot 'Assets'
 
     $resolvedVersion = if ([string]::IsNullOrWhiteSpace($Version)) { Get-RepoVersion -RepoRoot $repoRoot } else { $Version }
-    $resolvedOutDir = if ([string]::IsNullOrWhiteSpace($OutDir)) { Join-Path $repoRoot 'dist' } else { $OutDir }
-    $resolvedWorkDir = if ([string]::IsNullOrWhiteSpace($WorkDir)) { Join-Path $repoRoot 'out\msix' } else { $WorkDir }
+    $resolvedOutDir = if ([string]::IsNullOrWhiteSpace($OutDir)) {
+        Join-Path $repoRoot 'dist'
+    } else {
+        $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutDir)
+    }
+    $resolvedWorkDir = if ([string]::IsNullOrWhiteSpace($WorkDir)) {
+        Join-Path $repoRoot 'out\msix'
+    } else {
+        $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($WorkDir)
+    }
 
     $inputs = [ordered]@{}
     if (-not [string]::IsNullOrWhiteSpace($X64Exe)) {

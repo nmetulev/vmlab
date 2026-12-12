@@ -14,7 +14,7 @@ Only `vmlab setup`, `vmlab uninstall`, and building from a local `--source` ISO/
 
 ## Install with `vmlab.msixbundle` (x64 & Arm64, instant `PATH`)
 
-1. Download `vmlab.msixbundle` from [Releases](https://github.com/nmetulev/vmlab/releases) (one file works on both x64 and Arm64).
+1. Download `vmlab.msixbundle` from [Releases](https://github.com/nmetulev/vmlab/releases) (signed releases; one file works on both x64 and Arm64).
 2. Double-click `vmlab.msixbundle` and click **Install** in Windows App Installer.
    - `vmlab` appears in Windows **Installed Apps** and registers a `WindowsApps` execution alias, so `vmlab` works immediately in **already-open terminals** without restarting them.
 3. Run `vmlab setup` in any terminal (or open **vmlab** from the Start Menu and press Enter) and approve the admin prompt.
