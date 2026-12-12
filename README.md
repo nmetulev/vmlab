@@ -8,14 +8,13 @@ Think of it as Windows Sandbox, except you can run several VMs at once, script t
 Requires Windows 10 or 11 Pro, Enterprise, or Education (x64 or Arm64) with Hyper-V.
 
 1. **Install vmlab** (~3 seconds, one UAC prompt):
-   Download `vmlab-x64.exe` (or `vmlab-arm64.exe` on Arm64) from [Releases](https://github.com/nmetulev/vmlab/releases), [verify your download](docs/setup.md#manual-download-and-verification), and double-click it — or run:
-   ```powershell
-   .\vmlab-x64.exe setup
-   ```
-   Or install via `install.ps1` from any PowerShell terminal (prompts once for UAC and refreshes `PATH` in your current shell):
-   ```powershell
-   irm https://raw.githubusercontent.com/nmetulev/vmlab/main/install.ps1 | iex
-   ```
+   - **Universal installer (x64 & Arm64, instant `PATH`, signed releases):** Download `vmlab.msixbundle` from [Releases](https://github.com/nmetulev/vmlab/releases), double-click to install (adds `vmlab` to `PATH` in already-open terminals), then run `vmlab setup` (or open **vmlab** from Start Menu) to start the service.
+   - **PowerShell one-liner** (any PowerShell terminal; prompts once for UAC and refreshes `PATH` in your current shell):
+     ```powershell
+     irm https://raw.githubusercontent.com/nmetulev/vmlab/main/install.ps1 | iex
+     ```
+   - **Standalone exe:** Download `vmlab-x64.exe` (or `vmlab-arm64.exe`) from [Releases](https://github.com/nmetulev/vmlab/releases), [verify your download](docs/setup.md#manual-download-and-verification), and double-click it — or run `.\vmlab-x64.exe setup`.
+
    If Hyper-V is off, setup turns it on — restart your PC and run setup again.
 
 2. **Create your first base image** (takes 5–15 min):

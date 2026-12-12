@@ -336,6 +336,8 @@ static class Help
               --force   Delete existing vmlab VMs without asking you to run 'rm'
               --purge   Also delete base images and C:\ProgramData\vmlab
 
+            For MSIX installs, also remove 'vmlab' in Windows Installed Apps.
+
             Examples:
               vmlab uninstall
               vmlab uninstall --force

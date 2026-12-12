@@ -40,11 +40,17 @@ static partial class Program
     internal static bool ShouldPromptInteractiveInstall(string[] args, bool isInputRedirected, bool isOutputRedirected, Func<uint> getConsoleProcessCount) =>
         args.Length == 0 && !isInputRedirected && !isOutputRedirected && getConsoleProcessCount() == 1;
 
-    internal static int RunInteractiveInstall(TextReader input, TextWriter output, TextWriter error, Func<string[], int> runSetup)
+    internal static string InteractiveInstallPrompt(bool packaged) =>
+        packaged
+            ? $"Set up the vmlab background service (installs service to {Paths.Program})? [Y/n] "
+            : $"Install vmlab to {Paths.Program} and add 'vmlab' to PATH? [Y/n] ";
+
+    internal static int RunInteractiveInstall(TextReader input, TextWriter output, TextWriter error, Func<string[], int> runSetup, bool? packaged = null)
     {
+        bool isPackaged = packaged ?? Setup.IsPackaged();
         output.WriteLine($"vmlab {Version} - throwaway Windows VMs on Hyper-V");
         output.WriteLine();
-        output.Write($"Install vmlab to {Paths.Program} and add 'vmlab' to PATH? [Y/n] ");
+        output.Write(InteractiveInstallPrompt(isPackaged));
         output.Flush();
         var reply = input.ReadLine();
         int exitCode = 0;
