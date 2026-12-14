@@ -90,6 +90,7 @@ param(
 )
 
 & {
+    param([bool]$DirectFileInvocation)
     Set-StrictMode -Version Latest
     $ErrorActionPreference = 'Stop'
     $ProgressPreference = 'SilentlyContinue'
@@ -1957,9 +1958,12 @@ exit `$__exitCode
 
         if ($elevExitCode -eq 3010) {
             Write-Host (Get-VmlabNextStepMessage -Installed $false -RebootRequired -RerunCommand $rerunCommand)
+            $global:LASTEXITCODE = 3010
+            if ($DirectFileInvocation) { exit 3010 }
             return
         }
 
+        $global:LASTEXITCODE = 0
         $currentPath = [Environment]::GetEnvironmentVariable('PATH', 'Process')
         if ($null -eq $currentPath) { $currentPath = '' }
         $env:PATH = Add-VmlabPathEntry -CurrentPath $currentPath -Directory $installDir
@@ -2072,6 +2076,10 @@ exit `$__exitCode
             return
         }
         Write-Host (Get-VmlabNextStepMessage -Installed $false -RebootRequired:$needsHyperVRestart -RerunCommand $rerunCommand)
+        if ($needsHyperVRestart) {
+            $global:LASTEXITCODE = 3010
+            if ($DirectFileInvocation) { exit 3010 }
+        }
         return
     }
 
@@ -2085,4 +2093,4 @@ exit `$__exitCode
     $env:PATH = Add-VmlabPathEntry -CurrentPath $currentPath -Directory $installDir
 
     Write-Host (Get-VmlabNextStepMessage -Installed $true -Name $Name -Eval:$Eval -NeedsImage $needsImageAfterInstall -Arch $arch -SharedPc $sharedPcNextStep)
-}
+} ((-not [string]::IsNullOrWhiteSpace($PSCommandPath)) -and ($MyInvocation.InvocationName -ne '.'))

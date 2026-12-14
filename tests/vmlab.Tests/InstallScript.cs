@@ -3174,7 +3174,7 @@ foreach ($p in @(
     @{{ Name = 'Test-VmlabIsAdmin'; Body = 'function Test-VmlabIsAdmin {{ return $true }}' }},
     @{{ Name = 'Test-VmlabHyperVServicePresent'; Body = 'function Test-VmlabHyperVServicePresent {{ return $false }}' }},
     @{{ Name = 'Assert-VmlabDataDirTrusted'; Body = 'function Assert-VmlabDataDirTrusted {{ param([string]$DataDir) return $false }}' }},
-    @{{ Name = 'Get-VmlabDataDir'; Body = 'function Get-VmlabDataDir {{ return $script:mockDataDir }}' }},
+    @{{ Name = 'Get-VmlabDataDir'; Body = 'function Get-VmlabDataDir {{ return ''{workEsc}\pd\vmlab'' }}' }},
     @{{ Name = 'Assert-VmlabSignature'; Body = 'function Assert-VmlabSignature {{ param([string]$FilePath, [switch]$AllowUnsigned) }}' }},
     @{{ Name = 'New-VmlabStagingDir'; Body = 'function New-VmlabStagingDir {{ $d = Join-Path ''{workEsc}'' (''stg-'' + [guid]::NewGuid().ToString(''N'')); [void][IO.Directory]::CreateDirectory($d); $script:lastTempDir = $d; return $d }}' }},
     @{{ Name = 'Invoke-VmlabDownload'; Body = 'function Invoke-VmlabDownload {{ param([string]$Url, [string]$OutFile, [switch]$AsString, [string]$Repo, [string]$Tag, [string]$AssetName) if ($AsString) {{ return ""{stubHash}  vmlab-x64.exe`n{stubHash}  vmlab-arm64.exe`n"" }}; [IO.File]::Copy(''{stubEsc}'', $OutFile, $true) }}' }}
@@ -3189,12 +3189,33 @@ try {{
     $env:ProgramW6432 = Join-Path '{workEsc}' 'pf-direct'
     $env:PATH = 'C:\Windows\System32'
     $env:VMLAB_STUB_EXIT = '3010'
+    $global:LASTEXITCODE = 0
     $script:hostLog.Clear()
     $script:lastTempDir = ''
     & ([scriptblock]::Create($patched)) -Version 'v0.7.0-rc1'
+    $directLastExit = $global:LASTEXITCODE
     $directPath = $env:PATH
     $directTempGone = -not (Test-Path -LiteralPath $script:lastTempDir)
     $directMsg = ($script:hostLog -join ""`n"")
+
+    # M3: Direct -File invocation of install.ps1 exits process with 3010 on Hyper-V reboot.
+    $directFilePs1 = Join-Path '{workEsc}' 'patched-install.ps1'
+    [IO.File]::WriteAllText($directFilePs1, $patched, (New-Object Text.UTF8Encoding $true))
+    $env:ProgramW6432 = Join-Path '{workEsc}' 'pf-file'
+    $env:VMLAB_STUB_EXIT = '3010'
+    $curShell = (Get-Process -Id $PID).Path
+    $fPsi = New-Object Diagnostics.ProcessStartInfo $curShell
+    $fPsi.UseShellExecute = $false
+    $fPsi.CreateNoWindow = $true
+    $fPsi.RedirectStandardOutput = $true
+    $fPsi.RedirectStandardError = $true
+    $fPsi.Arguments = ""-NoProfile -NonInteractive -ExecutionPolicy Bypass -File `""$directFilePs1`"" -Version v0.7.0-rc1""
+    $fProc = [Diagnostics.Process]::Start($fPsi)
+    $fileOut = $fProc.StandardOutput.ReadToEnd()
+    $null = $fProc.StandardError.ReadToEnd()
+    $null = $fProc.WaitForExit(30000)
+    $fileExitCode = $fProc.ExitCode
+    $fProc.Dispose()
 
     $env:ProgramW6432 = Join-Path '{workEsc}' 'pf-boot'
     $env:PATH = 'C:\Windows\System32'
@@ -3227,9 +3248,12 @@ try {{
     uZeroOk = $uZeroOk
     uFailErr = $uFailErr
     rebootMsgUnit = $rebootMsgUnit
+    directLastExit = $directLastExit
     directPath = $directPath
     directTempGone = $directTempGone
     directMsg = $directMsg
+    fileExitCode = $fileExitCode
+    fileOut = $fileOut
     bootOutcome = $bootOutcome
     bootTempGone = $bootTempGone
     bootPath = $bootPath
@@ -3252,11 +3276,15 @@ try {{
                 Assert.Contains("Hyper-V enabled", res["rebootMsgUnit"]!.GetValue<string>());
                 Assert.Contains("After restarting", res["rebootMsgUnit"]!.GetValue<string>());
 
+                Assert.Equal(3010, res["directLastExit"]!.GetValue<int>());
                 Assert.Equal(@"C:\Windows\System32", res["directPath"]!.GetValue<string>());
                 Assert.True(res["directTempGone"]!.GetValue<bool>());
                 Assert.Contains("Hyper-V enabled", res["directMsg"]!.GetValue<string>());
                 Assert.Contains("After restarting", res["directMsg"]!.GetValue<string>());
                 Assert.DoesNotContain("vmlab is ready", res["directMsg"]!.GetValue<string>());
+
+                Assert.Equal(3010, res["fileExitCode"]!.GetValue<int>());
+                Assert.Contains("Hyper-V enabled", res["fileOut"]!.GetValue<string>());
 
                 Assert.Equal("reboot", res["bootOutcome"]!.GetValue<string>());
                 Assert.True(res["bootTempGone"]!.GetValue<bool>());

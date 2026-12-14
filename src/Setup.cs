@@ -7,6 +7,7 @@ using System.Security.Principal;
 using System.Text;
 using System.Text.RegularExpressions;
 using Microsoft.Win32;
+using Microsoft.Win32.SafeHandles;
 
 namespace Vmlab;
 
@@ -32,8 +33,19 @@ static partial class Setup
     const uint FsctlGetReparsePoint = 0x000900A8;
     const uint FileFlagBackupSemantics = 0x02000000;
     const uint FileFlagOpenReparsePoint = 0x00200000;
+    const uint GenericRead = 0x80000000;
+    const uint FileShareRead = 0x00000001;
     const uint FileShareAll = 0x00000007;
     const uint OpenExisting = 3;
+    const int FileAttributeTagInfoClass = 9;
+    const uint VolumeNameNt = 0x2;
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct FileAttributeTagInfo
+    {
+        public uint FileAttributes;
+        public uint ReparseTag;
+    }
 
     // Native WIN32_FIND_DATAW uses 4-byte aligned FILETIME pairs (sizeof == 592, dwReserved0 at offset 36).
     [StructLayout(LayoutKind.Sequential, Pack = 4)]
@@ -370,8 +382,6 @@ static partial class Setup
 
     internal const int ExitRebootRequired = 3010;
 
-    internal sealed record ServiceUpgradeResult(bool StoppedService, bool ServiceWasRunning);
-
     internal sealed record ServiceUpgradeOps(
         string ProgramDir,
         string ExePath,
@@ -388,8 +398,10 @@ static partial class Setup
         Action StartService,
         Func<bool> WaitForRunning,
         Func<string?> PingServiceVersion,
+        Action? DeleteService = null,
         Action? OnStoppedBeforeSwap = null,
         Action? OnSwappedBeforeStart = null,
+        Action<string>? SweepBackups = null,
         Action<string>? Log = null,
         Action<string, string>? MoveFile = null,
         Action<string, string>? MoveDirectory = null);
@@ -457,7 +469,7 @@ static partial class Setup
     // Stages the new executable and complete script set before stopping the running service, tracks both moved-aside
     // backups explicitly, verifies the restarted service answers a versioned ping, and rolls back both exe and scripts
     // + restarts the previous service if publishing, startup, or ping verification fails.
-    internal static ServiceUpgradeResult UpgradeService(ServiceUpgradeOps ops)
+    internal static void UpgradeService(ServiceUpgradeOps ops)
     {
         Directory.CreateDirectory(ops.ProgramDir);
         // Preserve any *.old recovery backups until the new service passes versioned ping.
@@ -478,7 +490,9 @@ static partial class Setup
         bool hadBackup = false;
         bool placedNewExe = false;
         bool placedNewScripts = false;
+        bool createdService = false;
         bool startedService = false;
+        bool committed = false;
 
         try
         {
@@ -545,6 +559,7 @@ static partial class Setup
                 {
                     ops.CreateService();
                     serviceExists = true;
+                    createdService = true;
                 }
 
                 bool mustStart = stoppedService || !ops.IsServiceRunning();
@@ -567,14 +582,13 @@ static partial class Setup
                         throw new InvalidOperationException($"the vmlab service responded with version '{ver}' instead of expected '{ops.ExpectedVersion}'.");
                 }
 
-                if (backupExe is not null) { TryDelete(backupExe); backupExe = null; }
-                if (backupScripts is not null) { TryDeleteDir(backupScripts); backupScripts = null; }
-                SweepProgramTemps(ops.ProgramDir, includeOldBackups: true);
-                return new ServiceUpgradeResult(stoppedService, serviceWasRunning);
+                // Versioned ping passed: commit point reached. Do not roll back on post-commit cleanup errors.
+                committed = true;
             }
-            catch (Exception ex) when (hadBackup || stoppedService || placedNewExe || placedNewScripts || startedService)
+            catch (Exception ex) when (hadBackup || stoppedService || placedNewExe || placedNewScripts || createdService || startedService)
             {
-                bool canRestorePrevious = hadBackup || stoppedService;
+                bool canRestorePrevious = hadBackup || (stoppedService && serviceWasRunning);
+                bool restoredPreviousService = false;
                 var rollbackErrors = new List<string>();
                 try
                 {
@@ -586,58 +600,86 @@ static partial class Setup
                 }
                 catch (Exception re) { rollbackErrors.Add($"stopping failed service: {re.Message}"); }
 
-                if (backupExe is not null)
+                // Only restore or remove live files once the failed service is confirmed stopped (avoids mutating
+                // exe/scripts underneath a still-running service and preserves *.old recovery backups).
+                if (rollbackErrors.Count == 0)
                 {
-                    try
+                    if (backupExe is not null)
                     {
-                        RemoveOrMoveAsideFile(ops.ExePath, $"{ops.ExePath}.{tag}.failed", moveFile);
-                        moveFile(backupExe, ops.ExePath);
-                        backupExe = null;
+                        try
+                        {
+                            RemoveOrMoveAsideFile(ops.ExePath, $"{ops.ExePath}.{tag}.failed", moveFile);
+                            moveFile(backupExe, ops.ExePath);
+                            backupExe = null;
+                        }
+                        catch (Exception re) { rollbackErrors.Add($"restoring vmlab.exe: {re.Message}"); }
                     }
-                    catch (Exception re) { rollbackErrors.Add($"restoring vmlab.exe: {re.Message}"); }
-                }
-                else if (placedNewExe)
-                {
-                    try { RemoveOrMoveAsideFile(ops.ExePath, $"{ops.ExePath}.{tag}.failed", moveFile); }
-                    catch (Exception re) { rollbackErrors.Add($"cleaning failed vmlab.exe: {re.Message}"); }
-                }
+                    else if (placedNewExe)
+                    {
+                        try { RemoveOrMoveAsideFile(ops.ExePath, $"{ops.ExePath}.{tag}.failed", moveFile); }
+                        catch (Exception re) { rollbackErrors.Add($"cleaning failed vmlab.exe: {re.Message}"); }
+                    }
 
-                if (backupScripts is not null)
-                {
-                    try
+                    if (backupScripts is not null)
                     {
-                        RemoveOrMoveAsideDir(ops.ScriptsDir, $"{ops.ScriptsDir}.{tag}.failed", moveDir);
-                        moveDir(backupScripts, ops.ScriptsDir);
-                        backupScripts = null;
+                        try
+                        {
+                            RemoveOrMoveAsideDir(ops.ScriptsDir, $"{ops.ScriptsDir}.{tag}.failed", moveDir);
+                            moveDir(backupScripts, ops.ScriptsDir);
+                            backupScripts = null;
+                        }
+                        catch (Exception re) { rollbackErrors.Add($"restoring scripts: {re.Message}"); }
                     }
-                    catch (Exception re) { rollbackErrors.Add($"restoring scripts: {re.Message}"); }
-                }
-                else if (placedNewScripts)
-                {
-                    try { RemoveOrMoveAsideDir(ops.ScriptsDir, $"{ops.ScriptsDir}.{tag}.failed", moveDir); }
-                    catch (Exception re) { rollbackErrors.Add($"cleaning failed scripts: {re.Message}"); }
-                }
+                    else if (placedNewScripts)
+                    {
+                        try { RemoveOrMoveAsideDir(ops.ScriptsDir, $"{ops.ScriptsDir}.{tag}.failed", moveDir); }
+                        catch (Exception re) { rollbackErrors.Add($"cleaning failed scripts: {re.Message}"); }
+                    }
 
-                // Never start the service if stopping or restoring exe/scripts failed (avoids running mixed versions).
-                if (canRestorePrevious && rollbackErrors.Count == 0 && ops.ServiceExists() && File.Exists(ops.ExePath))
-                {
-                    try
+                    if (createdService && !hadBackup)
                     {
-                        ops.Log?.Invoke("Restoring previous vmlab service");
-                        ops.StartService();
-                        if (!ops.WaitForRunning())
-                            rollbackErrors.Add("previous vmlab service did not reach RUNNING");
-                        else if (string.IsNullOrEmpty(ops.PingServiceVersion()))
-                            rollbackErrors.Add("previous vmlab service did not respond to ping");
+                        try { ops.DeleteService?.Invoke(); }
+                        catch (Exception re) { rollbackErrors.Add($"removing failed service: {re.Message}"); }
                     }
-                    catch (Exception re) { rollbackErrors.Add($"restarting previous service: {re.Message}"); }
+
+                    // Never start the service if stopping or restoring exe/scripts failed (avoids running mixed versions).
+                    if (canRestorePrevious && rollbackErrors.Count == 0 && ops.ServiceExists() && File.Exists(ops.ExePath))
+                    {
+                        try
+                        {
+                            ops.Log?.Invoke("Restoring previous vmlab service");
+                            ops.StartService();
+                            if (!ops.WaitForRunning())
+                                rollbackErrors.Add("previous vmlab service did not reach RUNNING");
+                            else if (string.IsNullOrEmpty(ops.PingServiceVersion()))
+                                rollbackErrors.Add("previous vmlab service did not respond to ping");
+                            else
+                                restoredPreviousService = true;
+                        }
+                        catch (Exception re) { rollbackErrors.Add($"restarting previous service: {re.Message}"); }
+                    }
                 }
 
                 if (rollbackErrors.Count > 0)
                     throw new InvalidOperationException($"{ex.Message} ({(canRestorePrevious ? "rollback" : "cleanup")} also failed: {string.Join("; ", rollbackErrors)})", ex);
-                if (canRestorePrevious)
+                if (restoredPreviousService)
                     throw new InvalidOperationException($"{ex.Message} Restored the previous vmlab service.", ex);
                 throw;
+            }
+
+            if (committed)
+            {
+                try
+                {
+                    if (backupExe is not null) TryDelete(backupExe);
+                    if (backupScripts is not null) TryDeleteDir(backupScripts);
+                    if (ops.SweepBackups is not null) ops.SweepBackups(ops.ProgramDir);
+                    else SweepProgramTemps(ops.ProgramDir, includeOldBackups: true);
+                }
+                catch (Exception ce)
+                {
+                    ops.Log?.Invoke($"Warning: post-upgrade backup cleanup failed ({ce.Message})");
+                }
             }
         }
         finally
@@ -664,13 +706,84 @@ static partial class Setup
             if (QueryFullProcessImageNameW(GetCurrentProcess(), 0, p, &len) && len > 0)
                 return new string((char*)p, 0, (int)len);
         }
-        return Environment.ProcessPath!;
+        throw new InvalidOperationException($"could not resolve current executable path (Win32 error {Marshal.GetLastWin32Error()})");
     }
 
-    internal static FileStream OpenPinnedExecutable(string exePath)
+    static unsafe string FinalNtPath(SafeFileHandle handle)
     {
-        AssertRealExecutable(exePath);
-        return new FileStream(exePath, FileMode.Open, FileAccess.Read, FileShare.Read);
+        uint len = 32768;
+        var buf = new ushort[len];
+        fixed (ushort* p = buf)
+        {
+            uint ret = GetFinalPathNameByHandleW(handle, p, len, VolumeNameNt);
+            if (ret == 0 || ret >= len)
+                throw new InvalidOperationException($"could not verify pinned executable path (Win32 error {Marshal.GetLastWin32Error()})");
+            return new string((char*)p, 0, (int)ret);
+        }
+    }
+
+    static unsafe string CurrentMappedImageNtPath()
+    {
+        var mod = GetModuleHandleW(null);
+        if (mod == 0)
+            throw new InvalidOperationException($"could not resolve running module handle (Win32 error {Marshal.GetLastWin32Error()})");
+        uint len = 32768;
+        var buf = new ushort[len];
+        fixed (ushort* p = buf)
+        {
+            uint ret = K32GetMappedFileNameW(GetCurrentProcess(), mod, p, len);
+            if (ret == 0 || ret >= len)
+                throw new InvalidOperationException($"could not resolve running image NT path (Win32 error {Marshal.GetLastWin32Error()})");
+            return new string((char*)p, 0, (int)ret);
+        }
+    }
+
+    // Opens the executable without following reparse points, checks attributes directly on the open handle (closing
+    // check-then-open symlink races), holds FILE_SHARE_READ only (blocking write/delete/rename), and optionally
+    // verifies the open handle's final NT path matches the running process's live mapped image.
+    internal static unsafe FileStream OpenPinnedExecutable(string exePath, bool verifyMappedImage = false)
+    {
+        var rawHandle = CreateFileW(exePath, GenericRead, FileShareRead, 0, OpenExisting, FileFlagOpenReparsePoint, 0);
+        if (rawHandle == new nint(-1))
+            throw new IOException($"could not open executable '{exePath}' (Win32 error {Marshal.GetLastWin32Error()})");
+        var handle = new SafeFileHandle(rawHandle, ownsHandle: true);
+        FileStream? fs = null;
+        try
+        {
+            FileAttributeTagInfo tagInfo;
+            if (!GetFileInformationByHandleEx(handle, FileAttributeTagInfoClass, &tagInfo, (uint)sizeof(FileAttributeTagInfo)))
+                throw new IOException($"could not inspect attributes of '{exePath}' (Win32 error {Marshal.GetLastWin32Error()})");
+
+            if ((tagInfo.FileAttributes & (uint)FileAttributes.ReparsePoint) != 0)
+            {
+                if (!IsBenignFileReparseTag(tagInfo.ReparseTag))
+                    throw new InvalidOperationException($"refusing to copy reparse point '{exePath}' as the vmlab service binary");
+                // Transparent backing reparse points (CompactOS WOF / OneDrive) must be opened without
+                // FILE_FLAG_OPEN_REPARSE_POINT so reads transparently hydrate/decompress the file bytes.
+                handle.Dispose();
+                var backed = CreateFileW(exePath, GenericRead, FileShareRead, 0, OpenExisting, 0, 0);
+                if (backed == new nint(-1))
+                    throw new IOException($"could not open backed executable '{exePath}' (Win32 error {Marshal.GetLastWin32Error()})");
+                handle = new SafeFileHandle(backed, ownsHandle: true);
+            }
+
+            if (verifyMappedImage)
+            {
+                var openedNtPath = FinalNtPath(handle);
+                var mappedNtPath = CurrentMappedImageNtPath();
+                if (!openedNtPath.Equals(mappedNtPath, StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidOperationException($"refusing to copy '{exePath}': executable on disk no longer matches the running vmlab image");
+            }
+
+            fs = new FileStream(handle, FileAccess.Read);
+            return fs;
+        }
+        catch
+        {
+            if (fs is not null) fs.Dispose();
+            else handle.Dispose();
+            throw;
+        }
     }
 
     internal static void CopyStreamToFile(Stream src, string dst)
@@ -691,10 +804,10 @@ static partial class Setup
             return Elevate(BuildInstallElevateArgs(a, WindowsIdentity.GetCurrent().User!.Value, packaged), livePackaged);
         using var one = OneAtATime();
 
-        // Resolve and pin our own executable immediately at elevated entry (read-only, no write/delete/rename share)
-        // so standalone runs from user-writable folders cannot be rename-swapped during preflight checks.
+        // Resolve and pin our own executable immediately at elevated entry (read-only, no write/delete/rename share,
+        // verified against the live mapped image) so standalone runs from user-writable folders cannot be swapped.
         var self = CurrentProcessImagePath();
-        using var selfStream = OpenPinnedExecutable(self);
+        using var selfStream = OpenPinnedExecutable(self, verifyMappedImage: true);
 
         var sid = userSid ?? (user is not null ? new NTAccount(user).Translate(typeof(SecurityIdentifier)).Value : WindowsIdentity.GetCurrent().User!.Value);
         if (((string?)Registry.GetValue(@"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion", "EditionID", null) ?? "").StartsWith("Core", StringComparison.OrdinalIgnoreCase))
@@ -719,7 +832,7 @@ static partial class Setup
         bool newExe = !SameFile(selfStream, Paths.Exe);
         bool updateScripts = newExe || !ScriptsUpToDate(Paths.Scripts);
 
-        _ = UpgradeService(new ServiceUpgradeOps(
+        UpgradeService(new ServiceUpgradeOps(
             ProgramDir: Paths.Program,
             ExePath: Paths.Exe,
             ScriptsDir: Paths.Scripts,
@@ -744,6 +857,7 @@ static partial class Setup
             StartService: () => Run(SysExe("sc.exe"), "start vmlab", check: false),
             WaitForRunning: () => WaitFor("RUNNING"),
             PingServiceVersion: () => WaitForServicePing(PingServiceOnce, () => IsServiceRunning("vmlab"), TimeSpan.FromSeconds(15)),
+            DeleteService: () => Run(SysExe("sc.exe"), "delete vmlab", check: false),
             OnStoppedBeforeSwap: () => RepairInterruptedResets(),
             OnSwappedBeforeStart: () => { if (newExe) RemoveStandbyVms(); },
             Log: Say));
@@ -1194,15 +1308,6 @@ static partial class Setup
         return hashA.AsSpan().SequenceEqual(SHA256.HashData(fb));
     }
 
-    static bool FileMatchesStream(string path, Stream resource)
-    {
-        if (!File.Exists(path) || new FileInfo(path).Length != resource.Length) return false;
-        resource.Position = 0;
-        var resHash = SHA256.HashData(resource);
-        using var existing = File.OpenRead(path);
-        return SHA256.HashData(existing).AsSpan().SequenceEqual(resHash);
-    }
-
     internal static bool ScriptsUpToDate(string dir)
     {
         if (!Directory.Exists(dir)) return false;
@@ -1210,7 +1315,7 @@ static partial class Setup
         foreach (var res in asm.GetManifestResourceNames().Where(n => n.StartsWith("scripts.")))
         {
             using var s = asm.GetManifestResourceStream(res)!;
-            if (!FileMatchesStream(Path.Combine(dir, res["scripts.".Length..]), s)) return false;
+            if (!SameFile(s, Path.Combine(dir, res["scripts.".Length..]))) return false;
         }
         return true;
     }
@@ -1223,7 +1328,7 @@ static partial class Setup
         {
             using var s = asm.GetManifestResourceStream(res)!;
             var dst = Path.Combine(dir, res["scripts.".Length..]);
-            if (FileMatchesStream(dst, s)) continue;
+            if (SameFile(s, dst)) continue;
             s.Position = 0;
             var tmp = $"{dst}.{Guid.NewGuid():N}.tmp";
             try
@@ -1404,6 +1509,19 @@ static partial class Setup
     [return: MarshalAs(UnmanagedType.Bool)]
     private static unsafe partial bool QueryFullProcessImageNameW(nint hProcess, uint dwFlags, ushort* lpExeName, uint* lpdwSize);
 
+    [LibraryImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static unsafe partial bool GetFileInformationByHandleEx(SafeFileHandle hFile, int fileInformationClass, void* lpFileInformation, uint dwBufferSize);
+
+    [LibraryImport("kernel32.dll", SetLastError = true)]
+    private static unsafe partial uint GetFinalPathNameByHandleW(SafeFileHandle hFile, ushort* lpszFilePath, uint cchFilePath, uint dwFlags);
+
+    [LibraryImport("kernel32.dll", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
+    private static partial nint GetModuleHandleW(string? lpModuleName);
+
+    [LibraryImport("kernel32.dll", SetLastError = true)]
+    private static unsafe partial uint K32GetMappedFileNameW(nint hProcess, nint lpv, ushort* lpFilename, uint nSize);
+
     [LibraryImport("kernel32.dll")]
     private static unsafe partial int GetCurrentPackageFullName(uint* packageFullNameLength, char* packageFullName);
 
@@ -1417,7 +1535,7 @@ static partial class Setup
     [return: MarshalAs(UnmanagedType.Bool)]
     private static partial bool FindClose(nint hFindFile);
 
-    [LibraryImport("kernel32.dll", StringMarshalling = StringMarshalling.Utf16)]
+    [LibraryImport("kernel32.dll", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
     private static partial nint CreateFileW(
         string lpFileName,
         uint dwDesiredAccess,

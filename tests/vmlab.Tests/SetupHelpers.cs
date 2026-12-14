@@ -301,6 +301,7 @@ public class SetupHelpers
                 StartService: Start,
                 WaitForRunning: WaitForRunning,
                 PingServiceVersion: Ping,
+                DeleteService: () => Exists = false,
                 MoveFile: moveFile,
                 MoveDirectory: moveDir);
     }
@@ -324,9 +325,8 @@ public class SetupHelpers
                 },
             };
 
-            var res = Setup.UpgradeService(ops);
-            Assert.True(res.StoppedService);
-            Assert.True(res.ServiceWasRunning);
+            Setup.UpgradeService(ops);
+            Assert.True(svc.StopCount >= 1);
             Assert.True(sawBackupsDuringPing, "backups must be retained until versioned ping succeeds");
             svc.AssertHealthyVersion("0.7.0-rc1");
         }
@@ -447,7 +447,8 @@ public class SetupHelpers
     [Fact]
     public void UpgradeServiceFreshInstallPingFailureCleansUpAndRetryStillVerifiesPing()
     {
-        // H1 regression: a failed fresh-install ping must stop the service and remove placed files,
+        // H1 + M1 regression: a failed fresh-install ping must stop and delete the newly created service and remove
+        // placed files, a retry with an orphaned stopped service must never falsely claim "Restored the previous vmlab service.",
         // and a no-swap retry against an unverified running service must still run PingServiceVersion.
         var tmp = Directory.CreateTempSubdirectory("vmlab-upg-fresh-").FullName;
         try
@@ -464,8 +465,16 @@ public class SetupHelpers
             Assert.Contains("did not respond to ping", ex.Message);
             Assert.DoesNotContain("Restored the previous", ex.Message);
             Assert.False(svc.Running, "failed fresh install must stop the unverified service");
+            Assert.False(svc.Exists, "failed fresh install must delete the newly created SCM service");
             Assert.False(File.Exists(svc.ExePath), "failed fresh install must clean up placed exe");
             Assert.False(Directory.Exists(svc.ScriptsDir), "failed fresh install must clean up placed scripts");
+
+            // Orphaned stopped SCM entry with no previous exe/scripts: a failed retry must not claim previous service was restored.
+            svc.Exists = true;
+            var exOrphan = Assert.Throws<InvalidOperationException>(() => Setup.UpgradeService(ops));
+            Assert.DoesNotContain("Restored the previous", exOrphan.Message);
+            Assert.False(File.Exists(svc.ExePath));
+            Assert.False(Directory.Exists(svc.ScriptsDir));
 
             // Even if files + running service already exist (no-swap retry), ping verification MUST still run.
             var svc2 = new FakeInstalledService(tmp + "-retry", "0.7.0-rc1");
@@ -479,6 +488,55 @@ public class SetupHelpers
             try { Directory.Delete(tmp, true); } catch { }
             try { Directory.Delete(tmp + "-retry", true); } catch { }
         }
+    }
+
+    [Fact]
+    public void UpgradeServiceRollbackDoesNotTouchFilesWhenRollbackStopFails()
+    {
+        // Round-2 H1 regression: if StopService() fails during rollback, rollback MUST leave live exe, scripts,
+        // and *.old backups untouched rather than mutating files underneath a still-running service.
+        var tmp = Directory.CreateTempSubdirectory("vmlab-upg-r2h1-").FullName;
+        try
+        {
+            var svc = new FakeInstalledService(tmp, "0.6.0");
+            svc.OverridePingForVersion = ver => ver == "0.7.0-rc1" ? null : ver;
+            int stopCalls = 0;
+            var ops = svc.BuildUpgradeOps("0.7.0-rc1") with
+            {
+                StopService = () => ++stopCalls == 1 ? svc.Stop() : false,
+            };
+
+            var ex = Assert.Throws<InvalidOperationException>(() => Setup.UpgradeService(ops));
+            Assert.Contains("could not stop failed service before rollback", ex.Message);
+            Assert.Equal("version=0.7.0-rc1", File.ReadAllText(svc.ExePath));
+            Assert.Equal("core=0.7.0-rc1", File.ReadAllText(Path.Combine(svc.ScriptsDir, "vmlab-core.ps1")));
+            Assert.Single(Directory.GetFiles(svc.ProgramDir, "vmlab.exe.*.old"));
+            Assert.Single(Directory.GetDirectories(svc.ProgramDir, "scripts.*.old"));
+        }
+        finally { try { Directory.Delete(tmp, true); } catch { } }
+    }
+
+    [Fact]
+    public void UpgradeServicePostPingCleanupFailureDoesNotRollBackVerifiedService()
+    {
+        // Round-2 H2 regression: once versioned ping passes (commit point), a failure during post-ping backup sweep
+        // must NOT roll back or delete the verified running service.
+        var tmp = Directory.CreateTempSubdirectory("vmlab-upg-r2h2-").FullName;
+        try
+        {
+            var svc = new FakeInstalledService(tmp, "0.6.0");
+            var logs = new List<string>();
+            var ops = svc.BuildUpgradeOps("0.7.0-rc1") with
+            {
+                SweepBackups = _ => throw new IOException("simulated transient AV lock during post-commit sweep"),
+                Log = logs.Add,
+            };
+
+            Setup.UpgradeService(ops);
+            Assert.Contains(logs, l => l.Contains("post-upgrade backup cleanup failed", StringComparison.OrdinalIgnoreCase));
+            svc.AssertHealthyVersion("0.7.0-rc1");
+        }
+        finally { try { Directory.Delete(tmp, true); } catch { } }
     }
 
     [Fact]
@@ -548,23 +606,36 @@ public class SetupHelpers
         var tmp = Directory.CreateTempSubdirectory("vmlab-upg-m4-").FullName;
         try
         {
-            // 1. Real running-exe (SEC_IMAGE) lock during rollback triggers .failed move-aside fallback and still restores v1.
+            // 1. Standalone running-exe (SEC_IMAGE) lock during rollback triggers .failed move-aside fallback and still restores v1.
             var svc1 = new FakeInstalledService(Path.Combine(tmp, "c1"), "0.6.0");
-            var hostExe = Path.Combine(AppContext.BaseDirectory, "vmlab.exe");
-            Assert.True(File.Exists(hostExe), $"expected built vmlab.exe apphost at {hostExe}");
+            var waiterSrc = Path.Combine(tmp, "Waiter.cs");
+            var waiterExe = Path.Combine(tmp, "waiter.exe");
+            File.WriteAllText(waiterSrc, "using System; class Waiter { static int Main() { Console.WriteLine(\"@ready\"); Console.Out.Flush(); Console.In.ReadLine(); return 0; } }");
+            var winDir = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
+            var csc = new[] { "FrameworkArm64", "Framework64", "Framework" }
+                .Select(f => Path.Combine(winDir, "Microsoft.NET", f, @"v4.0.30319\csc.exe"))
+                .FirstOrDefault(File.Exists);
+            Assert.False(string.IsNullOrEmpty(csc), "Could not locate inbox .NET Framework csc.exe");
+            using (var cp = Process.Start(new ProcessStartInfo(csc!, $"/nologo /t:exe /out:\"{waiterExe}\" \"{waiterSrc}\"") { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true })!)
+            {
+                var cOut = cp.StandardOutput.ReadToEnd();
+                var cErr = cp.StandardError.ReadToEnd();
+                cp.WaitForExit(15_000);
+                Assert.True(cp.ExitCode == 0, $"csc failed ({cp.ExitCode}): {cOut} {cErr}");
+            }
             Process? runningNewExe = null;
             try
             {
                 var ops1 = svc1.BuildUpgradeOps(
                     "0.7.0-rc1",
-                    stageExe: dst => File.Copy(hostExe, dst, overwrite: true)) with
+                    stageExe: dst => File.Copy(waiterExe, dst, overwrite: true)) with
                 {
                     StartService = () =>
                     {
-                        // On v2 (real PE binary), launch 'vmlab mcp' so Windows holds a genuine SEC_IMAGE lock on ExePath.
+                        // On v2 (standalone PE binary), launch and wait for @ready so Windows holds a live SEC_IMAGE lock.
                         if (new FileInfo(svc1.ExePath).Length > 1024)
                         {
-                            runningNewExe = Process.Start(new ProcessStartInfo(svc1.ExePath, "mcp")
+                            runningNewExe = Process.Start(new ProcessStartInfo(svc1.ExePath)
                             {
                                 UseShellExecute = false,
                                 CreateNoWindow = true,
@@ -572,6 +643,7 @@ public class SetupHelpers
                                 RedirectStandardOutput = true,
                                 RedirectStandardError = true,
                             })!;
+                            Assert.Equal("@ready", runningNewExe.StandardOutput.ReadLine());
                             return;
                         }
                         svc1.Start();
@@ -581,6 +653,8 @@ public class SetupHelpers
                 };
                 var ex1 = Assert.Throws<InvalidOperationException>(() => Setup.UpgradeService(ops1));
                 Assert.Contains("Restored the previous vmlab service", ex1.Message);
+                Assert.NotNull(runningNewExe);
+                Assert.False(runningNewExe!.HasExited, "standalone PE process must remain running across rollback so SEC_IMAGE lock was truly exercised");
                 Assert.Equal("0.6.0", svc1.Ping());
                 Assert.Equal("version=0.6.0", File.ReadAllText(svc1.ExePath));
                 Assert.NotEmpty(Directory.GetFiles(svc1.ProgramDir, "vmlab.exe.*.failed"));
@@ -597,6 +671,7 @@ public class SetupHelpers
 
             // 2. Scripts-only swap (UpdateExe = false, UpdateScripts = true) upgrades scripts cleanly without replacing exe.
             var svc2 = new FakeInstalledService(Path.Combine(tmp, "c2"), "0.6.0");
+            int svc2StopsBefore = svc2.StopCount;
             var scriptsOnlyOps = svc2.BuildUpgradeOps(
                 "0.6.0",
                 stageScripts: dir =>
@@ -606,8 +681,8 @@ public class SetupHelpers
                     File.WriteAllText(Path.Combine(dir, "guest-helper.ps1"), "helper=patched");
                     File.WriteAllText(Path.Combine(dir, "job-worker.ps1"), "worker=patched");
                 }) with { UpdateExe = false, UpdateScripts = true };
-            var res2 = Setup.UpgradeService(scriptsOnlyOps);
-            Assert.True(res2.StoppedService);
+            Setup.UpgradeService(scriptsOnlyOps);
+            Assert.Equal(svc2StopsBefore + 1, svc2.StopCount);
             Assert.Equal("helper=patched", File.ReadAllText(Path.Combine(svc2.ScriptsDir, "guest-helper.ps1")));
             Assert.Equal("0.6.0", svc2.Ping());
             svc2.AssertNoLeftoverTemps();
@@ -615,14 +690,11 @@ public class SetupHelpers
             // 3. No-op when running (doesn't stop) vs no-op when stopped (starts and pings).
             var svc3 = new FakeInstalledService(Path.Combine(tmp, "c3"), "0.7.0-rc1");
             int stopsBefore = svc3.StopCount;
-            var res3a = Setup.UpgradeService(svc3.BuildUpgradeOps("0.7.0-rc1") with { UpdateExe = false, UpdateScripts = false });
-            Assert.False(res3a.StoppedService);
+            Setup.UpgradeService(svc3.BuildUpgradeOps("0.7.0-rc1") with { UpdateExe = false, UpdateScripts = false });
             Assert.Equal(stopsBefore, svc3.StopCount);
 
             svc3.Stop();
-            var res3b = Setup.UpgradeService(svc3.BuildUpgradeOps("0.7.0-rc1") with { UpdateExe = false, UpdateScripts = false });
-            Assert.False(res3b.StoppedService);
-            Assert.False(res3b.ServiceWasRunning);
+            Setup.UpgradeService(svc3.BuildUpgradeOps("0.7.0-rc1") with { UpdateExe = false, UpdateScripts = false });
             Assert.True(svc3.Running);
             Assert.Equal("0.7.0-rc1", svc3.Ping());
 
@@ -658,11 +730,13 @@ public class SetupHelpers
                 Assert.True(Setup.SameFile(pinned, dstBin));
             }
 
-            // Also verify CurrentProcessImagePath returns an existing file and opens cleanly with OpenPinnedExecutable.
+            // Also verify CurrentProcessImagePath matches the mapped image and rejects an unrelated file under verifyMappedImage.
             var currentExe = Setup.CurrentProcessImagePath();
             Assert.True(File.Exists(currentExe));
-            using (var selfPinned = Setup.OpenPinnedExecutable(currentExe))
+            using (var selfPinned = Setup.OpenPinnedExecutable(currentExe, verifyMappedImage: true))
                 Assert.True(selfPinned.Length > 0);
+            var mismatchEx = Assert.Throws<InvalidOperationException>(() => Setup.OpenPinnedExecutable(srcBin, verifyMappedImage: true));
+            Assert.Contains("no longer matches the running vmlab image", mismatchEx.Message);
 
             // L3: ExtractScripts + ScriptsUpToDate
             var scriptsDir = Path.Combine(tmp, "scripts");

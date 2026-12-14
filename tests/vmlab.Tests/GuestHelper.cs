@@ -541,6 +541,7 @@ public class GuestHelper
                   $null = $picked.P.WaitForExit(15000)
                   $firstExit = $picked.P.ExitCode
                   $refillHash = if ($script:spares.Count -gt 0) { $script:spares.Peek().WorkerHash } else { '' }
+                  Wait-Process -Id $v1SparePid -Timeout 5 -ErrorAction SilentlyContinue
                   $oldExited = $null -eq (Get-Process -Id $v1SparePid -ErrorAction SilentlyContinue)
 
                   Stop-AllSpares
@@ -675,7 +676,21 @@ public class GuestHelper
                   $disabledTaskOk = & $ensureSb $mockInit $hBytes $wV2Bytes $expectedCombinedV2 $hFileHash $wV2Hash 'conhost.exe' '--headless' 5
                   $afterPingPid = $script:spares.Peek().P.Id
                   $afterPingHash = $script:spares.Peek().WorkerHash
+                  Wait-Process -Id $v1Pid -Timeout 5 -ErrorAction SilentlyContinue
                   $v1GoneAfterPing = $null -eq (Get-Process -Id $v1Pid -ErrorAction SilentlyContinue)
+
+                  # 1b. L3: Modifying guest-helper.ps1 on disk MUST NOT change Invoke-HelperPing's pinned $script:loadedHelperHash,
+                  # so Ensure-FastHelper with a Disabled task refuses to falsely converge on a helper-only update.
+                  $hBytesNew = [Text.Encoding]::UTF8.GetBytes(([IO.File]::ReadAllText('{{tmpHelperEsc}}') + "`n# helper-v2"))
+                  $shaH = [Security.Cryptography.SHA256]::Create()
+                  $hNewHash = ([BitConverter]::ToString($shaH.ComputeHash($hBytesNew)).Replace('-', '')).Substring(0, 16)
+                  $shaH.Dispose()
+                  $expectedCombinedNewHelper = "$hNewHash-$wV2Hash"
+                  [IO.File]::WriteAllBytes('{{tmpHelperEsc}}', $hBytesNew)
+                  $pingAfterHelperEdit = (Invoke-HelperPing)['ver']
+                  $helperUpdateDisabledOk = & $ensureSb $mockInit $hBytesNew $wV2Bytes $expectedCombinedNewHelper $hNewHash $wV2Hash 'conhost.exe' '--headless' 5
+                  # Restore original tmpHelper for remaining checks.
+                  [IO.File]::WriteAllBytes('{{tmpHelperEsc}}', $hBytes)
 
                   # 2. M5: Ensure-Spares 1 directly evicts stale spare on worker update (v2 -> v3) before any job runs.
                   [IO.File]::WriteAllText('{{tmpWorkerEsc}}', '{{workerV3Esc}}', (New-Object Text.UTF8Encoding $false))
@@ -683,6 +698,7 @@ public class GuestHelper
                   Ensure-Spares 1
                   $afterEnsurePid = $script:spares.Peek().P.Id
                   $afterEnsureHash = $script:spares.Peek().WorkerHash
+                  Wait-Process -Id $afterPingPid -Timeout 5 -ErrorAction SilentlyContinue
                   $v2GoneAfterEnsure = $null -eq (Get-Process -Id $afterPingPid -ErrorAction SilentlyContinue)
 
                   # 3. L4 + M5: Missing worker falls back to helper-only hash; empty WorkerHash ('') is never treated as a match.
@@ -700,24 +716,27 @@ public class GuestHelper
                   } finally {
                     Set-Item Function:\Get-ShortSha256 -Value $origFn
                   }
+                  Wait-Process -Id $fakePid -Timeout 5 -ErrorAction SilentlyContinue
                   $emptyHashEvicted = ($script:spares.Count -eq 0) -and ($null -eq (Get-Process -Id $fakePid -ErrorAction SilentlyContinue))
 
                   Stop-AllSpares
                   @{
-                    disabledTaskOk    = [bool]$disabledTaskOk
-                    v1ReplacedByPing  = ($afterPingPid -ne $v1Pid)
-                    v1GoneAfterPing   = $v1GoneAfterPing
-                    afterPingHash     = $afterPingHash
-                    expectedW2Hash    = $wV2Hash
-                    helperVerFile     = (Get-Content -LiteralPath "$out\helper.ver" -Raw).Trim()
-                    expectedCombined  = $expectedCombinedV2
-                    v2ReplacedByEnsure = ($afterEnsurePid -ne $afterPingPid)
-                    v2GoneAfterEnsure = $v2GoneAfterEnsure
-                    afterEnsureHash   = $afterEnsureHash
-                    expectedW3Hash    = $wV3Hash
-                    missingHash       = $missingHash
-                    hFileHash         = $hFileHash
-                    emptyHashEvicted  = $emptyHashEvicted
+                    disabledTaskOk         = [bool]$disabledTaskOk
+                    v1ReplacedByPing       = ($afterPingPid -ne $v1Pid)
+                    v1GoneAfterPing        = $v1GoneAfterPing
+                    afterPingHash          = $afterPingHash
+                    expectedW2Hash         = $wV2Hash
+                    helperVerFile          = (Get-Content -LiteralPath "$out\helper.ver" -Raw).Trim()
+                    expectedCombined       = $expectedCombinedV2
+                    pingAfterHelperEdit    = $pingAfterHelperEdit
+                    helperUpdateDisabledOk = [bool]$helperUpdateDisabledOk
+                    v2ReplacedByEnsure     = ($afterEnsurePid -ne $afterPingPid)
+                    v2GoneAfterEnsure      = $v2GoneAfterEnsure
+                    afterEnsureHash        = $afterEnsureHash
+                    expectedW3Hash         = $wV3Hash
+                    missingHash            = $missingHash
+                    hFileHash              = $hFileHash
+                    emptyHashEvicted       = $emptyHashEvicted
                   } | ConvertTo-Json -Compress
                 } finally {
                   Stop-AllSpares
@@ -730,6 +749,8 @@ public class GuestHelper
             Assert.True(res["v1GoneAfterPing"]!.GetValue<bool>());
             Assert.Equal(res["expectedW2Hash"]!.GetValue<string>(), res["afterPingHash"]!.GetValue<string>());
             Assert.Equal(res["expectedCombined"]!.GetValue<string>(), res["helperVerFile"]!.GetValue<string>());
+            Assert.Equal(res["expectedCombined"]!.GetValue<string>(), res["pingAfterHelperEdit"]!.GetValue<string>());
+            Assert.False(res["helperUpdateDisabledOk"]!.GetValue<bool>());
             Assert.True(res["v2ReplacedByEnsure"]!.GetValue<bool>());
             Assert.True(res["v2GoneAfterEnsure"]!.GetValue<bool>());
             Assert.Equal(res["expectedW3Hash"]!.GetValue<string>(), res["afterEnsureHash"]!.GetValue<string>());
