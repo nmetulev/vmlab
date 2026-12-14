@@ -2867,6 +2867,7 @@ try {{
                 Assert.Contains("-User <DOMAIN\\name>", res["pipeConnectFailBareErr"]!.GetValue<string>());
                 Assert.DoesNotContain("different administrator account", res["pipeConnectFailExplicitUserErr"]!.GetValue<string>());
                 Assert.Equal(@"C:\Windows\System32", res["hvRebootPath"]!.GetValue<string>());
+                Assert.Contains("Hyper-V enabled", res["hvRebootMsg"]!.GetValue<string>());
                 Assert.Contains("After restarting", res["hvRebootMsg"]!.GetValue<string>());
                 Assert.DoesNotContain("vmlab is ready", res["hvRebootMsg"]!.GetValue<string>());
             }
@@ -3108,9 +3109,13 @@ class StubSetup {
         return code;
     }
 }");
-            // Compile a tiny native/framework stub exe with csc.exe (inbox .NET Framework 4.x) so PS 5.1 & PS 7 invoke a real PE binary.
-            var csc = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), @"Microsoft.NET\Framework64\v4.0.30319\csc.exe");
-            var cscPsi = new ProcessStartInfo(csc, $"/nologo /t:exe /out:\"{stubExe}\" \"{stubCs}\"")
+            // Probe FrameworkArm64, Framework64, and Framework for csc.exe so tests work natively on both x64 and Arm64.
+            var winDir = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
+            var csc = new[] { "FrameworkArm64", "Framework64", "Framework" }
+                .Select(f => Path.Combine(winDir, "Microsoft.NET", f, @"v4.0.30319\csc.exe"))
+                .FirstOrDefault(File.Exists);
+            Assert.False(string.IsNullOrEmpty(csc), "Could not locate inbox .NET Framework csc.exe");
+            var cscPsi = new ProcessStartInfo(csc!, $"/nologo /t:exe /out:\"{stubExe}\" \"{stubCs}\"")
             {
                 UseShellExecute = false,
                 CreateNoWindow = true,
@@ -3146,7 +3151,10 @@ foreach ($fn in 'Test-VmlabIsImageLessRelease', 'Test-VmlabSetupRebootRequired',
 $u3010v07 = Test-VmlabSetupRebootRequired -ExitCode 3010 -HadVmmsBefore $false -SawLegacyDism3010 $false -Tag 'v0.7.0-rc1'
 $u3010VmmsTrue = Test-VmlabSetupRebootRequired -ExitCode 3010 -HadVmmsBefore $true -SawLegacyDism3010 $false -Tag 'v0.7.0'
 $uLegacyV05 = Test-VmlabSetupRebootRequired -ExitCode 1 -HadVmmsBefore $false -SawLegacyDism3010 $true -Tag 'v0.5.0'
+$uLegacyV06 = Test-VmlabSetupRebootRequired -ExitCode 1 -HadVmmsBefore $false -SawLegacyDism3010 $true -Tag 'v0.6.0'
+$uLegacyV07Rc1Err = try {{ $null = Test-VmlabSetupRebootRequired -ExitCode 1 -HadVmmsBefore $false -SawLegacyDism3010 $true -Tag 'v0.7.0-rc1'; 'OK' }} catch {{ $_.Exception.Message }}
 $uLegacyV07Err = try {{ $null = Test-VmlabSetupRebootRequired -ExitCode 1 -HadVmmsBefore $false -SawLegacyDism3010 $true -Tag 'v0.7.0'; 'OK' }} catch {{ $_.Exception.Message }}
+$uZeroNoVmms = Test-VmlabSetupRebootRequired -ExitCode 0 -HadVmmsBefore $false -SawLegacyDism3010 $false -Tag 'v0.6.0'
 $uZeroOk = Test-VmlabSetupRebootRequired -ExitCode 0 -HadVmmsBefore $true -SawLegacyDism3010 $false -Tag 'v0.7.0'
 $uFailErr = try {{ $null = Test-VmlabSetupRebootRequired -ExitCode 42 -HadVmmsBefore $true -SawLegacyDism3010 $false -Tag 'v0.7.0'; 'OK' }} catch {{ $_.Exception.Message }}
 $rebootMsgUnit = Get-VmlabNextStepMessage -Installed $false -RebootRequired -RerunCommand 'irm https://example/install.ps1 | iex'
@@ -3212,7 +3220,10 @@ try {{
     u3010v07 = $u3010v07
     u3010VmmsTrue = $u3010VmmsTrue
     uLegacyV05 = $uLegacyV05
+    uLegacyV06 = $uLegacyV06
+    uLegacyV07Rc1Err = $uLegacyV07Rc1Err
     uLegacyV07Err = $uLegacyV07Err
+    uZeroNoVmms = $uZeroNoVmms
     uZeroOk = $uZeroOk
     uFailErr = $uFailErr
     rebootMsgUnit = $rebootMsgUnit
@@ -3232,7 +3243,10 @@ try {{
                 Assert.True(res["u3010v07"]!.GetValue<bool>());
                 Assert.True(res["u3010VmmsTrue"]!.GetValue<bool>());
                 Assert.True(res["uLegacyV05"]!.GetValue<bool>());
+                Assert.True(res["uLegacyV06"]!.GetValue<bool>());
+                Assert.Contains("exit code 1", res["uLegacyV07Rc1Err"]!.GetValue<string>());
                 Assert.Contains("exit code 1", res["uLegacyV07Err"]!.GetValue<string>());
+                Assert.True(res["uZeroNoVmms"]!.GetValue<bool>());
                 Assert.False(res["uZeroOk"]!.GetValue<bool>());
                 Assert.Contains("exit code 42", res["uFailErr"]!.GetValue<string>());
                 Assert.Contains("Hyper-V enabled", res["rebootMsgUnit"]!.GetValue<string>());

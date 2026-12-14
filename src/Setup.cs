@@ -420,13 +420,19 @@ static partial class Setup
         }
     }
 
-    static void SweepProgramTemps(string programDir)
+    internal static void SweepProgramTemps(string programDir, bool includeOldBackups = false)
     {
         if (!Directory.Exists(programDir)) return;
-        foreach (var pat in new[] { "vmlab.exe.*.old", "vmlab.exe.*.stage", "vmlab.exe.*.failed" })
+        var filePats = includeOldBackups
+            ? new[] { "vmlab.exe.*.old", "vmlab.exe.*.stage", "vmlab.exe.*.failed" }
+            : new[] { "vmlab.exe.*.stage", "vmlab.exe.*.failed" };
+        foreach (var pat in filePats)
             foreach (var f in Directory.GetFiles(programDir, pat))
                 TryDelete(f);
-        foreach (var pat in new[] { "scripts.*.old", "scripts.*.stage", "scripts.*.failed" })
+        var dirPats = includeOldBackups
+            ? new[] { "scripts.*.old", "scripts.*.stage", "scripts.*.failed" }
+            : new[] { "scripts.*.stage", "scripts.*.failed" };
+        foreach (var pat in dirPats)
             foreach (var d in Directory.GetDirectories(programDir, pat))
                 TryDeleteDir(d);
     }
@@ -434,30 +440,18 @@ static partial class Setup
     static void RemoveOrMoveAsideFile(string path, string fallbackPath, Action<string, string> moveFile)
     {
         if (!File.Exists(path)) return;
-        try
-        {
-            File.SetAttributes(path, FileAttributes.Normal);
-            File.Delete(path);
-        }
-        catch
-        {
-            moveFile(path, fallbackPath);
-            TryDelete(fallbackPath);
-        }
+        TryDelete(path);
+        if (!File.Exists(path)) return;
+        moveFile(path, fallbackPath);
+        TryDelete(fallbackPath);
     }
 
     static void RemoveOrMoveAsideDir(string path, string fallbackPath, Action<string, string> moveDir)
     {
         if (!Directory.Exists(path)) return;
-        try
-        {
-            Directory.Delete(path, recursive: true);
-        }
-        catch
-        {
-            moveDir(path, fallbackPath);
-            TryDeleteDir(fallbackPath);
-        }
+        if (TryDeleteDir(path) && !Directory.Exists(path)) return;
+        moveDir(path, fallbackPath);
+        TryDeleteDir(fallbackPath);
     }
 
     // Stages the new executable and complete script set before stopping the running service, tracks both moved-aside
@@ -466,7 +460,8 @@ static partial class Setup
     internal static ServiceUpgradeResult UpgradeService(ServiceUpgradeOps ops)
     {
         Directory.CreateDirectory(ops.ProgramDir);
-        SweepProgramTemps(ops.ProgramDir);
+        // Preserve any *.old recovery backups until the new service passes versioned ping.
+        SweepProgramTemps(ops.ProgramDir, includeOldBackups: false);
 
         bool serviceExists = ops.ServiceExists();
         bool serviceWasRunning = serviceExists && ops.IsServiceRunning();
@@ -562,7 +557,8 @@ static partial class Setup
                         throw new InvalidOperationException("the vmlab service didn't start. See C:\\ProgramData\\vmlab\\logs\\service.log");
                 }
 
-                if (needsSwap || mustStart)
+                // Always verify the running service answers a versioned ping (including no-swap retries).
+                if (serviceExists)
                 {
                     var ver = ops.PingServiceVersion();
                     if (string.IsNullOrEmpty(ver))
@@ -573,10 +569,12 @@ static partial class Setup
 
                 if (backupExe is not null) { TryDelete(backupExe); backupExe = null; }
                 if (backupScripts is not null) { TryDeleteDir(backupScripts); backupScripts = null; }
+                SweepProgramTemps(ops.ProgramDir, includeOldBackups: true);
                 return new ServiceUpgradeResult(stoppedService, serviceWasRunning);
             }
-            catch (Exception ex) when (hadBackup || stoppedService)
+            catch (Exception ex) when (hadBackup || stoppedService || placedNewExe || placedNewScripts || startedService)
             {
+                bool canRestorePrevious = hadBackup || stoppedService;
                 var rollbackErrors = new List<string>();
                 try
                 {
@@ -620,7 +618,8 @@ static partial class Setup
                     catch (Exception re) { rollbackErrors.Add($"cleaning failed scripts: {re.Message}"); }
                 }
 
-                if (ops.ServiceExists() && File.Exists(ops.ExePath))
+                // Never start the service if stopping or restoring exe/scripts failed (avoids running mixed versions).
+                if (canRestorePrevious && rollbackErrors.Count == 0 && ops.ServiceExists() && File.Exists(ops.ExePath))
                 {
                     try
                     {
@@ -635,8 +634,10 @@ static partial class Setup
                 }
 
                 if (rollbackErrors.Count > 0)
-                    throw new InvalidOperationException($"{ex.Message} (rollback also failed: {string.Join("; ", rollbackErrors)})", ex);
-                throw new InvalidOperationException($"{ex.Message} Restored the previous vmlab service.", ex);
+                    throw new InvalidOperationException($"{ex.Message} ({(canRestorePrevious ? "rollback" : "cleanup")} also failed: {string.Join("; ", rollbackErrors)})", ex);
+                if (canRestorePrevious)
+                    throw new InvalidOperationException($"{ex.Message} Restored the previous vmlab service.", ex);
+                throw;
             }
         }
         finally
@@ -646,12 +647,37 @@ static partial class Setup
         }
     }
 
-    static bool IsServiceRunning(string name) => RunOut(SysExe("sc.exe"), $"query {name}").Contains("RUNNING");
+    static bool IsServiceRunning(string name) => Client.ServicePid(name) != 0;
 
     static string? PingServiceOnce()
     {
         var resp = Client.Check(Client.Call(new System.Text.Json.Nodes.JsonObject { ["verb"] = "ping" }, 5).GetAwaiter().GetResult());
         return resp["version"]?.GetValue<string>();
+    }
+
+    internal static unsafe string CurrentProcessImagePath()
+    {
+        uint len = 32768;
+        var buf = new ushort[len];
+        fixed (ushort* p = buf)
+        {
+            if (QueryFullProcessImageNameW(GetCurrentProcess(), 0, p, &len) && len > 0)
+                return new string((char*)p, 0, (int)len);
+        }
+        return Environment.ProcessPath!;
+    }
+
+    internal static FileStream OpenPinnedExecutable(string exePath)
+    {
+        AssertRealExecutable(exePath);
+        return new FileStream(exePath, FileMode.Open, FileAccess.Read, FileShare.Read);
+    }
+
+    internal static void CopyStreamToFile(Stream src, string dst)
+    {
+        src.Position = 0;
+        using var fs = new FileStream(dst, FileMode.Create, FileAccess.Write, FileShare.None);
+        src.CopyTo(fs);
     }
 
     public static int Install(string[] a)
@@ -664,6 +690,11 @@ static partial class Setup
         if (!IsAdmin())
             return Elevate(BuildInstallElevateArgs(a, WindowsIdentity.GetCurrent().User!.Value, packaged), livePackaged);
         using var one = OneAtATime();
+
+        // Resolve and pin our own executable immediately at elevated entry (read-only, no write/delete/rename share)
+        // so standalone runs from user-writable folders cannot be rename-swapped during preflight checks.
+        var self = CurrentProcessImagePath();
+        using var selfStream = OpenPinnedExecutable(self);
 
         var sid = userSid ?? (user is not null ? new NTAccount(user).Translate(typeof(SecurityIdentifier)).Value : WindowsIdentity.GetCurrent().User!.Value);
         if (((string?)Registry.GetValue(@"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion", "EditionID", null) ?? "").StartsWith("Core", StringComparison.OrdinalIgnoreCase))
@@ -685,9 +716,7 @@ static partial class Setup
         SweepOrphanSetupTemps(setupMutexName: "");
 
         // The service only stops when its exe or scripts change (setup --user / --standby don't interrupt running VMs).
-        var self = Environment.ProcessPath!;
-        bool newExe = !SameFile(self, Paths.Exe);
-        if (newExe) AssertRealExecutable(self);
+        bool newExe = !SameFile(selfStream, Paths.Exe);
         bool updateScripts = newExe || !ScriptsUpToDate(Paths.Scripts);
 
         _ = UpgradeService(new ServiceUpgradeOps(
@@ -697,7 +726,7 @@ static partial class Setup
             ExpectedVersion: Program.Version,
             UpdateExe: newExe,
             UpdateScripts: updateScripts,
-            StageExe: dst => File.Copy(self, dst, overwrite: true),
+            StageExe: dst => CopyStreamToFile(selfStream, dst),
             StageScripts: ExtractScripts,
             ServiceExists: () => ServiceExists("vmlab"),
             IsServiceRunning: () => IsServiceRunning("vmlab"),
@@ -1156,11 +1185,22 @@ static partial class Setup
         throw new InvalidOperationException("another vmlab setup, uninstall, or image build is running");
     }
 
-    static bool SameFile(string a, string b)
+    internal static bool SameFile(Stream a, string b)
     {
-        if (!File.Exists(b) || new FileInfo(a).Length != new FileInfo(b).Length) return false;
-        using var fa = File.OpenRead(a); using var fb = File.OpenRead(b);
-        return SHA256.HashData(fa).AsSpan().SequenceEqual(SHA256.HashData(fb));
+        if (!File.Exists(b) || a.Length != new FileInfo(b).Length) return false;
+        a.Position = 0;
+        var hashA = SHA256.HashData(a);
+        using var fb = File.OpenRead(b);
+        return hashA.AsSpan().SequenceEqual(SHA256.HashData(fb));
+    }
+
+    static bool FileMatchesStream(string path, Stream resource)
+    {
+        if (!File.Exists(path) || new FileInfo(path).Length != resource.Length) return false;
+        resource.Position = 0;
+        var resHash = SHA256.HashData(resource);
+        using var existing = File.OpenRead(path);
+        return SHA256.HashData(existing).AsSpan().SequenceEqual(resHash);
     }
 
     internal static bool ScriptsUpToDate(string dir)
@@ -1169,39 +1209,26 @@ static partial class Setup
         var asm = typeof(Setup).Assembly;
         foreach (var res in asm.GetManifestResourceNames().Where(n => n.StartsWith("scripts.")))
         {
-            var dst = Path.Combine(dir, res["scripts.".Length..]);
-            if (!File.Exists(dst)) return false;
             using var s = asm.GetManifestResourceStream(res)!;
-            using var ms = new MemoryStream();
-            s.CopyTo(ms);
-            var bytes = ms.ToArray();
-            if (new FileInfo(dst).Length != bytes.Length) return false;
-            using var existing = File.OpenRead(dst);
-            if (!SHA256.HashData(existing).AsSpan().SequenceEqual(SHA256.HashData(bytes))) return false;
+            if (!FileMatchesStream(Path.Combine(dir, res["scripts.".Length..]), s)) return false;
         }
         return true;
     }
 
-    static void ExtractScripts(string dir)
+    internal static void ExtractScripts(string dir)
     {
         Directory.CreateDirectory(dir);
         var asm = typeof(Setup).Assembly;
         foreach (var res in asm.GetManifestResourceNames().Where(n => n.StartsWith("scripts.")))
         {
             using var s = asm.GetManifestResourceStream(res)!;
-            using var ms = new MemoryStream();
-            s.CopyTo(ms);
-            var bytes = ms.ToArray();
             var dst = Path.Combine(dir, res["scripts.".Length..]);
-            if (File.Exists(dst) && new FileInfo(dst).Length == bytes.Length)
-            {
-                using var existing = File.OpenRead(dst);
-                if (SHA256.HashData(existing).AsSpan().SequenceEqual(SHA256.HashData(bytes))) continue;
-            }
+            if (FileMatchesStream(dst, s)) continue;
+            s.Position = 0;
             var tmp = $"{dst}.{Guid.NewGuid():N}.tmp";
             try
             {
-                File.WriteAllBytes(tmp, bytes);
+                using (var fs = File.Create(tmp)) s.CopyTo(fs);
                 File.Move(tmp, dst, overwrite: true);
             }
             finally { TryDelete(tmp); }
@@ -1212,17 +1239,47 @@ static partial class Setup
     internal static bool IsDismSuccessExitCode(int exitCode) => exitCode is 0 or 3010;
     internal static bool IsAdmin() => new WindowsPrincipal(WindowsIdentity.GetCurrent()).IsInRole(WindowsBuiltInRole.Administrator);
     static void Say(string m) => Console.WriteLine(m);
-    internal static void TryDelete(string f) { try { File.SetAttributes(f, FileAttributes.Normal); File.Delete(f); } catch { } }
-    internal static void TryDeleteDir(string dir)
+    internal static void TryDelete(string f)
     {
         try
         {
-            if (!Directory.Exists(dir) || File.GetAttributes(dir).HasFlag(FileAttributes.ReparsePoint)) return;
-            foreach (var f in Directory.GetFiles(dir, "*", SearchOption.AllDirectories))
-                try { File.SetAttributes(f, FileAttributes.Normal); } catch { }
-            Directory.Delete(dir, recursive: true);
+            if (!File.Exists(f)) return;
+            if (!File.GetAttributes(f).HasFlag(FileAttributes.ReparsePoint))
+                File.SetAttributes(f, FileAttributes.Normal);
+            File.Delete(f);
         }
         catch { }
+    }
+
+    static void DeleteDirContentsNoFollow(string dir)
+    {
+        foreach (var entry in new DirectoryInfo(dir).EnumerateFileSystemInfos())
+        {
+            bool isReparse = entry.Attributes.HasFlag(FileAttributes.ReparsePoint);
+            if (entry is DirectoryInfo sub)
+            {
+                if (!isReparse) DeleteDirContentsNoFollow(sub.FullName);
+                Directory.Delete(sub.FullName, recursive: false);
+            }
+            else
+            {
+                if (!isReparse) entry.Attributes = FileAttributes.Normal;
+                File.Delete(entry.FullName);
+            }
+        }
+    }
+
+    internal static bool TryDeleteDir(string dir)
+    {
+        try
+        {
+            if (!Directory.Exists(dir)) return true;
+            if (File.GetAttributes(dir).HasFlag(FileAttributes.ReparsePoint)) return false;
+            DeleteDirContentsNoFollow(dir);
+            Directory.Delete(dir, recursive: false);
+            return true;
+        }
+        catch { return false; }
     }
     static bool ServiceExists(string n) => RunOut(SysExe("sc.exe"), $"query {n}").Contains("SERVICE_NAME", StringComparison.OrdinalIgnoreCase);
 
@@ -1339,6 +1396,13 @@ static partial class Setup
 
     internal static string WithoutDir(string path, string dir) =>
         string.Join(";", path.Split(';').Where(x => !x.TrimEnd('\\').Equals(dir, StringComparison.OrdinalIgnoreCase)));
+
+    [LibraryImport("kernel32.dll")]
+    private static partial nint GetCurrentProcess();
+
+    [LibraryImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static unsafe partial bool QueryFullProcessImageNameW(nint hProcess, uint dwFlags, ushort* lpExeName, uint* lpdwSize);
 
     [LibraryImport("kernel32.dll")]
     private static unsafe partial int GetCurrentPackageFullName(uint* packageFullNameLength, char* packageFullName);

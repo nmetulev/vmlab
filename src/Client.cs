@@ -122,7 +122,7 @@ static partial class Client
 
     internal static ServiceState QueryServiceState(string name) => QueryService(name).State;
 
-    static uint ServicePid(string name) => QueryService(name).Pid;
+    internal static uint ServicePid(string name) => QueryService(name).Pid;
 
     [StructLayout(LayoutKind.Sequential)]
     struct ServiceStatusProcess { public uint ServiceType, CurrentState, ControlsAccepted, Win32ExitCode, ServiceSpecificExitCode, CheckPoint, WaitHint, ProcessId, ServiceFlags; }

@@ -173,17 +173,21 @@ $script:js.MaxJsonLength = 16777216
 function To-Json($obj) { $script:js.Serialize($obj) }
 function From-Json([string]$s) { $script:js.DeserializeObject($s) }
 
+function Get-ShortSha256([string]$Path) {
+  if (-not $Path -or -not (Test-Path -LiteralPath $Path)) { return '' }
+  try { (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.Substring(0, 16) } catch { '' }
+}
+
 function Get-HelperVersionHash([string]$HelperPath, [string]$WorkerPath) {
-  $hHash = try { (Get-FileHash -LiteralPath $HelperPath -Algorithm SHA256).Hash.Substring(0, 16) } catch { 'v3' }
-  $wHash = try {
-    if ($WorkerPath -and (Test-Path -LiteralPath $WorkerPath)) {
-      (Get-FileHash -LiteralPath $WorkerPath -Algorithm SHA256).Hash.Substring(0, 16)
-    } else { '' }
-  } catch { '' }
+  $hHash = Get-ShortSha256 $HelperPath
+  if (-not $hHash) { $hHash = 'v3' }
+  $wHash = Get-ShortSha256 $WorkerPath
   if ($wHash) { "$hHash-$wHash" } else { $hHash }
 }
 
 $script:workerPath = 'C:\vmlab\job-worker.ps1'
+$script:loadedHelperHash = Get-ShortSha256 $PSCommandPath
+if (-not $script:loadedHelperHash) { $script:loadedHelperHash = 'v3' }
 $script:myHash = Get-HelperVersionHash $PSCommandPath $script:workerPath
 Set-Content -LiteralPath "$out\helper.ver" -Value $script:myHash -Encoding ASCII
 Set-Content -LiteralPath "$out\alive.txt" -Value (Get-Date -Format o) -Encoding ASCII
@@ -198,8 +202,8 @@ function Unlock-DesktopFocus {
 # Pool of pre-spawned warm spare powershell.exe child processes so desktop exec avoids PowerShell startup latency
 # while keeping full v0.4.0 OS-process isolation per job.
 $script:spares = New-Object System.Collections.Generic.Queue[hashtable]
-function Start-SpareWorker {
-  $wHash = try { (Get-FileHash -LiteralPath $script:workerPath -Algorithm SHA256).Hash.Substring(0, 16) } catch { '' }
+function Start-SpareWorker([string]$WorkerHash = '') {
+  $wHash = if ($WorkerHash) { $WorkerHash } else { Get-ShortSha256 $script:workerPath }
   $psi = New-Object System.Diagnostics.ProcessStartInfo 'powershell.exe'
   $psi.Arguments = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + $script:workerPath + '"'
   $psi.WorkingDirectory = 'C:\Windows\System32'
@@ -213,14 +217,14 @@ function Start-SpareWorker {
   $p = [System.Diagnostics.Process]::Start($psi)
   @{ P = $p; ReadyTask = $p.StandardOutput.ReadLineAsync(); WorkerHash = $wHash }
 }
-function Ensure-Spares([int]$count = 1) {
+function Ensure-Spares([int]$count = 1, [string]$CurrentHash = '') {
   if (-not (Test-Path -LiteralPath $script:workerPath)) { return }
-  $curHash = try { (Get-FileHash -LiteralPath $script:workerPath -Algorithm SHA256).Hash.Substring(0, 16) } catch { '' }
-  # Drop any dead or stale (worker script updated) spares before topping up.
+  $curHash = if ($CurrentHash) { $CurrentHash } else { Get-ShortSha256 $script:workerPath }
+  # Drop any dead or stale (worker script updated or unreadable hash) spares before topping up.
   $alive = New-Object System.Collections.Generic.Queue[hashtable]
   while ($script:spares.Count -gt 0) {
     $sp = $script:spares.Dequeue()
-    if (-not $sp.P.HasExited -and $sp.WorkerHash -eq $curHash) {
+    if (-not $sp.P.HasExited -and $curHash -and $sp.WorkerHash -eq $curHash) {
       $alive.Enqueue($sp)
     } else {
       try { if (-not $sp.P.HasExited) { $sp.P.Kill() } } catch { }
@@ -229,22 +233,29 @@ function Ensure-Spares([int]$count = 1) {
   }
   $script:spares = $alive
   while ($script:spares.Count -lt $count) {
-    try { $script:spares.Enqueue((Start-SpareWorker)) } catch { break }
+    try { $script:spares.Enqueue((Start-SpareWorker $curHash)) } catch { break }
   }
 }
 function Take-SpareWorker {
-  $curHash = try { (Get-FileHash -LiteralPath $script:workerPath -Algorithm SHA256).Hash.Substring(0, 16) } catch { '' }
+  $curHash = Get-ShortSha256 $script:workerPath
   $picked = $null
   while ($script:spares.Count -gt 0) {
     $sp = $script:spares.Dequeue()
-    if (-not $sp.P.HasExited -and $sp.WorkerHash -eq $curHash) { $picked = $sp; break }
+    if (-not $sp.P.HasExited -and $curHash -and $sp.WorkerHash -eq $curHash) { $picked = $sp; break }
     try { if (-not $sp.P.HasExited) { $sp.P.Kill() } } catch { }
     try { $sp.P.Dispose() } catch { }
   }
-  if ($null -eq $picked) { $picked = Start-SpareWorker }
+  if ($null -eq $picked) { $picked = Start-SpareWorker $curHash }
   # Top up 1 spare immediately in parallel while this job executes so back-to-back calls hit a warm spare.
-  Ensure-Spares 1
+  Ensure-Spares 1 $curHash
   $picked
+}
+function Invoke-HelperPing {
+  $curW = Get-ShortSha256 $script:workerPath
+  Ensure-Spares 1 $curW
+  $script:myHash = if ($curW) { "$($script:loadedHelperHash)-$curW" } else { $script:loadedHelperHash }
+  try { Set-Content -LiteralPath "$out\helper.ver" -Value $script:myHash -Encoding ASCII } catch { }
+  @{ ok = $true; ver = $script:myHash; pid = $PID }
 }
 function Stop-AllSpares {
   while ($script:spares.Count -gt 0) {
@@ -438,7 +449,7 @@ try {
         $req = From-Json $line
         $op = $req['op']
         $resp = switch ($op) {
-          'ping'         { @{ ok = $true; ver = $script:myHash; pid = $PID } }
+          'ping'         { Invoke-HelperPing }
           'ui'           { Invoke-FastUi $req['jobId'] $req['exe'] $req['uiArgs'] ([int]$req['timeout']) }
           'exec'         { Invoke-FastExec $req['jobId'] $req['code'] ([int]$req['timeout']) }
           'record-start' { Invoke-RecordStart $req['exe'] ([int]$req['fps']) ([int]$req['maxEdge']) ([int]$req['cursor']) ([int]$req['duration']) }
