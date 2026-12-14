@@ -442,9 +442,9 @@ public class Images
         Assert.Contains("administrator", singleSrcBlocked.Message, StringComparison.OrdinalIgnoreCase);
         ImageBuilder.AuthorizeImageAdd(singleCfg, eval: false, hasSource: true, "win11", force: false, alice, isAdmin: true, osArch: Architecture.X64);
 
-        // Existing image without --force fails.
+        // Existing image with disk file present fails without --force.
         Assert.Contains("--force", Assert.Throws<InvalidOperationException>(() =>
-            ImageBuilder.AuthorizeImageAdd(singleCfg, eval: true, hasSource: false, "default", force: false, alice, isAdmin: false, osArch: Architecture.X64)).Message);
+            ImageBuilder.AuthorizeImageAdd(singleCfg, eval: true, hasSource: false, "default", force: false, alice, isAdmin: false, osArch: Architecture.X64, fileExists: _ => true)).Message);
         // Existing own image and legacy null-owner image on single-user PC succeed with --force.
         ImageBuilder.AuthorizeImageAdd(singleCfg, eval: true, hasSource: false, "default", force: true, alice, isAdmin: false, osArch: Architecture.X64);
         ImageBuilder.AuthorizeImageAdd(singleCfg, eval: true, hasSource: false, "legacy", force: true, alice, isAdmin: false, osArch: Architecture.X64);
@@ -1100,7 +1100,12 @@ public class Images
                 """;
             var res = JsonNode.Parse(Ps.RunCode(script))!.AsObject();
             Assert.False(res["newOk"]!.GetValue<bool>());
-            Assert.Contains("no base images yet. Create one first: vmlab image add --eval", res["newErr"]!.GetValue<string>());
+            var newErr = res["newErr"]!.GetValue<string>();
+            Assert.Contains("no base images yet.", newErr);
+            if (RuntimeInformation.OSArchitecture == Architecture.X64)
+                Assert.Contains("vmlab image add --eval", newErr);
+            else
+                Assert.Contains("vmlab image add --source <windows-arm64.iso>", newErr);
             Assert.True(res["imgsOk"]!.GetValue<bool>());
             Assert.Equal(0, res["imgCount"]!.GetValue<int>());
             Assert.True(res["listOk"]!.GetValue<bool>());
@@ -1718,6 +1723,96 @@ public class Images
                 ["VMLAB_RM_SCRIPT"] = Setup.RemoveVmByIdScript,
             }).Trim();
             Assert.Equal("users=vmlab-standby-legacy;sbs=vmlab-standby-crash;legacyKept=True;strandedGone=True", sbOut);
+        }
+        finally { Directory.Delete(dir, true); }
+    }
+
+    [Fact]
+    public void ImageAddRepairsStaleMissingFileConfigEntryWithoutForceWhenNoVmsReferenceIt()
+    {
+        const string alice = "S-1-5-21-1-1001";
+        const string bob = "S-1-5-21-1-1002";
+
+        // 1. Authorization: missing disk file allows non-force rebuild for owner / admin, while still enforcing
+        // ownership and shared-PC default-image protection.
+        var singleCfg = new Config { AllowedSids = [alice], DefaultImage = "default" };
+        singleCfg.Images["default"] = new ImageInfo { File = "default.vhdx", Password = "old", Owner = alice };
+        ImageBuilder.AuthorizeImageAdd(singleCfg, eval: true, hasSource: false, "default", force: false, alice, isAdmin: false, osArch: Architecture.X64, fileExists: _ => false);
+
+        var sharedCfg = new Config { AllowedSids = [alice, bob], DefaultImage = "default" };
+        sharedCfg.Images["default"] = new ImageInfo { File = "default.vhdx", Password = "old", Owner = alice };
+        sharedCfg.Images["alice-img"] = new ImageInfo { File = "alice-img.vhdx", Password = "old", Owner = alice };
+        // Non-admin still cannot replace machine-wide default or another user's image on a shared PC even if file is missing.
+        Assert.Throws<UnauthorizedAccessException>(() =>
+            ImageBuilder.AuthorizeImageAdd(sharedCfg, eval: true, hasSource: false, "default", force: false, alice, isAdmin: false, osArch: Architecture.X64, fileExists: _ => false));
+        Assert.Throws<UnauthorizedAccessException>(() =>
+            ImageBuilder.AuthorizeImageAdd(sharedCfg, eval: true, hasSource: false, "alice-img", force: false, bob, isAdmin: false, osArch: Architecture.X64, fileExists: _ => false));
+        // Owner can repair their own custom missing image, and admin can repair default, without --force.
+        ImageBuilder.AuthorizeImageAdd(sharedCfg, eval: true, hasSource: false, "alice-img", force: false, alice, isAdmin: false, osArch: Architecture.X64, fileExists: _ => false);
+        ImageBuilder.AuthorizeImageAdd(sharedCfg, eval: true, hasSource: false, "default", force: false, bob, isAdmin: true, osArch: Architecture.X64, fileExists: _ => false);
+
+        var dir = Directory.CreateTempSubdirectory("vmlab-stale-repair-").FullName;
+        try
+        {
+            var target = Path.Combine(dir, "default.vhdx");
+            Assert.False(File.Exists(target));
+
+            // 2. Stale entry with referencing VMs still requires --force and explains that those VMs reference the missing image.
+            var newImgWithVm = Path.Combine(dir, ".default.withvm.tmp.vhdx");
+            File.WriteAllText(newImgWithVm, "rebuilt-bytes");
+            var vmId = Guid.NewGuid();
+            var removed = new List<(Guid Id, bool Standby)>();
+            var vmEx = Assert.Throws<InvalidOperationException>(() =>
+                ImageBuilder.SwapImage(
+                    "default", newImgWithVm, new ImageInfo { File = "default.vhdx", Password = "new-pw", Owner = alice },
+                    force: false, allowReplace: true, callerSid: alice, isAdmin: false, imagesDir: dir,
+                    loadConfig: () => singleCfg,
+                    updateConfig: change => { change(singleCfg); return singleCfg; },
+                    getVmlabVms: _ => [new ImageBuilder.VmOwnerInfo(vmId, "orphaned-vm", alice)],
+                    getStandbyVms: _ => [],
+                    removeVm: (id, sb) => removed.Add((id, sb))));
+            Assert.Contains("missing its disk file", vmEx.Message);
+            Assert.Contains("orphaned-vm", vmEx.Message);
+            Assert.Contains("--force", vmEx.Message);
+            Assert.Empty(removed);
+            Assert.False(File.Exists(newImgWithVm));
+            Assert.False(File.Exists(target));
+            Assert.Equal("old", singleCfg.Images["default"].Password);
+
+            // 3. Stale entry with 0 user VMs succeeds without --force, cleaning up any stale standby VMs.
+            var newImgOk = Path.Combine(dir, ".default.ok.tmp.vhdx");
+            File.WriteAllText(newImgOk, "rebuilt-bytes");
+            var standbyId = Guid.NewGuid();
+            ImageBuilder.SwapImage(
+                "default", newImgOk, new ImageInfo { File = "default.vhdx", Password = "new-pw", Owner = alice },
+                force: false, allowReplace: true, callerSid: alice, isAdmin: false, imagesDir: dir,
+                loadConfig: () => singleCfg,
+                updateConfig: change => { change(singleCfg); return singleCfg; },
+                getVmlabVms: _ => [],
+                getStandbyVms: _ => removed.Any(r => r.Id == standbyId) ? [] : [(standbyId, "vmlab-standby-stale")],
+                removeVm: (id, sb) => removed.Add((id, sb)));
+            Assert.Equal([(standbyId, true)], removed);
+            Assert.True(File.Exists(target));
+            Assert.Equal("rebuilt-bytes", File.ReadAllText(target));
+            Assert.False(File.Exists(newImgOk));
+            Assert.Equal("new-pw", singleCfg.Images["default"].Password);
+
+            // 4. Now that default.vhdx exists on disk, SwapImage with force=false and 0 VMs refuses to overwrite it.
+            var newImgExisting = Path.Combine(dir, ".default.existing.tmp.vhdx");
+            File.WriteAllText(newImgExisting, "overwrite-attempt");
+            var existingEx = Assert.Throws<InvalidOperationException>(() =>
+                ImageBuilder.SwapImage(
+                    "default", newImgExisting, new ImageInfo { File = "default.vhdx", Password = "pw3", Owner = alice },
+                    force: false, allowReplace: true, callerSid: alice, isAdmin: false, imagesDir: dir,
+                    loadConfig: () => singleCfg,
+                    updateConfig: change => { change(singleCfg); return singleCfg; },
+                    getVmlabVms: _ => [],
+                    getStandbyVms: _ => [],
+                    removeVm: (_, _) => { }));
+            Assert.Contains("already exists", existingEx.Message);
+            Assert.Contains("--force", existingEx.Message);
+            Assert.Equal("rebuilt-bytes", File.ReadAllText(target));
+            Assert.False(File.Exists(newImgExisting));
         }
         finally { Directory.Delete(dir, true); }
     }

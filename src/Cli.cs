@@ -440,9 +440,7 @@ static class Cli
     internal static string FormatImageList(JsonArray images, bool isArm64)
     {
         if (images.Count == 0)
-            return isArm64
-                ? "no images yet. Create one (as admin): vmlab image add --source <windows-arm64.iso>"
-                : "no images yet. Create one with: vmlab image add --eval  or  vmlab image add --source <windows.iso> (as admin)";
+            return Errors.NoBaseImages(isArm64);
         return string.Join(Environment.NewLine, images.Select(i => ImageLine(i!.AsObject())));
     }
 

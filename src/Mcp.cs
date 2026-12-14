@@ -189,7 +189,7 @@ static partial class Mcp
             case "vm_images":
                 var images = r["images"]!.AsArray();
                 return (images.Count == 0
-                    ? "No images yet. Create one with: vmlab image add --eval (x64) or vmlab image add --source <windows.iso> (as admin)."
+                    ? Errors.NoBaseImages(Help.IsArm64())
                     : string.Join("\n", images.Select(i => Cli.ImageLine(i!.AsObject()))) + "\n(* = the default image)", false);
             case "vm_copy_in": return ($"Copied {HostPath(_root, A("host_path"))} to {A("vm")}:{A("vm_path")}.", false);
             case "vm_copy_out": return ($"Copied {A("vm")}:{A("vm_path")} to {HostPath(_root, A("host_path"))}.", false);

@@ -227,10 +227,8 @@ sealed partial class PipeServer : BackgroundService
         }
         if (verb == "image-rm")
         {
-            var cfg = Config.Load(); var info = cfg.Image(image ?? throw new ArgumentException("missing image"));
-            if (string.Equals(image, cfg.DefaultImage, StringComparison.OrdinalIgnoreCase)) throw new ArgumentException($"'{image}' is the default image. Make another one the default first: vmlab image default <name>");
-            if (info.Owner != owner && !admin) throw new UnauthorizedAccessException($"image '{image}' was made by another user; only they or an administrator (elevated) can delete it");
-            args.AddRange(["-Image", image]);
+            ValidateImageRemove(Config.Load(), image, owner, admin);
+            args.AddRange(["-Image", image!]);
         }
         int timeout = Math.Clamp(req["timeout"]?.GetValue<int>() ?? 600, 10, 3600);
         var stage = Path.Combine(_tmp, Guid.NewGuid().ToString("N"));
@@ -310,8 +308,14 @@ sealed partial class PipeServer : BackgroundService
             }
             string? jobId = verb is "exec" or "exec-admin" or "ui" ? "job-" + Guid.NewGuid().ToString("N")[..8] : null;
             if (jobId is not null) args.AddRange(["-JobId", jobId]);
-            // Compute standby eligibility before acquiring per-VM lock so config I/O errors can never leak _vmLocks.
-            bool standbyEligible = verb == "new" && IsStandbyEligible(req, Config.Load().DefaultImage);
+            // Validate image presence and compute standby eligibility before acquiring per-VM lock so config errors never leak _vmLocks.
+            bool standbyEligible = false;
+            if (verb == "new")
+            {
+                var cfg = Config.Load();
+                ValidateNewImage(cfg, image);
+                standbyEligible = IsStandbyEligible(req, cfg.DefaultImage);
+            }
             // Commands for one VM run one at a time, except rm (deleting a stuck VM shouldn't wait) and screenshot
             // (host-side Hyper-V WMI only; never touches PowerShell Direct or the guest helper).
             JsonObject r = await RunWithVmLockAsync(verb, name, progress, gone, async () =>
@@ -536,6 +540,43 @@ sealed partial class PipeServer : BackgroundService
         {
             lk?.Release();
         }
+    }
+
+    internal static void ValidateNewImage(Config cfg, string? requestedImage, Func<string, bool>? fileExists = null, bool? isArm64 = null)
+    {
+        bool arm64 = isArm64 ?? Help.IsArm64();
+        var exists = fileExists ?? File.Exists;
+        if (cfg.Images.Count == 0)
+            throw new ArgumentException(Errors.NoBaseImages(arm64));
+        var targetName = requestedImage ?? cfg.DefaultImage;
+        if (!cfg.Images.TryGetValue(targetName, out var info))
+            throw new ArgumentException(Errors.UnknownImage(targetName, cfg.Images.Keys, arm64));
+        if (!exists(info.Path))
+        {
+            var others = cfg.Images
+                .Where(kv => !kv.Key.Equals(targetName, StringComparison.OrdinalIgnoreCase) && exists(kv.Value.Path))
+                .Select(kv => kv.Key)
+                .ToArray();
+            throw new InvalidOperationException(Errors.MissingImageFile(targetName, info.Path, others, arm64));
+        }
+    }
+
+    internal static void ValidateImageRemove(Config cfg, string? image, string owner, bool admin, Func<string, bool>? fileExists = null, bool? isArm64 = null)
+    {
+        var name = image ?? throw new ArgumentException("missing image");
+        var info = cfg.Image(name, isArm64);
+        var exists = fileExists ?? File.Exists;
+        bool isDefault = string.Equals(name, cfg.DefaultImage, StringComparison.OrdinalIgnoreCase);
+        bool canRemoveBrokenOnlyDefault = isDefault && cfg.Images.Count == 1 && !exists(info.Path);
+        if (isDefault && !canRemoveBrokenOnlyDefault)
+        {
+            var others = cfg.Images.Keys.Where(k => !k.Equals(name, StringComparison.OrdinalIgnoreCase)).ToArray();
+            throw new ArgumentException(Errors.DefaultImageCannotBeRemoved(name, others));
+        }
+        if (canRemoveBrokenOnlyDefault && !admin && !ImageBuilder.IsSingleUserForCaller(cfg, owner))
+            throw new UnauthorizedAccessException("on a shared multi-user PC, removing the machine-wide default image requires an elevated administrator terminal");
+        if (!ImageBuilder.CanModifyImage(cfg, info, owner, admin))
+            throw new UnauthorizedAccessException($"image '{name}' was made by another user; only they or an administrator (elevated) can delete it");
     }
 
     internal static void ApplyImageDefault(Config c, string? image, string owner, bool admin)

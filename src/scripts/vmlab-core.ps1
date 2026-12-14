@@ -1417,6 +1417,47 @@ function Invoke-Request([string]$Verb, [string]$Name, [string]$Script, [string]$
                         [string]$JobId, [string]$JobKind = '', [int]$VmGen = 0, [string]$AllowStandby = 'true', [string]$BuildingOnly = 'false', [string]$Result) {
 $sw = [Diagnostics.Stopwatch]::StartNew()
 try {
+  $isArm64Host = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture -ne [System.Runtime.InteropServices.Architecture]::X64
+  function Format-NoImagesError {
+    if ($isArm64Host) {
+      "no base images yet. Open an Administrator terminal and create one from a Windows Arm64 ISO or VHDX:`n  vmlab image add --source <windows-arm64.iso>"
+    } else {
+      "no base images yet. Create one first:`n  vmlab image add --eval                  (free 90-day Windows 11 Eval, no admin)`n  vmlab image add --source <windows.iso>  (local Windows ISO or VHDX, run as admin)"
+    }
+  }
+  function Format-UnknownImageError([string]$imgName) {
+    $avail = @($imageInfo.Keys | Sort-Object)
+    if ($avail.Count -eq 0) { return (Format-NoImagesError) }
+    $nf = if ($imgName -ieq 'default') { '' } else { " --name $imgName" }
+    if ($isArm64Host) {
+      "no image named '$imgName'. Available images: $($avail -join ', ').`nRun 'vmlab image list' to see details, or create one (as admin):`n  vmlab image add --source <windows-arm64.iso>$nf"
+    } else {
+      "no image named '$imgName'. Available images: $($avail -join ', ').`nRun 'vmlab image list' to see details, or create one:`n  vmlab image add --eval$nf`n  vmlab image add --source <windows.iso>$nf"
+    }
+  }
+  function Format-MissingImageError([string]$imgName, [string]$basePath) {
+    $nf = if ($imgName -ieq 'default') { '' } else { " --name $imgName" }
+    $lines = New-Object System.Collections.Generic.List[string]
+    $lines.Add("base image '$imgName' is missing its disk file ($basePath).")
+    if ($isArm64Host) {
+      $lines.Add('Rebuild it (as admin):')
+      $lines.Add("  vmlab image add --source <windows-arm64.iso>$nf --force")
+    } else {
+      $lines.Add('Rebuild it:')
+      $lines.Add("  vmlab image add --eval$nf --force")
+      $lines.Add("  vmlab image add --source <windows.iso>$nf --force")
+    }
+    $others = @($imageInfo.Keys | Sort-Object | Where-Object { $_ -ine $imgName -and (Test-Path -LiteralPath (Join-Path $images $imageInfo[$_].file)) })
+    if ($others.Count -gt 0) {
+      $first = $others[0]
+      $lines.Add("Or use another image (available: $($others -join ', ')):")
+      $lines.Add("  vmlab new --image $first")
+      $lines.Add("  vmlab image default $first")
+    }
+    $lines.Add('Or remove the broken entry:')
+    $lines.Add("  vmlab image rm $imgName")
+    $lines -join "`n"
+  }
   Read-Images
   if ($Verb -ne 'image-rm' -and (Get-Command Repair-InterruptedReset -ErrorAction SilentlyContinue)) {
     $repairWait = if ($Verb -in 'list', 'images') { 5000 } else { 0 }
@@ -1441,7 +1482,8 @@ try {
         $u = if (Get-Command Test-UserVmlabVm -ErrorAction SilentlyContinue) { Test-UserVmlabVm $_ } else { $_.Name -notlike 'vmlab-standby-*' }
         $u -and (Test-Owner $_.Notes $Owner $Admin)
       } | ForEach-Object Name)
-      throw $(if ($mine) { "no VM named '$Name'. Your VMs: $($mine -join ', ')" } else { "no VM named '$Name'. You have no VMs yet." })
+      $createTarget = if ($Name -like 'vmlab-standby*') { '<vm>' } else { $Name }
+      throw $(if ($mine) { "no VM named '$Name'. Your VMs: $($mine -join ', '). Run 'vmlab list' to see your VMs, or 'vmlab new $createTarget' to create one." } else { "no VM named '$Name'. You have no VMs yet. Run 'vmlab list' to see your VMs, or 'vmlab new $createTarget' to create one." })
     }
     # If this VM was restarted or replaced externally outside vmlab, drop stale cached session/handles before invoking.
     if ($sessions[$Name] -and $vmSessionMeta[$Name]) {
@@ -1464,10 +1506,10 @@ try {
       $needGB = [int]($memCfg.StartupBytes / 1GB) + 2
       if ($freeGB -lt $needGB) { throw ('not enough free memory for a {0} GB VM ({1:N1} GB free, {2} GB needed). Delete VMs you no longer need: vmlab list' -f $MemGB, $freeGB, $needGB) }
       if (-not $Image) { $Image = $defaultImage }
-      if ($imageInfo.Count -eq 0) { throw 'no base images yet. Create one first: vmlab image add --eval (x64) or vmlab image add --source <windows.iso>' }
-      if (-not $imageInfo[$Image]) { throw "no image named '$Image'. Images: $($imageInfo.Keys -join ', ') (see: vmlab images)" }
+      if ($imageInfo.Count -eq 0) { throw (Format-NoImagesError) }
+      if (-not $imageInfo[$Image]) { throw (Format-UnknownImageError $Image) }
       $base = Join-Path $images $imageInfo[$Image].file
-      if (-not (Test-Path -LiteralPath $base)) { throw "the file of image '$Image' is missing: $base" }
+      if (-not (Test-Path -LiteralPath $base)) { throw (Format-MissingImageError $Image $base) }
       New-Item -ItemType Directory -Force $clones | Out-Null
       $diskGB = Get-FreeDiskGB $clones
 
@@ -1660,7 +1702,7 @@ try {
         $img = Image-Of $Name
         if (-not $img -or -not $imageInfo[$img]) { throw "can't tell which image $Name was made from, so vmlab can't reset it" }
         $base = Join-Path $images $imageInfo[$img].file
-        if (-not (Test-Path -LiteralPath $base)) { throw "the file of image '$img' is missing: $base" }
+        if (-not (Test-Path -LiteralPath $base)) { throw (Format-MissingImageError $img $base) }
         Progress "Resetting $Name (fresh disk from image '$img')"
         $drive = $drives[0]
         $oldFiles = @(Get-VmCloneFiles $vm)
@@ -1708,7 +1750,7 @@ try {
       # Any user's VM made from it keeps it, since the VM's disk only holds changes on top of the image.
       # Hold the standby lock across reset-journal recovery, dependency scan, standby removal, and VHDX deletion
       # so a concurrent reset or unresolved journal can never hide a user VM under standby Notes.
-      if (-not $imageInfo[$Image]) { throw "no image named '$Image'" }
+      if (-not $imageInfo[$Image]) { throw (Format-UnknownImageError $Image) }
       Invoke-WithStandbyLock {
         if (Get-Command Repair-InterruptedReset -ErrorAction SilentlyContinue) {
           Repair-InterruptedReset -AlreadyLocked
@@ -1722,7 +1764,7 @@ try {
           if ($imgOf -eq $Image) { $using += $v.Name }
           elseif (-not $imgOf) { $unknown += $v.Name }
         }
-        if ($using) { throw "image '$Image' is used by $($using.Count) VM(s) ($($using -join ', ')). Delete them first: vmlab rm <vm>" }
+        if ($using) { throw "image '$Image' is used by $($using.Count) VM(s) ($($using -join ', ')). Delete them first:`n  vmlab rm $($using -join ' ')" }
         if ($unknown) { throw "can't tell which image $($unknown.Count) VM(s) use ($($unknown -join ', ')); refusing to delete '$Image'" }
         Remove-StandbyVms $Image -ThrowOnError
         $p = Join-Path $images $imageInfo[$Image].file
