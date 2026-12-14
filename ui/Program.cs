@@ -99,25 +99,24 @@ sealed partial class Ui(IServiceProvider services, Program.Args a)
     readonly CancellationToken _ct = CancellationToken.None;
     UiTarget _target = null!;
     string Sel => a.Positional.Count > 0 ? a.Positional[0] : $"--type {a.Opt("type")}";
+    bool Targetless => a.Opt("app") is null && a.Opt("window") is null;
 
     internal Action<long> Activate { get; init; } = ActivateWin32;
 
     public async Task<int> RunAsync()
     {
         if (a.Verb == "list-windows") return ListWindows();
-        bool targetless = a.Opt("app") is null && a.Opt("window") is null;
-        if (targetless)
+        if (Targetless)
         {
-            bool allowTargetless = (a.Verb == "click" && a.Has("no-activate") && a.Opt("at") is not null)
-                || (a.Verb == "send-keys" && a.Opt("target") is null && a.Opt("via") != "post-message");
-            if (!allowTargetless)
+            if (a.Verb == "send-keys")
             {
-                if (a.Verb == "send-keys" && a.Opt("target") is not null)
+                if (a.Opt("target") is not null)
                     throw new UsageException("send-keys --target requires -a <app> or -w <hwnd>");
-                if (a.Verb == "send-keys" && a.Opt("via") == "post-message")
+                if (a.Opt("via") == "post-message")
                     throw new UsageException("send-keys --via post-message requires -a <app> or -w <hwnd>");
-                throw new UsageException("say which app: -a <process name, window title or PID>, or -w <hwnd> from list-windows");
             }
+            else if (!(a.Verb == "click" && a.Has("no-activate") && a.Opt("at") is not null))
+                throw new UsageException("say which app: -a <process name, window title or PID>, or -w <hwnd> from list-windows");
             _target = new UiTarget();
         }
         else
@@ -247,15 +246,14 @@ sealed partial class Ui(IServiceProvider services, Program.Args a)
     {
         var keys = a.Positional.Count > 0 && a.Positional[0].Length > 0 ? a.Positional[0] : throw new UsageException("send-keys needs keys, e.g. send-keys \"hello\" or send-keys ctrl+s");
         var actions = a.Has("verbatim") ? KeyStringParser.ParseVerbatim(keys) : KeyStringParser.Parse(keys);
-        bool targetless = a.Opt("app") is null && a.Opt("window") is null;
         var transport = a.Opt("via") switch
         {
-            null => targetless ? KeyTransport.SendInput : KeyTransport.PostMessage,
+            null => Targetless ? KeyTransport.SendInput : KeyTransport.PostMessage,
             "post-message" => KeyTransport.PostMessage,
             "send-input" => KeyTransport.SendInput,
             var v => throw new UsageException($"--via is post-message or send-input, not '{v}'"),
         };
-        bool noActivate = a.Has("no-activate") || targetless;
+        bool noActivate = a.Has("no-activate") || Targetless;
         if (noActivate && a.Opt("target") is not null)
             throw new UsageException("--no-activate can't be combined with --target");
         var query = services.GetRequiredService<ISystemUiQuery>();

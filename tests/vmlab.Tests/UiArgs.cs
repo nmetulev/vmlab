@@ -252,13 +252,22 @@ public class UiPopupActivation
         Assert.Equal(0, await new UiRunner(sp, UiProgram.Parse(["send-keys", "win"])) { Activate = activated.Add }.RunAsync());
         Assert.Equal(0, await new UiRunner(sp, UiProgram.Parse(["send-keys", "win+r", "--no-activate"])) { Activate = activated.Add }.RunAsync());
         Assert.Equal(0, await new UiRunner(sp, UiProgram.Parse(["send-keys", "alt+tab", "--via", "send-input"])) { Activate = activated.Add }.RunAsync());
+        Assert.Equal(0, await new UiRunner(sp, UiProgram.Parse(["type", "esc"])) { Activate = activated.Add }.RunAsync());
+        Assert.Equal(0, await new UiRunner(sp, UiProgram.Parse(["keys", "tab"])) { Activate = activated.Add }.RunAsync());
         Assert.Empty(activated);
-        Assert.Equal(3, keys.Sent.Count);
+        Assert.Equal(5, keys.Sent.Count);
         Assert.All(keys.Sent, s =>
         {
             Assert.Equal(0, s.Hwnd);
             Assert.Equal(KeyTransport.SendInput, s.Transport);
         });
+
+        // Explicit -w <hwnd> (without -a) is targeted: activates the window and defaults to PostMessage.
+        void ActivateAndFocus(long h) { activated.Add(h); q.Foreground = h; }
+        Assert.Equal(0, await new UiRunner(sp, UiProgram.Parse(["send-keys", "enter", "-w", $"0x{MainHwnd:X}"])) { Activate = ActivateAndFocus }.RunAsync());
+        Assert.Equal([MainHwnd], activated);
+        Assert.Equal(MainHwnd, keys.Sent[^1].Hwnd);
+        Assert.Equal(KeyTransport.PostMessage, keys.Sent[^1].Transport);
 
         // Still fails cleanly when the desktop is locked (no foreground window).
         q.Foreground = 0;
@@ -270,6 +279,8 @@ public class UiPopupActivation
     [Theory]
     [InlineData("click", "--at", "100,200")]
     [InlineData("click", "Save", "--no-activate")]
+    [InlineData("send-keys")]
+    [InlineData("send-keys", "win", "--via", "bogus")]
     [InlineData("send-keys", "win", "--via", "post-message")]
     [InlineData("send-keys", "win", "--via", "post-message", "--no-activate")]
     [InlineData("send-keys", "hi", "--target", "Box")]
@@ -285,6 +296,8 @@ public class UiPopupActivation
         Assert.Equal("UsageException", ex.GetType().Name);
         if (argv.Contains("post-message"))
             Assert.Contains("post-message", ex.Message);
+        if (argv.Contains("bogus"))
+            Assert.Contains("--via", ex.Message);
         if (argv.Contains("--target") && !argv.Contains("-a"))
             Assert.Contains("--target", ex.Message);
     }

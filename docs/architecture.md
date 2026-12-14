@@ -190,7 +190,8 @@ local named pipe (`\\.\pipe\vmlab-desktop`), checking the pipe server's PID agai
 `C:\vmlab\admin\helper.pid` so a broken or squatted helper is caught immediately.
 
 The helper dispatches the script to a pre-spawned warm spare `powershell.exe` child (`job-worker.ps1`), which refreshes
-`PATH` from the registry, runs the script with UTF-8 output and full OS-process isolation, and returns its exit code
+persistent Machine and User environment variables (including `Path`) from the registry, defaults redirection (`>` /
+`>>` / `Out-File`) and console output to UTF-8 with full OS-process isolation, and returns its exit code
 plus up to the last 256 KB of stdout and stderr over the pipe. The CLI prints them and exits with the same code, so a
 failing test fails your script too. If you press Ctrl+C, the pipe closes. The service notices, stops vmlab-core, and
 cancels only that job (writing a per-job flag under read-only `C:\vmlab\cancel\` for desktop jobs, or terminating the
