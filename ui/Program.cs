@@ -21,14 +21,14 @@ static partial class Program
           set-value <selector> <value> -a <app>       replace the text of a text box (or a slider's value)
           get-value <selector> -a <app>               print an element's text or value                  (alias: read)
           click <selector> -a <app> | --at <x,y>      mouse click on an element or a screen point [--double] [--right] [--no-activate]
-          send-keys <keys> -a <app> [--target <selector>] [--via post-message|send-input] [--verbatim] [--no-activate]   (alias: type)
-                                                     keys: text, enter, tab, esc, ctrl+a, alt+f4, ...
+          send-keys <keys> [-a <app>] [--target <selector>] [--via post-message|send-input] [--verbatim] [--no-activate]   (alias: type)
+                                                     keys: text, enter, tab, esc, win, ctrl+a, alt+f4, ... (omit -a/-w to send to foreground via send-input)
           wait-for <selector> -a <app> [--value <text>] [--contains] [--gone] [-t <ms>]   wait until it appears (default 5000 ms)
 
           -a, --app <app>        process name, window title or PID          -w, --window <hwnd>  a window from list-windows
           <selector>             a visible label ("Save as"), an AutomationId (stable), or a slug from inspect/search
           --type <type>, --class-name <name>, --root <selector>   narrow a selector that matches several elements
-          --no-activate          don't activate the app before click or send-keys (-a/-w optional with click --at or send-keys --via send-input)
+          --no-activate          don't activate the app before click or send-keys (-a/-w optional with click --at --no-activate; implicit for targetless send-keys)
         """;
 
     static readonly HashSet<string> Flags = ["-i", "--interactive", "--hide-disabled", "--hide-offscreen", "--contains", "--gone", "--double", "--right", "--verbatim", "--no-activate"];
@@ -99,19 +99,23 @@ sealed partial class Ui(IServiceProvider services, Program.Args a)
     readonly CancellationToken _ct = CancellationToken.None;
     UiTarget _target = null!;
     string Sel => a.Positional.Count > 0 ? a.Positional[0] : $"--type {a.Opt("type")}";
+    bool Targetless => a.Opt("app") is null && a.Opt("window") is null;
 
     internal Action<long> Activate { get; init; } = ActivateWin32;
 
     public async Task<int> RunAsync()
     {
         if (a.Verb == "list-windows") return ListWindows();
-        bool noTargetNeeded = a.Has("no-activate") && ((a.Verb == "click" && a.Opt("at") is not null)
-            || (a.Verb == "send-keys" && a.Opt("via") == "send-input" && a.Opt("target") is null));
-        if (a.Opt("app") is null && a.Opt("window") is null)
+        if (Targetless)
         {
-            if (a.Has("no-activate") && a.Verb == "send-keys" && a.Opt("via") != "send-input")
-                throw new UsageException("send-keys without -a/-w needs --via send-input and --no-activate");
-            if (!noTargetNeeded)
+            if (a.Verb == "send-keys")
+            {
+                if (a.Opt("target") is not null)
+                    throw new UsageException("send-keys --target requires -a <app> or -w <hwnd>");
+                if (a.Opt("via") == "post-message")
+                    throw new UsageException("send-keys --via post-message requires -a <app> or -w <hwnd>");
+            }
+            else if (!(a.Verb == "click" && a.Has("no-activate") && a.Opt("at") is not null))
                 throw new UsageException("say which app: -a <process name, window title or PID>, or -w <hwnd> from list-windows");
             _target = new UiTarget();
         }
@@ -238,17 +242,30 @@ sealed partial class Ui(IServiceProvider services, Program.Args a)
         return 0;
     }
 
+    // WinApp.UIAutomation 0.8.0 treats win/lwin/rwin only as chord modifiers, not standalone keys.
+    internal static IReadOnlyList<KeyAction> ParseKeys(string keys, bool verbatim)
+    {
+        if (verbatim) return KeyStringParser.ParseVerbatim(keys);
+        var trimmed = keys.Trim();
+        if (trimmed.Equals("win", StringComparison.OrdinalIgnoreCase) || trimmed.Equals("lwin", StringComparison.OrdinalIgnoreCase))
+            return [new KeyChord([], 0x5B /* VK_LWIN */, true)];
+        if (trimmed.Equals("rwin", StringComparison.OrdinalIgnoreCase))
+            return [new KeyChord([], 0x5C /* VK_RWIN */, true)];
+        return KeyStringParser.Parse(keys);
+    }
+
     async Task<int> SendKeys()
     {
         var keys = a.Positional.Count > 0 && a.Positional[0].Length > 0 ? a.Positional[0] : throw new UsageException("send-keys needs keys, e.g. send-keys \"hello\" or send-keys ctrl+s");
-        var actions = a.Has("verbatim") ? KeyStringParser.ParseVerbatim(keys) : KeyStringParser.Parse(keys);
+        var actions = ParseKeys(keys, a.Has("verbatim"));
         var transport = a.Opt("via") switch
         {
-            null or "post-message" => KeyTransport.PostMessage,
+            null => Targetless ? KeyTransport.SendInput : KeyTransport.PostMessage,
+            "post-message" => KeyTransport.PostMessage,
             "send-input" => KeyTransport.SendInput,
             var v => throw new UsageException($"--via is post-message or send-input, not '{v}'"),
         };
-        bool noActivate = a.Has("no-activate");
+        bool noActivate = a.Has("no-activate") || Targetless;
         if (noActivate && a.Opt("target") is not null)
             throw new UsageException("--no-activate can't be combined with --target");
         var query = services.GetRequiredService<ISystemUiQuery>();

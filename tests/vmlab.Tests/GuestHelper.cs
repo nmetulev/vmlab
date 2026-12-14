@@ -358,6 +358,44 @@ public class GuestHelper
         }
     }
 
+    private static (int Exit, string Stdout, string Stderr) RunWorker(
+        string worker, string dirPath, string name, string code, IDictionary<string, string>? extraEnv = null)
+    {
+        var sf = Path.Combine(dirPath, name + ".ps1");
+        File.WriteAllText(sf, code, new System.Text.UTF8Encoding(true));
+        var psi = new ProcessStartInfo(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows),
+            @"System32\WindowsPowerShell\v1.0\powershell.exe"))
+        {
+            WorkingDirectory = @"C:\Windows\System32",
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardInput = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            StandardOutputEncoding = System.Text.Encoding.UTF8,
+            StandardErrorEncoding = System.Text.Encoding.UTF8,
+        };
+        foreach (var a in new[] { "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", worker }) psi.ArgumentList.Add(a);
+        psi.Environment.Remove("PSModulePath");
+        if (extraEnv is not null)
+            foreach (var (k, v) in extraEnv) psi.Environment[k] = v;
+        using var p = Process.Start(psi)!;
+        try
+        {
+            Assert.Equal("@ready", p.StandardOutput.ReadLine());
+            var outTask = p.StandardOutput.ReadToEndAsync();
+            var errTask = p.StandardError.ReadToEndAsync();
+            p.StandardInput.WriteLine(sf);
+            p.StandardInput.Close();
+            Assert.True(p.WaitForExit(15_000));
+            return (p.ExitCode, outTask.GetAwaiter().GetResult(), errTask.GetAwaiter().GetResult());
+        }
+        finally
+        {
+            try { if (!p.HasExited) p.Kill(); } catch { }
+        }
+    }
+
     [Fact]
     public void JobWorkerCapturesAllStreamsAndMatchesCliForwarding()
     {
@@ -365,31 +403,6 @@ public class GuestHelper
         var dir = Directory.CreateTempSubdirectory("vmlab-streams-").FullName;
         try
         {
-            static (int Exit, string Stdout, string Stderr) RunWorker(string worker, string dirPath, string name, string code)
-            {
-                var sf = Path.Combine(dirPath, name + ".ps1");
-                File.WriteAllText(sf, code, new System.Text.UTF8Encoding(true));
-                var psi = new ProcessStartInfo("powershell.exe")
-                {
-                    WorkingDirectory = @"C:\Windows\System32",
-                    UseShellExecute = false,
-                    CreateNoWindow = true,
-                    RedirectStandardInput = true,
-                    RedirectStandardOutput = true,
-                    RedirectStandardError = true,
-                    StandardOutputEncoding = System.Text.Encoding.UTF8,
-                    StandardErrorEncoding = System.Text.Encoding.UTF8,
-                };
-                foreach (var a in new[] { "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", worker }) psi.ArgumentList.Add(a);
-                using var p = Process.Start(psi)!;
-                Assert.Equal("@ready", p.StandardOutput.ReadLine());
-                var outTask = p.StandardOutput.ReadToEndAsync();
-                var errTask = p.StandardError.ReadToEndAsync();
-                p.StandardInput.WriteLine(sf);
-                p.StandardInput.Close();
-                Assert.True(p.WaitForExit(15_000));
-                return (p.ExitCode, outTask.GetAwaiter().GetResult(), errTask.GetAwaiter().GetResult());
-            }
 
             static void AssertCliParity((int Exit, string Stdout, string Stderr) run)
             {
@@ -447,6 +460,205 @@ public class GuestHelper
             Assert.Contains("native-out", nativeNz.Stdout);
             Assert.Contains("native-err", nativeNz.Stderr);
             AssertCliParity(nativeNz);
+        }
+        finally
+        {
+            try { Directory.Delete(dir, true); } catch { }
+        }
+    }
+
+    [Fact]
+    public void JobWorkerDefaultsRedirectionToUtf8AndRefreshesPersistentEnvVars()
+    {
+        var workerPath = Path.Combine(Ps.Scripts, "job-worker.ps1");
+        var workerEsc = workerPath.Replace("'", "''");
+        var dir = Directory.CreateTempSubdirectory("vmlab-worker-utf8-env-").FullName;
+        var staleVar = $"VMLAB_STALE_PARENT_{Guid.NewGuid():N}";
+        try
+        {
+            // 1. End-to-end warm spare: redirection (> / >>) and Out-File default to UTF-8 (no UTF-16LE null bytes),
+            // stale persistent env vars inherited from a long-lived parent are pruned on every job (H1), real HKLM
+            // values overwrite stale child overrides (M3), -ExecutionPolicy Bypass (PSExecutionPolicyPreference) is
+            // preserved (C1), volatile session vars stay intact, Sync-WorkerEnvironment is not leaked, and temporary
+            // $env: assignments never leak to the next job.
+            var redirFile = Path.Combine(dir, "redir.log");
+            var outFile = Path.Combine(dir, "outfile.log");
+            var job1 = RunWorker(workerPath, dir, "utf8-and-env-job1", $$"""
+                'line1-ascii' > '{{redirFile.Replace("'", "''")}}'
+                'line2-café' >> '{{redirFile.Replace("'", "''")}}'
+                'outfile-café' | Out-File -LiteralPath '{{outFile.Replace("'", "''")}}'
+                $env:TEMP_ONLY = '1'
+                [Console]::Out.WriteLine("STALE=$($env:{{staleVar}})")
+                [Console]::Out.WriteLine("TEMP_IN_JOB=$($env:TEMP_ONLY)")
+                [Console]::Out.WriteLine("USER=$($env:USERNAME)")
+                [Console]::Out.WriteLine("PSMOD_NONEMPTY=$([bool]$env:PSModulePath)")
+                [Console]::Out.WriteLine("EXEC_POL_ENV=$($env:PSExecutionPolicyPreference)")
+                [Console]::Out.WriteLine("EXEC_POL_PROC=$(Get-ExecutionPolicy -Scope Process)")
+                [Console]::Out.WriteLine("OS_VAL=$($env:OS)")
+                [Console]::Out.WriteLine("COMSPEC_VAL=$($env:ComSpec)")
+                [Console]::Out.WriteLine("PATH_REFRESHED=$($env:Path -ne 'C:\vmlab-stale-only')")
+                [Console]::Out.WriteLine("SYNC_FN_LEAKED=$(Test-Path Function:\Sync-WorkerEnvironment)")
+                """,
+                new Dictionary<string, string>
+                {
+                    [staleVar] = "resurrected-from-parent",
+                    ["OS"] = "STALE_OS",
+                    ["ComSpec"] = @"C:\stale\cmd.exe",
+                    ["Path"] = @"C:\vmlab-stale-only",
+                });
+            Assert.Equal(0, job1.Exit);
+            Assert.Equal("", job1.Stderr);
+            var strictUtf8 = new System.Text.UTF8Encoding(false, throwOnInvalidBytes: true);
+            foreach (var (path, expected) in new[] { (redirFile, new[] { "line1-ascii", "line2-café" }), (outFile, new[] { "outfile-café" }) })
+            {
+                var bytes = File.ReadAllBytes(path);
+                Assert.DoesNotContain((byte)0, bytes);
+                var text = strictUtf8.GetString(bytes).TrimStart('\uFEFF');
+                foreach (var e in expected) Assert.Contains(e, text);
+            }
+            var job1Out = job1.Stdout.Replace("\r\n", "\n");
+            Assert.Contains("STALE=\n", job1Out);
+            Assert.Contains("TEMP_IN_JOB=1\n", job1Out);
+            Assert.Contains($"USER={Environment.UserName}\n", job1Out);
+            Assert.Contains("PSMOD_NONEMPTY=True\n", job1Out);
+            Assert.Contains("EXEC_POL_ENV=Bypass\n", job1Out);
+            Assert.Contains("EXEC_POL_PROC=Bypass\n", job1Out);
+            Assert.Contains("OS_VAL=Windows_NT\n", job1Out);
+            Assert.DoesNotContain(@"COMSPEC_VAL=C:\stale\cmd.exe", job1Out);
+            Assert.Contains(@"\cmd.exe" + "\n", job1Out, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains("PATH_REFRESHED=True\n", job1Out);
+            Assert.Contains("SYNC_FN_LEAKED=False\n", job1Out);
+
+            // Second consecutive warm spare spawned after deletion (still inheriting staleVar from parent):
+            // staleVar must stay pruned and TEMP_ONLY must not leak.
+            var job2 = RunWorker(workerPath, dir, "env-job2", $$"""
+                [Console]::Out.WriteLine("STALE=$($env:{{staleVar}})")
+                [Console]::Out.WriteLine("TEMP_LEAKED=$($env:TEMP_ONLY)")
+                """,
+                new Dictionary<string, string> { [staleVar] = "resurrected-from-parent" });
+            Assert.Equal(0, job2.Exit);
+            var job2Out = job2.Stdout.Replace("\r\n", "\n");
+            Assert.Contains("STALE=\n", job2Out);
+            Assert.Contains("TEMP_LEAKED=\n", job2Out);
+
+            // 2. Unit-test Sync-WorkerEnvironment directly with injected registry maps (never mutates host HKCU):
+            // covers C1 PSExecutionPolicyPreference, H1 stale deletion, L1 Arm64 OS vars, M1 sequential Machine->User
+            // expansion (including User REG_EXPAND_SZ extending Machine vars without doubling and Machine Path/vars
+            // isolated from User overrides), L3 literal %VAR% in REG_SZ, User-over-Machine fallback, and Path merge.
+            var json = Ps.RunCode($$"""
+                $ErrorActionPreference = 'Stop'
+                $ast = [Management.Automation.Language.Parser]::ParseFile('{{workerEsc}}', [ref]$null, [ref]$null)
+                $def = $ast.Find({ param($a) $a -is [Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq 'Sync-WorkerEnvironment' }, $true)
+                . ([scriptblock]::Create($def.Extent.Text))
+
+                $origUser = $env:USERNAME
+                $origPsMod = $env:PSModulePath
+                [Environment]::SetEnvironmentVariable('PSExecutionPolicyPreference', 'Bypass', 'Process')
+                [Environment]::SetEnvironmentVariable('ProgramFiles(Arm)', 'C:\Program Files (Arm)', 'Process')
+                [Environment]::SetEnvironmentVariable('CommonProgramFiles(Arm)', 'C:\Program Files (Arm)\Common Files', 'Process')
+                [Environment]::SetEnvironmentVariable('PROCESSOR_ARCHITEW6432', 'ARM64', 'Process')
+                [Environment]::SetEnvironmentVariable('VMLAB_STALE_PREBOOT', 'old-val', 'Process')
+                [Environment]::SetEnvironmentVariable('VMLAB_CUSTOM_VOLATILE', 'keep-volatile', 'Process')
+                [Environment]::SetEnvironmentVariable('VMLAB_SDK_ROOT', 'C:\sdk1', 'Process')
+                [Environment]::SetEnvironmentVariable('VMLAB_SDK_BIN', 'C:\sdk1\bin', 'Process')
+                [Environment]::SetEnvironmentVariable('VMLAB_EXT_INHERITED', '.COM;.EXE;.PY', 'Process')
+
+                $machine1 = @{
+                  USERNAME                    = @{ Value = 'SYSTEM'; Expand = $false }
+                  PSModulePath                = @{ Value = 'C:\OnlyMachineModules'; Expand = $false }
+                  PSExecutionPolicyPreference = @{ Value = 'Restricted'; Expand = $false }
+                  TEMP                        = @{ Value = '%SystemRoot%\TEMP'; Expand = $true }
+                  TMP                         = @{ Value = '%SystemRoot%\TEMP'; Expand = $true }
+                  VMLAB_SDK_ROOT              = @{ Value = 'C:\sdk2'; Expand = $false }
+                  VMLAB_SDK_BIN               = @{ Value = '%VMLAB_SDK_ROOT%\bin'; Expand = $true }
+                  VMLAB_LITERAL_PCT           = @{ Value = '%VMLAB_SDK_ROOT%\lit'; Expand = $false }
+                  VMLAB_CHAIN_BASE            = @{ Value = '%VMLAB_SDK_ROOT%\base'; Expand = $true }
+                  VMLAB_CHAIN_SUB             = @{ Value = '%VMLAB_CHAIN_BASE%\sub'; Expand = $true }
+                  VMLAB_M_BASE                = @{ Value = 'C:\machine-base'; Expand = $false }
+                  VMLAB_M_BIN                 = @{ Value = '%VMLAB_M_BASE%\bin'; Expand = $true }
+                  VMLAB_EXT_INHERITED         = @{ Value = '.COM;.EXE'; Expand = $false }
+                  VMLAB_EXT_NEW               = @{ Value = 'base'; Expand = $false }
+                  VMLAB_SHARED                = @{ Value = 'from-machine'; Expand = $false }
+                  Path                        = @{ Value = '%VMLAB_M_BASE%\sys'; Expand = $true }
+                }
+                $user1 = @{
+                  TEMP                = @{ Value = 'C:\Users\demo\Temp'; Expand = $true }
+                  TMP                 = @{ Value = 'C:\Users\demo\Temp'; Expand = $true }
+                  VMLAB_TMP_SUB       = @{ Value = '%TEMP%\sub'; Expand = $true }
+                  VMLAB_USER_TOOL     = @{ Value = '%VMLAB_SDK_BIN%\tool'; Expand = $true }
+                  VMLAB_M_BASE        = @{ Value = 'C:\user-override'; Expand = $false }
+                  VMLAB_EXT_INHERITED = @{ Value = '%VMLAB_EXT_INHERITED%;.PY'; Expand = $true }
+                  VMLAB_EXT_NEW       = @{ Value = '%VMLAB_EXT_NEW%;extra'; Expand = $true }
+                  VMLAB_SHARED        = @{ Value = 'from-user'; Expand = $false }
+                  Path                = @{ Value = '%VMLAB_M_BASE%\user'; Expand = $true }
+                }
+                Sync-WorkerEnvironment -Machine $machine1 -User $user1 -VolatileKeys @('VMLAB_CUSTOM_VOLATILE')
+                $step1 = @{
+                  staleDeleted  = ($null -eq [Environment]::GetEnvironmentVariable('VMLAB_STALE_PREBOOT', 'Process'))
+                  volatileKept  = [Environment]::GetEnvironmentVariable('VMLAB_CUSTOM_VOLATILE', 'Process')
+                  usernameKept  = ($env:USERNAME -eq $origUser)
+                  psModKept     = ($env:PSModulePath -eq $origPsMod)
+                  execPolKept   = [Environment]::GetEnvironmentVariable('PSExecutionPolicyPreference', 'Process')
+                  armPfKept     = [Environment]::GetEnvironmentVariable('ProgramFiles(Arm)', 'Process')
+                  armCpfKept    = [Environment]::GetEnvironmentVariable('CommonProgramFiles(Arm)', 'Process')
+                  archW64Kept   = [Environment]::GetEnvironmentVariable('PROCESSOR_ARCHITEW6432', 'Process')
+                  sdkBin        = $env:VMLAB_SDK_BIN
+                  literalPct    = $env:VMLAB_LITERAL_PCT
+                  chainSub      = $env:VMLAB_CHAIN_SUB
+                  userTool      = $env:VMLAB_USER_TOOL
+                  machineBin    = $env:VMLAB_M_BIN
+                  userMBase     = $env:VMLAB_M_BASE
+                  extInherited  = $env:VMLAB_EXT_INHERITED
+                  extNew        = $env:VMLAB_EXT_NEW
+                  shared        = $env:VMLAB_SHARED
+                  temp          = $env:TEMP
+                  tmpSub        = $env:VMLAB_TMP_SUB
+                  path          = $env:Path
+                }
+
+                # Remove User override for VMLAB_SHARED -> falls back to Machine value.
+                $user2 = $user1.Clone()
+                $user2.Remove('VMLAB_SHARED')
+                Sync-WorkerEnvironment -Machine $machine1 -User $user2 -VolatileKeys @('VMLAB_CUSTOM_VOLATILE')
+                $fallbackShared = $env:VMLAB_SHARED
+
+                # Remove Machine value too -> deleted completely from Process.
+                $machine2 = $machine1.Clone()
+                $machine2.Remove('VMLAB_SHARED')
+                Sync-WorkerEnvironment -Machine $machine2 -User $user2 -VolatileKeys @('VMLAB_CUSTOM_VOLATILE')
+                $removedShared = ($null -eq [Environment]::GetEnvironmentVariable('VMLAB_SHARED', 'Process'))
+
+                @{
+                  step1          = $step1
+                  fallbackShared = $fallbackShared
+                  removedShared  = $removedShared
+                } | ConvertTo-Json -Depth 4 -Compress
+                """);
+
+            var res = JsonNode.Parse(json)!.AsObject();
+            var step1 = res["step1"]!.AsObject();
+            Assert.True(step1["staleDeleted"]!.GetValue<bool>());
+            Assert.Equal("keep-volatile", step1["volatileKept"]!.GetValue<string>());
+            Assert.True(step1["usernameKept"]!.GetValue<bool>());
+            Assert.True(step1["psModKept"]!.GetValue<bool>());
+            Assert.Equal("Bypass", step1["execPolKept"]!.GetValue<string>());
+            Assert.Equal(@"C:\Program Files (Arm)", step1["armPfKept"]!.GetValue<string>());
+            Assert.Equal(@"C:\Program Files (Arm)\Common Files", step1["armCpfKept"]!.GetValue<string>());
+            Assert.Equal("ARM64", step1["archW64Kept"]!.GetValue<string>());
+            Assert.Equal(@"C:\sdk2\bin", step1["sdkBin"]!.GetValue<string>());
+            Assert.Equal(@"%VMLAB_SDK_ROOT%\lit", step1["literalPct"]!.GetValue<string>());
+            Assert.Equal(@"C:\sdk2\base\sub", step1["chainSub"]!.GetValue<string>());
+            Assert.Equal(@"C:\sdk2\bin\tool", step1["userTool"]!.GetValue<string>());
+            Assert.Equal(@"C:\machine-base\bin", step1["machineBin"]!.GetValue<string>());
+            Assert.Equal(@"C:\user-override", step1["userMBase"]!.GetValue<string>());
+            Assert.Equal(".COM;.EXE;.PY", step1["extInherited"]!.GetValue<string>());
+            Assert.Equal("base;extra", step1["extNew"]!.GetValue<string>());
+            Assert.Equal("from-user", step1["shared"]!.GetValue<string>());
+            Assert.Equal(@"C:\Users\demo\Temp", step1["temp"]!.GetValue<string>());
+            Assert.Equal(@"C:\Users\demo\Temp\sub", step1["tmpSub"]!.GetValue<string>());
+            Assert.Equal(@"C:\machine-base\sys;C:\user-override\user", step1["path"]!.GetValue<string>());
+            Assert.Equal("from-machine", res["fallbackShared"]!.GetValue<string>());
+            Assert.True(res["removedShared"]!.GetValue<bool>());
         }
         finally
         {
@@ -518,6 +730,7 @@ public class GuestHelper
                 $script:spares = New-Object System.Collections.Generic.Queue[hashtable]
                 $picked = $null
                 $oldSpareProc = $null
+                $v1Handle = $null
                 try {
                   # Pre-spawn warm spare running v1 and wait until it is genuinely warm (@ready).
                   Ensure-Spares 1
@@ -525,6 +738,8 @@ public class GuestHelper
                   $oldSpareProc = $oldSpare.P
                   $v1WarmReady = $oldSpare.ReadyTask.Wait(15000) -and $oldSpare.ReadyTask.Result -eq '@ready'
                   $v1SparePid = $oldSpareProc.Id
+                  $v1Handle = Get-Process -Id $v1SparePid -ErrorAction SilentlyContinue
+                  if ($v1Handle) { try { $null = $v1Handle.Handle } catch { $v1Handle.Dispose(); $v1Handle = $null } }
 
                   # Worker-only upgrade: overwrite ONLY job-worker.ps1 with v2 (guest-helper.ps1 is untouched).
                   [IO.File]::WriteAllText('{{tmpWorkerEsc}}', '{{workerV2Esc}}', (New-Object Text.UTF8Encoding $false))
@@ -541,8 +756,7 @@ public class GuestHelper
                   $null = $picked.P.WaitForExit(15000)
                   $firstExit = $picked.P.ExitCode
                   $refillHash = if ($script:spares.Count -gt 0) { $script:spares.Peek().WorkerHash } else { '' }
-                  Wait-Process -Id $v1SparePid -Timeout 5 -ErrorAction SilentlyContinue
-                  $oldExited = $null -eq (Get-Process -Id $v1SparePid -ErrorAction SilentlyContinue)
+                  $oldExited = ($null -eq $v1Handle) -or $v1Handle.WaitForExit(15000)
 
                   Stop-AllSpares
                   @{
@@ -563,6 +777,7 @@ public class GuestHelper
                     refillHash       = $refillHash
                   } | ConvertTo-Json -Compress
                 } finally {
+                  if ($v1Handle) { try { $v1Handle.Dispose() } catch { } }
                   Stop-AllSpares
                   if ($picked) {
                     try { if (-not $picked.P.HasExited) { $picked.P.Kill() } } catch { }
@@ -657,10 +872,20 @@ public class GuestHelper
                 $script:myHash = Get-HelperVersionHash '{{tmpHelperEsc}}' '{{tmpWorkerEsc}}'
                 $script:spares = New-Object System.Collections.Generic.Queue[hashtable]
                 $script:schtasksRunCount = 0
+                $trackedHandles = New-Object System.Collections.Generic.List[Diagnostics.Process]
+                function Open-ProcHandle([int]$PidToTrack) {
+                  $h = Get-Process -Id $PidToTrack -ErrorAction SilentlyContinue
+                  if ($h) {
+                    try { $null = $h.Handle; $trackedHandles.Add($h); return $h }
+                    catch { $h.Dispose(); return $null }
+                  }
+                  $null
+                }
                 try {
                   # Start warm spare at v1
                   Ensure-Spares 1
                   $v1Pid = $script:spares.Peek().P.Id
+                  $v1Handle = Open-ProcHandle $v1Pid
                   $null = $script:spares.Peek().ReadyTask.Wait(15000)
 
                   # 1. M3 + M5: Run Ensure-FastHelper's real scriptblock with a worker-only update (v2) while logon task is Disabled.
@@ -675,9 +900,9 @@ public class GuestHelper
                   $mockInit = "function Protect-VmlabTree { }`nfunction Protect-HelperFile { param([string]`$p) }`nfunction Write-FileFlushed { param([string]`$p, [byte[]]`$b) [IO.File]::WriteAllBytes(`$p, `$b) }`nfunction Sync-GuestHelperTask { param(`$e, `$a) @{ state = 'Disabled'; changed = `$false } }`nfunction Test-HelperHeadlessHost { param([int]`$id) `$true }`nfunction Invoke-VerifiedPipe { param([string]`$payload, [int]`$c, [int]`$r) @{ ok = `$true; data = (Invoke-HelperPing) } }"
                   $disabledTaskOk = & $ensureSb $mockInit $hBytes $wV2Bytes $expectedCombinedV2 $hFileHash $wV2Hash 'conhost.exe' '--headless' 5
                   $afterPingPid = $script:spares.Peek().P.Id
+                  $afterPingHandle = Open-ProcHandle $afterPingPid
                   $afterPingHash = $script:spares.Peek().WorkerHash
-                  Wait-Process -Id $v1Pid -Timeout 5 -ErrorAction SilentlyContinue
-                  $v1GoneAfterPing = $null -eq (Get-Process -Id $v1Pid -ErrorAction SilentlyContinue)
+                  $v1GoneAfterPing = ($null -eq $v1Handle) -or $v1Handle.WaitForExit(15000)
 
                   # 1b. L3: Modifying guest-helper.ps1 on disk MUST NOT change Invoke-HelperPing's pinned $script:loadedHelperHash,
                   # so Ensure-FastHelper with a Disabled task refuses to falsely converge on a helper-only update.
@@ -698,8 +923,7 @@ public class GuestHelper
                   Ensure-Spares 1
                   $afterEnsurePid = $script:spares.Peek().P.Id
                   $afterEnsureHash = $script:spares.Peek().WorkerHash
-                  Wait-Process -Id $afterPingPid -Timeout 5 -ErrorAction SilentlyContinue
-                  $v2GoneAfterEnsure = $null -eq (Get-Process -Id $afterPingPid -ErrorAction SilentlyContinue)
+                  $v2GoneAfterEnsure = ($null -eq $afterPingHandle) -or $afterPingHandle.WaitForExit(15000)
 
                   # 3. L4 + M5: Missing worker falls back to helper-only hash; empty WorkerHash ('') is never treated as a match.
                   $missingHash = Get-HelperVersionHash '{{tmpHelperEsc}}' '{{dirEsc}}\does-not-exist.ps1'
@@ -708,6 +932,7 @@ public class GuestHelper
                   Stop-AllSpares
                   $script:spares.Enqueue($fakeSpare)
                   $fakePid = $fakeSpare.P.Id
+                  $fakeHandle = Open-ProcHandle $fakePid
                   # Temporarily make Get-ShortSha256 return '' by passing empty hash and checking Ensure-Spares rejects '' -eq ''.
                   $origFn = (Get-Item Function:\Get-ShortSha256).ScriptBlock
                   Set-Item Function:\Get-ShortSha256 -Value { param([string]$Path) '' }
@@ -716,8 +941,8 @@ public class GuestHelper
                   } finally {
                     Set-Item Function:\Get-ShortSha256 -Value $origFn
                   }
-                  Wait-Process -Id $fakePid -Timeout 5 -ErrorAction SilentlyContinue
-                  $emptyHashEvicted = ($script:spares.Count -eq 0) -and ($null -eq (Get-Process -Id $fakePid -ErrorAction SilentlyContinue))
+                  $fakeExited = ($null -eq $fakeHandle) -or $fakeHandle.WaitForExit(15000)
+                  $emptyHashEvicted = ($script:spares.Count -eq 0) -and $fakeExited
 
                   Stop-AllSpares
                   @{
@@ -739,6 +964,7 @@ public class GuestHelper
                     emptyHashEvicted       = $emptyHashEvicted
                   } | ConvertTo-Json -Compress
                 } finally {
+                  foreach ($h in $trackedHandles) { try { $h.Dispose() } catch { } }
                   Stop-AllSpares
                 }
                 """);

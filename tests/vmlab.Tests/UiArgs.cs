@@ -240,12 +240,73 @@ public class UiPopupActivation
         Assert.Empty(activated);
     }
 
+    [Fact]
+    public async Task TargetlessSendKeysDefaultsToSendInputNoActivate()
+    {
+        var q = new FakeSystemUiQuery { Foreground = OtherAppHwnd, Pids = { [MainHwnd] = AppPid, [OtherAppHwnd] = OtherPid } };
+        var mouse = new FakeMouseInput();
+        var keys = new FakeKeyboardInput();
+        var activated = new List<long>();
+        using var sp = BuildServices(q, mouse, keys, new UiTarget { ProcessId = AppPid, ProcessName = "MyApp", WindowHandle = MainHwnd });
+
+        Assert.Equal(0, await new UiRunner(sp, UiProgram.Parse(["send-keys", "win"])) { Activate = activated.Add }.RunAsync());
+        Assert.Equal(0, await new UiRunner(sp, UiProgram.Parse(["send-keys", "lwin"])) { Activate = activated.Add }.RunAsync());
+        Assert.Equal(0, await new UiRunner(sp, UiProgram.Parse(["send-keys", "rwin"])) { Activate = activated.Add }.RunAsync());
+        Assert.Equal(0, await new UiRunner(sp, UiProgram.Parse(["send-keys", "win", "--verbatim"])) { Activate = activated.Add }.RunAsync());
+        Assert.Equal(0, await new UiRunner(sp, UiProgram.Parse(["send-keys", "text=win"])) { Activate = activated.Add }.RunAsync());
+        Assert.Equal(0, await new UiRunner(sp, UiProgram.Parse(["send-keys", "win+r", "--no-activate"])) { Activate = activated.Add }.RunAsync());
+        Assert.Equal(0, await new UiRunner(sp, UiProgram.Parse(["send-keys", "alt+tab", "--via", "send-input"])) { Activate = activated.Add }.RunAsync());
+        Assert.Equal(0, await new UiRunner(sp, UiProgram.Parse(["type", "esc"])) { Activate = activated.Add }.RunAsync());
+        Assert.Equal(0, await new UiRunner(sp, UiProgram.Parse(["keys", "tab"])) { Activate = activated.Add }.RunAsync());
+        Assert.Empty(activated);
+        Assert.Equal(9, keys.Sent.Count);
+        Assert.All(keys.Sent, s =>
+        {
+            Assert.Equal(0, s.Hwnd);
+            Assert.Equal(KeyTransport.SendInput, s.Transport);
+        });
+        // Regression test (H1): bare win/lwin/rwin emit Windows virtual keys, while --verbatim and text=win emit literal text.
+        var winChord = Assert.IsType<KeyChord>(Assert.Single(keys.Sent[0].Actions));
+        Assert.Empty(winChord.Modifiers);
+        Assert.Equal((ushort)0x5B, winChord.Vk);
+        Assert.True(winChord.Extended);
+        var lwinChord = Assert.IsType<KeyChord>(Assert.Single(keys.Sent[1].Actions));
+        Assert.Equal((ushort)0x5B, lwinChord.Vk);
+        Assert.True(lwinChord.Extended);
+        var rwinChord = Assert.IsType<KeyChord>(Assert.Single(keys.Sent[2].Actions));
+        Assert.Equal((ushort)0x5C, rwinChord.Vk);
+        Assert.True(rwinChord.Extended);
+        Assert.Equal("win", Assert.IsType<TextInput>(Assert.Single(keys.Sent[3].Actions)).Text);
+        Assert.Equal("win", Assert.IsType<TextInput>(Assert.Single(keys.Sent[4].Actions)).Text);
+        var winR = Assert.IsType<KeyChord>(Assert.Single(keys.Sent[5].Actions));
+        Assert.Equal([(ushort)0x5B], winR.Modifiers);
+        Assert.Equal((ushort)0x52, winR.Vk);
+
+        // Explicit -w <hwnd> (without -a) is targeted: activates the window and defaults to PostMessage.
+        void ActivateAndFocus(long h) { activated.Add(h); q.Foreground = h; }
+        Assert.Equal(0, await new UiRunner(sp, UiProgram.Parse(["send-keys", "enter", "-w", $"0x{MainHwnd:X}"])) { Activate = ActivateAndFocus }.RunAsync());
+        Assert.Equal([MainHwnd], activated);
+        Assert.Equal(MainHwnd, keys.Sent[^1].Hwnd);
+        Assert.Equal(KeyTransport.PostMessage, keys.Sent[^1].Transport);
+
+        // Still fails cleanly when the desktop is locked (no foreground window).
+        q.Foreground = 0;
+        var err = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            new UiRunner(sp, UiProgram.Parse(["send-keys", "win"])) { Activate = activated.Add }.RunAsync());
+        Assert.Contains("locked", err.Message);
+    }
+
     [Theory]
     [InlineData("click", "--at", "100,200")]
     [InlineData("click", "Save", "--no-activate")]
-    [InlineData("send-keys", "down", "--no-activate")]
+    [InlineData("send-keys")]
+    [InlineData("send-keys", "win", "--via", "bogus")]
+    [InlineData("send-keys", "win", "--via", "post-message")]
+    [InlineData("send-keys", "win", "--via", "post-message", "--no-activate")]
+    [InlineData("send-keys", "hi", "--target", "Box")]
     [InlineData("send-keys", "down", "--via", "send-input", "--target", "Edit", "--no-activate")]
     [InlineData("send-keys", "down", "-a", "MyApp", "--target", "Edit", "--no-activate")]
+    [InlineData("invoke", "Ok")]
     [InlineData("invoke", "Save", "--no-activate")]
     public async Task DisallowedNoActivateAndTargetlessCombinationsFail(params string[] argv)
     {
@@ -253,8 +314,12 @@ public class UiPopupActivation
         using var sp = BuildServices(q, new FakeMouseInput(), new FakeKeyboardInput(), new UiTarget { ProcessId = AppPid, ProcessName = "MyApp", WindowHandle = MainHwnd });
         var ex = await Assert.ThrowsAnyAsync<Exception>(() => new UiRunner(sp, UiProgram.Parse(argv)).RunAsync());
         Assert.Equal("UsageException", ex.GetType().Name);
-        if (argv is ["send-keys", "down", "--no-activate"])
-            Assert.Contains("--via send-input", ex.Message);
+        if (argv.Contains("post-message"))
+            Assert.Contains("post-message", ex.Message);
+        if (argv.Contains("bogus"))
+            Assert.Contains("--via", ex.Message);
+        if (argv.Contains("--target") && !argv.Contains("-a"))
+            Assert.Contains("--target", ex.Message);
     }
 
     [Fact]
@@ -297,8 +362,8 @@ public class UiPopupActivation
 
     sealed class FakeKeyboardInput : IKeyboardInput
     {
-        public List<(long Hwnd, KeyTransport Transport, int Count)> Sent { get; } = [];
-        public void Send(long hwnd, IReadOnlyList<KeyAction> actions, KeyTransport transport) => Sent.Add((hwnd, transport, actions.Count));
+        public List<(long Hwnd, KeyTransport Transport, int Count, IReadOnlyList<KeyAction> Actions)> Sent { get; } = [];
+        public void Send(long hwnd, IReadOnlyList<KeyAction> actions, KeyTransport transport) => Sent.Add((hwnd, transport, actions.Count, actions));
     }
 
     sealed class FakeSystemUiQuery : ISystemUiQuery
