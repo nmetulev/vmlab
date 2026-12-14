@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text.Json.Nodes;
 using Xunit;
@@ -27,10 +28,11 @@ public class CliArgs
         Assert.Equal(120, optsBefore.Timeout);
         Assert.Equal("whoami", optsBefore.Script);
 
-        var fileBefore = Cli.ParseExecArgs(["exec", "--json", "--file", "s.ps1", "vm1"], _ => "Write-Host ok");
-        var fileAfter = Cli.ParseExecArgs(["exec", "vm1", "--json", "--file", "s.ps1"], _ => "Write-Host ok");
+        var fileBefore = Cli.ParseExecArgs(["exec", "--json", "--file", "s.ps1", "vm1"]);
+        var fileAfter = Cli.ParseExecArgs(["exec", "vm1", "--json", "--file", "s.ps1"]);
         Assert.Equal(fileAfter, fileBefore);
-        Assert.Equal("Write-Host ok", fileBefore.Script);
+        Assert.Equal("s.ps1", fileBefore.ScriptFile);
+        Assert.Null(fileBefore.Script);
     }
 
     [Fact]
@@ -65,13 +67,104 @@ public class CliArgs
         Assert.Contains("10 to 3600", Assert.Throws<ArgumentException>(() => Cli.ParseExecArgs(["exec", "--timeout", "--help", "vm1", "--", "echo hi"])).Message);
 
         Assert.Contains("--file", Assert.Throws<ArgumentException>(() => Cli.ParseExecArgs(["exec", "vm1", "--file"])).Message);
-        Assert.Contains("--file", Assert.Throws<ArgumentException>(() => Cli.ParseExecArgs(["exec", "vm1", "--file", "a.ps1", "--file", "b.ps1"], _ => "ok")).Message);
-        Assert.Contains("after --file", Assert.Throws<ArgumentException>(() => Cli.ParseExecArgs(["exec", "vm1", "--file", "a.ps1", "--", "echo hi"], _ => "ok")).Message);
-        Assert.Contains("after --file", Assert.Throws<ArgumentException>(() => Cli.ParseExecArgs(["exec", "vm1", "--file", "a.ps1", "extra"], _ => "ok")).Message);
+        Assert.Contains("--file", Assert.Throws<ArgumentException>(() => Cli.ParseExecArgs(["exec", "vm1", "--file", "a.ps1", "--file", "b.ps1"])).Message);
+        Assert.Contains("after --file", Assert.Throws<ArgumentException>(() => Cli.ParseExecArgs(["exec", "vm1", "--file", "a.ps1", "--", "echo hi"])).Message);
+        Assert.Contains("after --file", Assert.Throws<ArgumentException>(() => Cli.ParseExecArgs(["exec", "vm1", "--file", "a.ps1", "extra"])).Message);
 
         Assert.Contains("nothing to run", Assert.Throws<ArgumentException>(() => Cli.ParseExecArgs(["exec", "vm1", "--"])).Message);
         Assert.Contains("nothing to run", Assert.Throws<ArgumentException>(() => Cli.ParseExecArgs(["exec", "--json", "vm1", "--", "   "])).Message);
         Assert.Contains("usage:", Assert.Throws<ArgumentException>(() => Cli.ParseExecArgs(["exec", "vm1"])).Message);
+    }
+
+    [Fact]
+    public async Task ExecJsonFileMissingEmitsValidOutcomeJsonOnStdoutAndNonJsonWritesStderr()
+    {
+        var missingPath = Path.Combine(Path.GetTempPath(), $"vmlab-missing-{Guid.NewGuid():N}.ps1");
+        Assert.False(File.Exists(missingPath));
+
+        // In-process RunExec with --json before or after <vm> emits one Outcome JSON on stdout and never calls the service.
+        foreach (var argv in new[]
+        {
+            new[] { "exec", "vm1", "--json", "--file", missingPath },
+            new[] { "exec", "--json", "vm1", "--file", missingPath },
+            new[] { "exec", "--json", "--timeout", "120", "--file", missingPath, "vm1" },
+        })
+        {
+            bool pipeCalled = false;
+            using var stdout = new StringWriter();
+            using var stderr = new StringWriter();
+            int exit = await Cli.RunExec(argv, stdout, stderr, call: (_, _, _) => { pipeCalled = true; return Task.FromResult(new JsonObject()); });
+
+            Assert.Equal(1, exit);
+            Assert.False(pipeCalled);
+            Assert.Equal("", stderr.ToString());
+            var json = JsonNode.Parse(stdout.ToString().Trim())!.AsObject();
+            Assert.Equal("vm1", json["vm"]?.GetValue<string>());
+            Assert.Equal("vm_error", json["outcome"]?.GetValue<string>());
+            Assert.Null(json["exit"]);
+            Assert.Equal(argv.Contains("120") ? 120 : 600, json["timeoutSec"]?.GetValue<int>());
+            Assert.False(string.IsNullOrWhiteSpace(json["error"]?.GetValue<string>()));
+        }
+
+        // Empty script file with --json also reports a valid vm_error Outcome JSON on stdout.
+        {
+            using var stdout = new StringWriter();
+            using var stderr = new StringWriter();
+            int exit = await Cli.RunExec(["exec", "vm1", "--json", "--file", "empty.ps1"], stdout, stderr, readFile: _ => "   ");
+            Assert.Equal(1, exit);
+            Assert.Equal("", stderr.ToString());
+            var json = JsonNode.Parse(stdout.ToString().Trim())!.AsObject();
+            Assert.Equal("vm_error", json["outcome"]?.GetValue<string>());
+            Assert.Equal("nothing to run", json["error"]?.GetValue<string>());
+        }
+
+        // Non-JSON RunExec leaves stdout empty and throws so Program.Main prints 'vmlab: <error>' to stderr.
+        {
+            using var stdout = new StringWriter();
+            using var stderr = new StringWriter();
+            await Assert.ThrowsAsync<FileNotFoundException>(() =>
+                Cli.RunExec(["exec", "vm1", "--file", missingPath], stdout, stderr, call: (_, _, _) => Task.FromResult(new JsonObject())));
+            Assert.Equal("", stdout.ToString());
+        }
+
+        // End-to-end CLI process check capturing real stdout, stderr, and exit code through Program.Main.
+        var exe = Path.Combine(AppContext.BaseDirectory, "vmlab.exe");
+        Assert.True(File.Exists(exe), $"Expected test output executable at {exe}");
+
+        static (int ExitCode, string Stdout, string Stderr) RunExe(string exePath, params string[] args)
+        {
+            var psi = new ProcessStartInfo(exePath)
+            {
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+            };
+            foreach (var arg in args) psi.ArgumentList.Add(arg);
+            using var p = Process.Start(psi)!;
+            var outTask = p.StandardOutput.ReadToEndAsync();
+            var errTask = p.StandardError.ReadToEndAsync();
+            Assert.True(p.WaitForExit(15_000));
+            return (p.ExitCode, outTask.GetAwaiter().GetResult(), errTask.GetAwaiter().GetResult());
+        }
+
+        var jsonRun = RunExe(exe, "exec", "vm1", "--json", "--file", missingPath);
+        Assert.NotEqual(0, jsonRun.ExitCode);
+        Assert.Equal("", jsonRun.Stderr);
+        var cliOutcome = JsonNode.Parse(jsonRun.Stdout.Trim())!.AsObject();
+        Assert.Equal("vm1", cliOutcome["vm"]?.GetValue<string>());
+        Assert.Equal("vm_error", cliOutcome["outcome"]?.GetValue<string>());
+        Assert.False(string.IsNullOrWhiteSpace(cliOutcome["error"]?.GetValue<string>()));
+
+        var jsonBeforeVmRun = RunExe(exe, "exec", "--json", "vm1", "--file", missingPath);
+        Assert.NotEqual(0, jsonBeforeVmRun.ExitCode);
+        Assert.Equal("", jsonBeforeVmRun.Stderr);
+        Assert.Equal("vm_error", JsonNode.Parse(jsonBeforeVmRun.Stdout.Trim())!["outcome"]?.GetValue<string>());
+
+        var plainRun = RunExe(exe, "exec", "vm1", "--file", missingPath);
+        Assert.NotEqual(0, plainRun.ExitCode);
+        Assert.Equal("", plainRun.Stdout);
+        Assert.StartsWith("vmlab: ", plainRun.Stderr);
     }
 
     [Fact]
@@ -398,14 +491,13 @@ public class CliArgs
     {
         Assert.True(Program.ShouldShowHelp([]));
 
-        bool readCalled = false;
-        var fileHelp = Cli.ParseExecArgs(["exec", "--file", "s.ps1", "--help"], _ => { readCalled = true; return ""; });
+        var fileHelp = Cli.ParseExecArgs(["exec", "--file", "s.ps1", "--help"]);
         Assert.True(fileHelp.Help);
-        Assert.False(readCalled);
+        Assert.Null(fileHelp.ScriptFile);
 
-        var fileNamedHelp = Cli.ParseExecArgs(["exec", "--file", "--help", "vm1"], path => $"loaded:{path}");
+        var fileNamedHelp = Cli.ParseExecArgs(["exec", "--file", "--help", "vm1"]);
         Assert.False(fileNamedHelp.Help);
-        Assert.Equal("loaded:--help", fileNamedHelp.Script);
+        Assert.Equal("--help", fileNamedHelp.ScriptFile);
     }
 
     [Theory]
@@ -448,7 +540,7 @@ public class CliArgs
         if (Program.ShouldShowHelp(argv)) return true;
         return argv[0].ToLowerInvariant() switch
         {
-            "exec" => Cli.ParseExecArgs(argv, _ => "ok").Help,
+            "exec" => Cli.ParseExecArgs(argv).Help,
             "ui" => Cli.ParseUiArgs(argv).Help,
             _ => false,
         };
