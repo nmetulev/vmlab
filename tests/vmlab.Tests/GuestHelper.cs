@@ -455,6 +455,104 @@ public class GuestHelper
     }
 
     [Fact]
+    public void JobWorkerDefaultsRedirectionToUtf8AndRefreshesPersistentEnvVars()
+    {
+        var workerPath = Path.Combine(Ps.Scripts, "job-worker.ps1");
+        var dir = Directory.CreateTempSubdirectory("vmlab-worker-utf8-env-").FullName;
+        var persistVar = $"VMLAB_TEST_ENV_{Guid.NewGuid():N}";
+        try
+        {
+            static Process StartWarmSpare(string worker)
+            {
+                var psi = new ProcessStartInfo(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows),
+                    @"System32\WindowsPowerShell\v1.0\powershell.exe"))
+                {
+                    UseShellExecute = false,
+                    RedirectStandardInput = true,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    CreateNoWindow = true,
+                    StandardOutputEncoding = System.Text.Encoding.UTF8,
+                    StandardErrorEncoding = System.Text.Encoding.UTF8,
+                };
+                foreach (var a in new[] { "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", worker }) psi.ArgumentList.Add(a);
+                var p = Process.Start(psi)!;
+                Assert.Equal("@ready", p.StandardOutput.ReadLine());
+                return p;
+            }
+
+            static (int Exit, string Stdout, string Stderr) FinishSpare(Process p, string dirPath, string name, string code)
+            {
+                using (p)
+                {
+                    var sf = Path.Combine(dirPath, name + ".ps1");
+                    File.WriteAllText(sf, code, new System.Text.UTF8Encoding(true));
+                    var outTask = p.StandardOutput.ReadToEndAsync();
+                    var errTask = p.StandardError.ReadToEndAsync();
+                    p.StandardInput.WriteLine(sf);
+                    p.StandardInput.Close();
+                    Assert.True(p.WaitForExit(15_000));
+                    return (p.ExitCode, outTask.GetAwaiter().GetResult(), errTask.GetAwaiter().GetResult());
+                }
+            }
+
+            // 1. Redirection (> / >>) and Out-File default to UTF-8 (no UTF-16LE null bytes).
+            var redirFile = Path.Combine(dir, "redir.log");
+            var outFile = Path.Combine(dir, "outfile.log");
+            var utf8Spare = StartWarmSpare(workerPath);
+            var utf8Res = FinishSpare(utf8Spare, dir, "utf8-logs", $$"""
+                'line1-ascii' > '{{redirFile.Replace("'", "''")}}'
+                'line2-café' >> '{{redirFile.Replace("'", "''")}}'
+                'outfile-café' | Out-File -LiteralPath '{{outFile.Replace("'", "''")}}'
+                """);
+            Assert.Equal(0, utf8Res.Exit);
+            Assert.Equal("", utf8Res.Stderr);
+            var strictUtf8 = new System.Text.UTF8Encoding(false, throwOnInvalidBytes: true);
+            foreach (var (path, expected) in new[] { (redirFile, new[] { "line1-ascii", "line2-café" }), (outFile, new[] { "outfile-café" }) })
+            {
+                var bytes = File.ReadAllBytes(path);
+                Assert.DoesNotContain((byte)0, bytes);
+                var text = strictUtf8.GetString(bytes).TrimStart('\uFEFF');
+                foreach (var e in expected) Assert.Contains(e, text);
+            }
+
+            // 2. Warm spare pre-spawned BEFORE a persistent User env var is set sees it on the very next job,
+            // preserves volatile process vars (USERNAME, PSModulePath), and does not leak temporary $env: vars.
+            var spare1 = StartWarmSpare(workerPath);
+            Environment.SetEnvironmentVariable(persistVar, "set-after-spare-spawn", EnvironmentVariableTarget.User);
+            var job1 = FinishSpare(spare1, dir, "env-job1", $$"""
+                $env:TEMP_ONLY = '1'
+                [Console]::Out.WriteLine("PERSIST=$($env:{{persistVar}})")
+                [Console]::Out.WriteLine("TEMP_IN_JOB=$($env:TEMP_ONLY)")
+                [Console]::Out.WriteLine("USER=$($env:USERNAME)")
+                [Console]::Out.WriteLine("PSMOD_NONEMPTY=$([bool]$env:PSModulePath)")
+                """);
+            Assert.Equal(0, job1.Exit);
+            Assert.Contains("PERSIST=set-after-spare-spawn", job1.Stdout);
+            Assert.Contains("TEMP_IN_JOB=1", job1.Stdout);
+            Assert.Contains($"USER={Environment.UserName}", job1.Stdout);
+            Assert.Contains("PSMOD_NONEMPTY=True", job1.Stdout);
+
+            // 3. Warm spare pre-spawned while persistVar exists sees its deletion after it is removed from User registry,
+            // and temporary $env:TEMP_ONLY from job1 is not present.
+            var spare2 = StartWarmSpare(workerPath);
+            Environment.SetEnvironmentVariable(persistVar, null, EnvironmentVariableTarget.User);
+            var job2 = FinishSpare(spare2, dir, "env-job2", $$"""
+                [Console]::Out.WriteLine("PERSIST=$($env:{{persistVar}})")
+                [Console]::Out.WriteLine("TEMP_LEAKED=$($env:TEMP_ONLY)")
+                """);
+            Assert.Equal(0, job2.Exit);
+            Assert.Contains("PERSIST=\r\n", job2.Stdout.Replace("\r\n", "\n").Replace("\n", "\r\n"));
+            Assert.Contains("TEMP_LEAKED=\r\n", job2.Stdout.Replace("\r\n", "\n").Replace("\n", "\r\n"));
+        }
+        finally
+        {
+            try { Environment.SetEnvironmentVariable(persistVar, null, EnvironmentVariableTarget.User); } catch { }
+            try { Directory.Delete(dir, true); } catch { }
+        }
+    }
+
+    [Fact]
     public void WorkerOnlyUpdateRefreshesConvergenceHashAndFirstDesktopJobRunsNewWorker()
     {
         var corePath = Path.Combine(Ps.Scripts, "vmlab-core.ps1").Replace("'", "''");

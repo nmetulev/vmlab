@@ -65,6 +65,7 @@ Key behavior:
 - **Exit codes:** `exec` returns the script's `exit N`, or else the exit code of the last program it ran. A failed PowerShell cmdlet does not set an exit code by itself — start with `$ErrorActionPreference = 'Stop'` to exit with `1` on any cmdlet error.
 - **Timeouts and cancellation:** Default timeout is 600 seconds (10 min); change with `--timeout <sec>` (10–3600). `Ctrl+C` stops the command inside the VM too.
 - **Output limit:** Stdout and stderr each keep up to the last 256 KB.
+- **Encoding and environment:** Stdout, stderr, and PowerShell redirection (`>` / `>>` / `Out-File`) default to UTF-8. Each `exec` runs in a fresh process that refreshes persistent Machine and User environment variables (including `Path`) from the registry, while temporary `$env:FOO` assignments stay isolated to that command.
 - **Standard User vs. Admin profiles:** On newly built images, `vmlab exec` runs as Standard User `vmlab` (interactive desktop, not in `Administrators`), while `vmlab exec --admin` runs elevated as `vmlab-admin` (no desktop). Because they have separate profiles (`$HOME`, `HKCU`, user `PATH`, `Cert:\CurrentUser`), use `--admin` for machine-wide installs, services, and `Cert:\LocalMachine` certificates, and plain `vmlab exec` for UI apps, UI automation, screen recording, and per-user installs (`Add-AppxPackage`). Older base images built before the Standard User split keep working unchanged and appear as `(legacy admin desktop)` in `vmlab images`; rebuild them with `vmlab image add --source/--eval --force` to adopt the Standard User desktop.
 
 ## Unattended runs and CI (`--json`)
@@ -118,6 +119,7 @@ vmlab ui vm1 set-value NameBox "Ada" -a MyApp                          # label, 
 vmlab ui vm1 invoke Greet -a MyApp
 vmlab ui vm1 wait-for Result --value "Hello, Ada!" -a MyApp            # waits up to 5 s (-t <ms>)
 vmlab ui vm1 send-keys "ctrl+a text=Grace" -a MyApp --via send-input   # --no-activate skips bringing app to front
+vmlab ui vm1 send-keys win                                             # omit -a/-w to send global shortcuts or type into focus
 vmlab ui vm1 click Greet -a MyApp                                      # or --at x,y [--no-activate]
 ```
 Run `vmlab ui vm1 --help` for the full command reference. Agents pass the same arguments via `vm_ui`, for example `{"vm":"vm1","args":["invoke","Greet","-a","MyApp"]}`.

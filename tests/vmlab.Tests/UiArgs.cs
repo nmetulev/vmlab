@@ -240,12 +240,42 @@ public class UiPopupActivation
         Assert.Empty(activated);
     }
 
+    [Fact]
+    public async Task TargetlessSendKeysDefaultsToSendInputNoActivate()
+    {
+        var q = new FakeSystemUiQuery { Foreground = OtherAppHwnd, Pids = { [MainHwnd] = AppPid, [OtherAppHwnd] = OtherPid } };
+        var mouse = new FakeMouseInput();
+        var keys = new FakeKeyboardInput();
+        var activated = new List<long>();
+        using var sp = BuildServices(q, mouse, keys, new UiTarget { ProcessId = AppPid, ProcessName = "MyApp", WindowHandle = MainHwnd });
+
+        Assert.Equal(0, await new UiRunner(sp, UiProgram.Parse(["send-keys", "win"])) { Activate = activated.Add }.RunAsync());
+        Assert.Equal(0, await new UiRunner(sp, UiProgram.Parse(["send-keys", "win+r", "--no-activate"])) { Activate = activated.Add }.RunAsync());
+        Assert.Equal(0, await new UiRunner(sp, UiProgram.Parse(["send-keys", "alt+tab", "--via", "send-input"])) { Activate = activated.Add }.RunAsync());
+        Assert.Empty(activated);
+        Assert.Equal(3, keys.Sent.Count);
+        Assert.All(keys.Sent, s =>
+        {
+            Assert.Equal(0, s.Hwnd);
+            Assert.Equal(KeyTransport.SendInput, s.Transport);
+        });
+
+        // Still fails cleanly when the desktop is locked (no foreground window).
+        q.Foreground = 0;
+        var err = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            new UiRunner(sp, UiProgram.Parse(["send-keys", "win"])) { Activate = activated.Add }.RunAsync());
+        Assert.Contains("locked", err.Message);
+    }
+
     [Theory]
     [InlineData("click", "--at", "100,200")]
     [InlineData("click", "Save", "--no-activate")]
-    [InlineData("send-keys", "down", "--no-activate")]
+    [InlineData("send-keys", "win", "--via", "post-message")]
+    [InlineData("send-keys", "win", "--via", "post-message", "--no-activate")]
+    [InlineData("send-keys", "hi", "--target", "Box")]
     [InlineData("send-keys", "down", "--via", "send-input", "--target", "Edit", "--no-activate")]
     [InlineData("send-keys", "down", "-a", "MyApp", "--target", "Edit", "--no-activate")]
+    [InlineData("invoke", "Ok")]
     [InlineData("invoke", "Save", "--no-activate")]
     public async Task DisallowedNoActivateAndTargetlessCombinationsFail(params string[] argv)
     {
@@ -253,8 +283,10 @@ public class UiPopupActivation
         using var sp = BuildServices(q, new FakeMouseInput(), new FakeKeyboardInput(), new UiTarget { ProcessId = AppPid, ProcessName = "MyApp", WindowHandle = MainHwnd });
         var ex = await Assert.ThrowsAnyAsync<Exception>(() => new UiRunner(sp, UiProgram.Parse(argv)).RunAsync());
         Assert.Equal("UsageException", ex.GetType().Name);
-        if (argv is ["send-keys", "down", "--no-activate"])
-            Assert.Contains("--via send-input", ex.Message);
+        if (argv.Contains("post-message"))
+            Assert.Contains("post-message", ex.Message);
+        if (argv.Contains("--target") && !argv.Contains("-a"))
+            Assert.Contains("--target", ex.Message);
     }
 
     [Fact]

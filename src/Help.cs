@@ -67,6 +67,7 @@ static class Help
             Examples:
               vmlab ui myvm list-windows
               vmlab ui myvm set-value NameBox "Ada" -a MyApp
+              vmlab ui myvm send-keys win+r
               vmlab ui myvm --help
             """),
 
