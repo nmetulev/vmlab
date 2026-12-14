@@ -145,7 +145,10 @@ of the whole screen, and returns once the first frame is captured. Start recordi
 `record --start` and `record --stop` use PowerShell Direct and the guest helper, so they wait for the per-VM lock,
 while the recording itself runs detached in the VM so subsequent `exec` and `ui` commands run without waiting. `--stop`
 writes a stop flag in read-only `C:\vmlab\cancel\record.stop` that the recorder watches; it finishes the MP4, and vmlab
-copies it out the same way as `cp` (as plain bytes, rejecting reparse points, saved as you). Only one recording per VM
+copies it out the same way as `cp` (as plain bytes, rejecting reparse points, saved as you via an atomic sibling temp
+file that preserves existing destination ACLs). If the pull or host export fails, the completed recording stays in
+`C:\vmlab\rec` so `record --stop` can be retried to another path; once the destination file is committed, vmlab sends
+an internal `record-ack` under the per-VM lock to delete only the matching `recordingId`. Only one recording per VM
 runs at a time.
 
 `vmlab screenshot` bypasses the per-VM lock and runs concurrently even while `exec` or `ui` is active on the same VM:

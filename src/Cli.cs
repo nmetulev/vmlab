@@ -105,6 +105,7 @@ static class Cli
                     {
                         Console.Error.WriteLine($"Stopping the recording of {p.Vm}...");
                         var r = Client.Check(await Client.Call(p.Req, progress: m => Console.Error.WriteLine(m + "...")));
+                        if (r["warning"]?.GetValue<string>() is { Length: > 0 } w) Console.Error.WriteLine($"vmlab: warning: {w}");
                         Console.WriteLine(RecordSummary(r, p.StopDst));
                         return 0;
                     }

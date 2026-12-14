@@ -160,11 +160,23 @@ static partial class Mcp
         catch (Exception e) { return ($"Error: {e.Message}", true, result); }
     }
 
+    [GeneratedRegex(@"'?vmlab record ([A-Za-z0-9][A-Za-z0-9_.-]{1,39}) --(start|stop)(?: (<[^>]+>))?'?")]
+    private static partial Regex CliRecordRx();
+
     [GeneratedRegex(@"\bvmlab (?:image list|(start|stop|reset|rm|list|new))\b")]
     private static partial Regex CliVerbRx();
 
-    internal static string FormatError(string error) =>
-        CliVerbRx().Replace(error, m => m.Groups[1].Success ? "vm_" + m.Groups[1].Value : "vm_images");
+    internal static string FormatError(string error)
+    {
+        error = CliRecordRx().Replace(error, m =>
+        {
+            var vm = m.Groups[1].Value;
+            var action = m.Groups[2].Value;
+            var path = m.Groups[3].Success ? ", host_path: " + m.Groups[3].Value : "";
+            return $"vm_record (vm: '{vm}', action: '{action}'{path})";
+        });
+        return CliVerbRx().Replace(error, m => m.Groups[1].Success ? "vm_" + m.Groups[1].Value : "vm_images");
+    }
 
     // Plain text for the model to read; isError carries the machine-readable outcome.
     internal static (string, bool) Format(string tool, JsonObject a, JsonObject r)
@@ -195,7 +207,7 @@ static partial class Mcp
             case "vm_copy_out": return ($"Copied {A("vm")}:{A("vm_path")} to {HostPath(_root, A("host_path"))}.", false);
             case "vm_screenshot": return ($"Saved {HostPath(_root, A("host_path"))}.", false);
             case "vm_rm": return ($"Deleted VM {A("vm")}.", false);
-            case "vm_record": return (A("action") == "start" ? $"Recording {A("vm")}'s screen. Call vm_record with action 'stop' to save it." : Cli.RecordSummary(r, HostPath(_root, A("host_path"))) + ".", false);
+            case "vm_record": return (A("action") == "start" ? $"Recording {A("vm")}'s screen. Call vm_record with action 'stop' to save it." : Cli.RecordSummary(r, HostPath(_root, A("host_path"))) + "." + (r["warning"]?.GetValue<string>() is { Length: > 0 } w ? $" Warning: {w}" : ""), false);
             case "vm_start": return ($"{A("vm")} is running and signed in ({r["sec"]} s).", false);
             case "vm_reset": return ($"Reset VM {A("vm")} to clean desktop ({r["sec"]} s).", false);
             default:

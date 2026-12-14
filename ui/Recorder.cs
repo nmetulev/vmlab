@@ -20,6 +20,7 @@ static class Recorder
     public static async Task<int> RunAsync(string[] argv)
     {
         var result = Path.Combine(Dir, "result.json");
+        var recordingId = Guid.NewGuid().ToString("N");
         JsonObject r;
         try
         {
@@ -35,11 +36,11 @@ static class Recorder
             stop.Cancel();
             r = new JsonObject
             {
-                ["ok"] = true, ["frames"] = rec.Frames, ["width"] = rec.Width, ["height"] = rec.Height, ["fps"] = Math.Round(rec.AchievedFps, 1),
+                ["ok"] = true, ["recordingId"] = recordingId, ["frames"] = rec.Frames, ["width"] = rec.Width, ["height"] = rec.Height, ["fps"] = Math.Round(rec.AchievedFps, 1),
                 ["seconds"] = Math.Round(rec.ElapsedMs / 1000.0, 1), ["bytes"] = rec.FileSize, ["stopReason"] = rec.StopReason,
             };
         }
-        catch (Exception e) { r = new JsonObject { ["ok"] = false, ["error"] = e.Message }; }
+        catch (Exception e) { r = new JsonObject { ["ok"] = false, ["recordingId"] = recordingId, ["error"] = e.Message }; }
         File.WriteAllText(result + ".tmp", r.ToJsonString());
         File.Move(result + ".tmp", result, true);
         return r["ok"]!.GetValue<bool>() ? 0 : 1;

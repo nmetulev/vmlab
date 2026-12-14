@@ -81,6 +81,19 @@ public class McpMessages
             "Run 'vm_list' or 'vm_new demo' or 'vm_images'; CLI-only: vmlab image add --eval, vmlab image default win10, vmlab image rm old, vmlab setup",
             Mcp.FormatError("Run 'vmlab list' or 'vmlab new demo' or 'vmlab image list'; CLI-only: vmlab image add --eval, vmlab image default win10, vmlab image rm old, vmlab setup"));
 
+        // M1: MCP error formatting rewrites vmlab record hints to vm_record, and surfaces non-fatal ack warnings.
+        var recRetry = Mcp.FormatError("File is locked. Recording kept in VM. Retry 'vmlab record demo --stop <other-path>'.");
+        Assert.DoesNotContain("vmlab record", recRetry);
+        Assert.Contains("vm_record (vm: 'demo', action: 'stop', host_path: <other-path>)", recRetry);
+        Assert.Contains("vm_record (vm: 'demo', action: 'start')", Mcp.FormatError("demo isn't being recorded. Start a recording first: vmlab record demo --start"));
+
+        var (recWarnText, recWarnErr) = Mcp.Format(
+            "vm_record",
+            new JsonObject { ["vm"] = "demo", ["action"] = "stop", ["host_path"] = "out.mp4" },
+            new JsonObject { ["ok"] = true, ["seconds"] = 1.0, ["frames"] = 15, ["fps"] = 15.0, ["width"] = 1920, ["height"] = 1080, ["bytes"] = 1024L, ["stopReason"] = "cancelled", ["warning"] = "Recording saved, but guest cleanup in demo did not finish." });
+        Assert.False(recWarnErr);
+        Assert.Contains("Warning: Recording saved, but guest cleanup in demo did not finish.", recWarnText);
+
         // M3 + L3: Status load and standby formatting (including sleeping Dynamic Memory VMs and <=16 GB paused state).
         Assert.Equal("No VMs running.", Cli.StatusLoad([]));
         Assert.Equal("No VMs running (2 sleeping).", Cli.StatusLoad(new JsonArray(
