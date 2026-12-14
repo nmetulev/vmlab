@@ -77,6 +77,9 @@ public class McpMessages
         Assert.Contains("vm_start demo", errText);
         Assert.DoesNotContain("vmlab start", errText);
         Assert.Equal("run 'vm_start demo', then 'vm_stop demo'", Mcp.FormatError("run 'vmlab start demo', then 'vmlab stop demo'"));
+        Assert.Equal(
+            "Run 'vm_list' or 'vm_new demo' or 'vm_images'; CLI-only: vmlab image add --eval, vmlab image default win10, vmlab image rm old, vmlab setup",
+            Mcp.FormatError("Run 'vmlab list' or 'vmlab new demo' or 'vmlab image list'; CLI-only: vmlab image add --eval, vmlab image default win10, vmlab image rm old, vmlab setup"));
 
         // M3 + L3: Status load and standby formatting (including sleeping Dynamic Memory VMs and <=16 GB paused state).
         Assert.Equal("No VMs running.", Cli.StatusLoad([]));

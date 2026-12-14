@@ -160,11 +160,11 @@ static partial class Mcp
         catch (Exception e) { return ($"Error: {e.Message}", true, result); }
     }
 
-    [GeneratedRegex(@"\bvmlab (start|stop|reset|rm)\b")]
+    [GeneratedRegex(@"\bvmlab (?:image list|(start|stop|reset|rm|list|new))\b")]
     private static partial Regex CliVerbRx();
 
     internal static string FormatError(string error) =>
-        CliVerbRx().Replace(error, m => "vm_" + m.Groups[1].Value);
+        CliVerbRx().Replace(error, m => m.Groups[1].Success ? "vm_" + m.Groups[1].Value : "vm_images");
 
     // Plain text for the model to read; isError carries the machine-readable outcome.
     internal static (string, bool) Format(string tool, JsonObject a, JsonObject r)
@@ -189,7 +189,7 @@ static partial class Mcp
             case "vm_images":
                 var images = r["images"]!.AsArray();
                 return (images.Count == 0
-                    ? "No images yet. Create one with: vmlab image add --eval (x64) or vmlab image add --source <windows.iso> (as admin)."
+                    ? Errors.NoBaseImages(Help.IsArm64())
                     : string.Join("\n", images.Select(i => Cli.ImageLine(i!.AsObject()))) + "\n(* = the default image)", false);
             case "vm_copy_in": return ($"Copied {HostPath(_root, A("host_path"))} to {A("vm")}:{A("vm_path")}.", false);
             case "vm_copy_out": return ($"Copied {A("vm")}:{A("vm_path")} to {HostPath(_root, A("host_path"))}.", false);
