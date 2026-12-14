@@ -179,20 +179,6 @@ function Invoke-WithStandbyLock([scriptblock]$Body, [int]$TimeoutMs = 30000) {
   }
 }
 
-function Invoke-WithConfigLock([scriptblock]$Body, [int]$TimeoutMs = 15000) {
-  $mName = if ($script:configMutexName) { $script:configMutexName } else { 'Global\vmlab-config' }
-  $mtx = New-StandbyMutex $mName
-  $locked = $false
-  try {
-    try { $locked = $mtx.WaitOne($TimeoutMs) } catch [System.Threading.AbandonedMutexException] { $locked = $true }
-    if (-not $locked) { throw 'timed out waiting for config lock' }
-    & $Body
-  } finally {
-    if ($locked) { try { $mtx.ReleaseMutex() } catch { } }
-    $mtx.Dispose()
-  }
-}
-
 function Get-ImageFileIdentity([string]$imageName) {
   if (-not $imageInfo[$imageName]) { return $null }
   $p = Join-Path $images $imageInfo[$imageName].file
@@ -1852,7 +1838,14 @@ try {
           throw "base image '$Image' disk file was restored on disk ($p); refusing to delete the default image"
         }
         Remove-StandbyVms $Image -ThrowOnError
-        if (Test-Path -LiteralPath $p) { Set-ItemProperty -LiteralPath $p IsReadOnly $false; Remove-Item -LiteralPath $p -Force }
+        if (Test-Path -LiteralPath $p) {
+          Set-ItemProperty -LiteralPath $p IsReadOnly $false
+          try { Remove-Item -LiteralPath $p -Force }
+          catch {
+            if (Test-Path -LiteralPath $p) { try { Set-ItemProperty -LiteralPath $p IsReadOnly $true -ErrorAction SilentlyContinue } catch { } }
+            throw
+          }
+        }
       }
       Done @{}
     }
@@ -1864,23 +1857,18 @@ try {
       $src = Image-Of $Name
       if (-not $src) { throw "can't tell which image $Name was made from" }
       $dst = Join-Path $images "$NewImage.vhdx"
-      if (Test-Path -LiteralPath $dst) { throw "$dst already exists" }
+      $claimedByOther = @($imageInfo.Values | Where-Object { $_.file -ieq "$NewImage.vhdx" }).Count -gt 0
+      if (-not $claimedByOther -and (Test-Path -LiteralPath $dst)) { throw "$dst already exists" }
       Clear-VmCache $Name
       $saveSt = (Get-VM -Name $Name).State.ToString()
       if ($saveSt -eq 'Saved') { throw "VM '$Name' is sleeping (saved state). Wake and shut it down cleanly first so Windows writes everything to disk: run 'vmlab start $Name', then 'vmlab stop $Name'" }
       if ($saveSt -ne 'Off') { throw "$Name is running. Shut it down cleanly first, so Windows has written everything to its disk: vmlab stop $Name" }
       Progress "Saving $Name as image '$NewImage' (a few minutes)"
-      # Write to a unique hidden-prefix temp VHDX and atomically commit under Global\vmlab-config so a failed or
-      # racing image-save can never delete a base VHDX committed concurrently by 'vmlab setup'.
-      $tmpDst = Join-Path $images ".$NewImage.$([guid]::NewGuid().ToString('N')).tmp.vhdx"
+      # Write to a unique hidden-prefix temp VHDX; the service atomically publishes it and updates config.json.
+      $tmpName = ".$NewImage.$([guid]::NewGuid().ToString('N')).tmp.vhdx"
+      $tmpDst = Join-Path $images $tmpName
       try {
         Convert-VHD -Path (@(Get-VMHardDiskDrive -VMName $Name)[0].Path) -DestinationPath $tmpDst -VHDType Dynamic
-        Set-ItemProperty -LiteralPath $tmpDst IsReadOnly $true
-        Invoke-WithConfigLock {
-          Read-Images
-          if ($imageInfo[$NewImage] -or (Test-Path -LiteralPath $dst)) { throw "an image named '$NewImage' already exists" }
-          [IO.File]::Move($tmpDst, $dst)
-        }
       } catch {
         if (Test-Path -LiteralPath $tmpDst) {
           try { Set-ItemProperty -LiteralPath $tmpDst IsReadOnly $false -ErrorAction SilentlyContinue } catch { }
@@ -1888,7 +1876,7 @@ try {
         }
         throw
       }
-      Done @{ source = $src; file = "$NewImage.vhdx"; sizeGB = [math]::Round((Get-Item -LiteralPath $dst).Length / 1GB, 1) }
+      Done @{ source = $src; stagedFile = $tmpName; sizeGB = [math]::Round((Get-Item -LiteralPath $tmpDst).Length / 1GB, 1) }
     }
     { $_ -in 'exec', 'ui', 'record-start' } {
       if (-not $JobId) { $JobId = 'job-' + [guid]::NewGuid().ToString('N').Substring(0, 8) }

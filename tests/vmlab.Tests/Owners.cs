@@ -1939,16 +1939,16 @@ public class CoreFunctions
     [Fact]
     public void ImageSaveStagesToTempFileAndNeverDeletesConcurrentlyCommittedImage()
     {
-        // H2: image-save converts to a unique hidden-prefix temp VHDX and atomically moves into place under
-        // Global\vmlab-config. If Setup.SwapImage commits the same image name during Convert-VHD (or if Convert-VHD
-        // fails), image-save must delete only its temp file and leave the committed read-only VHDX untouched.
+        // H5: PowerShell image-save converts to a unique hidden-prefix temp VHDX (never moving to the final filename
+        // before config.json commits), and C# ImageBuilder.CommitSavedImage atomically publishes and commits it under
+        // Global\vmlab-config without touching any concurrently committed image.
         var corePath = Path.Combine(ScriptsDir, "vmlab-core.ps1");
-        var dir = Directory.CreateTempSubdirectory("vmlab-h2-save-").FullName;
-        var configMutex = "Local\\vmlab-test-cfg-" + Guid.NewGuid().ToString("N");
+        var dir = Directory.CreateTempSubdirectory("vmlab-h5-save-ps-").FullName;
         try
         {
             var imgDir = Path.Combine(dir, "images");
             Directory.CreateDirectory(imgDir);
+            var cfgPath = Path.Combine(dir, "config.json");
             var raceDst = Path.Combine(imgDir, "race.vhdx");
             var okDst = Path.Combine(imgDir, "clean.vhdx");
             var failDst = Path.Combine(imgDir, "fail.vhdx");
@@ -1956,14 +1956,17 @@ public class CoreFunctions
             var resFail = Path.Combine(dir, "fail.json");
             var resOk = Path.Combine(dir, "ok.json");
 
+            var initCfg = new Config { DefaultImage = "default" };
+            initCfg.Images["default"] = new ImageInfo { File = "default.vhdx", Password = "pw-1", Owner = "S-1-5-21-1" };
+            initCfg.Save(cfgPath);
+
             var code = $$"""
                 $ErrorActionPreference = 'Stop'
                 $ast = [Management.Automation.Language.Parser]::ParseFile('{{corePath}}', [ref]$null, [ref]$null)
-                foreach ($fn in 'Clear-VmCache','Test-Owner','New-AdminMutexSecurity','New-StandbyMutex','Invoke-WithConfigLock','Test-StrandedStandbyClaim','Test-UserVmlabVm','Done','Invoke-Request') {
+                foreach ($fn in 'Clear-VmCache','Test-Owner','New-AdminMutexSecurity','New-StandbyMutex','Test-StrandedStandbyClaim','Test-UserVmlabVm','Done','Invoke-Request') {
                   . ([scriptblock]::Create($ast.Find({ param($a) $a -is [Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq $fn }, $true).Extent.Text))
                 }
                 $images = '{{imgDir}}'
-                $script:configMutexName = '{{configMutex}}'
                 $sessions = @{}; $vmSessionMeta = @{}; $vssds = @{}; $uiDeployed = @{}; $gsiEnabled = @{}; $helperReady = @{}; $noWinRe = @{}; $vmGens = @{}
                 $script:knownImages = @{ default = [pscustomobject]@{ file = 'default.vhdx' } }
                 function Read-Images { $script:cfg = [pscustomobject]@{}; $script:defaultImage = 'default'; $script:imageInfo = $script:knownImages }
@@ -1973,7 +1976,7 @@ public class CoreFunctions
                 function Get-VMHardDiskDrive { @([pscustomobject]@{ Path = 'C:\ProgramData\vmlab\clones\vm1.vhdx' }) }
                 function Get-VMSnapshot { @() }
 
-                # Case 1: Setup commits read-only race.vhdx while Convert-VHD is running.
+                # Case 1: Setup commits read-only race.vhdx while Convert-VHD is running (PS only stages temp file).
                 $script:mode = 'race'
                 function Convert-VHD {
                   param($Path, $DestinationPath, $VHDType)
@@ -1981,36 +1984,103 @@ public class CoreFunctions
                   if ($script:mode -eq 'race') {
                     Set-Content -LiteralPath '{{raceDst}}' -Value 'committed-by-setup' -Encoding ASCII
                     Set-ItemProperty -LiteralPath '{{raceDst}}' IsReadOnly $true
-                    $script:knownImages['race'] = [pscustomobject]@{ file = 'race.vhdx' }
                   } elseif ($script:mode -eq 'fail') {
                     throw 'disk full during convert'
                   }
                 }
                 Invoke-Request -Verb 'image-save' -Name 'vm1' -NewImage 'race' -Owner 'S-1-5-21-1' -Admin 'false' -Result '{{resRace}}'
 
-                # Case 2: Convert-VHD throws after writing partial temp file.
+                # Case 2: Convert-VHD throws after writing partial temp file -> PS cleans up its temp file.
                 $script:mode = 'fail'
                 Invoke-Request -Verb 'image-save' -Name 'vm1' -NewImage 'fail' -Owner 'S-1-5-21-1' -Admin 'false' -Result '{{resFail}}'
 
-                # Case 3: Normal image-save succeeds and commits read-only clean.vhdx with no leftover tmp files.
+                # Case 3: Normal image-save stages temp file without moving to clean.vhdx yet.
                 $script:mode = 'ok'
                 Invoke-Request -Verb 'image-save' -Name 'vm1' -NewImage 'clean' -Owner 'S-1-5-21-1' -Admin 'false' -Result '{{resOk}}'
 
-                $leftoverTmp = @(Get-ChildItem -LiteralPath '{{imgDir}}' -Filter '.*.tmp.vhdx' -Force).Count
-                "leftover=$leftoverTmp;raceContent=$((Get-Content -LiteralPath '{{raceDst}}' -Raw).Trim());raceRO=$((Get-Item -LiteralPath '{{raceDst}}').IsReadOnly);failExists=$(Test-Path -LiteralPath '{{failDst}}');okContent=$((Get-Content -LiteralPath '{{okDst}}' -Raw).Trim());okRO=$((Get-Item -LiteralPath '{{okDst}}').IsReadOnly)"
+                "failExists=$(Test-Path -LiteralPath '{{failDst}}');cleanMovedEarly=$(Test-Path -LiteralPath '{{okDst}}')"
                 """;
-            Assert.Equal("leftover=0;raceContent=committed-by-setup;raceRO=True;failExists=False;okContent=from-image-save;okRO=True", RunPs(code));
-
-            var jRace = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(resRace))!.AsObject();
-            Assert.False(jRace["ok"]!.GetValue<bool>());
-            Assert.Contains("already exists", jRace["error"]!.GetValue<string>());
+            Assert.Equal("failExists=False;cleanMovedEarly=False", RunPs(code));
 
             var jFail = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(resFail))!.AsObject();
             Assert.False(jFail["ok"]!.GetValue<bool>());
 
+            // Case 1: Service-side CommitSavedImage rejects concurrent race, deletes only its staged temp file, and preserves race.vhdx.
+            var jRace = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(resRace))!.AsObject();
+            Assert.True(jRace["ok"]!.GetValue<bool>());
+            var raceStaged = Path.Combine(imgDir, jRace["stagedFile"]!.GetValue<string>());
+            Assert.True(File.Exists(raceStaged));
+            Config.Update(cfgPath, c => c.Images["race"] = new ImageInfo { File = "race.vhdx", Password = "pw-setup" });
+            var raceEx = Assert.Throws<InvalidOperationException>(() =>
+                ImageBuilder.CommitSavedImage(
+                    jRace["source"]!.GetValue<string>(), "race", raceStaged, "S-1-5-21-1",
+                    imagesDir: imgDir, updateConfig: change => Config.Update(cfgPath, change)));
+            Assert.Contains("already exists", raceEx.Message);
+            Assert.False(File.Exists(raceStaged));
+            Assert.Equal("committed-by-setup", File.ReadAllText(raceDst).Trim());
+            Assert.True(File.GetAttributes(raceDst).HasFlag(FileAttributes.ReadOnly));
+
+            // Case 3: Service-side CommitSavedImage atomically publishes clean.vhdx as ReadOnly and commits config.json.
             var jOk = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(resOk))!.AsObject();
             Assert.True(jOk["ok"]!.GetValue<bool>());
-            Assert.Equal("clean.vhdx", jOk["file"]!.GetValue<string>());
+            var okStaged = Path.Combine(imgDir, jOk["stagedFile"]!.GetValue<string>());
+            Assert.True(File.Exists(okStaged));
+            var (committedCfg, committedFile) = ImageBuilder.CommitSavedImage(
+                jOk["source"]!.GetValue<string>(), "clean", okStaged, "S-1-5-21-1",
+                imagesDir: imgDir, updateConfig: change => Config.Update(cfgPath, change));
+            Assert.Equal("clean.vhdx", committedFile);
+            Assert.Equal("clean.vhdx", committedCfg.Images["clean"].File);
+            Assert.Equal("from-image-save", File.ReadAllText(okDst).Trim());
+            Assert.True(File.GetAttributes(okDst).HasFlag(FileAttributes.ReadOnly));
+            Assert.Empty(Directory.GetFiles(imgDir, ".*.tmp.vhdx"));
+            Assert.Empty(Directory.GetFiles(imgDir, Setup.PendingCommitPattern));
+        }
+        finally
+        {
+            foreach (var f in Directory.GetFiles(dir, "*", SearchOption.AllDirectories))
+                try { File.SetAttributes(f, FileAttributes.Normal); } catch { }
+            Directory.Delete(dir, true);
+        }
+    }
+
+    [Fact]
+    public void ImageRemoveRestoresReadOnlyAttributeWhenRemoveItemFails()
+    {
+        // M5: If Remove-Item fails after image-rm clears IsReadOnly, vmlab-core.ps1 restores IsReadOnly = $true.
+        var corePath = Path.Combine(ScriptsDir, "vmlab-core.ps1");
+        var dir = Directory.CreateTempSubdirectory("vmlab-m5-rm-ro-").FullName;
+        var mutexName = "Local\\vmlab-test-m5-ro-" + Guid.NewGuid().ToString("N");
+        try
+        {
+            var imgDir = Path.Combine(dir, "images");
+            Directory.CreateDirectory(imgDir);
+            var target = Path.Combine(imgDir, "custom.vhdx");
+            File.WriteAllText(target, "base-disk");
+            File.SetAttributes(target, FileAttributes.ReadOnly);
+            var resPath = Path.Combine(dir, "rm-fail.json");
+
+            var code = $$"""
+                $ErrorActionPreference = 'Stop'
+                $ast = [Management.Automation.Language.Parser]::ParseFile('{{corePath}}', [ref]$null, [ref]$null)
+                foreach ($fn in 'Test-Owner','New-AdminMutexSecurity','New-StandbyMutex','Invoke-WithStandbyLock','Test-StrandedStandbyClaim','Test-UserVmlabVm','Done','Invoke-Request') {
+                  . ([scriptblock]::Create($ast.Find({ param($a) $a -is [Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq $fn }, $true).Extent.Text))
+                }
+                $images = '{{imgDir}}'
+                $data = '{{dir}}'
+                $script:standbyMutexName = '{{mutexName}}'
+                $sessions = @{}; $vmSessionMeta = @{}; $vssds = @{}; $uiDeployed = @{}; $gsiEnabled = @{}; $helperReady = @{}; $noWinRe = @{}; $vmGens = @{}
+                function Read-Images { $script:cfg = [pscustomobject]@{}; $script:defaultImage = 'default'; $script:imageInfo = @{ default = [pscustomobject]@{ file = 'default.vhdx' }; custom = [pscustomobject]@{ file = 'custom.vhdx' } } }
+                function Get-VM { @() }
+                function Remove-StandbyVms { param($ImageFilter, [switch]$ThrowOnError) }
+                function Remove-Item { param([string]$LiteralPath, [switch]$Force) throw 'simulated file lock' }
+
+                Invoke-Request -Verb 'image-rm' -Image 'custom' -Owner 'S-1-5-21-1' -Admin 'true' -Result '{{resPath}}'
+                "exists=$(Test-Path -LiteralPath '{{target}}');ro=$((Get-Item -LiteralPath '{{target}}').IsReadOnly)"
+                """;
+            Assert.Equal("exists=True;ro=True", RunPs(code));
+            var res = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(resPath))!.AsObject();
+            Assert.False(res["ok"]!.GetValue<bool>());
+            Assert.Contains("simulated file lock", res["error"]!.GetValue<string>());
         }
         finally
         {

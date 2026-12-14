@@ -1369,38 +1369,44 @@ public class Images
             Assert.Equal("existing-image", File.ReadAllText(target));
             Assert.False(File.Exists(newImgLeft));
 
-            // 5. Existing-image rollback restores .old backup to oldPath AND restores defaultBefore/before in config.
-            var oldPath = Path.Combine(dir, "master.vhdx");
+            // 5. Existing-image save failure leaves oldPath untouched and read-only, deletes uncommitted new VHDX, and leaves config.json intact.
+            var rbDir = Path.Combine(dir, "rb-case");
+            var rbImgDir = Path.Combine(rbDir, "images");
+            Directory.CreateDirectory(rbImgDir);
+            var rbCfgPath = Path.Combine(rbDir, "config.json");
+            var oldPath = Path.Combine(rbImgDir, "master.vhdx");
             File.WriteAllText(oldPath, "master-backup-bytes");
-            var newImgRb = Path.Combine(dir, ".default.rb.tmp.vhdx");
-            var targetRb = Path.Combine(dir, "default.vhdx");
+            File.SetAttributes(oldPath, FileAttributes.ReadOnly);
+            var newImgRb = Path.Combine(rbImgDir, ".default.rb.tmp.vhdx");
             File.WriteAllText(newImgRb, "new-default-bytes");
             var rbCfg = new Config { DefaultImage = "missing-default" };
             rbCfg.Images["default"] = new ImageInfo { File = "master.vhdx", Password = "pw-before" };
+            rbCfg.Save(rbCfgPath);
             int updateCalls = 0;
             Assert.Throws<IOException>(() =>
                 ImageBuilder.SwapImage(
                     "default", newImgRb, new ImageInfo { File = "default.vhdx", Password = "pw-after" },
-                    force: true, allowReplace: true, imagesDir: dir,
-                    loadConfig: () => rbCfg,
+                    force: true, allowReplace: true, imagesDir: rbImgDir,
+                    loadConfig: () => Config.Load(rbCfgPath),
                     updateConfig: change =>
                     {
                         updateCalls++;
-                        change(rbCfg);
-                        if (updateCalls == 1) throw new IOException("simulated save failure after mutating config");
-                        return rbCfg;
+                        var loaded = Config.Load(rbCfgPath);
+                        change(loaded);
+                        throw new IOException("simulated save failure before config rename");
                     },
                     getVmlabVms: _ => [],
                     getStandbyVms: _ => [],
                     removeVm: (_, _) => { }));
-            Assert.Equal(2, updateCalls);
+            Assert.Equal(1, updateCalls);
             Assert.True(File.Exists(oldPath));
+            Assert.True(File.GetAttributes(oldPath).HasFlag(FileAttributes.ReadOnly));
             Assert.Equal("master-backup-bytes", File.ReadAllText(oldPath));
-            Assert.False(File.Exists(targetRb));
-            Assert.False(File.Exists(targetRb + ".old"));
-            Assert.Equal("pw-before", rbCfg.Images["default"].Password);
-            Assert.Equal("master.vhdx", rbCfg.Images["default"].File);
-            Assert.Equal("missing-default", rbCfg.DefaultImage);
+            Assert.Equal(["master.vhdx"], Directory.GetFiles(rbImgDir).Select(f => Path.GetFileName(f)!).ToArray());
+            var reopenedRb = Config.Load(rbCfgPath);
+            Assert.Equal("pw-before", reopenedRb.Images["default"].Password);
+            Assert.Equal("master.vhdx", reopenedRb.Images["default"].File);
+            Assert.Equal("missing-default", reopenedRb.DefaultImage);
 
             // 6. Concurrent config change between loadConfig and updateConfig rolls back target file.
             var newImg2 = Path.Combine(dir, ".fresh.tmp.vhdx");
@@ -1425,7 +1431,7 @@ public class Images
             Assert.False(File.Exists(newImg2));
             Assert.Equal("raced-pw", racedCfg.Images["fresh"].Password);
         }
-        finally { Directory.Delete(dir, true); }
+        finally { DeleteDirForce(dir); }
     }
 
     [Fact]
@@ -1434,7 +1440,7 @@ public class Images
         var dir = Directory.CreateTempSubdirectory("vmlab-h2-ok-").FullName;
         try
         {
-            // Very first image (even with a custom name) becomes the default.
+            // Very first image (even with a custom name) becomes the default and is marked read-only.
             var firstImg = Path.Combine(dir, ".win11.tmp.vhdx");
             var firstTarget = Path.Combine(dir, "win11.vhdx");
             File.WriteAllText(firstImg, "win11-bytes");
@@ -1447,9 +1453,10 @@ public class Images
                 updateConfig: change => { change(emptyCfg); return emptyCfg; });
 
             Assert.True(File.Exists(firstTarget));
+            Assert.True(File.GetAttributes(firstTarget).HasFlag(FileAttributes.ReadOnly));
             Assert.Equal("win11", emptyCfg.DefaultImage);
 
-            // Second named image keeps the existing default.
+            // Second named image keeps the existing default and is marked read-only.
             var secondImg = Path.Combine(dir, ".win10.tmp.vhdx");
             var secondTarget = Path.Combine(dir, "win10.vhdx");
             File.WriteAllText(secondImg, "win10-bytes");
@@ -1461,12 +1468,13 @@ public class Images
                 updateConfig: change => { change(emptyCfg); return emptyCfg; });
 
             Assert.True(File.Exists(secondTarget));
+            Assert.True(File.GetAttributes(secondTarget).HasFlag(FileAttributes.ReadOnly));
             Assert.Equal("win10-bytes", File.ReadAllText(secondTarget));
             Assert.False(File.Exists(secondImg));
             Assert.Equal("pw1", emptyCfg.Images["win10"].Password);
             Assert.Equal("win11", emptyCfg.DefaultImage);
         }
-        finally { Directory.Delete(dir, true); }
+        finally { DeleteDirForce(dir); }
     }
 
     [Fact]
@@ -1498,9 +1506,17 @@ public class Images
 
             // Standby VM is removed first, then user VM (C2/safe ordering).
             Assert.Equal([(standbyVmId, true), (userVmId, false)], removed);
-            Assert.Equal("new-base-bytes", File.ReadAllText(oldTarget));
+            // Replacement publishes under a unique permanent filename, sets ReadOnly, and deletes old file after commit.
+            var newFileName = cfg.Images["default"].File;
+            Assert.Matches(@"^default-[0-9a-f]{8}\.vhdx$", newFileName);
+            var newPath = Path.Combine(dir, newFileName);
+            Assert.True(File.Exists(newPath));
+            Assert.True(File.GetAttributes(newPath).HasFlag(FileAttributes.ReadOnly));
+            Assert.Equal("new-base-bytes", File.ReadAllText(newPath));
+            Assert.False(File.Exists(oldTarget));
             Assert.False(File.Exists(oldTarget + ".old"));
             Assert.False(File.Exists(newImg));
+            Assert.Empty(Directory.GetFiles(dir, Setup.PendingCommitPattern));
             Assert.Equal("pw-new", cfg.Images["default"].Password);
         }
         finally
@@ -1800,7 +1816,9 @@ public class Images
             Assert.Empty(removed);
             Assert.False(File.Exists(newImgOtherUserVm));
 
-            // 3. Stale entry with 0 user VMs succeeds without --force, cleaning up any stale standby VMs.
+            // 3. Stale entry with 0 user VMs succeeds without --force, cleaning up any stale standby VMs and
+            // publishing to a unique permanent filename distinct from before.File so a crash before Config.Save cannot
+            // attach a new password to the old config entry.
             var newImgOk = Path.Combine(dir, ".default.ok.tmp.vhdx");
             File.WriteAllText(newImgOk, "rebuilt-bytes");
             var standbyId = Guid.NewGuid();
@@ -1813,12 +1831,17 @@ public class Images
                 getStandbyVms: _ => removed.Any(r => r.Id == standbyId) ? [] : [(standbyId, "vmlab-standby-stale")],
                 removeVm: (id, sb) => removed.Add((id, sb)));
             Assert.Equal([(standbyId, true)], removed);
-            Assert.True(File.Exists(target));
-            Assert.Equal("rebuilt-bytes", File.ReadAllText(target));
+            var repairedFile = singleCfg.Images["default"].File;
+            Assert.Matches(@"^default-[0-9a-f]{8}\.vhdx$", repairedFile);
+            var repairedPath = Path.Combine(dir, repairedFile);
+            Assert.True(File.Exists(repairedPath));
+            Assert.True(File.GetAttributes(repairedPath).HasFlag(FileAttributes.ReadOnly));
+            Assert.Equal("rebuilt-bytes", File.ReadAllText(repairedPath));
+            Assert.False(File.Exists(target));
             Assert.False(File.Exists(newImgOk));
             Assert.Equal("new-pw", singleCfg.Images["default"].Password);
 
-            // 4. Now that default.vhdx exists on disk, SwapImage with force=false and 0 VMs refuses to overwrite it.
+            // 4. Now that the repaired file exists on disk, SwapImage with force=false and 0 VMs refuses to overwrite it.
             var newImgExisting = Path.Combine(dir, ".default.existing.tmp.vhdx");
             File.WriteAllText(newImgExisting, "overwrite-attempt");
             var existingEx = Assert.Throws<InvalidOperationException>(() =>
@@ -1832,7 +1855,7 @@ public class Images
                     removeVm: (_, _) => { }));
             Assert.Contains("already exists", existingEx.Message);
             Assert.Contains("--force", existingEx.Message);
-            Assert.Equal("rebuilt-bytes", File.ReadAllText(target));
+            Assert.Equal("rebuilt-bytes", File.ReadAllText(repairedPath));
             Assert.False(File.Exists(newImgExisting));
 
             // 5. v0.4 master.vhdx -> default.vhdx filename mismatch: existing master.vhdx refuses without --force,
@@ -1871,11 +1894,963 @@ public class Images
                     getStandbyVms: _ => [],
                     removeVm: (_, _) => { });
                 Assert.Equal("default.vhdx", v04Cfg.Images["default"].File);
+                Assert.True(File.GetAttributes(Path.Combine(legacyDir, "default.vhdx")).HasFlag(FileAttributes.ReadOnly));
                 Assert.Equal("repaired-default", File.ReadAllText(Path.Combine(legacyDir, "default.vhdx")));
             }
-            finally { Directory.Delete(legacyDir, true); }
+            finally { DeleteDirForce(legacyDir); }
         }
-        finally { Directory.Delete(dir, true); }
+        finally { DeleteDirForce(dir); }
+    }
+
+    static void DeleteDirForce(string dir)
+    {
+        if (!Directory.Exists(dir)) return;
+        foreach (var f in Directory.GetFiles(dir, "*", SearchOption.AllDirectories))
+            try { File.SetAttributes(f, FileAttributes.Normal); } catch { }
+        Directory.Delete(dir, true);
+    }
+
+    static string CopyDirPreservingAttributes(string srcRoot, string dstRoot)
+    {
+        Directory.CreateDirectory(dstRoot);
+        foreach (var sub in Directory.GetDirectories(srcRoot, "*", SearchOption.AllDirectories))
+            Directory.CreateDirectory(Path.Combine(dstRoot, Path.GetRelativePath(srcRoot, sub)));
+        foreach (var file in Directory.GetFiles(srcRoot, "*", SearchOption.AllDirectories))
+        {
+            var dst = Path.Combine(dstRoot, Path.GetRelativePath(srcRoot, file));
+            File.Copy(file, dst, overwrite: true);
+            if (File.GetAttributes(file).HasFlag(FileAttributes.ReadOnly))
+                File.SetAttributes(dst, File.GetAttributes(dst) | FileAttributes.ReadOnly);
+        }
+        return dstRoot;
+    }
+
+    [Fact]
+    public async Task ImageRemoveAndImageDefaultAreSerializedUnderSwapGateInBothOrderings()
+    {
+        const string alice = "S-1-5-21-1-1001";
+        var dir = Directory.CreateTempSubdirectory("vmlab-h2-rm-def-").FullName;
+        try
+        {
+            // Ordering 1: image-rm acquires exclusive gate first, then image-default arrives concurrently.
+            {
+                var caseDir = Path.Combine(dir, "rm-first");
+                var imgDir = Path.Combine(caseDir, "images");
+                Directory.CreateDirectory(imgDir);
+                var cfgPath = Path.Combine(caseDir, "config.json");
+                var defFile = Path.Combine(imgDir, "default.vhdx");
+                var altFile = Path.Combine(imgDir, "alt.vhdx");
+                File.WriteAllText(defFile, "default-bytes");
+                File.WriteAllText(altFile, "alt-bytes");
+                File.SetAttributes(defFile, FileAttributes.ReadOnly);
+                File.SetAttributes(altFile, FileAttributes.ReadOnly);
+
+                var init = new Config { AllowedSids = [alice], DefaultImage = "default" };
+                init.Images["default"] = new ImageInfo { File = "default.vhdx", Password = "p1", Owner = alice };
+                init.Images["alt"] = new ImageInfo { File = "alt.vhdx", Password = "p2", Owner = alice };
+                init.Save(cfgPath);
+
+                var server = new PipeServer();
+                using var rmValidated = new ManualResetEventSlim(false);
+                using var allowRmContinue = new ManualResetEventSlim(false);
+                int defaultEnteredGate = 0;
+
+                var rmTask = Task.Run(() => server.ExecuteImageRemoveAsync(
+                    "alt", alice, admin: false, CancellationToken.None,
+                    removeFromDisk: _ =>
+                    {
+                        Setup.TryDelete(altFile);
+                        return Task.FromResult(new JsonObject { ["ok"] = true });
+                    },
+                    loadConfig: () => Config.Load(cfgPath),
+                    updateConfig: change => Config.Update(cfgPath, change),
+                    fileExists: p => File.Exists(Path.Combine(imgDir, Path.GetFileName(p))),
+                    onAfterValidate: () =>
+                    {
+                        rmValidated.Set();
+                        Assert.True(allowRmContinue.Wait(5000));
+                    }));
+
+                Assert.True(rmValidated.Wait(2000));
+
+                var defaultTask = Task.Run(() => server.ExecuteImageDefaultAsync(
+                    "alt", alice, admin: false, CancellationToken.None,
+                    updateConfig: change => Config.Update(cfgPath, change),
+                    onBeforeUpdate: () => Interlocked.Exchange(ref defaultEnteredGate, 1)));
+
+                // While image-rm holds the exclusive swap gate, image-default must stay blocked.
+                Assert.NotSame(defaultTask, await Task.WhenAny(defaultTask, Task.Delay(100)));
+                Assert.Equal(0, Volatile.Read(ref defaultEnteredGate));
+
+                allowRmContinue.Set();
+                var rmRes = await rmTask.WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.True(rmRes["ok"]?.GetValue<bool>());
+
+                // Once image-rm finishes removing 'alt', image-default enters and fails cleanly.
+                await Assert.ThrowsAsync<ArgumentException>(() => defaultTask.WaitAsync(TimeSpan.FromSeconds(5)));
+
+                var after = Config.Load(cfgPath);
+                Assert.Equal("default", after.DefaultImage);
+                Assert.True(after.Images.ContainsKey("default"));
+                Assert.False(after.Images.ContainsKey("alt"));
+                Assert.True(File.Exists(defFile));
+                Assert.False(File.Exists(altFile));
+            }
+
+            // Ordering 2: image-default acquires shared gate first, then image-rm arrives concurrently.
+            {
+                var caseDir = Path.Combine(dir, "default-first");
+                var imgDir = Path.Combine(caseDir, "images");
+                Directory.CreateDirectory(imgDir);
+                var cfgPath = Path.Combine(caseDir, "config.json");
+                var defFile = Path.Combine(imgDir, "default.vhdx");
+                var altFile = Path.Combine(imgDir, "alt.vhdx");
+                File.WriteAllText(defFile, "default-bytes");
+                File.WriteAllText(altFile, "alt-bytes");
+                File.SetAttributes(defFile, FileAttributes.ReadOnly);
+                File.SetAttributes(altFile, FileAttributes.ReadOnly);
+
+                var init = new Config { AllowedSids = [alice], DefaultImage = "default" };
+                init.Images["default"] = new ImageInfo { File = "default.vhdx", Password = "p1", Owner = alice };
+                init.Images["alt"] = new ImageInfo { File = "alt.vhdx", Password = "p2", Owner = alice };
+                init.Save(cfgPath);
+
+                var server = new PipeServer();
+                using var defaultEntered = new ManualResetEventSlim(false);
+                using var allowDefaultContinue = new ManualResetEventSlim(false);
+                int rmEnteredGate = 0, diskRemoved = 0;
+
+                var defaultTask = Task.Run(() => server.ExecuteImageDefaultAsync(
+                    "alt", alice, admin: false, CancellationToken.None,
+                    updateConfig: change => Config.Update(cfgPath, change),
+                    onBeforeUpdate: () =>
+                    {
+                        defaultEntered.Set();
+                        Assert.True(allowDefaultContinue.Wait(5000));
+                    }));
+
+                Assert.True(defaultEntered.Wait(2000));
+
+                var waitMessages = new List<string>();
+                var rmTask = Task.Run(() => server.ExecuteImageRemoveAsync(
+                    "alt", alice, admin: false, CancellationToken.None,
+                    removeFromDisk: _ =>
+                    {
+                        Interlocked.Exchange(ref diskRemoved, 1);
+                        Setup.TryDelete(altFile);
+                        return Task.FromResult(new JsonObject { ["ok"] = true });
+                    },
+                    loadConfig: () => Config.Load(cfgPath),
+                    updateConfig: change => Config.Update(cfgPath, change),
+                    fileExists: p => File.Exists(Path.Combine(imgDir, Path.GetFileName(p))),
+                    onAfterValidate: () => Interlocked.Exchange(ref rmEnteredGate, 1),
+                    progress: m => { lock (waitMessages) waitMessages.Add(m); return Task.CompletedTask; }));
+
+                // Wait deterministically until image-rm is queued on the exclusive swap gate.
+                var waitSw = System.Diagnostics.Stopwatch.StartNew();
+                while (!server.ImageSwapGate.HasExclusivePending && waitSw.Elapsed < TimeSpan.FromSeconds(2))
+                    await Task.Delay(5);
+                Assert.True(server.ImageSwapGate.HasExclusivePending);
+                Assert.Equal(0, Volatile.Read(ref rmEnteredGate));
+                Assert.Contains(waitMessages, m => m.Contains("Waiting", StringComparison.OrdinalIgnoreCase));
+
+                allowDefaultContinue.Set();
+                await defaultTask.WaitAsync(TimeSpan.FromSeconds(5));
+
+                // Once image-default commits DefaultImage='alt', image-rm enters and refuses to delete the default image.
+                await Assert.ThrowsAsync<ArgumentException>(() => rmTask.WaitAsync(TimeSpan.FromSeconds(5)));
+                Assert.Equal(0, Volatile.Read(ref diskRemoved));
+
+                var after = Config.Load(cfgPath);
+                Assert.Equal("alt", after.DefaultImage);
+                Assert.True(after.Images.ContainsKey("alt"));
+                Assert.True(File.Exists(altFile));
+                Assert.True(File.GetAttributes(altFile).HasFlag(FileAttributes.ReadOnly));
+            }
+
+            // Barrier-synchronized race stress: regardless of scheduling, exactly one wins and DefaultImage is always valid.
+            for (int iter = 0; iter < 15; iter++)
+            {
+                var caseDir = Path.Combine(dir, $"race-{iter}");
+                var imgDir = Path.Combine(caseDir, "images");
+                Directory.CreateDirectory(imgDir);
+                var cfgPath = Path.Combine(caseDir, "config.json");
+                var defFile = Path.Combine(imgDir, "default.vhdx");
+                var altFile = Path.Combine(imgDir, "alt.vhdx");
+                File.WriteAllText(defFile, "default-bytes");
+                File.WriteAllText(altFile, "alt-bytes");
+                File.SetAttributes(defFile, FileAttributes.ReadOnly);
+                File.SetAttributes(altFile, FileAttributes.ReadOnly);
+
+                var init = new Config { AllowedSids = [alice], DefaultImage = "default" };
+                init.Images["default"] = new ImageInfo { File = "default.vhdx", Password = "p1", Owner = alice };
+                init.Images["alt"] = new ImageInfo { File = "alt.vhdx", Password = "p2", Owner = alice };
+                init.Save(cfgPath);
+
+                var server = new PipeServer();
+                using var barrier = new Barrier(2);
+
+                var tRm = Task.Run(async () =>
+                {
+                    barrier.SignalAndWait(TimeSpan.FromSeconds(5));
+                    try
+                    {
+                        await server.ExecuteImageRemoveAsync(
+                            "alt", alice, admin: false, CancellationToken.None,
+                            removeFromDisk: async _ =>
+                            {
+                                await Task.Yield();
+                                Setup.TryDelete(altFile);
+                                return new JsonObject { ["ok"] = true };
+                            },
+                            loadConfig: () => Config.Load(cfgPath),
+                            updateConfig: change => Config.Update(cfgPath, change),
+                            fileExists: p => File.Exists(Path.Combine(imgDir, Path.GetFileName(p))));
+                        return true;
+                    }
+                    catch (ArgumentException) { return false; }
+                });
+
+                var tDef = Task.Run(async () =>
+                {
+                    barrier.SignalAndWait(TimeSpan.FromSeconds(5));
+                    try
+                    {
+                        await server.ExecuteImageDefaultAsync(
+                            "alt", alice, admin: false, CancellationToken.None,
+                            updateConfig: change => Config.Update(cfgPath, change));
+                        return true;
+                    }
+                    catch (ArgumentException) { return false; }
+                });
+
+                var results = await Task.WhenAll(tRm, tDef).WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.True(results[0] ^ results[1], $"iteration {iter}: expected exactly one winner, got rm={results[0]}, default={results[1]}");
+
+                var finalCfg = Config.Load(cfgPath);
+                Assert.True(finalCfg.Images.TryGetValue(finalCfg.DefaultImage, out var defInfo), $"iteration {iter}: DefaultImage '{finalCfg.DefaultImage}' missing from config");
+                var activePath = Path.Combine(imgDir, defInfo!.File);
+                Assert.True(File.Exists(activePath), $"iteration {iter}: DefaultImage file '{activePath}' missing on disk");
+                Assert.True(File.GetAttributes(activePath).HasFlag(FileAttributes.ReadOnly));
+            }
+
+            // Verify SwapGate.EnterExclusiveAsync cancellation cleans up and wakes queued shared requests.
+            var gate = new PipeServer.SwapGate();
+            using (var shared = await gate.EnterRequestAsync(CancellationToken.None))
+            {
+                using var cts = new CancellationTokenSource();
+                var exTask = gate.EnterExclusiveAsync(cts.Token);
+                var sw = System.Diagnostics.Stopwatch.StartNew();
+                while (!gate.HasExclusivePending && sw.Elapsed < TimeSpan.FromSeconds(2))
+                    await Task.Delay(5);
+                Assert.True(gate.HasExclusivePending);
+                var queued = gate.EnterRequestAsync(CancellationToken.None);
+                Assert.NotSame(queued, await Task.WhenAny(queued, Task.Delay(60)));
+                cts.Cancel();
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(() => exTask.WaitAsync(TimeSpan.FromSeconds(2)));
+                using var woke = await queued.WaitAsync(TimeSpan.FromSeconds(2));
+                Assert.NotNull(woke);
+            }
+        }
+        finally { DeleteDirForce(dir); }
+    }
+
+    [Fact]
+    public void ImageAddForceCommitIsCrashSafeAtEveryStepAndSweepsOrphans()
+    {
+        const string alice = "S-1-5-21-1-1001";
+        var dir = Directory.CreateTempSubdirectory("vmlab-h5-add-").FullName;
+        try
+        {
+            var liveDir = Path.Combine(dir, "live");
+            var imgDir = Path.Combine(liveDir, "images");
+            Directory.CreateDirectory(imgDir);
+            var cfgPath = Path.Combine(liveDir, "config.json");
+
+            var oldFile = Path.Combine(imgDir, "default.vhdx");
+            var userFile = Path.Combine(imgDir, "user-backup-20261214.vhdx");
+            File.WriteAllText(oldFile, "old-v1-bytes");
+            File.SetAttributes(oldFile, FileAttributes.ReadOnly);
+            File.WriteAllText(userFile, "user-owned-file");
+
+            var init = new Config { AllowedSids = [alice], DefaultImage = "default" };
+            init.Images["default"] = new ImageInfo { File = "default.vhdx", Password = "pw-v1", AdminUser = ImageInfo.CurrentAdminUser, Owner = alice };
+            init.Save(cfgPath);
+
+            // Step 1: Crash during staging before commit starts (only .*.tmp.vhdx on disk).
+            var abortedTmp = Path.Combine(imgDir, ".default.00112233445566778899aabbccddeeff.tmp.vhdx");
+            File.WriteAllText(abortedTmp, "partial-build");
+            File.SetAttributes(abortedTmp, FileAttributes.ReadOnly);
+            Setup.SweepOrphanImageTemps(imgDir, setupMutexName: "", configFile: cfgPath);
+            Assert.False(File.Exists(abortedTmp));
+            Assert.True(File.Exists(oldFile));
+            Assert.True(File.GetAttributes(oldFile).HasFlag(FileAttributes.ReadOnly));
+            Assert.True(File.Exists(userFile));
+
+            // Step 2: Crash AFTER moving staged -> unique permanent VHDX + SetReadOnly, BEFORE Config.Save commits config.json.
+            var stagedBeforeSave = Path.Combine(imgDir, ".default.aaaa1111bbbb2222cccc3333dddd4444.tmp.vhdx");
+            File.WriteAllText(stagedBeforeSave, "new-v2-bytes");
+            var crashedBeforeDir = Path.Combine(dir, "crashed-before-commit");
+            string? candidateFileBefore = null;
+
+            Assert.Throws<IOException>(() =>
+                ImageBuilder.SwapImage(
+                    "default", stagedBeforeSave,
+                    new ImageInfo { File = "default.vhdx", Password = "pw-v2", AdminUser = ImageInfo.CurrentAdminUser, Owner = alice },
+                    force: true, allowReplace: true, callerSid: alice, isAdmin: true, imagesDir: imgDir,
+                    loadConfig: () => Config.Load(cfgPath),
+                    updateConfig: change =>
+                    {
+                        var loaded = Config.Load(cfgPath);
+                        change(loaded);
+                        candidateFileBefore = loaded.Images["default"].File;
+                        // Snapshot the exact hard-crash state BEFORE Config.Save and BEFORE any catch rollback runs.
+                        CopyDirPreservingAttributes(liveDir, crashedBeforeDir);
+                        throw new IOException("simulated crash before config.json rename");
+                    },
+                    getVmlabVms: _ => [],
+                    getStandbyVms: _ => [],
+                    removeVm: (_, _) => { }));
+
+            Assert.NotNull(candidateFileBefore);
+            Assert.Matches(@"^default-[0-9a-f]{8}\.vhdx$", candidateFileBefore!);
+
+            // Verify hard-crash-before-commit snapshot: config.json still points to intact, read-only default.vhdx.
+            var snapBeforeCfgPath = Path.Combine(crashedBeforeDir, "config.json");
+            var snapBeforeImgDir = Path.Combine(crashedBeforeDir, "images");
+            var snapBeforeCfg = Config.Load(snapBeforeCfgPath);
+            Assert.Equal("default.vhdx", snapBeforeCfg.Images["default"].File);
+            Assert.Equal("pw-v1", snapBeforeCfg.Images["default"].Password);
+            var snapOldPath = Path.Combine(snapBeforeImgDir, "default.vhdx");
+            var snapCandPath = Path.Combine(snapBeforeImgDir, candidateFileBefore!);
+            Assert.True(File.Exists(snapOldPath));
+            Assert.True(File.GetAttributes(snapOldPath).HasFlag(FileAttributes.ReadOnly));
+            Assert.Equal("old-v1-bytes", File.ReadAllText(snapOldPath));
+            Assert.True(File.Exists(snapCandPath));
+            Assert.True(File.GetAttributes(snapCandPath).HasFlag(FileAttributes.ReadOnly));
+            Assert.Single(Directory.GetFiles(snapBeforeImgDir, Setup.PendingCommitPattern));
+
+            // Startup sweep cleans unreferenced new candidate + marker, preserving live default.vhdx and unknown user file.
+            Setup.SweepOrphanImageTemps(snapBeforeImgDir, setupMutexName: "", configFile: snapBeforeCfgPath);
+            Assert.False(File.Exists(snapCandPath));
+            Assert.Empty(Directory.GetFiles(snapBeforeImgDir, Setup.PendingCommitPattern));
+            Assert.True(File.Exists(snapOldPath));
+            Assert.True(File.GetAttributes(snapOldPath).HasFlag(FileAttributes.ReadOnly));
+            Assert.True(File.Exists(Path.Combine(snapBeforeImgDir, "user-backup-20261214.vhdx")));
+
+            // Verify live directory rolled back cleanly after the exception too.
+            Assert.Equal("default.vhdx", Config.Load(cfgPath).Images["default"].File);
+            Assert.True(File.Exists(oldFile));
+            Assert.True(File.GetAttributes(oldFile).HasFlag(FileAttributes.ReadOnly));
+            Assert.False(File.Exists(Path.Combine(imgDir, candidateFileBefore!)));
+            Assert.Empty(Directory.GetFiles(imgDir, Setup.PendingCommitPattern));
+
+            // Step 3: Crash AFTER Config.Save commits config.json, BEFORE deleting old unreferenced VHDX.
+            var stagedCommit = Path.Combine(imgDir, ".default.11112222333344445555666677778888.tmp.vhdx");
+            File.WriteAllText(stagedCommit, "new-v2-bytes");
+            var crashedAfterDir = Path.Combine(dir, "crashed-after-commit");
+
+            var updated = ImageBuilder.SwapImage(
+                "default", stagedCommit,
+                new ImageInfo { File = "default.vhdx", Password = "pw-v2", AdminUser = ImageInfo.CurrentAdminUser, Owner = alice },
+                force: true, allowReplace: true, callerSid: alice, isAdmin: true, imagesDir: imgDir,
+                loadConfig: () => Config.Load(cfgPath),
+                updateConfig: change =>
+                {
+                    var committed = Config.Update(cfgPath, change);
+                    // Snapshot the exact hard-crash state AFTER config.json rename, BEFORE old file/marker cleanup.
+                    CopyDirPreservingAttributes(liveDir, crashedAfterDir);
+                    return committed;
+                },
+                getVmlabVms: _ => [],
+                getStandbyVms: _ => [],
+                removeVm: (_, _) => { });
+
+            var v2File = updated.Images["default"].File;
+            Assert.Matches(@"^default-[0-9a-f]{8}\.vhdx$", v2File);
+
+            // Verify hard-crash-after-commit snapshot: config.json already points to intact, read-only v2 VHDX, and old VHDX still exists until post-commit sweep.
+            var snapAfterCfgPath = Path.Combine(crashedAfterDir, "config.json");
+            var snapAfterImgDir = Path.Combine(crashedAfterDir, "images");
+            var snapAfterCfg = Config.Load(snapAfterCfgPath);
+            Assert.Equal(v2File, snapAfterCfg.Images["default"].File);
+            Assert.Equal("pw-v2", snapAfterCfg.Images["default"].Password);
+            var snapV2Path = Path.Combine(snapAfterImgDir, v2File);
+            Assert.True(File.Exists(snapV2Path));
+            Assert.True(File.GetAttributes(snapV2Path).HasFlag(FileAttributes.ReadOnly));
+            Assert.Equal("new-v2-bytes", File.ReadAllText(snapV2Path));
+            Assert.True(File.Exists(Path.Combine(snapAfterImgDir, "default.vhdx")));
+
+            // Startup sweep deletes now-unreferenced old default.vhdx + marker, keeping live v2 VHDX and unknown user file.
+            Setup.SweepOrphanImageTemps(snapAfterImgDir, setupMutexName: "", configFile: snapAfterCfgPath);
+            Assert.False(File.Exists(Path.Combine(snapAfterImgDir, "default.vhdx")));
+            Assert.Empty(Directory.GetFiles(snapAfterImgDir, Setup.PendingCommitPattern));
+            Assert.True(File.Exists(snapV2Path));
+            Assert.True(File.GetAttributes(snapV2Path).HasFlag(FileAttributes.ReadOnly));
+            Assert.True(File.Exists(Path.Combine(snapAfterImgDir, "user-backup-20261214.vhdx")));
+
+            // Verify live directory after normal completion: old file and marker already deleted, v2 live and read-only.
+            var liveReopened = Config.Load(cfgPath);
+            Assert.Equal(v2File, liveReopened.Images["default"].File);
+            Assert.False(File.Exists(oldFile));
+            Assert.True(File.Exists(Path.Combine(imgDir, v2File)));
+            Assert.True(File.GetAttributes(Path.Combine(imgDir, v2File)).HasFlag(FileAttributes.ReadOnly));
+            Assert.Empty(Directory.GetFiles(imgDir, Setup.PendingCommitPattern));
+            Assert.True(File.Exists(userFile));
+
+            // Step 4: Second consecutive --force replacement picks another distinct versioned filename and deletes v2.
+            var stagedV3 = Path.Combine(imgDir, ".default.99998888777766665555444433332222.tmp.vhdx");
+            File.WriteAllText(stagedV3, "new-v3-bytes");
+            var updatedV3 = ImageBuilder.SwapImage(
+                "default", stagedV3,
+                new ImageInfo { File = "default.vhdx", Password = "pw-v3", AdminUser = ImageInfo.CurrentAdminUser, Owner = alice },
+                force: true, allowReplace: true, callerSid: alice, isAdmin: true, imagesDir: imgDir,
+                loadConfig: () => Config.Load(cfgPath),
+                updateConfig: change => Config.Update(cfgPath, change),
+                getVmlabVms: _ => [],
+                getStandbyVms: _ => [],
+                removeVm: (_, _) => { });
+
+            var v3File = updatedV3.Images["default"].File;
+            Assert.Matches(@"^default-[0-9a-f]{8}\.vhdx$", v3File);
+            Assert.NotEqual(v2File, v3File);
+            Assert.False(File.Exists(Path.Combine(imgDir, v2File)));
+            Assert.True(File.Exists(Path.Combine(imgDir, v3File)));
+            Assert.True(File.GetAttributes(Path.Combine(imgDir, v3File)).HasFlag(FileAttributes.ReadOnly));
+            Assert.Equal("new-v3-bytes", File.ReadAllText(Path.Combine(imgDir, v3File)));
+        }
+        finally { DeleteDirForce(dir); }
+    }
+
+    [Fact]
+    public void ImageSaveCommitIsCrashSafeAtEveryStepAndSweepFailsClosedOnCorruptConfig()
+    {
+        const string alice = "S-1-5-21-1-1001";
+        var dir = Directory.CreateTempSubdirectory("vmlab-h5-save-").FullName;
+        try
+        {
+            var liveDir = Path.Combine(dir, "live");
+            var imgDir = Path.Combine(liveDir, "images");
+            Directory.CreateDirectory(imgDir);
+            var cfgPath = Path.Combine(liveDir, "config.json");
+
+            var baseFile = Path.Combine(imgDir, "default.vhdx");
+            var userFile = Path.Combine(imgDir, "custom-20261214.vhdx");
+            File.WriteAllText(baseFile, "base-bytes");
+            File.SetAttributes(baseFile, FileAttributes.ReadOnly);
+            File.WriteAllText(userFile, "user-file");
+
+            var init = new Config { AllowedSids = [alice], DefaultImage = "default" };
+            init.Images["default"] = new ImageInfo
+            {
+                File = "default.vhdx", Password = "pw-base", AdminUser = ImageInfo.CurrentAdminUser,
+                Windows = "Windows 11 Enterprise, 26100", Owner = alice,
+            };
+            init.Save(cfgPath);
+
+            // Step 1: Crash after PowerShell writes staged temp file, before C# CommitSavedImage runs.
+            var stagedAborted = Path.Combine(imgDir, ".saved.1234567890abcdef1234567890abcdef.tmp.vhdx");
+            File.WriteAllText(stagedAborted, "aborted-save");
+            Setup.SweepOrphanImageTemps(imgDir, setupMutexName: "", configFile: cfgPath);
+            Assert.False(File.Exists(stagedAborted));
+            Assert.False(Config.Load(cfgPath).Images.ContainsKey("saved"));
+            Assert.True(File.Exists(baseFile));
+            Assert.True(File.Exists(userFile));
+
+            // Step 2: Crash inside CommitSavedImage AFTER moving staged -> saved.vhdx + SetReadOnly, BEFORE Config.Save.
+            var stagedBefore = Path.Combine(imgDir, ".saved.abcdef0123456789abcdef0123456789.tmp.vhdx");
+            File.WriteAllText(stagedBefore, "saved-vm-bytes");
+            var crashedBeforeDir = Path.Combine(dir, "save-crashed-before");
+
+            Assert.Throws<IOException>(() =>
+                ImageBuilder.CommitSavedImage(
+                    "default", "saved", stagedBefore, alice, imagesDir: imgDir,
+                    updateConfig: change =>
+                    {
+                        var loaded = Config.Load(cfgPath);
+                        change(loaded);
+                        CopyDirPreservingAttributes(liveDir, crashedBeforeDir);
+                        throw new IOException("simulated save crash before config rename");
+                    }));
+
+            var snapBeforeCfgPath = Path.Combine(crashedBeforeDir, "config.json");
+            var snapBeforeImgDir = Path.Combine(crashedBeforeDir, "images");
+            Assert.False(Config.Load(snapBeforeCfgPath).Images.ContainsKey("saved"));
+            Assert.True(File.Exists(Path.Combine(snapBeforeImgDir, "saved.vhdx")));
+            Assert.True(File.GetAttributes(Path.Combine(snapBeforeImgDir, "saved.vhdx")).HasFlag(FileAttributes.ReadOnly));
+
+            Setup.SweepOrphanImageTemps(snapBeforeImgDir, setupMutexName: "", configFile: snapBeforeCfgPath);
+            Assert.False(File.Exists(Path.Combine(snapBeforeImgDir, "saved.vhdx")));
+            Assert.Empty(Directory.GetFiles(snapBeforeImgDir, Setup.PendingCommitPattern));
+            Assert.True(File.Exists(Path.Combine(snapBeforeImgDir, "default.vhdx")));
+            Assert.True(File.Exists(Path.Combine(snapBeforeImgDir, "custom-20261214.vhdx")));
+
+            // Live dir rolled back cleanly too.
+            Assert.False(File.Exists(Path.Combine(imgDir, "saved.vhdx")));
+            Assert.False(File.Exists(stagedBefore));
+            Assert.Empty(Directory.GetFiles(imgDir, Setup.PendingCommitPattern));
+
+            // Step 3: Crash AFTER Config.Save commits 'saved', BEFORE marker cleanup.
+            var stagedOk = Path.Combine(imgDir, ".saved.fedcba9876543210fedcba9876543210.tmp.vhdx");
+            File.WriteAllText(stagedOk, "saved-vm-bytes");
+            var crashedAfterDir = Path.Combine(dir, "save-crashed-after");
+
+            var (savedCfg, savedFile) = ImageBuilder.CommitSavedImage(
+                "default", "saved", stagedOk, alice, imagesDir: imgDir,
+                updateConfig: change =>
+                {
+                    var committed = Config.Update(cfgPath, change);
+                    CopyDirPreservingAttributes(liveDir, crashedAfterDir);
+                    return committed;
+                });
+
+            Assert.Equal("saved.vhdx", savedFile);
+            Assert.Equal("saved.vhdx", savedCfg.Images["saved"].File);
+
+            var snapAfterCfgPath = Path.Combine(crashedAfterDir, "config.json");
+            var snapAfterImgDir = Path.Combine(crashedAfterDir, "images");
+            var reopenedAfter = Config.Load(snapAfterCfgPath);
+            Assert.True(reopenedAfter.Images.ContainsKey("saved"));
+            Assert.Equal("pw-base", reopenedAfter.Images["saved"].Password);
+            Assert.Equal(ImageInfo.CurrentAdminUser, reopenedAfter.Images["saved"].AdminUser);
+            Assert.Equal("Windows 11 Enterprise, 26100", reopenedAfter.Images["saved"].Windows);
+            Assert.True(File.GetAttributes(Path.Combine(snapAfterImgDir, "saved.vhdx")).HasFlag(FileAttributes.ReadOnly));
+
+            Setup.SweepOrphanImageTemps(snapAfterImgDir, setupMutexName: "", configFile: snapAfterCfgPath);
+            Assert.True(File.Exists(Path.Combine(snapAfterImgDir, "saved.vhdx")));
+            Assert.True(File.GetAttributes(Path.Combine(snapAfterImgDir, "saved.vhdx")).HasFlag(FileAttributes.ReadOnly));
+            Assert.Empty(Directory.GetFiles(snapAfterImgDir, Setup.PendingCommitPattern));
+            Assert.True(File.Exists(Path.Combine(snapAfterImgDir, "custom-20261214.vhdx")));
+
+            // Step 4: SweepOrphanImageTemps fails closed when config.json exists but is corrupt, and rejects path traversal in markers.
+            var corruptDir = Path.Combine(dir, "corrupt");
+            var corruptImgDir = Path.Combine(corruptDir, "images");
+            Directory.CreateDirectory(corruptImgDir);
+            var corruptCfgPath = Path.Combine(corruptDir, "config.json");
+            File.WriteAllText(corruptCfgPath, "{ not valid json");
+            var protectedVhdx = Path.Combine(corruptImgDir, "keep.vhdx");
+            File.WriteAllText(protectedVhdx, "keep");
+            var corruptMarker = Path.Combine(corruptImgDir, $".commit.{Guid.NewGuid():N}.pending");
+            File.WriteAllLines(corruptMarker, ["keep.vhdx"]);
+            Setup.SweepOrphanImageTemps(corruptImgDir, setupMutexName: "", configFile: corruptCfgPath);
+            Assert.True(File.Exists(protectedVhdx));
+            Assert.True(File.Exists(corruptMarker));
+
+            var travDir = Path.Combine(dir, "traversal");
+            var travImgDir = Path.Combine(travDir, "images");
+            Directory.CreateDirectory(travImgDir);
+            var travCfgPath = Path.Combine(travDir, "config.json");
+            new Config().Save(travCfgPath);
+            var outsideFile = Path.Combine(travDir, "outside.vhdx");
+            File.WriteAllText(outsideFile, "do-not-delete");
+            var travMarker = Path.Combine(travImgDir, $".commit.{Guid.NewGuid():N}.pending");
+            File.WriteAllLines(travMarker, [@"..\outside.vhdx", "non-vhdx.txt"]);
+            Setup.SweepOrphanImageTemps(travImgDir, setupMutexName: "", configFile: travCfgPath);
+            Assert.True(File.Exists(outsideFile));
+            Assert.False(File.Exists(travMarker));
+        }
+        finally { DeleteDirForce(dir); }
+    }
+
+    [Fact]
+    public void CommitImageSaveResultHandlesDottedNamesValidatesStagedLeafAndRewritesResponse()
+    {
+        const string alice = "S-1-5-21-1-1001";
+        var dir = Directory.CreateTempSubdirectory("vmlab-h1-h5-").FullName;
+        try
+        {
+            var imgDir = Path.Combine(dir, "images");
+            Directory.CreateDirectory(imgDir);
+            var cfgPath = Path.Combine(dir, "config.json");
+            var baseFile = Path.Combine(imgDir, "default.vhdx");
+            File.WriteAllText(baseFile, "base-bytes");
+            File.SetAttributes(baseFile, FileAttributes.ReadOnly);
+            var init = new Config { AllowedSids = [alice], DefaultImage = "default" };
+            init.Images["default"] = new ImageInfo { File = "default.vhdx", Password = "pw-base", AdminUser = ImageInfo.CurrentAdminUser, Owner = alice };
+            init.Save(cfgPath);
+
+            // H1: Valid Config.ValidName names with trailing or consecutive dots ('win11.', 'a..b') succeed end-to-end
+            // and their VHDX leaf names pass IsSafePendingVhdxLeaf / IsSafeStagedVhdxLeaf.
+            foreach (var imgName in new[] { "clean", "win11.", "a..b" })
+            {
+                Assert.True(Config.ValidName(imgName));
+                Assert.True(Setup.IsSafePendingVhdxLeaf($"{imgName}.vhdx"));
+                var stagedLeaf = $".{imgName}.{Guid.NewGuid():N}.tmp.vhdx";
+                Assert.True(Setup.IsSafeStagedVhdxLeaf(stagedLeaf));
+                File.WriteAllText(Path.Combine(imgDir, stagedLeaf), $"bytes-{imgName}");
+
+                var req = new JsonObject { ["verb"] = "image-save", ["newImage"] = imgName };
+                var resp = new JsonObject { ["ok"] = true, ["source"] = "default", ["stagedFile"] = stagedLeaf, ["sizeGB"] = 12.3 };
+                PipeServer.CommitImageSaveResult(req, resp, alice, imgDir, change => Config.Update(cfgPath, change));
+
+                Assert.Equal($"{imgName}.vhdx", resp["file"]!.GetValue<string>());
+                Assert.Null(resp["stagedFile"]);
+                var committedPath = Path.Combine(imgDir, $"{imgName}.vhdx");
+                Assert.True(File.Exists(committedPath));
+                Assert.True(File.GetAttributes(committedPath).HasFlag(FileAttributes.ReadOnly));
+                Assert.Equal($"bytes-{imgName}", File.ReadAllText(committedPath));
+                Assert.Equal($"{imgName}.vhdx", Config.Load(cfgPath).Images[imgName].File);
+            }
+
+            // H5: Missing or unsafe stagedFile values are rejected.
+            Assert.Throws<InvalidOperationException>(() =>
+                PipeServer.CommitImageSaveResult(
+                    new JsonObject { ["newImage"] = "x1" },
+                    new JsonObject { ["ok"] = true, ["source"] = "default" },
+                    alice, imgDir, change => Config.Update(cfgPath, change)));
+
+            foreach (var badLeaf in new[] { @"..\evil.tmp.vhdx", @"sub\.a.tmp.vhdx", ".a:b.tmp.vhdx", "no-dot.tmp.vhdx", ".wrong-suffix.vhdx", ".." })
+            {
+                Assert.False(Setup.IsSafeStagedVhdxLeaf(badLeaf));
+                Assert.Throws<InvalidOperationException>(() =>
+                    PipeServer.CommitImageSaveResult(
+                        new JsonObject { ["newImage"] = "x1" },
+                        new JsonObject { ["ok"] = true, ["source"] = "default", ["stagedFile"] = badLeaf },
+                        alice, imgDir, change => Config.Update(cfgPath, change)));
+            }
+
+            // Missing source or newImage deletes the validated staged file instead of leaking it.
+            var leakStaged = $".leak.{Guid.NewGuid():N}.tmp.vhdx";
+            var leakPath = Path.Combine(imgDir, leakStaged);
+            File.WriteAllText(leakPath, "leak-bytes");
+            Assert.Throws<InvalidOperationException>(() =>
+                PipeServer.CommitImageSaveResult(
+                    new JsonObject { ["newImage"] = "leak" },
+                    new JsonObject { ["ok"] = true, ["stagedFile"] = leakStaged },
+                    alice, imgDir, change => Config.Update(cfgPath, change)));
+            Assert.False(File.Exists(leakPath));
+
+            // M7: CommitSavedImage rejects missing stagedPath and invalid newName (deleting stagedPath).
+            Assert.Throws<FileNotFoundException>(() =>
+                ImageBuilder.CommitSavedImage("default", "missing-stage", Path.Combine(imgDir, ".nope.tmp.vhdx"), alice, imgDir, change => Config.Update(cfgPath, change)));
+
+            var badNameStaged = Path.Combine(imgDir, ".bad.tmp.vhdx");
+            File.WriteAllText(badNameStaged, "bad-name");
+            Assert.Throws<ArgumentException>(() =>
+                ImageBuilder.CommitSavedImage("default", ".badname", badNameStaged, alice, imgDir, change => Config.Update(cfgPath, change)));
+            Assert.False(File.Exists(badNameStaged));
+        }
+        finally { DeleteDirForce(dir); }
+    }
+
+    [Fact]
+    public void MissingDiskRepairAndRegisteredFilenameCollisionsStayCrashSafeAndIsolated()
+    {
+        const string alice = "S-1-5-21-1-1001";
+        const string bob = "S-1-5-21-1-1002";
+        var dir = Directory.CreateTempSubdirectory("vmlab-h2-h3-").FullName;
+        try
+        {
+            // H2: Repairing a missing default.vhdx publishes to a unique filename before Config.Save so a pre-commit
+            // crash cannot attach a new password to the old config entry.
+            var repairDir = Path.Combine(dir, "repair");
+            var repairImgDir = Path.Combine(repairDir, "images");
+            Directory.CreateDirectory(repairImgDir);
+            var repairCfgPath = Path.Combine(repairDir, "config.json");
+            var initRepair = new Config { AllowedSids = [alice], DefaultImage = "default" };
+            initRepair.Images["default"] = new ImageInfo { File = "default.vhdx", Password = "pw-old", Owner = alice };
+            initRepair.Save(repairCfgPath);
+
+            var stagedRepair = Path.Combine(repairImgDir, $".default.{Guid.NewGuid():N}.tmp.vhdx");
+            File.WriteAllText(stagedRepair, "repaired-v2");
+            var crashedRepairDir = Path.Combine(dir, "repair-crashed-before-save");
+            string? chosenRepairFile = null;
+            Assert.Throws<IOException>(() =>
+                ImageBuilder.SwapImage(
+                    "default", stagedRepair, new ImageInfo { File = "default.vhdx", Password = "pw-new", Owner = alice },
+                    force: false, allowReplace: true, callerSid: alice, isAdmin: false, imagesDir: repairImgDir,
+                    loadConfig: () => Config.Load(repairCfgPath),
+                    updateConfig: change =>
+                    {
+                        var c = Config.Load(repairCfgPath);
+                        change(c);
+                        chosenRepairFile = c.Images["default"].File;
+                        CopyDirPreservingAttributes(repairDir, crashedRepairDir);
+                        throw new IOException("simulated crash before config save");
+                    },
+                    getVmlabVms: _ => [],
+                    getStandbyVms: _ => [],
+                    removeVm: (_, _) => { }));
+
+            Assert.NotNull(chosenRepairFile);
+            Assert.Matches(@"^default-[0-9a-f]{8}\.vhdx$", chosenRepairFile!);
+            var snapCfgPath = Path.Combine(crashedRepairDir, "config.json");
+            var snapImgDir = Path.Combine(crashedRepairDir, "images");
+            Assert.Equal("default.vhdx", Config.Load(snapCfgPath).Images["default"].File);
+            Assert.Equal("pw-old", Config.Load(snapCfgPath).Images["default"].Password);
+            Assert.False(File.Exists(Path.Combine(snapImgDir, "default.vhdx")));
+            Assert.True(File.Exists(Path.Combine(snapImgDir, chosenRepairFile!)));
+            Setup.SweepOrphanImageTemps(snapImgDir, setupMutexName: "", configFile: snapCfgPath);
+            Assert.False(File.Exists(Path.Combine(snapImgDir, chosenRepairFile!)));
+            Assert.Empty(Directory.GetFiles(snapImgDir, Setup.PendingCommitPattern));
+
+            // H3: When 'default' is registered to 'master.vhdx' (missing on disk), saving or adding a new image named
+            // 'master' allocates a unique filename instead of colliding on 'master.vhdx'.
+            var colDir = Path.Combine(dir, "collision");
+            var colImgDir = Path.Combine(colDir, "images");
+            Directory.CreateDirectory(colImgDir);
+            var colCfgPath = Path.Combine(colDir, "config.json");
+            var colCfg = new Config { AllowedSids = [alice, bob], DefaultImage = "default" };
+            colCfg.Images["default"] = new ImageInfo { File = "master.vhdx", Password = "pw-alice", Owner = alice };
+            colCfg.Save(colCfgPath);
+
+            var bobSaveStaged = Path.Combine(colImgDir, $".master.{Guid.NewGuid():N}.tmp.vhdx");
+            File.WriteAllText(bobSaveStaged, "bob-saved-master");
+            var (afterBobSave, bobFile) = ImageBuilder.CommitSavedImage(
+                "default", "master", bobSaveStaged, bob, colImgDir, change => Config.Update(colCfgPath, change));
+            Assert.Matches(@"^master-[0-9a-f]{8}\.vhdx$", bobFile);
+            Assert.Equal("master.vhdx", afterBobSave.Images["default"].File);
+            Assert.Equal(bobFile, afterBobSave.Images["master"].File);
+            Assert.NotEqual(afterBobSave.Images["default"].File, afterBobSave.Images["master"].File);
+
+            // Direct CommitStagedImage defense-in-depth rejects any caller attempting to commit an already-registered filename.
+            var dupStaged = Path.Combine(colImgDir, $".dup.{Guid.NewGuid():N}.tmp.vhdx");
+            File.WriteAllText(dupStaged, "dup-bytes");
+            var dupEx = Assert.Throws<InvalidOperationException>(() =>
+                ImageBuilder.CommitStagedImage(
+                    dupStaged, colImgDir, change => Config.Update(colCfgPath, change),
+                    _ => ("master.vhdx", null, (c, f) => c.Images["dup"] = new ImageInfo { File = f, Password = "p" })));
+            Assert.Contains("already registered", dupEx.Message);
+            Assert.False(File.Exists(dupStaged));
+            Assert.False(File.Exists(Path.Combine(colImgDir, "master.vhdx")));
+
+            // L2: VmlabVmsWithOwners uses logical displayName in its error text instead of the versioned filename.
+            var l2Ex = Assert.Throws<InvalidOperationException>(() =>
+                ImageBuilder.VmlabVmsWithOwners(
+                    "default-a1b2c3d4.vhdx", colImgDir,
+                    runPs: (_, _) => "U:orphan-vm\n",
+                    displayName: "default"));
+            Assert.Contains("before replacing 'default'", l2Ex.Message);
+            Assert.DoesNotContain("default-a1b2c3d4.vhdx", l2Ex.Message);
+        }
+        finally { DeleteDirForce(dir); }
+    }
+
+    [Fact]
+    public async Task ImageRemoveFastFailsBeforeSwapGateKeepsConfigOnFailureAndSwapGateSerializesExclusiveWaiters()
+    {
+        const string alice = "S-1-5-21-1-1001";
+        const string bob = "S-1-5-21-1-1002";
+        var dir = Directory.CreateTempSubdirectory("vmlab-h4-m5-m6-").FullName;
+        try
+        {
+            var imgDir = Path.Combine(dir, "images");
+            Directory.CreateDirectory(imgDir);
+            var cfgPath = Path.Combine(dir, "config.json");
+            var defFile = Path.Combine(imgDir, "default.vhdx");
+            var aliceFile = Path.Combine(imgDir, "alice-img.vhdx");
+            File.WriteAllText(defFile, "def");
+            File.WriteAllText(aliceFile, "alice");
+            var init = new Config { AllowedSids = [alice, bob], DefaultImage = "default" };
+            init.Images["default"] = new ImageInfo { File = "default.vhdx", Password = "p1", Owner = alice };
+            init.Images["alice-img"] = new ImageInfo { File = "alice-img.vhdx", Password = "p2", Owner = alice };
+            init.Save(cfgPath);
+
+            var server = new PipeServer();
+            // H4: While a shared operation holds the swap gate, unknown or unauthorized image-rm fast-fails BEFORE
+            // entering EnterExclusiveAsync so HasExclusivePending stays false and other callers are never blocked.
+            using (var activeShared = await server.ImageSwapGate.EnterRequestAsync(CancellationToken.None))
+            {
+                await Assert.ThrowsAsync<ArgumentException>(() => server.ExecuteImageRemoveAsync(
+                    "nonexistent", bob, admin: false, CancellationToken.None,
+                    removeFromDisk: _ => Task.FromResult(new JsonObject { ["ok"] = true }),
+                    loadConfig: () => Config.Load(cfgPath),
+                    updateConfig: change => Config.Update(cfgPath, change),
+                    fileExists: p => File.Exists(Path.Combine(imgDir, Path.GetFileName(p)))));
+                Assert.False(server.ImageSwapGate.HasExclusivePending);
+
+                await Assert.ThrowsAsync<UnauthorizedAccessException>(() => server.ExecuteImageRemoveAsync(
+                    "alice-img", bob, admin: false, CancellationToken.None,
+                    removeFromDisk: _ => Task.FromResult(new JsonObject { ["ok"] = true }),
+                    loadConfig: () => Config.Load(cfgPath),
+                    updateConfig: change => Config.Update(cfgPath, change),
+                    fileExists: p => File.Exists(Path.Combine(imgDir, Path.GetFileName(p)))));
+                Assert.False(server.ImageSwapGate.HasExclusivePending);
+
+                // Another user's shared request enters immediately with zero starvation.
+                using var concurrentShared = await server.ImageSwapGate.EnterRequestAsync(CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(1));
+                Assert.NotNull(concurrentShared);
+            }
+
+            // M5: When removeFromDisk returns ok=false, config.json keeps the image entry.
+            var failRes = await server.ExecuteImageRemoveAsync(
+                "alice-img", alice, admin: false, CancellationToken.None,
+                removeFromDisk: _ => Task.FromResult(new JsonObject { ["ok"] = false, ["error"] = "in use" }),
+                loadConfig: () => Config.Load(cfgPath),
+                updateConfig: change => Config.Update(cfgPath, change),
+                fileExists: p => File.Exists(Path.Combine(imgDir, Path.GetFileName(p))));
+            Assert.False(failRes["ok"]?.GetValue<bool>());
+            Assert.True(Config.Load(cfgPath).Images.ContainsKey("alice-img"));
+
+            // M6: Exclusive-vs-exclusive handoff (async-vs-async and sync-vs-async) and EnterRequestAsync cancellation cleanup.
+            var gate = new PipeServer.SwapGate();
+            var ex1 = await gate.EnterExclusiveAsync(CancellationToken.None);
+            var ex2Entered = new ManualResetEventSlim(false);
+            var ex2Release = new ManualResetEventSlim(false);
+            var ex2Task = Task.Run(async () =>
+            {
+                using var ex2 = await gate.EnterExclusiveAsync(CancellationToken.None);
+                ex2Entered.Set();
+                Assert.True(ex2Release.Wait(5000));
+            });
+            var ex3Entered = new ManualResetEventSlim(false);
+            var ex3Task = Task.Run(() =>
+            {
+                using var ex3 = gate.EnterExclusive(CancellationToken.None);
+                ex3Entered.Set();
+            });
+
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            while (!gate.HasExclusivePending && sw.Elapsed < TimeSpan.FromSeconds(2)) await Task.Delay(5);
+            Assert.False(ex2Entered.IsSet);
+            Assert.False(ex3Entered.IsSet);
+
+            // Cancel a queued EnterRequestAsync cleanly while exclusive leases are active.
+            using (var reqCts = new CancellationTokenSource())
+            {
+                var reqWait = gate.EnterRequestAsync(reqCts.Token);
+                Assert.NotSame(reqWait, await Task.WhenAny(reqWait, Task.Delay(50)));
+                reqCts.Cancel();
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(() => reqWait.WaitAsync(TimeSpan.FromSeconds(2)));
+            }
+
+            ex1.Dispose();
+            Assert.True(ex2Entered.Wait(2000) || ex3Entered.Wait(2000));
+            ex2Release.Set();
+            await Task.WhenAll(ex2Task, ex3Task).WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.True(ex2Entered.IsSet && ex3Entered.IsSet);
+            using var afterAll = await gate.EnterRequestAsync(CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(2));
+            Assert.NotNull(afterAll);
+        }
+        finally { DeleteDirForce(dir); }
+    }
+
+    [Fact]
+    public void SweepOrphanImageTempsAndCommitStagedImageHandleEdgeCasesSafely()
+    {
+        var dir = Directory.CreateTempSubdirectory("vmlab-m1-m7-l1-").FullName;
+        try
+        {
+            // M1a: Trailing directory separator on imagesDir still resolves parent config.json and preserves live VHDX.
+            var trailDir = Path.Combine(dir, "trailing");
+            var trailImgDir = Path.Combine(trailDir, "images");
+            Directory.CreateDirectory(trailImgDir);
+            var trailCfg = new Config { DefaultImage = "default" };
+            trailCfg.Images["default"] = new ImageInfo { File = "default-11223344.vhdx", Password = "p" };
+            trailCfg.Save(Path.Combine(trailDir, "config.json"));
+            var liveVhdx = Path.Combine(trailImgDir, "default-11223344.vhdx");
+            var oldVhdx = Path.Combine(trailImgDir, "default.vhdx");
+            File.WriteAllText(liveVhdx, "live");
+            File.WriteAllText(oldVhdx, "old");
+            var trailMarker = Path.Combine(trailImgDir, $".commit.{Guid.NewGuid():N}.pending");
+            File.WriteAllLines(trailMarker, ["default-11223344.vhdx", "default.vhdx"]);
+
+            Setup.SweepOrphanImageTemps(trailImgDir + Path.DirectorySeparatorChar, setupMutexName: "");
+            Assert.True(File.Exists(liveVhdx));
+            Assert.False(File.Exists(oldVhdx));
+            Assert.False(File.Exists(trailMarker));
+
+            // M1b: Missing config.json deletes .*.tmp.vhdx staging files but fails closed on .commit.*.pending markers.
+            var noCfgDir = Path.Combine(dir, "no-config");
+            var noCfgImgDir = Path.Combine(noCfgDir, "images");
+            Directory.CreateDirectory(noCfgImgDir);
+            var stagedTmp = Path.Combine(noCfgImgDir, ".default.1234.tmp.vhdx");
+            var gen1 = Path.Combine(noCfgImgDir, "default.vhdx");
+            var gen2 = Path.Combine(noCfgImgDir, "default-aabbccdd.vhdx");
+            File.WriteAllText(stagedTmp, "tmp");
+            File.WriteAllText(gen1, "g1");
+            File.WriteAllText(gen2, "g2");
+            var noCfgMarker = Path.Combine(noCfgImgDir, $".commit.{Guid.NewGuid():N}.pending");
+            File.WriteAllLines(noCfgMarker, ["default-aabbccdd.vhdx", "default.vhdx"]);
+
+            Setup.SweepOrphanImageTemps(noCfgImgDir, setupMutexName: "");
+            Assert.False(File.Exists(stagedTmp));
+            Assert.True(File.Exists(gen1));
+            Assert.True(File.Exists(gen2));
+            Assert.True(File.Exists(noCfgMarker));
+
+            // M7a: Locked oldPath retains .commit.*.pending until unlocked, then startup sweep cleans both.
+            var lockDir = Path.Combine(dir, "locked");
+            var lockImgDir = Path.Combine(lockDir, "images");
+            Directory.CreateDirectory(lockImgDir);
+            var lockCfgPath = Path.Combine(lockDir, "config.json");
+            var lockOld = Path.Combine(lockImgDir, "default.vhdx");
+            var lockStaged = Path.Combine(lockImgDir, $".default.{Guid.NewGuid():N}.tmp.vhdx");
+            File.WriteAllText(lockOld, "locked-old");
+            File.WriteAllText(lockStaged, "locked-new");
+            var lockCfg = new Config { DefaultImage = "default" };
+            lockCfg.Images["default"] = new ImageInfo { File = "default.vhdx", Password = "p1" };
+            lockCfg.Save(lockCfgPath);
+
+            using (var lockHandle = new FileStream(lockOld, FileMode.Open, FileAccess.Read, FileShare.None))
+            {
+                ImageBuilder.SwapImage(
+                    "default", lockStaged, new ImageInfo { File = "default.vhdx", Password = "p2" },
+                    force: true, allowReplace: true, imagesDir: lockImgDir,
+                    loadConfig: () => Config.Load(lockCfgPath),
+                    updateConfig: change => Config.Update(lockCfgPath, change),
+                    getVmlabVms: _ => [], getStandbyVms: _ => [], removeVm: (_, _) => { });
+                Assert.True(File.Exists(lockOld));
+                Assert.Single(Directory.GetFiles(lockImgDir, Setup.PendingCommitPattern));
+            }
+            Setup.SweepOrphanImageTemps(lockImgDir, setupMutexName: "", configFile: lockCfgPath);
+            Assert.False(File.Exists(lockOld));
+            Assert.Empty(Directory.GetFiles(lockImgDir, Setup.PendingCommitPattern));
+            Assert.True(File.Exists(Path.Combine(lockImgDir, Config.Load(lockCfgPath).Images["default"].File)));
+
+            // M7b: Shared oldFile referenced by another entry survives commit while its pending marker is removed.
+            var shareDir = Path.Combine(dir, "shared");
+            var shareImgDir = Path.Combine(shareDir, "images");
+            Directory.CreateDirectory(shareImgDir);
+            var shareCfgPath = Path.Combine(shareDir, "config.json");
+            var sharedOld = Path.Combine(shareImgDir, "shared.vhdx");
+            var shareStaged = Path.Combine(shareImgDir, $".a.{Guid.NewGuid():N}.tmp.vhdx");
+            File.WriteAllText(sharedOld, "shared-old");
+            File.WriteAllText(shareStaged, "new-a");
+            var shareCfg = new Config { DefaultImage = "b" };
+            shareCfg.Images["a"] = new ImageInfo { File = "shared.vhdx", Password = "pa" };
+            shareCfg.Images["b"] = new ImageInfo { File = "shared.vhdx", Password = "pb" };
+            shareCfg.Save(shareCfgPath);
+            ImageBuilder.CommitStagedImage(
+                shareStaged, shareImgDir, change => Config.Update(shareCfgPath, change),
+                _ => ("a-12345678.vhdx", "shared.vhdx", (c, f) => c.Images["a"] = new ImageInfo { File = f, Password = "pa2" }));
+            Assert.True(File.Exists(sharedOld));
+            Assert.Empty(Directory.GetFiles(shareImgDir, Setup.PendingCommitPattern));
+
+            // M7c: ReparsePoint guard skips junction imagesDir completely.
+            var realImgDir = Path.Combine(dir, "real-imgs");
+            var junctionImgDir = Path.Combine(dir, "junction-imgs");
+            Directory.CreateDirectory(realImgDir);
+            var junctionTmp = Path.Combine(realImgDir, ".keep.1234.tmp.vhdx");
+            File.WriteAllText(junctionTmp, "keep");
+            using (var p = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("cmd.exe", $"/c mklink /J \"{junctionImgDir}\" \"{realImgDir}\"") { CreateNoWindow = true, UseShellExecute = false })!)
+                p.WaitForExit();
+            try
+            {
+                Setup.SweepOrphanImageTemps(junctionImgDir, setupMutexName: "");
+                Assert.True(File.Exists(junctionTmp));
+            }
+            finally { if (Directory.Exists(junctionImgDir)) try { Directory.Delete(junctionImgDir, false); } catch { } }
+
+            // L1: When File.Move fails (!moved) after writing .commit.*.pending, CommitStagedImage deletes the marker.
+            var l1Dir = Path.Combine(dir, "l1");
+            var l1ImgDir = Path.Combine(l1Dir, "images");
+            Directory.CreateDirectory(l1ImgDir);
+            var l1CfgPath = Path.Combine(l1Dir, "config.json");
+            new Config().Save(l1CfgPath);
+            var l1Staged = Path.Combine(l1ImgDir, $".ext.{Guid.NewGuid():N}.tmp.vhdx");
+            File.WriteAllText(l1Staged, "staged");
+            Assert.Throws<FileNotFoundException>(() =>
+                ImageBuilder.CommitStagedImage(
+                    l1Staged, l1ImgDir, change => Config.Update(l1CfgPath, change),
+                    _ =>
+                    {
+                        File.Delete(l1Staged);
+                        return ("ext.vhdx", null, (c, f) => c.Images["ext"] = new ImageInfo { File = f, Password = "p" });
+                    }));
+            Assert.Empty(Directory.GetFiles(l1ImgDir, Setup.PendingCommitPattern));
+        }
+        finally { DeleteDirForce(dir); }
     }
 }
 

@@ -858,7 +858,7 @@ static partial class Setup
             WaitForRunning: () => WaitFor("RUNNING"),
             PingServiceVersion: () => WaitForServicePing(PingServiceOnce, () => IsServiceRunning("vmlab"), TimeSpan.FromSeconds(15)),
             DeleteService: () => Run(SysExe("sc.exe"), "delete vmlab", check: false),
-            OnStoppedBeforeSwap: () => RepairInterruptedResets(),
+            OnStoppedBeforeSwap: () => { RepairInterruptedResets(); SweepOrphanImageTemps(setupMutexName: ""); },
             OnSwappedBeforeStart: () => { if (newExe) RemoveStandbyVms(); },
             Log: Say));
 
@@ -1016,12 +1016,36 @@ static partial class Setup
             throw new InvalidOperationException($"{link} is a link (junction or symlink), which vmlab never makes. Delete it, then run setup again.");
     }
 
-    // Removes orphaned .*.tmp.vhdx staging files left by a cancelled image-save or aborted setup.
-    // Skips cleanly if setupMutexName is currently held by a live setup process.
-    internal static void SweepOrphanImageTemps(string? imagesDir = null, string setupMutexName = @"Global\vmlab-setup")
+    internal const string PendingCommitPattern = ".commit.*.pending";
+    [GeneratedRegex(@"^\.commit\.[0-9a-f]{32}\.pending$", RegexOptions.IgnoreCase)]
+    private static partial Regex PendingCommitFileRx();
+
+    internal static bool IsSafePendingVhdxLeaf(string line) =>
+        !string.IsNullOrWhiteSpace(line)
+        && line is not ("." or "..")
+        && line == Path.GetFileName(line)
+        && line.IndexOfAny(['\\', '/', ':', '\0', '\r', '\n']) < 0
+        && line.EndsWith(".vhdx", StringComparison.OrdinalIgnoreCase);
+
+    internal static bool IsSafeStagedVhdxLeaf(string line) =>
+        IsSafePendingVhdxLeaf(line)
+        && line.StartsWith('.')
+        && line.EndsWith(".tmp.vhdx", StringComparison.OrdinalIgnoreCase);
+
+    // Removes orphaned .*.tmp.vhdx staging files and unreferenced VHDX outputs recorded in .commit.<guid>.pending
+    // markers left by an interrupted image-save, image-add, or setup. Never touches any file referenced in config.json
+    // or any unknown user file, fails closed for pending markers when config.json is missing or unreadable, and skips
+    // cleanly if setupMutexName is currently held by a live setup process.
+    internal static void SweepOrphanImageTemps(string? imagesDir = null, string setupMutexName = @"Global\vmlab-setup", string? configFile = null)
     {
         var dir = imagesDir ?? Paths.Images;
         if (!Directory.Exists(dir)) return;
+        try
+        {
+            if (File.GetAttributes(dir).HasFlag(FileAttributes.ReparsePoint)) return;
+        }
+        catch { return; }
+
         Mutex? mtx = null;
         bool locked = false;
         try
@@ -1032,7 +1056,73 @@ static partial class Setup
                 try { locked = mtx.WaitOne(0); } catch (AbandonedMutexException) { locked = true; }
                 if (!locked) return;
             }
-            foreach (var f in Directory.GetFiles(dir, ".*.tmp.vhdx")) TryDelete(f);
+
+            string? cfgPath = configFile;
+            if (cfgPath is null)
+            {
+                if (imagesDir is null)
+                {
+                    cfgPath = Paths.ConfigFile;
+                }
+                else
+                {
+                    var trimmed = Path.TrimEndingDirectorySeparator(Path.GetFullPath(dir));
+                    var parent = Path.GetDirectoryName(trimmed);
+                    cfgPath = parent is not null ? Path.Combine(parent, "config.json") : null;
+                }
+            }
+
+            HashSet<string>? referenced = null;
+            bool configReadable = false;
+            if (cfgPath is not null && File.Exists(cfgPath))
+            {
+                try
+                {
+                    var cfg = Config.Parse(File.ReadAllText(cfgPath));
+                    referenced = new HashSet<string>(cfg.Images.Values.Select(i => i.File), StringComparer.OrdinalIgnoreCase);
+                    configReadable = true;
+                }
+                catch
+                {
+                    // Fail closed: if config.json exists but cannot be parsed, do not delete any pending commit VHDX.
+                    configReadable = false;
+                }
+            }
+
+            foreach (var f in Directory.GetFiles(dir, ".*.tmp.vhdx"))
+            {
+                if (referenced is not null && referenced.Contains(Path.GetFileName(f))) continue;
+                try { if (File.GetAttributes(f).HasFlag(FileAttributes.ReparsePoint)) continue; } catch { continue; }
+                TryDelete(f);
+            }
+
+            // Fail closed when config.json is missing or unreadable so pending markers can never delete live VHDX files.
+            if (!configReadable || referenced is null) return;
+
+            foreach (var marker in Directory.GetFiles(dir, PendingCommitPattern))
+            {
+                if (!PendingCommitFileRx().IsMatch(Path.GetFileName(marker))) continue;
+                try { if (File.GetAttributes(marker).HasFlag(FileAttributes.ReparsePoint)) continue; } catch { continue; }
+
+                bool allCleaned = true;
+                try
+                {
+                    foreach (var raw in File.ReadAllLines(marker))
+                    {
+                        var leaf = raw.Trim();
+                        if (!IsSafePendingVhdxLeaf(leaf)) continue;
+                        if (referenced.Contains(leaf)) continue;
+                        var candidate = Path.Combine(dir, leaf);
+                        if (!File.Exists(candidate)) continue;
+                        try { if (File.GetAttributes(candidate).HasFlag(FileAttributes.ReparsePoint)) continue; } catch { continue; }
+                        TryDelete(candidate);
+                        if (File.Exists(candidate)) allCleaned = false;
+                    }
+                }
+                catch { allCleaned = false; }
+
+                if (allCleaned) TryDelete(marker);
+            }
         }
         catch { }
         finally

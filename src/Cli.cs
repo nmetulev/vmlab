@@ -54,7 +54,7 @@ static class Cli
                     }
                     else if (p.Verb == "image-rm")
                     {
-                        Client.Check(await Client.Call(new JsonObject { ["verb"] = p.Verb, ["image"] = p.Target }));
+                        Client.Check(await Client.Call(new JsonObject { ["verb"] = p.Verb, ["image"] = p.Target }, progress: m => Console.Error.WriteLine(m + "...")));
                         Console.WriteLine($"removed image {p.Target}");
                     }
                     else if (p.Verb == "image-default")

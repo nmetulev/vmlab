@@ -51,6 +51,7 @@ sealed partial class PipeServer : BackgroundService
     }
     internal static readonly TimeSpan ImageBuildTimeout = TimeSpan.FromHours(2);
     internal static bool NeedsSwapGate(string verb) => verb is "new" or "reset" or "image-save" or "image-rm" or "image-default";
+    internal SwapGate ImageSwapGate => _swapGate;
     readonly ConcurrentDictionary<string, SemaphoreSlim> _vmLocks = new(StringComparer.OrdinalIgnoreCase);
     readonly ConcurrentDictionary<string, int> _vmGen = new(StringComparer.OrdinalIgnoreCase);
     readonly SemaphoreSlim _standbyGate = new(1, 1);
@@ -213,11 +214,10 @@ sealed partial class PipeServer : BackgroundService
                 ScheduleStandbyReplenish(stop, startupDelayMs: 5_000, idleDelayMs: 60_000);
             return new JsonObject { ["ok"] = true, ["standbyEnabled"] = cfg.EffectiveStandby };
         }
-        using var imageOpLease = NeedsSwapGate(verb) ? await _swapGate.EnterRequestAsync(gone) : null;
         if (verb == "image-default")
         {
             // The image 'vmlab new' uses when none is named, for every user of this PC.
-            Config.Update(c => ApplyImageDefault(c, image, owner, admin));
+            await ExecuteImageDefaultAsync(image, owner, admin, gone);
             _ = Task.Run(async () =>
             {
                 try { await RunCoreAsync(["-Verb", "standby-prune"], 120, null, stop); } catch { }
@@ -227,10 +227,28 @@ sealed partial class PipeServer : BackgroundService
         }
         if (verb == "image-rm")
         {
-            bool expectMissing = ValidateImageRemove(Config.Load(), image, owner, admin);
-            args.AddRange(["-Image", image!]);
-            if (expectMissing) args.AddRange(["-ExpectMissing", "true"]);
+            Interlocked.Increment(ref _activeRequests);
+            Interlocked.Exchange(ref _lastActivityTicks, Environment.TickCount64);
+            try
+            {
+                int rmTimeout = Math.Clamp(req["timeout"]?.GetValue<int>() ?? 600, 10, 3600);
+                var r = await ExecuteImageRemoveAsync(image, owner, admin, gone, expectMissing =>
+                {
+                    args.AddRange(["-Image", image!]);
+                    if (expectMissing) args.AddRange(["-ExpectMissing", "true"]);
+                    return RunCoreAsync(args, rmTimeout + 300, progress, gone);
+                }, progress: progress);
+                if (r["ok"]?.GetValue<bool>() == true && ShouldScheduleStandbyReplenish(verb))
+                    ScheduleStandbyReplenish(stop, startupDelayMs: 60_000, idleDelayMs: 60_000);
+                return r;
+            }
+            finally
+            {
+                Interlocked.Exchange(ref _lastActivityTicks, Environment.TickCount64);
+                Interlocked.Decrement(ref _activeRequests);
+            }
         }
+        using var imageOpLease = NeedsSwapGate(verb) ? await _swapGate.EnterRequestAsync(gone) : null;
         int timeout = Math.Clamp(req["timeout"]?.GetValue<int>() ?? 600, 10, 3600);
         var stage = Path.Combine(_tmp, Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(stage);
@@ -474,11 +492,8 @@ sealed partial class PipeServer : BackgroundService
             case "new" when r["windows"]?.GetValue<string>() is { Length: > 0 } windows && r["image"]?.GetValue<string>() is { } made:
                 Config.Update(c => { if (c.Images.TryGetValue(made, out var i) && i.Windows is null) i.Windows = windows; });
                 break;
-            case "image-rm":
-                Config.Update(c => c.Images.Remove(image!));
-                break;
             case "image-save":
-                Config.Update(c => RecordSavedImage(c, r["source"]!.GetValue<string>(), req["newImage"]!.GetValue<string>(), r["file"]!.GetValue<string>(), owner));
+                CommitImageSaveResult(req, r, owner);
                 break;
             case "list":
                 {
@@ -509,6 +524,34 @@ sealed partial class PipeServer : BackgroundService
             && (req["cpu"]?.GetValue<int>() ?? 4) == 4
             && (req["memGB"]?.GetValue<int>() ?? 4) == 4
             && (image is null || string.Equals(image, defaultImage, StringComparison.OrdinalIgnoreCase));
+    }
+
+    internal static void CommitImageSaveResult(
+        JsonObject req,
+        JsonObject r,
+        string owner,
+        string? imagesDir = null,
+        Func<Action<Config>, Config>? updateConfig = null)
+    {
+        var stagedLeaf = r["stagedFile"]?.GetValue<string>() ?? throw new InvalidOperationException("image-save did not return a staged file");
+        if (!Setup.IsSafeStagedVhdxLeaf(stagedLeaf))
+            throw new InvalidOperationException($"invalid staged image file '{stagedLeaf}'");
+        var dir = imagesDir ?? Paths.Images;
+        var stagedPath = Path.Combine(dir, stagedLeaf);
+        string sourceName, newName;
+        try
+        {
+            sourceName = r["source"]?.GetValue<string>() is { Length: > 0 } s ? s : throw new InvalidOperationException("image-save did not return a source image");
+            newName = req["newImage"]?.GetValue<string>() is { Length: > 0 } n ? n : throw new ArgumentException("missing --name");
+        }
+        catch
+        {
+            Setup.TryDelete(stagedPath);
+            throw;
+        }
+        var (_, file) = ImageBuilder.CommitSavedImage(sourceName, newName, stagedPath, owner, dir, updateConfig);
+        r["file"] = file;
+        r.Remove("stagedFile");
     }
 
     internal static void RecordSavedImage(Config c, string sourceName, string newName, string file, string owner)
@@ -660,6 +703,56 @@ sealed partial class PipeServer : BackgroundService
         return stopResult;
     }
 
+    internal async Task ExecuteImageDefaultAsync(
+        string? image,
+        string owner,
+        bool admin,
+        CancellationToken cancel,
+        Func<Action<Config>, Config>? updateConfig = null,
+        Action? onBeforeUpdate = null)
+    {
+        using var lease = await _swapGate.EnterRequestAsync(cancel);
+        onBeforeUpdate?.Invoke();
+        (updateConfig ?? Config.Update)(c => ApplyImageDefault(c, image, owner, admin));
+    }
+
+    internal async Task<JsonObject> ExecuteImageRemoveAsync(
+        string? image,
+        string owner,
+        bool admin,
+        CancellationToken cancel,
+        Func<bool, Task<JsonObject>> removeFromDisk,
+        Func<Config>? loadConfig = null,
+        Func<Action<Config>, Config>? updateConfig = null,
+        Func<string, bool>? fileExists = null,
+        Action? onAfterValidate = null,
+        Func<string, Task>? progress = null)
+    {
+        var load = loadConfig ?? Config.Load;
+        // Fast-fail unauthorized or invalid requests before entering the exclusive swap gate so a non-admin
+        // cannot starve other users' image operations on a shared PC, then re-validate atomically under the gate.
+        _ = ValidateImageRemove(load(), image, owner, admin, fileExists: fileExists);
+        IDisposable lease;
+        if (_swapGate.TryEnterExclusive() is { } immediate)
+        {
+            lease = immediate;
+        }
+        else
+        {
+            if (progress is not null) await progress("Waiting for active image operations to finish");
+            lease = await _swapGate.EnterExclusiveAsync(cancel);
+        }
+        using (lease)
+        {
+            bool expectMissing = ValidateImageRemove(load(), image, owner, admin, fileExists: fileExists);
+            onAfterValidate?.Invoke();
+            var r = await removeFromDisk(expectMissing);
+            if (r["ok"]?.GetValue<bool>() == true)
+                (updateConfig ?? Config.Update)(c => c.Images.Remove(image!));
+            return r;
+        }
+    }
+
     internal static void ApplyImageDefault(Config c, string? image, string owner, bool admin)
     {
         if (!admin && !ImageBuilder.IsSingleUserForCaller(c, owner))
@@ -765,7 +858,12 @@ sealed partial class PipeServer : BackgroundService
                                 StopIdleWorkers();
                                 swapAction();
                             },
-                            cancel: buildCts.Token),
+                            cancel: buildCts.Token,
+                            runSwapShared: (addAction, cancel) =>
+                            {
+                                using var reqLease = _swapGate.EnterRequestAsync(cancel).GetAwaiter().GetResult();
+                                addAction();
+                            }),
                     CancellationToken.None,
                     TaskCreationOptions.LongRunning,
                     TaskScheduler.Default);
@@ -799,8 +897,8 @@ sealed partial class PipeServer : BackgroundService
         }
     }
 
-    // Coordinates image-using requests (new/reset/image-save/image-rm/image-default) against an exclusive image swap so
-    // live-service --force replacement drains in-flight image operations and blocks new ones until SwapImage completes.
+    // Coordinates image-using requests (new/reset/image-save/image-default) against exclusive image operations
+    // (image-add --force swap and image-rm) so in-flight operations drain and concurrent mutations cannot race.
     internal sealed class SwapGate
     {
         readonly object _lock = new();
@@ -808,6 +906,7 @@ sealed partial class PipeServer : BackgroundService
         int _exclusivePending;
         bool _exclusiveActive;
         readonly List<TaskCompletionSource> _requestWaiters = [];
+        readonly List<TaskCompletionSource> _exclusiveWaiters = [];
 
         internal bool HasExclusivePending { get { lock (_lock) return _exclusivePending > 0; } }
 
@@ -826,38 +925,78 @@ sealed partial class PipeServer : BackgroundService
                     wait = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
                     _requestWaiters.Add(wait);
                 }
-                await wait.Task.WaitAsync(cancel);
+                try
+                {
+                    await wait.Task.WaitAsync(cancel);
+                }
+                catch
+                {
+                    lock (_lock) _requestWaiters.Remove(wait);
+                    throw;
+                }
             }
         }
 
-        public IDisposable EnterExclusive(CancellationToken cancel)
+        public IDisposable? TryEnterExclusive()
         {
-            cancel.ThrowIfCancellationRequested();
-            // Register and dispose outside lock (_lock) so CancellationTokenRegistration.Dispose() can never deadlock
-            // against a concurrent callback waiting for _lock.
-            using var reg = cancel.Register(() => { lock (_lock) Monitor.PulseAll(_lock); });
             lock (_lock)
             {
-                cancel.ThrowIfCancellationRequested();
-                _exclusivePending++;
-                try
+                if (_activeRequests == 0 && !_exclusiveActive && _exclusivePending == 0)
                 {
-                    while (_activeRequests > 0 || _exclusiveActive)
-                    {
-                        cancel.ThrowIfCancellationRequested();
-                        Monitor.Wait(_lock);
-                    }
                     _exclusiveActive = true;
                     return new Lease(this, exclusive: true);
                 }
-                finally
+                return null;
+            }
+        }
+
+        public async Task<IDisposable> EnterExclusiveAsync(CancellationToken cancel)
+        {
+            cancel.ThrowIfCancellationRequested();
+            lock (_lock) _exclusivePending++;
+            bool acquired = false;
+            try
+            {
+                while (true)
+                {
+                    TaskCompletionSource? wait = null;
+                    lock (_lock)
+                    {
+                        cancel.ThrowIfCancellationRequested();
+                        if (_activeRequests == 0 && !_exclusiveActive)
+                        {
+                            _exclusiveActive = true;
+                            acquired = true;
+                            return new Lease(this, exclusive: true);
+                        }
+                        wait = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                        _exclusiveWaiters.Add(wait);
+                    }
+                    try
+                    {
+                        await wait.Task.WaitAsync(cancel);
+                    }
+                    catch
+                    {
+                        lock (_lock) _exclusiveWaiters.Remove(wait);
+                        cancel.ThrowIfCancellationRequested();
+                        throw;
+                    }
+                }
+            }
+            finally
+            {
+                lock (_lock)
                 {
                     _exclusivePending--;
-                    if (!_exclusiveActive && _exclusivePending == 0)
+                    if (!acquired && !_exclusiveActive && _exclusivePending == 0)
                         WakeRequestsLocked();
                 }
             }
         }
+
+        public IDisposable EnterExclusive(CancellationToken cancel) =>
+            EnterExclusiveAsync(cancel).GetAwaiter().GetResult();
 
         void Release(bool exclusive)
         {
@@ -866,13 +1005,14 @@ sealed partial class PipeServer : BackgroundService
                 if (exclusive)
                 {
                     _exclusiveActive = false;
-                    Monitor.PulseAll(_lock);
+                    WakeExclusiveLocked();
                     if (_exclusivePending == 0) WakeRequestsLocked();
                 }
                 else
                 {
                     _activeRequests--;
-                    if (_activeRequests == 0) Monitor.PulseAll(_lock);
+                    if (_activeRequests == 0)
+                        WakeExclusiveLocked();
                 }
             }
         }
@@ -881,6 +1021,12 @@ sealed partial class PipeServer : BackgroundService
         {
             foreach (var w in _requestWaiters) w.TrySetResult();
             _requestWaiters.Clear();
+        }
+
+        void WakeExclusiveLocked()
+        {
+            foreach (var w in _exclusiveWaiters) w.TrySetResult();
+            _exclusiveWaiters.Clear();
         }
 
         sealed class Lease(SwapGate gate, bool exclusive) : IDisposable
