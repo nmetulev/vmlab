@@ -676,15 +676,14 @@ static class Cli
             if (DateTime.TryParse(i!["evalExpires"]?.GetValue<string>(), CultureInfo.InvariantCulture, DateTimeStyles.None, out var expires))
             {
                 var name = i["name"]!.GetValue<string>();
-                var renew = $"vmlab image add --eval{(name == Config.DefaultName ? "" : $" --name {name}")} --force";
+                const string guidance = "Build a new image under another name and reapply any customizations; replacing an image deletes its VMs.";
                 notes.Add((expires.Date - now).Days is var left and > 0
-                    ? $"Note: Image '{name}' eval has {left} {(left == 1 ? "day" : "days")} left (until {expires:yyyy-MM-dd})."
-                    : $"Note: Image '{name}' eval expired on {expires:yyyy-MM-dd} (VMs shut down every hour).");
-                notes.Add($"      Renew: {renew}");
+                    ? $"Note: Image '{name}' uses Windows 11 Enterprise evaluation: {left} {(left == 1 ? "day" : "days")} left (until {expires:yyyy-MM-dd}). {guidance}"
+                    : $"Note: Image '{name}' uses Windows 11 Enterprise evaluation: expired on {expires:yyyy-MM-dd} (VMs shut down every hour). {guidance}");
             }
         }
         if (serviceVersion != cliVersion)
-            notes.Add($"Note: CLI is {cliVersion} but service is {serviceVersion}. Update with: {Help.SetupExecutable(processPath)} setup");
+            notes.Add($"Note: CLI and service versions differ (this CLI is {cliVersion}, service is {serviceVersion}). Run 'setup' from the newer package.");
 
         if (notes.Count > 0)
         {

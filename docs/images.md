@@ -31,6 +31,7 @@ vmlab image save prep --name with-tools
 New VMs from `with-tools` start with everything saved on `prep`'s disk.
 - The VM must be stopped cleanly with `vmlab stop` first so Windows flushes all writes to disk.
 - Saved images are not sysprepped: they keep the same guest accounts and password as the source image.
+- Images saved from a Windows evaluation image keep the source image's 90-day evaluation expiry. When it expires, build a new image under another name and reapply any customizations; replacing an image deletes its VMs.
 - Use `vmlab image save` for per-user `vmlab` desktop customizations or fast derived images. For repeatable automated builds from an ISO/VHDX with machine-wide settings, use `vmlab image add --provision` (see [Setup guide](setup.md#provisioning-base-images)).
 
 ### Switch default or remove an image
