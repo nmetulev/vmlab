@@ -161,4 +161,286 @@ public class SetupHelpers
         Assert.Equal("val", psEnvPsi.Environment["VMLAB_TEST"]);
         Assert.False(string.IsNullOrEmpty(psEnvPsi.Environment["SystemRoot"]));
     }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(3010)]
+    public void EnableHyperVReturns3010OnDismSuccess(int dismExitCode)
+    {
+        var logs = new List<string>();
+        var exit = Setup.EnableHyperV(() => dismExitCode, logs.Add);
+        Assert.Equal(Setup.ExitRebootRequired, exit);
+        Assert.Equal(3010, exit);
+        Assert.Contains(logs, l => l.Contains("Restart your PC", StringComparison.OrdinalIgnoreCase));
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(50)]
+    public void EnableHyperVThrowsOnDismFailure(int dismExitCode)
+    {
+        var logs = new List<string>();
+        var ex = Assert.Throws<InvalidOperationException>(() => Setup.EnableHyperV(() => dismExitCode, logs.Add));
+        Assert.Contains($"({dismExitCode})", ex.Message);
+    }
+
+    // Fake service harness that loads the installed vmlab.exe and scripts\vmlab-core.ps1 from disk when started,
+    // so rollback tests prove the restored previous version actually starts and answers ping (not just file existence).
+    sealed class FakeInstalledService
+    {
+        public string ProgramDir { get; }
+        public string ExePath { get; }
+        public string ScriptsDir { get; }
+        public bool Exists { get; set; } = true;
+        public bool Running { get; private set; }
+        public string? RunningVersion { get; private set; }
+        public string? RunningCoreScript { get; private set; }
+        public int StopCount { get; private set; }
+        public int StartCount { get; private set; }
+        public Func<string, bool>? FailWaitForRunning { get; set; }
+        public Func<string, string?>? OverridePingForVersion { get; set; }
+
+        public FakeInstalledService(string root, string initialVersion)
+        {
+            ProgramDir = Path.Combine(root, "ProgramFiles", "vmlab");
+            ExePath = Path.Combine(ProgramDir, "vmlab.exe");
+            ScriptsDir = Path.Combine(ProgramDir, "scripts");
+            Directory.CreateDirectory(ScriptsDir);
+            File.WriteAllText(ExePath, $"version={initialVersion}");
+            File.WriteAllText(Path.Combine(ScriptsDir, "vmlab-core.ps1"), $"core={initialVersion}");
+            File.WriteAllText(Path.Combine(ScriptsDir, "guest-helper.ps1"), $"helper={initialVersion}");
+            File.WriteAllText(Path.Combine(ScriptsDir, "job-worker.ps1"), $"worker={initialVersion}");
+            Start();
+        }
+
+        public bool Stop()
+        {
+            StopCount++;
+            Running = false;
+            RunningVersion = null;
+            RunningCoreScript = null;
+            return true;
+        }
+
+        public void Start()
+        {
+            StartCount++;
+            if (!File.Exists(ExePath)) return;
+            var exeText = File.ReadAllText(ExePath);
+            var corePath = Path.Combine(ScriptsDir, "vmlab-core.ps1");
+            if (!exeText.StartsWith("version=", StringComparison.Ordinal) || !File.Exists(corePath)) return;
+            var ver = exeText["version=".Length..].Trim();
+            var coreText = File.ReadAllText(corePath).Trim();
+            // Reject mixed exe + scripts versions just like a mismatched deployment would break.
+            if (coreText != $"core={ver}") return;
+            RunningVersion = ver;
+            RunningCoreScript = coreText;
+            Running = true;
+        }
+
+        public bool WaitForRunning()
+        {
+            if (!Running || RunningVersion is null) return false;
+            if (FailWaitForRunning?.Invoke(RunningVersion) == true)
+            {
+                Running = false;
+                return false;
+            }
+            return true;
+        }
+
+        public string? Ping()
+        {
+            if (!Running || RunningVersion is null) return null;
+            if (OverridePingForVersion is not null) return OverridePingForVersion(RunningVersion);
+            return RunningVersion;
+        }
+
+        public void AssertHealthyVersion(string expectedVersion)
+        {
+            Assert.True(Running, "service should be running");
+            Assert.Equal(expectedVersion, Ping());
+            Assert.Equal($"version={expectedVersion}", File.ReadAllText(ExePath));
+            Assert.Equal($"core={expectedVersion}", File.ReadAllText(Path.Combine(ScriptsDir, "vmlab-core.ps1")));
+            Assert.Equal($"helper={expectedVersion}", File.ReadAllText(Path.Combine(ScriptsDir, "guest-helper.ps1")));
+            Assert.Equal($"worker={expectedVersion}", File.ReadAllText(Path.Combine(ScriptsDir, "job-worker.ps1")));
+            AssertNoLeftoverTemps();
+        }
+
+        public void AssertNoLeftoverTemps()
+        {
+            Assert.Equal([ExePath], Directory.GetFiles(ProgramDir));
+            Assert.Equal([ScriptsDir], Directory.GetDirectories(ProgramDir));
+        }
+
+        public Setup.ServiceUpgradeOps BuildUpgradeOps(
+            string newVersion,
+            Action<string>? stageExe = null,
+            Action<string>? stageScripts = null,
+            Action<string, string>? moveFile = null,
+            Action<string, string>? moveDir = null) =>
+            new(
+                ProgramDir: ProgramDir,
+                ExePath: ExePath,
+                ScriptsDir: ScriptsDir,
+                ExpectedVersion: newVersion,
+                UpdateExe: true,
+                UpdateScripts: true,
+                StageExe: stageExe ?? (dst => File.WriteAllText(dst, $"version={newVersion}")),
+                StageScripts: stageScripts ?? (dir =>
+                {
+                    Directory.CreateDirectory(dir);
+                    File.WriteAllText(Path.Combine(dir, "vmlab-core.ps1"), $"core={newVersion}");
+                    File.WriteAllText(Path.Combine(dir, "guest-helper.ps1"), $"helper={newVersion}");
+                    File.WriteAllText(Path.Combine(dir, "job-worker.ps1"), $"worker={newVersion}");
+                }),
+                ServiceExists: () => Exists,
+                IsServiceRunning: () => Running,
+                StopService: Stop,
+                CreateService: () => Exists = true,
+                StartService: Start,
+                WaitForRunning: WaitForRunning,
+                PingServiceVersion: Ping,
+                MoveFile: moveFile,
+                MoveDirectory: moveDir);
+    }
+
+    [Fact]
+    public void UpgradeServiceHappyPathSwapsExeAndScriptsVerifiesPingAndDeletesBackups()
+    {
+        var tmp = Directory.CreateTempSubdirectory("vmlab-upg-ok-").FullName;
+        try
+        {
+            var svc = new FakeInstalledService(tmp, "0.6.0");
+            bool sawBackupsDuringPing = false;
+            var ops = svc.BuildUpgradeOps("0.7.0-rc1") with
+            {
+                PingServiceVersion = () =>
+                {
+                    sawBackupsDuringPing =
+                        Directory.GetFiles(svc.ProgramDir, "vmlab.exe.*.old").Length == 1 &&
+                        Directory.GetDirectories(svc.ProgramDir, "scripts.*.old").Length == 1;
+                    return svc.Ping();
+                },
+            };
+
+            var res = Setup.UpgradeService(ops);
+            Assert.True(res.StoppedService);
+            Assert.True(res.ServiceWasRunning);
+            Assert.True(sawBackupsDuringPing, "backups must be retained until versioned ping succeeds");
+            svc.AssertHealthyVersion("0.7.0-rc1");
+        }
+        finally { try { Directory.Delete(tmp, true); } catch { } }
+    }
+
+    [Theory]
+    [InlineData("exe")]
+    [InlineData("scripts")]
+    public void UpgradeServiceStagingFailureLeavesRunningServiceUntouched(string failStage)
+    {
+        var tmp = Directory.CreateTempSubdirectory("vmlab-upg-stage-").FullName;
+        try
+        {
+            var svc = new FakeInstalledService(tmp, "0.6.0");
+            var ops = svc.BuildUpgradeOps(
+                "0.7.0-rc1",
+                stageExe: failStage == "exe"
+                    ? dst => { File.WriteAllText(dst, "partial"); throw new IOException("There is not enough space on the disk."); }
+                    : null,
+                stageScripts: failStage == "scripts"
+                    ? dir => { Directory.CreateDirectory(dir); File.WriteAllText(Path.Combine(dir, "vmlab-core.ps1"), "partial"); throw new IOException("There is not enough space on the disk."); }
+                    : null);
+
+            var ex = Assert.Throws<IOException>(() => Setup.UpgradeService(ops));
+            Assert.Contains("not enough space", ex.Message);
+            Assert.Equal(0, svc.StopCount);
+            svc.AssertHealthyVersion("0.6.0");
+        }
+        finally { try { Directory.Delete(tmp, true); } catch { } }
+    }
+
+    [Theory]
+    [InlineData("exe")]
+    [InlineData("scripts")]
+    public void UpgradeServicePublishFailureRestoresPreviousExeAndScriptsAndAnswersPing(string failPublish)
+    {
+        var tmp = Directory.CreateTempSubdirectory("vmlab-upg-pub-").FullName;
+        try
+        {
+            var svc = new FakeInstalledService(tmp, "0.6.0");
+            var ops = svc.BuildUpgradeOps(
+                "0.7.0-rc1",
+                moveFile: failPublish == "exe"
+                    ? (src, dst) =>
+                    {
+                        if (src.EndsWith(".stage", StringComparison.Ordinal))
+                            throw new IOException("simulated copy/publish failure for vmlab.exe");
+                        File.Move(src, dst);
+                    }
+                    : null,
+                moveDir: failPublish == "scripts"
+                    ? (src, dst) =>
+                    {
+                        if (src.EndsWith(".stage", StringComparison.Ordinal))
+                            throw new IOException("simulated copy/publish failure for scripts");
+                        Directory.Move(src, dst);
+                    }
+                    : null);
+
+            var ex = Assert.Throws<InvalidOperationException>(() => Setup.UpgradeService(ops));
+            Assert.Contains("simulated copy/publish failure", ex.Message);
+            Assert.Contains("Restored the previous vmlab service", ex.Message);
+            Assert.True(svc.StopCount >= 1);
+            svc.AssertHealthyVersion("0.6.0");
+        }
+        finally { try { Directory.Delete(tmp, true); } catch { } }
+    }
+
+    [Theory]
+    [InlineData("start-timeout")]
+    [InlineData("ping-null")]
+    [InlineData("ping-wrong-version")]
+    public void UpgradeServiceStartupOrPingFailureRestoresPreviousVersionAndAnswersPing(string failureMode)
+    {
+        var tmp = Directory.CreateTempSubdirectory("vmlab-upg-start-").FullName;
+        try
+        {
+            var svc = new FakeInstalledService(tmp, "0.6.0");
+            if (failureMode == "start-timeout")
+                svc.FailWaitForRunning = ver => ver == "0.7.0-rc1";
+            else if (failureMode == "ping-null")
+                svc.OverridePingForVersion = ver => ver == "0.7.0-rc1" ? null : ver;
+            else if (failureMode == "ping-wrong-version")
+                svc.OverridePingForVersion = ver => ver == "0.7.0-rc1" ? "0.6.9-stale" : ver;
+
+            var ops = svc.BuildUpgradeOps("0.7.0-rc1");
+
+            var ex = Assert.Throws<InvalidOperationException>(() => Setup.UpgradeService(ops));
+            Assert.Contains("Restored the previous vmlab service", ex.Message);
+            svc.AssertHealthyVersion("0.6.0");
+        }
+        finally { try { Directory.Delete(tmp, true); } catch { } }
+    }
+
+    [Fact]
+    public void WaitForServicePingRetriesUntilReadyAndFailsFastWhenStopped()
+    {
+        int attempts = 0;
+        var ver = Setup.WaitForServicePing(
+            pingOnce: () => ++attempts < 3 ? throw new TimeoutException("starting") : "0.7.0-rc1",
+            isServiceRunning: () => true,
+            timeout: TimeSpan.FromSeconds(5),
+            pollMs: 10);
+        Assert.Equal("0.7.0-rc1", ver);
+        Assert.Equal(3, attempts);
+
+        int stoppedAttempts = 0;
+        var failed = Setup.WaitForServicePing(
+            pingOnce: () => { stoppedAttempts++; return null; },
+            isServiceRunning: () => false,
+            timeout: TimeSpan.FromSeconds(5),
+            pollMs: 10);
+        Assert.Null(failed);
+        Assert.Equal(1, stoppedAttempts);
+    }
 }

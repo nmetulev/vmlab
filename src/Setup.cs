@@ -368,6 +368,292 @@ static partial class Setup
               """;
     }
 
+    internal const int ExitRebootRequired = 3010;
+
+    internal sealed record ServiceUpgradeResult(bool StoppedService, bool ServiceWasRunning);
+
+    internal sealed record ServiceUpgradeOps(
+        string ProgramDir,
+        string ExePath,
+        string ScriptsDir,
+        string ExpectedVersion,
+        bool UpdateExe,
+        bool UpdateScripts,
+        Action<string> StageExe,
+        Action<string> StageScripts,
+        Func<bool> ServiceExists,
+        Func<bool> IsServiceRunning,
+        Func<bool> StopService,
+        Action CreateService,
+        Action StartService,
+        Func<bool> WaitForRunning,
+        Func<string?> PingServiceVersion,
+        Action? OnStoppedBeforeSwap = null,
+        Action? OnSwappedBeforeStart = null,
+        Action<string>? Log = null,
+        Action<string, string>? MoveFile = null,
+        Action<string, string>? MoveDirectory = null);
+
+    internal static int EnableHyperV(Func<int> runDism, Action<string> log)
+    {
+        log("Hyper-V isn't enabled. Enabling it now...");
+        var dismCode = runDism();
+        if (!IsDismSuccessExitCode(dismCode))
+            throw new InvalidOperationException($"dism.exe /online /enable-feature /featurename:Microsoft-Hyper-V-All /all /norestart failed ({dismCode})");
+        log("Restart your PC, then run this setup again.");
+        return ExitRebootRequired;
+    }
+
+    internal static string? WaitForServicePing(Func<string?> pingOnce, Func<bool> isServiceRunning, TimeSpan timeout, int pollMs = 250)
+    {
+        var sw = Stopwatch.StartNew();
+        while (true)
+        {
+            try
+            {
+                if (pingOnce() is { Length: > 0 } ver) return ver;
+            }
+            catch { }
+            if (sw.Elapsed >= timeout) return null;
+            if (!isServiceRunning()) return null;
+            Thread.Sleep(pollMs);
+        }
+    }
+
+    static void SweepProgramTemps(string programDir)
+    {
+        if (!Directory.Exists(programDir)) return;
+        foreach (var pat in new[] { "vmlab.exe.*.old", "vmlab.exe.*.stage", "vmlab.exe.*.failed" })
+            foreach (var f in Directory.GetFiles(programDir, pat))
+                TryDelete(f);
+        foreach (var pat in new[] { "scripts.*.old", "scripts.*.stage", "scripts.*.failed" })
+            foreach (var d in Directory.GetDirectories(programDir, pat))
+                TryDeleteDir(d);
+    }
+
+    static void RemoveOrMoveAsideFile(string path, string fallbackPath, Action<string, string> moveFile)
+    {
+        if (!File.Exists(path)) return;
+        try
+        {
+            File.SetAttributes(path, FileAttributes.Normal);
+            File.Delete(path);
+        }
+        catch
+        {
+            moveFile(path, fallbackPath);
+            TryDelete(fallbackPath);
+        }
+    }
+
+    static void RemoveOrMoveAsideDir(string path, string fallbackPath, Action<string, string> moveDir)
+    {
+        if (!Directory.Exists(path)) return;
+        try
+        {
+            Directory.Delete(path, recursive: true);
+        }
+        catch
+        {
+            moveDir(path, fallbackPath);
+            TryDeleteDir(fallbackPath);
+        }
+    }
+
+    // Stages the new executable and complete script set before stopping the running service, tracks both moved-aside
+    // backups explicitly, verifies the restarted service answers a versioned ping, and rolls back both exe and scripts
+    // + restarts the previous service if publishing, startup, or ping verification fails.
+    internal static ServiceUpgradeResult UpgradeService(ServiceUpgradeOps ops)
+    {
+        Directory.CreateDirectory(ops.ProgramDir);
+        SweepProgramTemps(ops.ProgramDir);
+
+        bool serviceExists = ops.ServiceExists();
+        bool serviceWasRunning = serviceExists && ops.IsServiceRunning();
+        bool needsSwap = ops.UpdateExe || ops.UpdateScripts;
+        var moveFile = ops.MoveFile ?? ((src, dst) => File.Move(src, dst));
+        var moveDir = ops.MoveDirectory ?? ((src, dst) => Directory.Move(src, dst));
+        var tag = Guid.NewGuid().ToString("N");
+
+        string? stagedExe = null;
+        string? stagedScripts = null;
+        string? backupExe = null;
+        string? backupScripts = null;
+        bool stoppedService = false;
+        bool hadBackup = false;
+        bool placedNewExe = false;
+        bool placedNewScripts = false;
+        bool startedService = false;
+
+        try
+        {
+            // Stage full binary and script set into admin-only ProgramDir BEFORE touching the running service so
+            // full-disk or I/O failures leave the existing service running uninterrupted.
+            if (ops.UpdateExe)
+            {
+                stagedExe = $"{ops.ExePath}.{tag}.stage";
+                ops.StageExe(stagedExe);
+            }
+            if (ops.UpdateScripts)
+            {
+                stagedScripts = $"{ops.ScriptsDir}.{tag}.stage";
+                ops.StageScripts(stagedScripts);
+            }
+
+            if (needsSwap && serviceExists)
+            {
+                ops.Log?.Invoke("Stopping the vmlab service");
+                if (!ops.StopService())
+                    throw new InvalidOperationException("the vmlab service didn't stop, so nothing was changed. Try again in a minute.");
+                stoppedService = true;
+            }
+
+            try
+            {
+                if (stoppedService) ops.OnStoppedBeforeSwap?.Invoke();
+
+                if (needsSwap)
+                {
+                    if (ops.UpdateExe) ops.Log?.Invoke($"Installing to {ops.ProgramDir}");
+                    if (stagedExe is not null)
+                    {
+                        // vmlab.exe may still be running (an agent's 'vmlab mcp', for example). A running exe can't be
+                        // overwritten but can be renamed, so move it aside and delete it only after the new service passes ping.
+                        if (File.Exists(ops.ExePath))
+                        {
+                            var bExe = $"{ops.ExePath}.{tag}.old";
+                            moveFile(ops.ExePath, bExe);
+                            backupExe = bExe;
+                            hadBackup = true;
+                        }
+                        moveFile(stagedExe, ops.ExePath);
+                        stagedExe = null;
+                        placedNewExe = true;
+                    }
+                    if (stagedScripts is not null)
+                    {
+                        if (Directory.Exists(ops.ScriptsDir))
+                        {
+                            var bScripts = $"{ops.ScriptsDir}.{tag}.old";
+                            moveDir(ops.ScriptsDir, bScripts);
+                            backupScripts = bScripts;
+                            hadBackup = true;
+                        }
+                        moveDir(stagedScripts, ops.ScriptsDir);
+                        stagedScripts = null;
+                        placedNewScripts = true;
+                    }
+                    ops.OnSwappedBeforeStart?.Invoke();
+                }
+
+                if (!ops.ServiceExists() && File.Exists(ops.ExePath))
+                {
+                    ops.CreateService();
+                    serviceExists = true;
+                }
+
+                bool mustStart = stoppedService || !ops.IsServiceRunning();
+                if (serviceExists && mustStart)
+                {
+                    ops.Log?.Invoke("Starting the vmlab service");
+                    ops.StartService();
+                    startedService = true;
+                    if (!ops.WaitForRunning())
+                        throw new InvalidOperationException("the vmlab service didn't start. See C:\\ProgramData\\vmlab\\logs\\service.log");
+                }
+
+                if (needsSwap || mustStart)
+                {
+                    var ver = ops.PingServiceVersion();
+                    if (string.IsNullOrEmpty(ver))
+                        throw new InvalidOperationException("the vmlab service did not respond to ping after starting. See C:\\ProgramData\\vmlab\\logs\\service.log");
+                    if (!string.Equals(ver, ops.ExpectedVersion, StringComparison.Ordinal))
+                        throw new InvalidOperationException($"the vmlab service responded with version '{ver}' instead of expected '{ops.ExpectedVersion}'.");
+                }
+
+                if (backupExe is not null) { TryDelete(backupExe); backupExe = null; }
+                if (backupScripts is not null) { TryDeleteDir(backupScripts); backupScripts = null; }
+                return new ServiceUpgradeResult(stoppedService, serviceWasRunning);
+            }
+            catch (Exception ex) when (hadBackup || stoppedService)
+            {
+                var rollbackErrors = new List<string>();
+                try
+                {
+                    if (ops.ServiceExists() && (startedService || ops.IsServiceRunning()))
+                    {
+                        if (!ops.StopService())
+                            rollbackErrors.Add("could not stop failed service before rollback");
+                    }
+                }
+                catch (Exception re) { rollbackErrors.Add($"stopping failed service: {re.Message}"); }
+
+                if (backupExe is not null)
+                {
+                    try
+                    {
+                        RemoveOrMoveAsideFile(ops.ExePath, $"{ops.ExePath}.{tag}.failed", moveFile);
+                        moveFile(backupExe, ops.ExePath);
+                        backupExe = null;
+                    }
+                    catch (Exception re) { rollbackErrors.Add($"restoring vmlab.exe: {re.Message}"); }
+                }
+                else if (placedNewExe)
+                {
+                    try { RemoveOrMoveAsideFile(ops.ExePath, $"{ops.ExePath}.{tag}.failed", moveFile); }
+                    catch (Exception re) { rollbackErrors.Add($"cleaning failed vmlab.exe: {re.Message}"); }
+                }
+
+                if (backupScripts is not null)
+                {
+                    try
+                    {
+                        RemoveOrMoveAsideDir(ops.ScriptsDir, $"{ops.ScriptsDir}.{tag}.failed", moveDir);
+                        moveDir(backupScripts, ops.ScriptsDir);
+                        backupScripts = null;
+                    }
+                    catch (Exception re) { rollbackErrors.Add($"restoring scripts: {re.Message}"); }
+                }
+                else if (placedNewScripts)
+                {
+                    try { RemoveOrMoveAsideDir(ops.ScriptsDir, $"{ops.ScriptsDir}.{tag}.failed", moveDir); }
+                    catch (Exception re) { rollbackErrors.Add($"cleaning failed scripts: {re.Message}"); }
+                }
+
+                if (ops.ServiceExists() && File.Exists(ops.ExePath))
+                {
+                    try
+                    {
+                        ops.Log?.Invoke("Restoring previous vmlab service");
+                        ops.StartService();
+                        if (!ops.WaitForRunning())
+                            rollbackErrors.Add("previous vmlab service did not reach RUNNING");
+                        else if (string.IsNullOrEmpty(ops.PingServiceVersion()))
+                            rollbackErrors.Add("previous vmlab service did not respond to ping");
+                    }
+                    catch (Exception re) { rollbackErrors.Add($"restarting previous service: {re.Message}"); }
+                }
+
+                if (rollbackErrors.Count > 0)
+                    throw new InvalidOperationException($"{ex.Message} (rollback also failed: {string.Join("; ", rollbackErrors)})", ex);
+                throw new InvalidOperationException($"{ex.Message} Restored the previous vmlab service.", ex);
+            }
+        }
+        finally
+        {
+            if (stagedExe is not null) TryDelete(stagedExe);
+            if (stagedScripts is not null) TryDeleteDir(stagedScripts);
+        }
+    }
+
+    static bool IsServiceRunning(string name) => RunOut(SysExe("sc.exe"), $"query {name}").Contains("RUNNING");
+
+    static string? PingServiceOnce()
+    {
+        var resp = Client.Check(Client.Call(new System.Text.Json.Nodes.JsonObject { ["verb"] = "ping" }, 5).GetAwaiter().GetResult());
+        return resp["version"]?.GetValue<string>();
+    }
+
     public static int Install(string[] a)
     {
         var opts = ParseArgs(a);
@@ -384,14 +670,10 @@ static partial class Setup
             throw new InvalidOperationException("Windows Home doesn't include Hyper-V. vmlab needs Windows 10 or 11 Pro, Enterprise or Education.");
 
         if (!ServiceExists("vmms"))
-        {
-            Say("Hyper-V isn't enabled. Enabling it now...");
-            var dismCode = Run(SysExe("dism.exe"), "/online /enable-feature /featurename:Microsoft-Hyper-V-All /all /norestart", check: false);
-            if (!IsDismSuccessExitCode(dismCode))
-                throw new InvalidOperationException($"dism.exe /online /enable-feature /featurename:Microsoft-Hyper-V-All /all /norestart failed ({dismCode})");
-            Say("Restart your PC, then run this setup again.");
-            return 0;
-        }
+            return EnableHyperV(
+                () => Run(SysExe("dism.exe"), "/online /enable-feature /featurename:Microsoft-Hyper-V-All /all /norestart", check: false),
+                Say);
+
         var host = RunOut(PowerShellExe, "-NoProfile -Command \"'{0} {1}' -f (Get-CimInstance Win32_ComputerSystem).HypervisorPresent, [bool](Get-VMSwitch -Name 'Default Switch' -ErrorAction SilentlyContinue)\"").Trim();
         if (host.StartsWith("False")) throw new InvalidOperationException("Hyper-V is installed but not running. Restart the PC; if that doesn't help, turn on virtualization in the PC's BIOS/UEFI settings.");
         if (host.EndsWith("False")) throw new InvalidOperationException("Hyper-V's 'Default Switch' is missing. vmlab needs it for the VMs' internet; Windows 10/11 creates it (Windows Server doesn't).");
@@ -402,63 +684,53 @@ static partial class Setup
         SecureData(sid);
         SweepOrphanSetupTemps(setupMutexName: "");
 
-        // The service only stops when its exe changes (setup --user / --standby don't interrupt running VMs).
+        // The service only stops when its exe or scripts change (setup --user / --standby don't interrupt running VMs).
         var self = Environment.ProcessPath!;
         bool newExe = !SameFile(self, Paths.Exe);
         if (newExe) AssertRealExecutable(self);
-        bool serviceWasRunning = ServiceExists("vmlab") && RunOut(SysExe("sc.exe"), "query vmlab").Contains("RUNNING");
-        bool stoppedService = false;
-        if (ServiceExists("vmlab") && newExe)
-        {
-            Say("Stopping the vmlab service");
-            Run(SysExe("sc.exe"), "stop vmlab", check: false);
-            if (!WaitFor("STOPPED"))
-                throw new InvalidOperationException("the vmlab service didn't stop, so nothing was changed. Try again in a minute.");
-            stoppedService = true;
-            serviceWasRunning = false;
-        }
-        bool newUser = false;
-        Config cfg;
-        try
-        {
-            if (stoppedService) RepairInterruptedResets();
-            Directory.CreateDirectory(Paths.Program);
-            if (newExe)
+        bool updateScripts = newExe || !ScriptsUpToDate(Paths.Scripts);
+
+        _ = UpgradeService(new ServiceUpgradeOps(
+            ProgramDir: Paths.Program,
+            ExePath: Paths.Exe,
+            ScriptsDir: Paths.Scripts,
+            ExpectedVersion: Program.Version,
+            UpdateExe: newExe,
+            UpdateScripts: updateScripts,
+            StageExe: dst => File.Copy(self, dst, overwrite: true),
+            StageScripts: ExtractScripts,
+            ServiceExists: () => ServiceExists("vmlab"),
+            IsServiceRunning: () => IsServiceRunning("vmlab"),
+            StopService: () =>
             {
-                Say($"Installing to {Paths.Program}");
-                // vmlab.exe may still be running (an agent's 'vmlab mcp', for example). A running exe can't be
-                // overwritten but can be renamed, so move it aside and clean up old copies when they're free.
-                foreach (var old in Directory.GetFiles(Paths.Program, "vmlab.exe.*.old")) TryDelete(old);
-                if (File.Exists(Paths.Exe)) File.Move(Paths.Exe, $"{Paths.Exe}.{Guid.NewGuid():N}.old");
-                File.Copy(self, Paths.Exe, true);
-            }
-            ExtractScripts(Paths.Scripts);
-            // Reload and merge delta under cross-process config lock so concurrent live-service image changes are never clobbered.
-            cfg = Config.Update(c =>
-            {
-                if (!c.AllowedSids.Contains(sid)) { c.AllowedSids.Add(sid); newUser = true; }
-                if (standbySetting.HasValue) c.Standby = standbySetting.Value;
-            });
-            // Only remove standby VMs directly when the service is stopped/not running; otherwise reconcile via the live service.
-            if (!serviceWasRunning && (newExe || !cfg.EffectiveStandby))
-                RemoveStandbyVms();
-        }
-        finally
-        {
-            // Whatever happened, leave the service running (the old version, if the update failed).
-            if (!ServiceExists("vmlab") && File.Exists(Paths.Exe))
+                Run(SysExe("sc.exe"), "stop vmlab", check: false);
+                return WaitFor("STOPPED");
+            },
+            CreateService: () =>
             {
                 Run(SysExe("sc.exe"), $"create vmlab binPath= \"\\\"{Paths.Exe}\\\" service\" start= auto DisplayName= \"vmlab\"");
                 Run(SysExe("sc.exe"), "description vmlab \"Creates and runs throwaway Windows VMs for allowed users.\"");
                 Run(SysExe("sc.exe"), "failure vmlab reset= 86400 actions= restart/5000/restart/5000/restart/30000");
-            }
-            if (ServiceExists("vmlab") && !RunOut(SysExe("sc.exe"), "query vmlab").Contains("RUNNING")) { Say("Starting the vmlab service"); Run(SysExe("sc.exe"), "start vmlab", check: false); }
-        }
-        if (!WaitFor("RUNNING")) throw new InvalidOperationException("the vmlab service didn't start. See C:\\ProgramData\\vmlab\\logs\\service.log");
+            },
+            StartService: () => Run(SysExe("sc.exe"), "start vmlab", check: false),
+            WaitForRunning: () => WaitFor("RUNNING"),
+            PingServiceVersion: () => WaitForServicePing(PingServiceOnce, () => IsServiceRunning("vmlab"), TimeSpan.FromSeconds(15)),
+            OnStoppedBeforeSwap: () => RepairInterruptedResets(),
+            OnSwappedBeforeStart: () => { if (newExe) RemoveStandbyVms(); },
+            Log: Say));
+
+        // Reload and merge delta under cross-process config lock after the service upgrade is verified, so failed
+        // upgrades never mutate config.json and concurrent live-service image changes are never clobbered.
+        bool newUser = false;
+        var cfg = Config.Update(c =>
+        {
+            if (!c.AllowedSids.Contains(sid)) { c.AllowedSids.Add(sid); newUser = true; }
+            if (standbySetting.HasValue) c.Standby = standbySetting.Value;
+        });
         // The service builds each pipe instance's access list when it creates it; one request makes it create a new one
         // that lets the new user in, without a restart.
         if (newUser) try { Client.Call(new System.Text.Json.Nodes.JsonObject { ["verb"] = "ping" }, 10).Wait(); } catch { }
-        if (!stoppedService && serviceWasRunning && (standbySetting.HasValue || !cfg.EffectiveStandby))
+        if (standbySetting.HasValue || !cfg.EffectiveStandby)
         {
             try { Client.Check(Client.Call(new System.Text.Json.Nodes.JsonObject { ["verb"] = "standby-reconcile" }, 15).GetAwaiter().GetResult()); }
             catch (Exception e) { Say($"Warning: couldn't notify the running service to reconcile standby ({e.Message})"); }
@@ -891,6 +1163,25 @@ static partial class Setup
         return SHA256.HashData(fa).AsSpan().SequenceEqual(SHA256.HashData(fb));
     }
 
+    internal static bool ScriptsUpToDate(string dir)
+    {
+        if (!Directory.Exists(dir)) return false;
+        var asm = typeof(Setup).Assembly;
+        foreach (var res in asm.GetManifestResourceNames().Where(n => n.StartsWith("scripts.")))
+        {
+            var dst = Path.Combine(dir, res["scripts.".Length..]);
+            if (!File.Exists(dst)) return false;
+            using var s = asm.GetManifestResourceStream(res)!;
+            using var ms = new MemoryStream();
+            s.CopyTo(ms);
+            var bytes = ms.ToArray();
+            if (new FileInfo(dst).Length != bytes.Length) return false;
+            using var existing = File.OpenRead(dst);
+            if (!SHA256.HashData(existing).AsSpan().SequenceEqual(SHA256.HashData(bytes))) return false;
+        }
+        return true;
+    }
+
     static void ExtractScripts(string dir)
     {
         Directory.CreateDirectory(dir);
@@ -922,6 +1213,17 @@ static partial class Setup
     internal static bool IsAdmin() => new WindowsPrincipal(WindowsIdentity.GetCurrent()).IsInRole(WindowsBuiltInRole.Administrator);
     static void Say(string m) => Console.WriteLine(m);
     internal static void TryDelete(string f) { try { File.SetAttributes(f, FileAttributes.Normal); File.Delete(f); } catch { } }
+    internal static void TryDeleteDir(string dir)
+    {
+        try
+        {
+            if (!Directory.Exists(dir) || File.GetAttributes(dir).HasFlag(FileAttributes.ReparsePoint)) return;
+            foreach (var f in Directory.GetFiles(dir, "*", SearchOption.AllDirectories))
+                try { File.SetAttributes(f, FileAttributes.Normal); } catch { }
+            Directory.Delete(dir, recursive: true);
+        }
+        catch { }
+    }
     static bool ServiceExists(string n) => RunOut(SysExe("sc.exe"), $"query {n}").Contains("SERVICE_NAME", StringComparison.OrdinalIgnoreCase);
 
     static bool WaitFor(string state)

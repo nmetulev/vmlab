@@ -7,7 +7,7 @@ This guide covers requirements, installing or upgrading `vmlab`, getting a Windo
 - **OS:** Windows 10 or 11 Pro, Enterprise, or Education (x64 or Arm64) with Hyper-V.
   - Windows Home does not include Hyper-V.
   - Windows Server lacks the Hyper-V Default Switch that `vmlab` uses.
-  - If Hyper-V is off, setup turns it on. Restart your PC and run setup again.
+  - If Hyper-V is off, setup turns it on and exits with code `3010` (restart required). Restart your PC and run setup again.
 - **Windows image:** A Windows `.iso` or sysprepped `.vhdx` matching your PC's CPU architecture (`x64` or `Arm64`), in any language. On x64 PCs, `vmlab image add --eval` downloads Microsoft's free 90-day Windows 11 Enterprise evaluation ISO automatically.
 
 Only `vmlab setup`, `vmlab uninstall`, and building from a local `--source` ISO/VHDX require administrator rights. Creating a base image with `vmlab image add --eval` (x64, single-user PC) and all day-to-day VM commands run **without admin** through the `vmlab` service.

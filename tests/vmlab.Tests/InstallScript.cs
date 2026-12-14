@@ -3087,4 +3087,171 @@ $interruptNotice = $errCapture.ToString()
             if (Directory.Exists(workRoot)) Directory.Delete(workRoot, true);
         }
     }
+
+    [Fact]
+    public void InstallScriptRecognizesExitCode3010AcrossPowerShell51And7()
+    {
+        var workRoot = Path.Combine(Path.GetTempPath(), $"vmlab-3010-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(workRoot);
+        try
+        {
+            var stubExe = Path.Combine(workRoot, "stub-setup.exe");
+            var stubCs = Path.Combine(workRoot, "StubSetup.cs");
+            File.WriteAllText(stubCs, @"
+using System;
+class StubSetup {
+    static int Main(string[] args) {
+        Console.WriteLine(""Hyper-V isn't enabled. Enabling it now..."");
+        Console.WriteLine(""Restart your PC, then run this setup again."");
+        int code = 0;
+        int.TryParse(Environment.GetEnvironmentVariable(""VMLAB_STUB_EXIT""), out code);
+        return code;
+    }
+}");
+            // Compile a tiny native/framework stub exe with csc.exe (inbox .NET Framework 4.x) so PS 5.1 & PS 7 invoke a real PE binary.
+            var csc = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), @"Microsoft.NET\Framework64\v4.0.30319\csc.exe");
+            var cscPsi = new ProcessStartInfo(csc, $"/nologo /t:exe /out:\"{stubExe}\" \"{stubCs}\"")
+            {
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+            };
+            using (var cp = Process.Start(cscPsi)!)
+            {
+                var cOut = cp.StandardOutput.ReadToEnd();
+                var cErr = cp.StandardError.ReadToEnd();
+                cp.WaitForExit();
+                Assert.True(cp.ExitCode == 0, $"csc failed ({cp.ExitCode}): {cOut} {cErr}");
+            }
+
+            var stubHash = Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(stubExe))).ToLowerInvariant();
+            var scriptEsc = ScriptPath.Replace("'", "''");
+            var stubEsc = stubExe.Replace("'", "''");
+            var workEsc = workRoot.Replace("'", "''");
+
+            var runner = Path.Combine(workRoot, "test-3010.ps1");
+            File.WriteAllText(runner, $@"
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+$raw = [IO.File]::ReadAllText('{scriptEsc}')
+$ast = [Management.Automation.Language.Parser]::ParseInput($raw, [ref]$null, [ref]$null)
+
+# 1. Direct unit tests for Test-VmlabSetupRebootRequired and Get-VmlabNextStepMessage -RebootRequired
+foreach ($fn in 'Test-VmlabIsImageLessRelease', 'Test-VmlabSetupRebootRequired', 'Get-VmlabNextStepMessage') {{
+    $def = $ast.Find({{ param($a) $a -is [Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq $fn }}, $true)
+    . ([scriptblock]::Create($def.Extent.Text))
+}}
+
+$u3010v07 = Test-VmlabSetupRebootRequired -ExitCode 3010 -HadVmmsBefore $false -SawLegacyDism3010 $false -Tag 'v0.7.0-rc1'
+$u3010VmmsTrue = Test-VmlabSetupRebootRequired -ExitCode 3010 -HadVmmsBefore $true -SawLegacyDism3010 $false -Tag 'v0.7.0'
+$uLegacyV05 = Test-VmlabSetupRebootRequired -ExitCode 1 -HadVmmsBefore $false -SawLegacyDism3010 $true -Tag 'v0.5.0'
+$uLegacyV07Err = try {{ $null = Test-VmlabSetupRebootRequired -ExitCode 1 -HadVmmsBefore $false -SawLegacyDism3010 $true -Tag 'v0.7.0'; 'OK' }} catch {{ $_.Exception.Message }}
+$uZeroOk = Test-VmlabSetupRebootRequired -ExitCode 0 -HadVmmsBefore $true -SawLegacyDism3010 $false -Tag 'v0.7.0'
+$uFailErr = try {{ $null = Test-VmlabSetupRebootRequired -ExitCode 42 -HadVmmsBefore $true -SawLegacyDism3010 $false -Tag 'v0.7.0'; 'OK' }} catch {{ $_.Exception.Message }}
+$rebootMsgUnit = Get-VmlabNextStepMessage -Installed $false -RebootRequired -RerunCommand 'irm https://example/install.ps1 | iex'
+
+# 2. End-to-end install.ps1 execution when vmlab setup exits 3010 (both direct admin and elevated bootstrap)
+function Patch-Fn([string]$src, [string]$name, [string]$newBody) {{
+    $pAst = [Management.Automation.Language.Parser]::ParseInput($src, [ref]$null, [ref]$null)
+    $f = $pAst.Find({{ param($a) $a -is [Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq $name }}, $true)
+    return $src.Substring(0, $f.Extent.StartOffset) + $newBody + $src.Substring($f.Extent.EndOffset)
+}}
+
+$script:hostLog = [System.Collections.Generic.List[string]]::new()
+$script:lastTempDir = ''
+$script:mockDataDir = Join-Path '{workEsc}' 'pd\vmlab'
+$patched = $raw
+foreach ($p in @(
+    @{{ Name = 'Test-VmlabIsAdmin'; Body = 'function Test-VmlabIsAdmin {{ return $true }}' }},
+    @{{ Name = 'Test-VmlabHyperVServicePresent'; Body = 'function Test-VmlabHyperVServicePresent {{ return $false }}' }},
+    @{{ Name = 'Assert-VmlabDataDirTrusted'; Body = 'function Assert-VmlabDataDirTrusted {{ param([string]$DataDir) return $false }}' }},
+    @{{ Name = 'Get-VmlabDataDir'; Body = 'function Get-VmlabDataDir {{ return $script:mockDataDir }}' }},
+    @{{ Name = 'Assert-VmlabSignature'; Body = 'function Assert-VmlabSignature {{ param([string]$FilePath, [switch]$AllowUnsigned) }}' }},
+    @{{ Name = 'New-VmlabStagingDir'; Body = 'function New-VmlabStagingDir {{ $d = Join-Path ''{workEsc}'' (''stg-'' + [guid]::NewGuid().ToString(''N'')); [void][IO.Directory]::CreateDirectory($d); $script:lastTempDir = $d; return $d }}' }},
+    @{{ Name = 'Invoke-VmlabDownload'; Body = 'function Invoke-VmlabDownload {{ param([string]$Url, [string]$OutFile, [switch]$AsString, [string]$Repo, [string]$Tag, [string]$AssetName) if ($AsString) {{ return ""{stubHash}  vmlab-x64.exe`n{stubHash}  vmlab-arm64.exe`n"" }}; [IO.File]::Copy(''{stubEsc}'', $OutFile, $true) }}' }}
+)) {{
+    $patched = Patch-Fn $patched $p.Name $p.Body
+}}
+function Write-Host {{ [CmdletBinding(PositionalBinding=$false)] param([Parameter(Position=0, ValueFromRemainingArguments=$true)]$m, [ConsoleColor]$ForegroundColor) $script:hostLog.Add(($m -join ' ')) }}
+
+$origPf = $env:ProgramW6432
+$origPath = $env:PATH
+try {{
+    $env:ProgramW6432 = Join-Path '{workEsc}' 'pf-direct'
+    $env:PATH = 'C:\Windows\System32'
+    $env:VMLAB_STUB_EXIT = '3010'
+    $script:hostLog.Clear()
+    $script:lastTempDir = ''
+    & ([scriptblock]::Create($patched)) -Version 'v0.7.0-rc1'
+    $directPath = $env:PATH
+    $directTempGone = -not (Test-Path -LiteralPath $script:lastTempDir)
+    $directMsg = ($script:hostLog -join ""`n"")
+
+    $env:ProgramW6432 = Join-Path '{workEsc}' 'pf-boot'
+    $env:PATH = 'C:\Windows\System32'
+    $env:VMLAB_STUB_EXIT = '3010'
+    $script:hostLog.Clear()
+    $script:lastTempDir = ''
+    $__vmlabBootstrap = @{{ Elevated = $true; UserSid = ''; Outcome = '' }}
+    try {{
+        & ([scriptblock]::Create($patched)) -Version 'v0.7.0-rc1'
+        $bootOutcome = [string]$__vmlabBootstrap['Outcome']
+    }} finally {{
+        $__vmlabBootstrap = $null
+    }}
+    $bootTempGone = -not (Test-Path -LiteralPath $script:lastTempDir)
+    $bootPath = $env:PATH
+}} finally {{
+    $env:ProgramW6432 = $origPf
+    $env:PATH = $origPath
+    $env:VMLAB_STUB_EXIT = $null
+}}
+
+@{{
+    u3010v07 = $u3010v07
+    u3010VmmsTrue = $u3010VmmsTrue
+    uLegacyV05 = $uLegacyV05
+    uLegacyV07Err = $uLegacyV07Err
+    uZeroOk = $uZeroOk
+    uFailErr = $uFailErr
+    rebootMsgUnit = $rebootMsgUnit
+    directPath = $directPath
+    directTempGone = $directTempGone
+    directMsg = $directMsg
+    bootOutcome = $bootOutcome
+    bootTempGone = $bootTempGone
+    bootPath = $bootPath
+}} | ConvertTo-Json -Compress
+", new UTF8Encoding(encoderShouldEmitUTF8Identifier: true));
+
+            var shells = AvailableShells();
+            foreach (var shell in shells)
+            {
+                var res = JsonNode.Parse(RunPsFile(shell, runner))!.AsObject();
+                Assert.True(res["u3010v07"]!.GetValue<bool>());
+                Assert.True(res["u3010VmmsTrue"]!.GetValue<bool>());
+                Assert.True(res["uLegacyV05"]!.GetValue<bool>());
+                Assert.Contains("exit code 1", res["uLegacyV07Err"]!.GetValue<string>());
+                Assert.False(res["uZeroOk"]!.GetValue<bool>());
+                Assert.Contains("exit code 42", res["uFailErr"]!.GetValue<string>());
+                Assert.Contains("Hyper-V enabled", res["rebootMsgUnit"]!.GetValue<string>());
+                Assert.Contains("After restarting", res["rebootMsgUnit"]!.GetValue<string>());
+
+                Assert.Equal(@"C:\Windows\System32", res["directPath"]!.GetValue<string>());
+                Assert.True(res["directTempGone"]!.GetValue<bool>());
+                Assert.Contains("Hyper-V enabled", res["directMsg"]!.GetValue<string>());
+                Assert.Contains("After restarting", res["directMsg"]!.GetValue<string>());
+                Assert.DoesNotContain("vmlab is ready", res["directMsg"]!.GetValue<string>());
+
+                Assert.Equal("reboot", res["bootOutcome"]!.GetValue<string>());
+                Assert.True(res["bootTempGone"]!.GetValue<bool>());
+                Assert.Equal(@"C:\Windows\System32", res["bootPath"]!.GetValue<string>());
+            }
+        }
+        finally
+        {
+            if (Directory.Exists(workRoot)) Directory.Delete(workRoot, true);
+        }
+    }
 }
