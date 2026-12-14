@@ -250,17 +250,37 @@ public class UiPopupActivation
         using var sp = BuildServices(q, mouse, keys, new UiTarget { ProcessId = AppPid, ProcessName = "MyApp", WindowHandle = MainHwnd });
 
         Assert.Equal(0, await new UiRunner(sp, UiProgram.Parse(["send-keys", "win"])) { Activate = activated.Add }.RunAsync());
+        Assert.Equal(0, await new UiRunner(sp, UiProgram.Parse(["send-keys", "lwin"])) { Activate = activated.Add }.RunAsync());
+        Assert.Equal(0, await new UiRunner(sp, UiProgram.Parse(["send-keys", "rwin"])) { Activate = activated.Add }.RunAsync());
+        Assert.Equal(0, await new UiRunner(sp, UiProgram.Parse(["send-keys", "win", "--verbatim"])) { Activate = activated.Add }.RunAsync());
+        Assert.Equal(0, await new UiRunner(sp, UiProgram.Parse(["send-keys", "text=win"])) { Activate = activated.Add }.RunAsync());
         Assert.Equal(0, await new UiRunner(sp, UiProgram.Parse(["send-keys", "win+r", "--no-activate"])) { Activate = activated.Add }.RunAsync());
         Assert.Equal(0, await new UiRunner(sp, UiProgram.Parse(["send-keys", "alt+tab", "--via", "send-input"])) { Activate = activated.Add }.RunAsync());
         Assert.Equal(0, await new UiRunner(sp, UiProgram.Parse(["type", "esc"])) { Activate = activated.Add }.RunAsync());
         Assert.Equal(0, await new UiRunner(sp, UiProgram.Parse(["keys", "tab"])) { Activate = activated.Add }.RunAsync());
         Assert.Empty(activated);
-        Assert.Equal(5, keys.Sent.Count);
+        Assert.Equal(9, keys.Sent.Count);
         Assert.All(keys.Sent, s =>
         {
             Assert.Equal(0, s.Hwnd);
             Assert.Equal(KeyTransport.SendInput, s.Transport);
         });
+        // Regression test (H1): bare win/lwin/rwin emit Windows virtual keys, while --verbatim and text=win emit literal text.
+        var winChord = Assert.IsType<KeyChord>(Assert.Single(keys.Sent[0].Actions));
+        Assert.Empty(winChord.Modifiers);
+        Assert.Equal((ushort)0x5B, winChord.Vk);
+        Assert.True(winChord.Extended);
+        var lwinChord = Assert.IsType<KeyChord>(Assert.Single(keys.Sent[1].Actions));
+        Assert.Equal((ushort)0x5B, lwinChord.Vk);
+        Assert.True(lwinChord.Extended);
+        var rwinChord = Assert.IsType<KeyChord>(Assert.Single(keys.Sent[2].Actions));
+        Assert.Equal((ushort)0x5C, rwinChord.Vk);
+        Assert.True(rwinChord.Extended);
+        Assert.Equal("win", Assert.IsType<TextInput>(Assert.Single(keys.Sent[3].Actions)).Text);
+        Assert.Equal("win", Assert.IsType<TextInput>(Assert.Single(keys.Sent[4].Actions)).Text);
+        var winR = Assert.IsType<KeyChord>(Assert.Single(keys.Sent[5].Actions));
+        Assert.Equal([(ushort)0x5B], winR.Modifiers);
+        Assert.Equal((ushort)0x52, winR.Vk);
 
         // Explicit -w <hwnd> (without -a) is targeted: activates the window and defaults to PostMessage.
         void ActivateAndFocus(long h) { activated.Add(h); q.Foreground = h; }
@@ -342,8 +362,8 @@ public class UiPopupActivation
 
     sealed class FakeKeyboardInput : IKeyboardInput
     {
-        public List<(long Hwnd, KeyTransport Transport, int Count)> Sent { get; } = [];
-        public void Send(long hwnd, IReadOnlyList<KeyAction> actions, KeyTransport transport) => Sent.Add((hwnd, transport, actions.Count));
+        public List<(long Hwnd, KeyTransport Transport, int Count, IReadOnlyList<KeyAction> Actions)> Sent { get; } = [];
+        public void Send(long hwnd, IReadOnlyList<KeyAction> actions, KeyTransport transport) => Sent.Add((hwnd, transport, actions.Count, actions));
     }
 
     sealed class FakeSystemUiQuery : ISystemUiQuery

@@ -242,10 +242,22 @@ sealed partial class Ui(IServiceProvider services, Program.Args a)
         return 0;
     }
 
+    // WinApp.UIAutomation 0.8.0 treats win/lwin/rwin only as chord modifiers, not standalone keys.
+    internal static IReadOnlyList<KeyAction> ParseKeys(string keys, bool verbatim)
+    {
+        if (verbatim) return KeyStringParser.ParseVerbatim(keys);
+        var trimmed = keys.Trim();
+        if (trimmed.Equals("win", StringComparison.OrdinalIgnoreCase) || trimmed.Equals("lwin", StringComparison.OrdinalIgnoreCase))
+            return [new KeyChord([], 0x5B /* VK_LWIN */, true)];
+        if (trimmed.Equals("rwin", StringComparison.OrdinalIgnoreCase))
+            return [new KeyChord([], 0x5C /* VK_RWIN */, true)];
+        return KeyStringParser.Parse(keys);
+    }
+
     async Task<int> SendKeys()
     {
         var keys = a.Positional.Count > 0 && a.Positional[0].Length > 0 ? a.Positional[0] : throw new UsageException("send-keys needs keys, e.g. send-keys \"hello\" or send-keys ctrl+s");
-        var actions = a.Has("verbatim") ? KeyStringParser.ParseVerbatim(keys) : KeyStringParser.Parse(keys);
+        var actions = ParseKeys(keys, a.Has("verbatim"));
         var transport = a.Opt("via") switch
         {
             null => Targetless ? KeyTransport.SendInput : KeyTransport.PostMessage,

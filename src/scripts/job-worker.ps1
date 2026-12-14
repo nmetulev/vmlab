@@ -9,8 +9,10 @@ $PSDefaultParameterValues['Out-File:Encoding'] = 'utf8'
 
 # Refresh Machine + User env vars (and merged Path) from the registry before running a job:
 # - Prunes stale inherited persistent vars that were deleted after guest-helper or the admin session started.
-# - Preserves OS-synthesized and volatile session vars (USERNAME, PSModulePath, HKCU\Volatile Environment, etc.).
-# - Expands REG_EXPAND_SZ after writing non-expandable values so same-scope references resolve cleanly.
+# - Preserves OS-synthesized, PowerShell process, and volatile session vars (PSExecutionPolicyPreference, USERNAME,
+#   PSModulePath, HKCU\Volatile Environment, x64/Arm64 ProgramFiles, etc.).
+# - Processes Machine (including Machine Path) before User so User overrides never leak into Machine expansion and
+#   User REG_EXPAND_SZ vars extending Machine vars (e.g. %PATHEXT%;.PY) expand cleanly once.
 function Sync-WorkerEnvironment {
   param(
     [hashtable]$Machine = $null,
@@ -37,11 +39,12 @@ function Sync-WorkerEnvironment {
   if ($null -eq $User) { $User = & $readKey ([Microsoft.Win32.Registry]::CurrentUser) 'Environment' }
   $keep = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
   foreach ($k in @(
-    'ALLUSERSPROFILE', 'APPDATA', 'CLIENTNAME', 'CommonProgramFiles', 'CommonProgramFiles(x86)',
-    'CommonProgramW6432', 'COMPUTERNAME', 'HOMEDRIVE', 'HOMEPATH', 'LOCALAPPDATA', 'LOGONSERVER',
-    'Path', 'ProgramData', 'ProgramFiles', 'ProgramFiles(x86)', 'ProgramW6432', 'PSModulePath',
-    'PUBLIC', 'SESSIONNAME', 'SystemDrive', 'SystemRoot', 'USERDNSDOMAIN', 'USERDOMAIN',
-    'USERDOMAIN_ROAMINGPROFILE', 'USERNAME', 'USERPROFILE'
+    'ALLUSERSPROFILE', 'APPDATA', 'CLIENTNAME', 'CommonProgramFiles', 'CommonProgramFiles(Arm)',
+    'CommonProgramFiles(x86)', 'CommonProgramW6432', 'COMPUTERNAME', 'HOMEDRIVE', 'HOMEPATH',
+    'LOCALAPPDATA', 'LOGONSERVER', 'Path', 'PROCESSOR_ARCHITEW6432', 'ProgramData', 'ProgramFiles',
+    'ProgramFiles(Arm)', 'ProgramFiles(x86)', 'ProgramW6432', 'PSExecutionPolicyPreference',
+    'PSModulePath', 'PUBLIC', 'SESSIONNAME', 'SystemDrive', 'SystemRoot', 'USERDNSDOMAIN',
+    'USERDOMAIN', 'USERDOMAIN_ROAMINGPROFILE', 'USERNAME', 'USERPROFILE'
   )) { $null = $keep.Add($k) }
   if ($null -eq $VolatileKeys) {
     $vk = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Volatile Environment')
@@ -57,49 +60,47 @@ function Sync-WorkerEnvironment {
   } else {
     foreach ($n in $VolatileKeys) { if ($n) { $null = $keep.Add($n) } }
   }
-  $skip = @('Path', 'USERNAME', 'PSModulePath')
-  $effective = @{}
-  foreach ($s in @(@{ Scope = 'Machine'; Map = $Machine }, @{ Scope = 'User'; Map = $User })) {
-    foreach ($e in $s.Map.GetEnumerator()) {
-      $k = [string]$e.Key
-      if ($k -in $skip) { continue }
-      $entry = if ($e.Value -is [hashtable]) { $e.Value } else { @{ Value = [string]$e.Value; Expand = $false } }
-      $effective[$k] = @{ Value = [string]$entry.Value; Expand = [bool]$entry.Expand; Scope = $s.Scope }
+  $skip = @('Path', 'USERNAME', 'PSModulePath', 'PSExecutionPolicyPreference')
+  $present = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+  foreach ($map in $Machine, $User) {
+    foreach ($k in $map.Keys) {
+      $name = [string]$k
+      if ($name -notin $skip) { $null = $present.Add($name) }
     }
   }
   foreach ($k in @([Environment]::GetEnvironmentVariables('Process').Keys)) {
     $name = [string]$k
-    if (-not $keep.Contains($name) -and -not $effective.ContainsKey($name)) {
+    if (-not $keep.Contains($name) -and -not $present.Contains($name)) {
       [Environment]::SetEnvironmentVariable($name, $null, 'Process')
     }
   }
-  foreach ($e in $effective.GetEnumerator()) {
-    if (-not $e.Value.Expand) { [Environment]::SetEnvironmentVariable([string]$e.Key, $e.Value.Value, 'Process') }
-  }
-  foreach ($scope in 'Machine', 'User') {
-    $expandable = @($effective.GetEnumerator() | Where-Object { $_.Value.Expand -and $_.Value.Scope -eq $scope })
-    foreach ($e in $expandable) {
-      [Environment]::SetEnvironmentVariable([string]$e.Key, [Environment]::ExpandEnvironmentVariables($e.Value.Value), 'Process')
-    }
-    foreach ($e in $expandable) {
-      $k = [string]$e.Key
-      if ($e.Value.Value -notmatch "(?i)%$([regex]::Escape($k))%") {
-        [Environment]::SetEnvironmentVariable($k, [Environment]::ExpandEnvironmentVariables($e.Value.Value), 'Process')
-      }
-    }
-  }
-  $expandPath = {
+  $applyScope = {
     param([hashtable]$Map)
+    $expandable = @()
+    $rawPath = $null
     foreach ($e in $Map.GetEnumerator()) {
-      if ([string]$e.Key -ieq 'Path') {
-        $raw = if ($e.Value -is [hashtable]) { [string]$e.Value.Value } else { [string]$e.Value }
-        if ($raw) { return [Environment]::ExpandEnvironmentVariables($raw) }
+      $k = [string]$e.Key
+      $entry = if ($e.Value -is [hashtable]) { $e.Value } else { @{ Value = [string]$e.Value; Expand = $false } }
+      if ($k -ieq 'Path') { $rawPath = [string]$entry.Value; continue }
+      if ($k -in $skip) { continue }
+      if ([bool]$entry.Expand) {
+        $expandable += @{ Key = $k; Value = [string]$entry.Value }
+      } else {
+        [Environment]::SetEnvironmentVariable($k, [string]$entry.Value, 'Process')
       }
     }
-    $null
+    foreach ($item in $expandable) {
+      [Environment]::SetEnvironmentVariable($item.Key, [Environment]::ExpandEnvironmentVariables($item.Value), 'Process')
+    }
+    foreach ($item in $expandable) {
+      if ($item.Value -notmatch "(?i)%$([regex]::Escape($item.Key))%") {
+        [Environment]::SetEnvironmentVariable($item.Key, [Environment]::ExpandEnvironmentVariables($item.Value), 'Process')
+      }
+    }
+    if ($rawPath) { [Environment]::ExpandEnvironmentVariables($rawPath) } else { $null }
   }
-  $mPath = & $expandPath $Machine
-  $uPath = & $expandPath $User
+  $mPath = & $applyScope $Machine
+  $uPath = & $applyScope $User
   if ($mPath -or $uPath) { $env:Path = (@($mPath, $uPath) | Where-Object { $_ }) -join ';' }
 }
 
