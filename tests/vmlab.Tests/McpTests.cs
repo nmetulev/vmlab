@@ -202,6 +202,115 @@ public class McpMessages
         var vmRecord = Mcp.Tools().Select(t => t!.AsObject()).First(t => t["name"]?.GetValue<string>() == "vm_record");
         Assert.Contains("before vm_exec", vmRecord["description"]!.GetValue<string>());
     }
+
+    [Fact]
+    public async Task SchedulerOrdersVmNewAndVmExecForSameVmWhileDifferentVmRunsConcurrently()
+    {
+        Assert.Equal("vm1", Mcp.VmScheduler.Key("vm_new", new JsonObject { ["name"] = "vm1" }));
+        Assert.Equal("vm1", Mcp.VmScheduler.Key("vm_exec", new JsonObject { ["vm"] = "vm1" }));
+        Assert.Null(Mcp.VmScheduler.Key("vm_new", new JsonObject()));
+        Assert.Null(Mcp.VmScheduler.Key("vm_new", new JsonObject { ["name"] = "   " }));
+        Assert.Null(Mcp.VmScheduler.Key("vm_list", new JsonObject()));
+
+        var vmNewTool = Mcp.Tools().Select(t => t!.AsObject()).First(t => t["name"]?.GetValue<string>() == "vm_new");
+        var vmNewDesc = vmNewTool["description"]!.GetValue<string>();
+        Assert.Contains("omit name", vmNewDesc, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("wait for vm_new", vmNewDesc, StringComparison.OrdinalIgnoreCase);
+
+        var scheduler = new Mcp.VmScheduler();
+        var events = new List<string>();
+        var vm1NewEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseVm1New = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var vm1ExecStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var vm2ExecStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        var vm1New = scheduler.Enqueue("vm_new", new JsonObject { ["name"] = "vm1" }, async () =>
+        {
+            lock (events) events.Add("new:vm1:start");
+            vm1NewEntered.TrySetResult();
+            await releaseVm1New.Task;
+            lock (events) events.Add("new:vm1:end");
+            return "created-vm1";
+        });
+        await vm1NewEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        // Enqueue vm_exec on the same VM (case-insensitive) immediately behind vm_new.
+        var vm1Exec = scheduler.Enqueue("vm_exec", new JsonObject { ["vm"] = "VM1", ["script"] = "echo hi" }, () =>
+        {
+            lock (events) events.Add("exec:vm1:start");
+            vm1ExecStarted.TrySetResult();
+            return Task.FromResult("ran-vm1");
+        });
+
+        // Enqueue vm_exec on a different VM while vm_new(name="vm1") is still blocked; it must run concurrently.
+        var vm2Exec = scheduler.Enqueue("vm_exec", new JsonObject { ["vm"] = "vm2", ["script"] = "echo other" }, () =>
+        {
+            lock (events) events.Add("exec:vm2:start");
+            vm2ExecStarted.TrySetResult();
+            return Task.FromResult("ran-vm2");
+        });
+
+        // Unnamed vm_new also runs without blocking behind vm1.
+        var unnamedNew = scheduler.Enqueue("vm_new", new JsonObject(), () => Task.FromResult("created-auto"));
+
+        Assert.Equal("ran-vm2", await vm2Exec.WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.Equal("created-auto", await unnamedNew.WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.True(vm2ExecStarted.Task.IsCompleted);
+        Assert.False(vm1ExecStarted.Task.IsCompleted);
+        Assert.False(vm1Exec.IsCompleted);
+
+        // Releasing vm_new(name="vm1") allows vm_exec(vm="VM1") to run strictly afterward.
+        releaseVm1New.TrySetResult();
+        Assert.Equal("created-vm1", await vm1New.WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.Equal("ran-vm1", await vm1Exec.WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.True(events.IndexOf("new:vm1:end") < events.IndexOf("exec:vm1:start"));
+
+        // A faulted vm_new does not deadlock subsequent calls on the same VM.
+        var failedNew = scheduler.Enqueue<string>("vm_new", new JsonObject { ["name"] = "vm3" }, () => throw new InvalidOperationException("boom"));
+        var afterFailedNew = scheduler.Enqueue("vm_exec", new JsonObject { ["vm"] = "vm3" }, () => Task.FromResult("recovered"));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => failedNew);
+        Assert.Equal("recovered", await afterFailedNew.WaitAsync(TimeSpan.FromSeconds(5)));
+    }
+
+    [Fact]
+    public void VmUiPropagatesComputedTimeoutToBothTextAndStructuredOutcome()
+    {
+        var waitArgs = new JsonObject
+        {
+            ["vm"] = "demo",
+            ["args"] = new JsonArray("wait-for", "Done", "-t", "120000"),
+        };
+        var timedOutResponse = new JsonObject
+        {
+            ["ok"] = true,
+            ["exit"] = "timeout",
+            ["sec"] = 180.2,
+            ["stdout"] = "",
+            ["stderr"] = "",
+        };
+
+        Assert.Equal(180, Mcp.UiTimeout(waitArgs["args"] as JsonArray));
+
+        var (text, isError, result) = Mcp.FormatCallResult("vm_ui", waitArgs, timedOutResponse, null);
+        Assert.True(isError);
+        Assert.StartsWith("timed out after 180 s (180.2 s)", text);
+        Assert.NotNull(result);
+        Assert.Equal("timeout", result!["outcome"]?.GetValue<string>());
+        Assert.Equal(180, result["timeoutSec"]?.GetValue<int>());
+        Assert.Equal("timed out after 180 s", result["error"]?.GetValue<string>());
+
+        // Calling Format directly without an explicit timeoutSec still uses UiTimeout(args), not Cli.UiTimeout([]).
+        var (directText, directErr) = Mcp.Format("vm_ui", waitArgs, timedOutResponse);
+        Assert.True(directErr);
+        Assert.StartsWith("timed out after 180 s (180.2 s)", directText);
+
+        // Default UI command without -t uses the 60 s base timeout.
+        var defaultArgs = new JsonObject { ["vm"] = "demo", ["args"] = new JsonArray("invoke", "Save") };
+        var (defaultText, defaultErr, defaultResult) = Mcp.FormatCallResult("vm_ui", defaultArgs, new JsonObject { ["ok"] = true, ["exit"] = "timeout", ["sec"] = 60.1 }, null);
+        Assert.True(defaultErr);
+        Assert.StartsWith("timed out after 60 s", defaultText);
+        Assert.Equal(60, defaultResult!["timeoutSec"]?.GetValue<int>());
+    }
 }
 
 public class McpHostPaths : IDisposable

@@ -82,21 +82,17 @@ static class Cli
                     return 0;
                 }
             case "exec":
-                {
-                    var p = ParseExecArgs(a);
-                    if (p.Help) return Program.Print(Help.ForCommand("exec")!);
-                    return await Job(p.Vm, new JsonObject { ["verb"] = p.Admin ? "exec-admin" : "exec", ["name"] = p.Vm, ["script"] = p.Script, ["timeout"] = p.Timeout }, p.Timeout, p.Json);
-                }
+                return await RunExec(a);
             case "cp":
                 {
                     var p = ParseCpArgs(a);
-                    return await Job(p.Vm, p.Req, null, p.Json);
+                    return await Job(p.Vm, () => p.Req, null, p.Json);
                 }
             case "ui":
                 {
                     var p = ParseUiArgs(a);
                     if (p.Help) return Program.Print(Help.ForCommand("ui")!);
-                    return await Job(p.Vm, new JsonObject { ["verb"] = "ui", ["name"] = p.Vm, ["args"] = new JsonArray(p.Args.Select(x => (JsonNode)x).ToArray()), ["timeout"] = p.Timeout }, p.Timeout, p.Json);
+                    return await Job(p.Vm, () => new JsonObject { ["verb"] = "ui", ["name"] = p.Vm, ["args"] = new JsonArray(p.Args.Select(x => (JsonNode)x).ToArray()), ["timeout"] = p.Timeout }, p.Timeout, p.Json);
                 }
             case "record":
                 {
@@ -171,17 +167,53 @@ static class Cli
         }
     }
 
-    // Runs exec/ui/cp and prints the result: as usual, or with json as one Outcome object (stdout and stderr inside it).
-    static async Task<int> Job(string vm, JsonObject req, int? timeoutSec, bool json)
+    internal static async Task<int> RunExec(
+        string[] a,
+        TextWriter? stdout = null,
+        TextWriter? stderr = null,
+        Func<string, string>? readFile = null,
+        Func<JsonObject, int, Action<string>?, Task<JsonObject>>? call = null)
     {
+        var p = ParseExecArgs(a);
+        if (p.Help)
+        {
+            (stdout ?? Console.Out).WriteLine(Help.ForCommand("exec")!);
+            return 0;
+        }
+        return await Job(p.Vm, () =>
+        {
+            var script = p.ScriptFile is not null ? (readFile ?? File.ReadAllText)(p.ScriptFile) : p.Script;
+            if (string.IsNullOrWhiteSpace(script)) throw new ArgumentException("nothing to run");
+            return new JsonObject { ["verb"] = p.Admin ? "exec-admin" : "exec", ["name"] = p.Vm, ["script"] = script, ["timeout"] = p.Timeout };
+        }, p.Timeout, p.Json, stdout, stderr, call);
+    }
+
+    // Runs exec/ui/cp and prints the result: as usual, or with json as one Outcome object (stdout and stderr inside it).
+    static async Task<int> Job(
+        string vm,
+        Func<JsonObject> buildReq,
+        int? timeoutSec,
+        bool json,
+        TextWriter? stdout = null,
+        TextWriter? stderr = null,
+        Func<JsonObject, int, Action<string>?, Task<JsonObject>>? call = null)
+    {
+        var outWriter = stdout ?? Console.Out;
+        var errWriter = stderr ?? Console.Error;
         var sw = Stopwatch.StartNew();
-        if (json)
-            Console.CancelKeyPress += (_, _) => { Console.WriteLine(Outcome.From(vm, null, "cancelled", timeoutSec, sw.Elapsed.TotalSeconds).ToJsonString()); Environment.Exit(130); };
+        if (json && stdout is null)
+            Console.CancelKeyPress += (_, _) => { outWriter.WriteLine(Outcome.From(vm, null, "cancelled", timeoutSec, sw.Elapsed.TotalSeconds).ToJsonString()); Environment.Exit(130); };
         JsonObject? r = null; string? error = null;
-        try { r = await Client.Call(req, (timeoutSec ?? 720) + 180, json ? null : Console.Error.WriteLine); }
+        try
+        {
+            var req = buildReq();
+            r = call is not null
+                ? await call(req, (timeoutSec ?? 720) + 180, json ? null : errWriter.WriteLine)
+                : await Client.Call(req, (timeoutSec ?? 720) + 180, json ? null : errWriter.WriteLine);
+        }
         catch (Exception e) when (json) { error = e.Message; }
         var o = Outcome.From(vm, r, error, timeoutSec, sw.Elapsed.TotalSeconds);
-        return WriteJobResult(o, json, Console.Out, Console.Error);
+        return WriteJobResult(o, json, outWriter, errWriter);
     }
 
     internal static int WriteJobResult(JsonObject o, bool json, TextWriter stdout, TextWriter stderr)
@@ -236,12 +268,11 @@ static class Cli
         return req;
     }
 
-    internal sealed record ExecArgs(string Vm, bool Admin, bool Json, int Timeout, string Script, bool Help = false);
+    internal sealed record ExecArgs(string Vm, bool Admin, bool Json, int Timeout, string? Script, string? ScriptFile = null, bool Help = false);
 
-    internal static ExecArgs ParseExecArgs(string[] a, Func<string, string>? readFile = null)
+    internal static ExecArgs ParseExecArgs(string[] a)
     {
         const string usage = "usage: vmlab exec <vm> [--admin] [--timeout <sec>] [--json] -- <command>   or   --file <script.ps1>";
-        readFile ??= File.ReadAllText;
         string? vm = null, scriptFile = null, script = null;
         bool admin = false, json = false;
         int timeout = 600;
@@ -249,7 +280,7 @@ static class Cli
         for (int i = 1; i < a.Length; i++)
         {
             var tok = a[i];
-            if (Program.IsHelpFlag(tok)) return new ExecArgs("", false, false, 600, "", Help: true);
+            if (Program.IsHelpFlag(tok)) return new ExecArgs("", false, false, 600, null, Help: true);
             if (tok == "--admin") admin = true;
             else if (tok == "--json") json = true;
             else if (tok == "--timeout")
@@ -290,9 +321,8 @@ static class Cli
             }
         }
         if (vm is null || a.Length < 3) throw new ArgumentException(usage);
-        if (scriptFile is not null) script = readFile(scriptFile);
-        if (string.IsNullOrWhiteSpace(script)) throw new ArgumentException("nothing to run");
-        return new ExecArgs(vm, admin, json, timeout, script);
+        if (scriptFile is null && string.IsNullOrWhiteSpace(script)) throw new ArgumentException("nothing to run");
+        return new ExecArgs(vm, admin, json, timeout, script, scriptFile);
     }
 
     internal sealed record UiArgsResult(string Vm, string[] Args, bool Json, int Timeout, bool Help = false);
