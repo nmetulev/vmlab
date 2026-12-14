@@ -18,6 +18,7 @@ static partial class Client
         NotInstalled,
         Stopped,
         StartPending,
+        StopPending,
         Running,
         Unknown,
     }
@@ -71,7 +72,7 @@ static partial class Client
     {
         var pid = ServerPid(pipe);
         if (pid == 0 || pid != ServicePid(service))
-            throw new InvalidOperationException($"something other than the vmlab service (process {pid}) is answering on \\\\.\\pipe\\{PipeName}, so vmlab won't send it anything. Restart the service: sc start vmlab");
+            throw new InvalidOperationException($"something other than the vmlab service (process {pid}) is answering on \\\\.\\pipe\\{PipeName}, so vmlab won't send it anything. Restart the service: net start vmlab");
     }
 
     internal static uint ServerPid(PipeStream pipe) => GetNamedPipeServerProcessId(pipe.SafePipeHandle, out var pid) ? pid : 0;
@@ -91,45 +92,37 @@ static partial class Client
 
     internal static ServiceState MapScmState(uint currentState) => currentState switch
     {
-        1 or 3 or 6 or 7 => ServiceState.Stopped,
+        1 => ServiceState.Stopped,
         2 or 5 => ServiceState.StartPending,
+        3 => ServiceState.StopPending,
         4 => ServiceState.Running,
         _ => ServiceState.Unknown,
     };
 
-    internal static ServiceState QueryServiceState(string name)
+    static (ServiceState State, uint Pid) QueryService(string name)
     {
         var scm = OpenSCManagerW(null, null, 1 /* SC_MANAGER_CONNECT */);
-        if (scm == 0) return ServiceState.Unknown;
+        if (scm == 0) return (ServiceState.Unknown, 0);
         try
         {
             var svc = OpenServiceW(scm, name, 4 /* SERVICE_QUERY_STATUS */);
             if (svc == 0)
-                return Marshal.GetLastPInvokeError() == ErrorServiceDoesNotExist ? ServiceState.NotInstalled : ServiceState.Unknown;
+                return (Marshal.GetLastPInvokeError() == ErrorServiceDoesNotExist ? ServiceState.NotInstalled : ServiceState.Unknown, 0);
             try
             {
-                return QueryServiceStatusEx(svc, 0, out var s, (uint)Marshal.SizeOf<ServiceStatusProcess>(), out _)
-                    ? MapScmState(s.CurrentState)
-                    : ServiceState.Unknown;
+                if (!QueryServiceStatusEx(svc, 0, out var s, (uint)Marshal.SizeOf<ServiceStatusProcess>(), out _))
+                    return (ServiceState.Unknown, 0);
+                var state = MapScmState(s.CurrentState);
+                return (state, state == ServiceState.Running ? s.ProcessId : 0);
             }
             finally { CloseServiceHandle(svc); }
         }
         finally { CloseServiceHandle(scm); }
     }
 
-    static uint ServicePid(string name)
-    {
-        var scm = OpenSCManagerW(null, null, 1 /* SC_MANAGER_CONNECT */);
-        if (scm == 0) return 0;
-        try
-        {
-            var svc = OpenServiceW(scm, name, 4 /* SERVICE_QUERY_STATUS */);
-            if (svc == 0) return 0;
-            try { return QueryServiceStatusEx(svc, 0, out var s, (uint)Marshal.SizeOf<ServiceStatusProcess>(), out _) && s.CurrentState == 4 /* running */ ? s.ProcessId : 0; }
-            finally { CloseServiceHandle(svc); }
-        }
-        finally { CloseServiceHandle(scm); }
-    }
+    internal static ServiceState QueryServiceState(string name) => QueryService(name).State;
+
+    static uint ServicePid(string name) => QueryService(name).Pid;
 
     [StructLayout(LayoutKind.Sequential)]
     struct ServiceStatusProcess { public uint ServiceType, CurrentState, ControlsAccepted, Win32ExitCode, ServiceSpecificExitCode, CheckPoint, WaitHint, ProcessId, ServiceFlags; }

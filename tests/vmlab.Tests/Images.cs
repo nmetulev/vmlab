@@ -1056,7 +1056,7 @@ public class Images
                 $errs = $null
                 $ast = [Management.Automation.Language.Parser]::ParseFile('{{corePath}}', [ref]$null, [ref]$errs)
                 if ($errs.Count -ne 0) { throw "parse errors: $($errs.Count)" }
-                foreach ($fnName in 'Read-Images', 'Test-StandbyEnabled', 'Get-ImageFileIdentity', 'Get-ExpectedStandbyNote', 'Get-VmMemoryConfig', 'Invoke-Request') {
+                foreach ($fnName in 'Read-Images', 'Test-IsArm64', 'Format-NoImagesError', 'Format-UnknownImageError', 'Format-MissingImageError', 'Test-StandbyEnabled', 'Get-ImageFileIdentity', 'Get-ExpectedStandbyNote', 'Get-VmMemoryConfig', 'Invoke-Request') {
                   $fn = $ast.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $fnName }, $true)
                   if ($fn) { . ([scriptblock]::Create($fn.Extent.Text)) }
                 }
@@ -1742,14 +1742,18 @@ public class Images
         var sharedCfg = new Config { AllowedSids = [alice, bob], DefaultImage = "default" };
         sharedCfg.Images["default"] = new ImageInfo { File = "default.vhdx", Password = "old", Owner = alice };
         sharedCfg.Images["alice-img"] = new ImageInfo { File = "alice-img.vhdx", Password = "old", Owner = alice };
-        // Non-admin still cannot replace machine-wide default or another user's image on a shared PC even if file is missing.
+        sharedCfg.Images["legacy-img"] = new ImageInfo { File = "legacy-img.vhdx", Password = "old", Owner = null };
+        // Non-admin still cannot replace machine-wide default, another user's image, or a legacy null-owner image on a shared PC even if file is missing.
         Assert.Throws<UnauthorizedAccessException>(() =>
             ImageBuilder.AuthorizeImageAdd(sharedCfg, eval: true, hasSource: false, "default", force: false, alice, isAdmin: false, osArch: Architecture.X64, fileExists: _ => false));
         Assert.Throws<UnauthorizedAccessException>(() =>
             ImageBuilder.AuthorizeImageAdd(sharedCfg, eval: true, hasSource: false, "alice-img", force: false, bob, isAdmin: false, osArch: Architecture.X64, fileExists: _ => false));
-        // Owner can repair their own custom missing image, and admin can repair default, without --force.
+        Assert.Throws<UnauthorizedAccessException>(() =>
+            ImageBuilder.AuthorizeImageAdd(sharedCfg, eval: true, hasSource: false, "legacy-img", force: false, alice, isAdmin: false, osArch: Architecture.X64, fileExists: _ => false));
+        // Owner can repair their own custom missing image, and admin can repair default or legacy, without --force.
         ImageBuilder.AuthorizeImageAdd(sharedCfg, eval: true, hasSource: false, "alice-img", force: false, alice, isAdmin: false, osArch: Architecture.X64, fileExists: _ => false);
         ImageBuilder.AuthorizeImageAdd(sharedCfg, eval: true, hasSource: false, "default", force: false, bob, isAdmin: true, osArch: Architecture.X64, fileExists: _ => false);
+        ImageBuilder.AuthorizeImageAdd(sharedCfg, eval: true, hasSource: false, "legacy-img", force: false, bob, isAdmin: true, osArch: Architecture.X64, fileExists: _ => false);
 
         var dir = Directory.CreateTempSubdirectory("vmlab-stale-repair-").FullName;
         try
@@ -1778,6 +1782,23 @@ public class Images
             Assert.False(File.Exists(newImgWithVm));
             Assert.False(File.Exists(target));
             Assert.Equal("old", singleCfg.Images["default"].Password);
+
+            // 2b. On a shared PC, another user's referencing VM under force=false throws UnauthorizedAccessException without leaking its name.
+            var newImgOtherUserVm = Path.Combine(dir, ".alice-img.othervm.tmp.vhdx");
+            File.WriteAllText(newImgOtherUserVm, "rebuilt-bytes");
+            var otherVmEx = Assert.Throws<UnauthorizedAccessException>(() =>
+                ImageBuilder.SwapImage(
+                    "alice-img", newImgOtherUserVm, new ImageInfo { File = "alice-img.vhdx", Password = "new-pw", Owner = alice },
+                    force: false, allowReplace: true, callerSid: alice, isAdmin: false, imagesDir: dir,
+                    loadConfig: () => sharedCfg,
+                    updateConfig: change => { change(sharedCfg); return sharedCfg; },
+                    getVmlabVms: _ => [new ImageBuilder.VmOwnerInfo(Guid.NewGuid(), "secret-bob-vm", bob)],
+                    getStandbyVms: _ => [],
+                    removeVm: (id, sb) => removed.Add((id, sb))));
+            Assert.Contains("another user", otherVmEx.Message);
+            Assert.DoesNotContain("secret-bob-vm", otherVmEx.Message);
+            Assert.Empty(removed);
+            Assert.False(File.Exists(newImgOtherUserVm));
 
             // 3. Stale entry with 0 user VMs succeeds without --force, cleaning up any stale standby VMs.
             var newImgOk = Path.Combine(dir, ".default.ok.tmp.vhdx");
@@ -1813,6 +1834,46 @@ public class Images
             Assert.Contains("--force", existingEx.Message);
             Assert.Equal("rebuilt-bytes", File.ReadAllText(target));
             Assert.False(File.Exists(newImgExisting));
+
+            // 5. v0.4 master.vhdx -> default.vhdx filename mismatch: existing master.vhdx refuses without --force,
+            // while missing master.vhdx repairs cleanly into default.vhdx without --force.
+            var legacyDir = Directory.CreateTempSubdirectory("vmlab-v04-repair-").FullName;
+            try
+            {
+                var v04Cfg = new Config { AllowedSids = [alice], DefaultImage = "default" };
+                v04Cfg.Images["default"] = new ImageInfo { File = "master.vhdx", Password = "old-v04", Owner = null };
+
+                var masterFile = Path.Combine(legacyDir, "master.vhdx");
+                File.WriteAllText(masterFile, "master-present");
+                var attemptPresent = Path.Combine(legacyDir, ".default.present.tmp.vhdx");
+                File.WriteAllText(attemptPresent, "new-default");
+                Assert.Throws<InvalidOperationException>(() =>
+                    ImageBuilder.SwapImage(
+                        "default", attemptPresent, new ImageInfo { File = "default.vhdx", Password = "new-v04", Owner = alice },
+                        force: false, allowReplace: true, callerSid: alice, isAdmin: false, imagesDir: legacyDir,
+                        loadConfig: () => v04Cfg,
+                        updateConfig: change => { change(v04Cfg); return v04Cfg; },
+                        getVmlabVms: _ => [],
+                        getStandbyVms: _ => [],
+                        removeVm: (_, _) => { }));
+                Assert.True(File.Exists(masterFile));
+                Assert.False(File.Exists(Path.Combine(legacyDir, "default.vhdx")));
+
+                File.Delete(masterFile);
+                var attemptMissing = Path.Combine(legacyDir, ".default.missing.tmp.vhdx");
+                File.WriteAllText(attemptMissing, "repaired-default");
+                ImageBuilder.SwapImage(
+                    "default", attemptMissing, new ImageInfo { File = "default.vhdx", Password = "new-v04", Owner = alice },
+                    force: false, allowReplace: true, callerSid: alice, isAdmin: false, imagesDir: legacyDir,
+                    loadConfig: () => v04Cfg,
+                    updateConfig: change => { change(v04Cfg); return v04Cfg; },
+                    getVmlabVms: _ => [],
+                    getStandbyVms: _ => [],
+                    removeVm: (_, _) => { });
+                Assert.Equal("default.vhdx", v04Cfg.Images["default"].File);
+                Assert.Equal("repaired-default", File.ReadAllText(Path.Combine(legacyDir, "default.vhdx")));
+            }
+            finally { Directory.Delete(legacyDir, true); }
         }
         finally { Directory.Delete(dir, true); }
     }

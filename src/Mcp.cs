@@ -160,11 +160,11 @@ static partial class Mcp
         catch (Exception e) { return ($"Error: {e.Message}", true, result); }
     }
 
-    [GeneratedRegex(@"\bvmlab (start|stop|reset|rm)\b")]
+    [GeneratedRegex(@"\bvmlab (?:image list|(start|stop|reset|rm|list|new))\b")]
     private static partial Regex CliVerbRx();
 
     internal static string FormatError(string error) =>
-        CliVerbRx().Replace(error, m => "vm_" + m.Groups[1].Value);
+        CliVerbRx().Replace(error, m => m.Groups[1].Success ? "vm_" + m.Groups[1].Value : "vm_images");
 
     // Plain text for the model to read; isError carries the machine-readable outcome.
     internal static (string, bool) Format(string tool, JsonObject a, JsonObject r)

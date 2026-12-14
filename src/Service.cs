@@ -227,8 +227,9 @@ sealed partial class PipeServer : BackgroundService
         }
         if (verb == "image-rm")
         {
-            ValidateImageRemove(Config.Load(), image, owner, admin);
+            bool expectMissing = ValidateImageRemove(Config.Load(), image, owner, admin);
             args.AddRange(["-Image", image!]);
+            if (expectMissing) args.AddRange(["-ExpectMissing", "true"]);
         }
         int timeout = Math.Clamp(req["timeout"]?.GetValue<int>() ?? 600, 10, 3600);
         var stage = Path.Combine(_tmp, Guid.NewGuid().ToString("N"));
@@ -546,37 +547,46 @@ sealed partial class PipeServer : BackgroundService
     {
         bool arm64 = isArm64 ?? Help.IsArm64();
         var exists = fileExists ?? File.Exists;
-        if (cfg.Images.Count == 0)
-            throw new ArgumentException(Errors.NoBaseImages(arm64));
         var targetName = requestedImage ?? cfg.DefaultImage;
-        if (!cfg.Images.TryGetValue(targetName, out var info))
-            throw new ArgumentException(Errors.UnknownImage(targetName, cfg.Images.Keys, arm64));
+        var info = cfg.Image(targetName, arm64);
         if (!exists(info.Path))
         {
             var others = cfg.Images
                 .Where(kv => !kv.Key.Equals(targetName, StringComparison.OrdinalIgnoreCase) && exists(kv.Value.Path))
                 .Select(kv => kv.Key)
                 .ToArray();
-            throw new InvalidOperationException(Errors.MissingImageFile(targetName, info.Path, others, arm64));
+            bool isDefault = string.Equals(targetName, cfg.DefaultImage, StringComparison.OrdinalIgnoreCase);
+            bool hasOtherEntries = cfg.Images.Keys.Any(k => !k.Equals(targetName, StringComparison.OrdinalIgnoreCase));
+            throw new InvalidOperationException(Errors.MissingImageFile(targetName, info.Path, others, arm64, isDefault: isDefault, hasOtherEntries: hasOtherEntries));
         }
     }
 
-    internal static void ValidateImageRemove(Config cfg, string? image, string owner, bool admin, Func<string, bool>? fileExists = null, bool? isArm64 = null)
+    // Returns true when removing the sole default image only because its disk file is missing, so vmlab-core.ps1
+    // refuses to delete the file if it reappeared on disk before removal.
+    internal static bool ValidateImageRemove(Config cfg, string? image, string owner, bool admin, Func<string, bool>? fileExists = null, bool? isArm64 = null)
     {
+        bool arm64 = isArm64 ?? Help.IsArm64();
         var name = image ?? throw new ArgumentException("missing image");
-        var info = cfg.Image(name, isArm64);
+        var info = cfg.Image(name, arm64);
         var exists = fileExists ?? File.Exists;
         bool isDefault = string.Equals(name, cfg.DefaultImage, StringComparison.OrdinalIgnoreCase);
         bool canRemoveBrokenOnlyDefault = isDefault && cfg.Images.Count == 1 && !exists(info.Path);
         if (isDefault && !canRemoveBrokenOnlyDefault)
         {
-            var others = cfg.Images.Keys.Where(k => !k.Equals(name, StringComparison.OrdinalIgnoreCase)).ToArray();
-            throw new ArgumentException(Errors.DefaultImageCannotBeRemoved(name, others));
+            var validOthers = cfg.Images
+                .Where(kv => !kv.Key.Equals(name, StringComparison.OrdinalIgnoreCase) && exists(kv.Value.Path))
+                .Select(kv => kv.Key)
+                .ToArray();
+            var others = validOthers.Length > 0
+                ? validOthers
+                : cfg.Images.Keys.Where(k => !k.Equals(name, StringComparison.OrdinalIgnoreCase)).ToArray();
+            throw new ArgumentException(Errors.DefaultImageCannotBeRemoved(name, others, arm64));
         }
         if (canRemoveBrokenOnlyDefault && !admin && !ImageBuilder.IsSingleUserForCaller(cfg, owner))
             throw new UnauthorizedAccessException("on a shared multi-user PC, removing the machine-wide default image requires an elevated administrator terminal");
         if (!ImageBuilder.CanModifyImage(cfg, info, owner, admin))
             throw new UnauthorizedAccessException($"image '{name}' was made by another user; only they or an administrator (elevated) can delete it");
+        return canRemoveBrokenOnlyDefault;
     }
 
     internal static void ApplyImageDefault(Config c, string? image, string owner, bool admin)
