@@ -432,7 +432,7 @@ static partial class ImageBuilder
         "for ($i=0; $i -lt 64 -and $c; $i++) { $p=(Get-VHD -Path $c -EA SilentlyContinue).ParentPath; if (-not $p) { break }; $pf=[IO.Path]::GetFullPath($p); if ($pf -ieq $t) { $m=$true; $r=$true; break }; if ($pf.StartsWith($imgDir,'OrdinalIgnoreCase')) { $r=$true; break }; $c=$p }; " +
         "if ($m) { \"M:$($_.Id)|$($_.Name)|$($_.Notes)\" } elseif (-not $r) { \"U:$($_.Name)\" } }";
 
-    internal static VmOwnerInfo[] VmlabVmsWithOwners(string imageFile, string? imagesDir = null, Func<string, Dictionary<string, string>, string>? runPs = null)
+    internal static VmOwnerInfo[] VmlabVmsWithOwners(string imageFile, string? imagesDir = null, Func<string, Dictionary<string, string>, string>? runPs = null, string? displayName = null)
     {
         var dir = imagesDir ?? Paths.Images;
         var lines = (runPs ?? Setup.RunPsWithEnv)(
@@ -441,7 +441,7 @@ static partial class ImageBuilder
             .Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
         var unknown = lines.Where(l => l.StartsWith("U:")).Select(l => l[2..]).ToArray();
         if (unknown.Length > 0)
-            throw new InvalidOperationException($"can't tell which image VM(s) use ({string.Join(", ", unknown)}); delete or fix them before replacing '{imageFile}'");
+            throw new InvalidOperationException($"can't tell which image VM(s) use ({string.Join(", ", unknown)}); delete or fix them before replacing '{displayName ?? imageFile}'");
         return ParseVmOwnerLines(lines.Where(l => l.StartsWith("M:")).Select(l => l[2..]));
     }
 
@@ -499,7 +499,8 @@ static partial class ImageBuilder
         bool isAdmin,
         Action<string>? progress,
         Action<Action, CancellationToken>? runSwapExclusive,
-        CancellationToken cancel)
+        CancellationToken cancel,
+        Action<Action, CancellationToken>? runSwapShared = null)
     {
         using var one = Setup.OneAtATime();
         Setup.AssertDataDirTrusted();
@@ -513,13 +514,15 @@ static partial class ImageBuilder
         bool repairingMissingFile = hadImageBeforeBuild && !File.Exists(existing!.Path);
         if (!hadImageBeforeBuild)
         {
-            var targetPath = Path.Combine(Paths.Images, $"{imageName}.vhdx");
-            if (File.Exists(targetPath))
+            var plainFile = $"{imageName}.vhdx";
+            var targetPath = Path.Combine(Paths.Images, plainFile);
+            bool claimedByOther = initialCfg.Images.Values.Any(i => string.Equals(i.File, plainFile, StringComparison.OrdinalIgnoreCase));
+            if (!claimedByOther && File.Exists(targetPath))
                 throw new InvalidOperationException($"unregistered file already exists at {targetPath}. Delete or move it first, then try again.");
         }
         else
         {
-            var existingVms = VmlabVmsWithOwners(oldFile!);
+            var existingVms = VmlabVmsWithOwners(oldFile!, displayName: imageName);
             AuthorizeVmDeletionForReplace(imageName, existingVms, force, callerSid, isAdmin, existingFileMissing: repairingMissingFile);
             if (repairingMissingFile && !force)
                 progress?.Invoke($"Replacing broken image entry '{imageName}' (its previous disk file was missing)");
@@ -634,8 +637,14 @@ static partial class ImageBuilder
             }
             else
             {
-                cancel.ThrowIfCancellationRequested();
-                finalCfg = SwapImage(imageName, newImage, info, force: false, allowReplace: false, callerSid: callerSid, isAdmin: isAdmin, cancel: cancel);
+                void DoAdd()
+                {
+                    cancel.ThrowIfCancellationRequested();
+                    finalCfg = SwapImage(imageName, newImage, info, force: false, allowReplace: false, callerSid: callerSid, isAdmin: isAdmin, cancel: cancel);
+                }
+
+                if (runSwapShared is not null) runSwapShared(DoAdd, cancel);
+                else DoAdd();
             }
 
             committed = true;
@@ -680,11 +689,156 @@ static partial class ImageBuilder
         return p.ExitCode;
     }
 
+    internal static void SetReadOnly(string path)
+    {
+        var attrs = File.GetAttributes(path);
+        if (!attrs.HasFlag(FileAttributes.ReadOnly))
+            File.SetAttributes(path, attrs | FileAttributes.ReadOnly);
+    }
+
+    internal static string ChooseImageFileName(
+        string name,
+        string imagesDir,
+        string? existingFile,
+        bool allowReusePlainName,
+        IReadOnlySet<string>? registeredFiles = null)
+    {
+        bool IsTaken(string candidate) =>
+            string.Equals(existingFile, candidate, StringComparison.OrdinalIgnoreCase)
+            || (registeredFiles is not null && registeredFiles.Contains(candidate))
+            || File.Exists(Path.Combine(imagesDir, candidate));
+
+        var plain = $"{name}.vhdx";
+        if (allowReusePlainName && !IsTaken(plain))
+            return plain;
+        while (true)
+        {
+            var candidate = $"{name}-{Guid.NewGuid().ToString("N")[..8]}.vhdx";
+            if (!IsTaken(candidate))
+                return candidate;
+        }
+    }
+
+    static HashSet<string> RegisteredFiles(Config c) =>
+        new(c.Images.Values.Select(i => i.File), StringComparer.OrdinalIgnoreCase);
+
+    static string WritePendingCommitMarker(string imagesDir, string finalFile, string? oldFile)
+    {
+        var marker = Path.Combine(imagesDir, $".commit.{Guid.NewGuid():N}.pending");
+        var lines = oldFile is not null && !string.Equals(oldFile, finalFile, StringComparison.OrdinalIgnoreCase)
+            ? new[] { finalFile, oldFile }
+            : new[] { finalFile };
+        File.WriteAllLines(marker, lines);
+        return marker;
+    }
+
+    // Single crash-safe service-side image commit path used by both image-add and image-save:
+    // 1. Inside updateConfig (holding Global\vmlab-config), validates invariants, ensures chosenFile is not
+    //    referenced by any registered image or present on disk, writes a .commit.<guid>.pending marker, moves
+    //    stagedPath -> finalPath, marks finalPath IsReadOnly = true, and updates Config.
+    // 2. Config.Update flushes config.json.<guid>.tmp to disk and atomically renames it over config.json.
+    // 3. Only AFTER config.json commits, deletes the previous unreferenced VHDX and the pending marker.
+    // A crash at any point leaves config.json pointing to an intact, read-only VHDX (either old or new).
+    internal static Config CommitStagedImage(
+        string stagedPath,
+        string imagesDir,
+        Func<Action<Config>, Config> updateConfig,
+        Func<Config, (string FinalFile, string? OldFile, Action<Config, string> Apply)> prepareCommit)
+    {
+        string? finalFile = null, oldFile = null, finalPath = null, pendingMarker = null;
+        bool moved = false;
+        try
+        {
+            if (!File.Exists(stagedPath))
+                throw new FileNotFoundException($"staged image file not found: {stagedPath}");
+
+            var updated = updateConfig(c =>
+            {
+                var (chosenFile, previousFile, apply) = prepareCommit(c);
+                if (c.Images.Values.Any(i => string.Equals(i.File, chosenFile, StringComparison.OrdinalIgnoreCase)))
+                    throw new InvalidOperationException($"backing file '{chosenFile}' is already registered to another image.");
+                var chosenPath = Path.Combine(imagesDir, chosenFile);
+                if (File.Exists(chosenPath))
+                    throw new InvalidOperationException($"unregistered file already exists at {chosenPath}. Delete or move it first, then try again.");
+
+                finalFile = chosenFile;
+                oldFile = previousFile;
+                finalPath = chosenPath;
+                pendingMarker = WritePendingCommitMarker(imagesDir, chosenFile, previousFile);
+                File.Move(stagedPath, chosenPath);
+                moved = true;
+                SetReadOnly(chosenPath);
+                apply(c, chosenFile);
+            });
+
+            string? oldPath = null;
+            bool oldStillReferenced = false;
+            if (oldFile is not null && !string.Equals(oldFile, finalFile, StringComparison.OrdinalIgnoreCase))
+            {
+                oldStillReferenced = updated.Images.Values.Any(i => string.Equals(i.File, oldFile, StringComparison.OrdinalIgnoreCase));
+                if (!oldStillReferenced)
+                {
+                    oldPath = Path.Combine(imagesDir, oldFile);
+                    Setup.TryDelete(oldPath);
+                }
+            }
+            if (pendingMarker is not null && (oldPath is null || oldStillReferenced || !File.Exists(oldPath)))
+                Setup.TryDelete(pendingMarker);
+
+            return updated;
+        }
+        catch
+        {
+            if (moved && finalPath is not null) Setup.TryDelete(finalPath);
+            Setup.TryDelete(stagedPath);
+            if (pendingMarker is not null && (!moved || finalPath is null || !File.Exists(finalPath)))
+                Setup.TryDelete(pendingMarker);
+            throw;
+        }
+    }
+
+    internal static (Config Config, string File) CommitSavedImage(
+        string sourceName,
+        string newName,
+        string stagedPath,
+        string owner,
+        string? imagesDir = null,
+        Func<Action<Config>, Config>? updateConfig = null)
+    {
+        if (!Config.ValidName(newName))
+        {
+            Setup.TryDelete(stagedPath);
+            throw new ArgumentException("image names are 2-40 letters, digits, '.', '_' or '-'");
+        }
+        var dir = imagesDir ?? Paths.Images;
+        string committedFile = "";
+        var updated = CommitStagedImage(
+            stagedPath,
+            dir,
+            updateConfig ?? Config.Update,
+            c =>
+            {
+                if (c.Images.ContainsKey(newName))
+                    throw new InvalidOperationException($"an image named '{newName}' already exists");
+                _ = c.Image(sourceName);
+                var registered = RegisteredFiles(c);
+                var plainFile = $"{newName}.vhdx";
+                // If another image already claims plainFile (e.g. legacy default -> master.vhdx), pick a unique name;
+                // otherwise keep plainFile so CommitStagedImage rejects any unregistered file on disk.
+                var chosenFile = registered.Contains(plainFile)
+                    ? ChooseImageFileName(newName, dir, existingFile: null, allowReusePlainName: false, registeredFiles: registered)
+                    : plainFile;
+                committedFile = chosenFile;
+                return (chosenFile, null, (cfg, file) => PipeServer.RecordSavedImage(cfg, sourceName, newName, file, owner));
+            });
+        return (updated, committedFile);
+    }
+
     // Atomically commits a newly built image into Paths.Images and config.json.
     // When allowReplace is false (adding a new name), everything runs under Config.Update without touching existing VMs.
-    // When allowReplace is true (replacing with --force), verifies owner/admin rules and cancellation, removes standbys
-    // (skipping standby mutex re-acquisition since caller holds it) and matching user VMs, swaps the VHDX with .old
-    // backup rollback, and updates config.json.
+    // When allowReplace is true (replacing with --force or repairing a missing disk), verifies owner/admin rules and
+    // cancellation, removes standbys and matching user VMs, publishes the new VHDX under a unique permanent filename
+    // marked IsReadOnly = true, commits config.json atomically, and only then removes the previous unreferenced VHDX.
     internal static Config SwapImage(
         string name,
         string newImage,
@@ -704,39 +858,37 @@ static partial class ImageBuilder
     {
         loadConfig ??= Config.Load;
         updateConfig ??= Config.Update;
-        getVmlabVms ??= f => VmlabVmsWithOwners(f);
+        getVmlabVms ??= f => VmlabVmsWithOwners(f, displayName: name);
         getStandbyVms ??= Setup.StandbyVms;
         removeVm ??= (id, sb) => Setup.RemoveVmById(id, sb, alreadyHoldsStandbyLock: sb);
         var exists = fileExists ?? File.Exists;
-        string PathOf(ImageInfo i) => imagesDir is not null ? Path.Combine(imagesDir, i.File) : i.Path;
-        var target = PathOf(info);
+        var dir = imagesDir ?? Paths.Images;
+        string PathOf(ImageInfo i) => Path.Combine(dir, i.File);
 
         if (!allowReplace)
         {
-            bool moved = false;
-            try
-            {
-                cancel.ThrowIfCancellationRequested();
-                return updateConfig(c =>
+            cancel.ThrowIfCancellationRequested();
+            var requestedFile = string.IsNullOrWhiteSpace(info.File) ? $"{name}.vhdx" : info.File;
+            return CommitStagedImage(
+                newImage,
+                dir,
+                updateConfig,
+                c =>
                 {
                     if (!isAdmin && !IsSingleUserForCaller(c, callerSid) && (c.Images.Count == 0 || string.Equals(name, c.DefaultImage, StringComparison.OrdinalIgnoreCase)))
                         throw new UnauthorizedAccessException("on a shared multi-user PC, creating the machine-wide default image requires an elevated administrator terminal.");
                     if (c.Images.ContainsKey(name))
                         throw new InvalidOperationException($"image '{name}' was created while the build was running. Nothing was changed; pass --force to replace it.");
-                    if (File.Exists(target))
-                        throw new InvalidOperationException($"unregistered file already exists at {target}. Delete or move it first, then try again.");
-                    File.Move(newImage, target);
-                    moved = true;
-                    c.Images[name] = info;
-                    if (!c.Images.ContainsKey(c.DefaultImage) && (isAdmin || IsSingleUserForCaller(c, callerSid))) c.DefaultImage = name;
+                    var registered = RegisteredFiles(c);
+                    var chosenFile = registered.Contains(requestedFile)
+                        ? ChooseImageFileName(name, dir, existingFile: null, allowReusePlainName: false, registeredFiles: registered)
+                        : requestedFile;
+                    return (chosenFile, null, (cfg, file) =>
+                    {
+                        cfg.Images[name] = info with { File = file };
+                        if (!cfg.Images.ContainsKey(cfg.DefaultImage) && (isAdmin || IsSingleUserForCaller(cfg, callerSid))) cfg.DefaultImage = name;
+                    });
                 });
-            }
-            catch
-            {
-                if (moved) Setup.TryDelete(target);
-                Setup.TryDelete(newImage);
-                throw;
-            }
         }
 
         cancel.ThrowIfCancellationRequested();
@@ -786,55 +938,55 @@ static partial class ImageBuilder
                 throw new InvalidOperationException($"couldn't delete {string.Join(", ", left)}; the old image is still in place.");
             }
         }
-        else if (File.Exists(target))
+        else
         {
-            Setup.TryDelete(newImage);
-            throw new InvalidOperationException($"unregistered file already exists at {target}. Delete or move it first, then try again.");
+            var plainTarget = Path.Combine(dir, string.IsNullOrWhiteSpace(info.File) ? $"{name}.vhdx" : info.File);
+            if (File.Exists(plainTarget))
+            {
+                Setup.TryDelete(newImage);
+                throw new InvalidOperationException($"unregistered file already exists at {plainTarget}. Delete or move it first, then try again.");
+            }
         }
 
-        var oldPath = before is not null ? PathOf(before) : null;
-        var backup = target + ".old";
-        Setup.TryDelete(backup);
-        if (oldPath is not null && File.Exists(oldPath))
-        {
-            File.SetAttributes(oldPath, FileAttributes.Normal);
-            File.Move(oldPath, backup);
-        }
-        string? defaultBefore = null;
-        bool movedReplace = false;
-        try
-        {
-            File.Move(newImage, target);
-            movedReplace = true;
-            var updated = updateConfig(c =>
+        return CommitStagedImage(
+            newImage,
+            dir,
+            updateConfig,
+            c =>
             {
                 if (!isAdmin && !IsSingleUserForCaller(c, callerSid) && string.Equals(name, c.DefaultImage, StringComparison.OrdinalIgnoreCase))
                     throw new UnauthorizedAccessException("on a shared multi-user PC, replacing the machine-wide default image requires an elevated administrator terminal.");
                 c.Images.TryGetValue(name, out var nowBefore);
                 if (!string.Equals(nowBefore?.File, before?.File, StringComparison.OrdinalIgnoreCase))
                     throw new InvalidOperationException($"image '{name}' changed while the build was running. Nothing was changed; try again.");
-                defaultBefore = c.DefaultImage;
-                c.Images[name] = info;
-                if (!c.Images.ContainsKey(c.DefaultImage) && (isAdmin || IsSingleUserForCaller(c, callerSid))) c.DefaultImage = name;
-            });
-            Setup.TryDelete(backup);
-            return updated;
-        }
-        catch
-        {
-            if (movedReplace) Setup.TryDelete(target);
-            if (File.Exists(backup)) File.Move(backup, oldPath!);
-            if (defaultBefore is not null)
-            {
-                updateConfig(c =>
+
+                var registered = RegisteredFiles(c);
+                bool oldExistsOnDisk = before is not null && exists(PathOf(before));
+                string chosenFile;
+                if (before is null)
                 {
-                    if (before is not null) c.Images[name] = before; else c.Images.Remove(name);
-                    c.DefaultImage = defaultBefore;
+                    var requestedFile = string.IsNullOrWhiteSpace(info.File) ? $"{name}.vhdx" : info.File;
+                    chosenFile = registered.Contains(requestedFile)
+                        ? ChooseImageFileName(name, dir, existingFile: null, allowReusePlainName: false, registeredFiles: registered)
+                        : requestedFile;
+                }
+                else if (!oldExistsOnDisk)
+                {
+                    // Pass before.File as existingFile so missing-disk repair never overwrites the currently
+                    // referenced filename before Config.Save commits (while still allowing master.vhdx -> default.vhdx).
+                    chosenFile = ChooseImageFileName(name, dir, existingFile: before.File, allowReusePlainName: true, registeredFiles: registered);
+                }
+                else
+                {
+                    chosenFile = ChooseImageFileName(name, dir, existingFile: before.File, allowReusePlainName: false, registeredFiles: registered);
+                }
+
+                return (chosenFile, before?.File, (cfg, file) =>
+                {
+                    cfg.Images[name] = info with { File = file };
+                    if (!cfg.Images.ContainsKey(cfg.DefaultImage) && (isAdmin || IsSingleUserForCaller(cfg, callerSid))) cfg.DefaultImage = name;
                 });
-            }
-            Setup.TryDelete(newImage);
-            throw;
-        }
+            });
     }
 
     const uint GENERIC_READ = 0x80000000;

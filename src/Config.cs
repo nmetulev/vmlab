@@ -1,5 +1,6 @@
 using System.Security.AccessControl;
 using System.Security.Principal;
+using System.Text;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 
@@ -18,7 +19,7 @@ static class Paths
 // One base image: its file in Paths.Images, the password of its admin account (adminUser: 'vmlab-admin' on newly built
 // images, defaulting to 'vmlab' for older single-account images), when it expires if it is Microsoft's Windows
 // evaluation (yyyy-MM-dd), which Windows it is (filled in when the first VM starts), and who made it.
-sealed class ImageInfo
+sealed record ImageInfo
 {
     public const string LegacyAdminUser = "vmlab";
     public const string CurrentAdminUser = "vmlab-admin";
@@ -56,24 +57,27 @@ sealed partial class Config
     internal static Mutex CreateAdminMutex(string name) =>
         MutexAcl.Create(false, name, out _, AdminMutexSecurity());
 
-    static T WithConfigLock<T>(Func<T> action)
+    static T WithConfigLock<T>(Func<T> action, string? mutexName)
     {
         lock (Lock)
         {
             Mutex? m = null;
             bool locked = false;
-            try
+            if (!string.IsNullOrEmpty(mutexName))
             {
-                m = CreateAdminMutex(@"Global\vmlab-config");
-                try { locked = m.WaitOne(15_000); }
-                catch (AbandonedMutexException) { locked = true; }
-                if (!locked) throw new TimeoutException("timed out waiting for config lock");
-            }
-            catch (UnauthorizedAccessException)
-            {
-                // Unprivileged read-only caller or test: fall back to process-local lock.
-                m?.Dispose();
-                m = null;
+                try
+                {
+                    m = CreateAdminMutex(mutexName);
+                    try { locked = m.WaitOne(15_000); }
+                    catch (AbandonedMutexException) { locked = true; }
+                    if (!locked) throw new TimeoutException("timed out waiting for config lock");
+                }
+                catch (UnauthorizedAccessException)
+                {
+                    // Unprivileged read-only caller or test: fall back to process-local lock.
+                    m?.Dispose();
+                    m = null;
+                }
             }
             try { return action(); }
             finally
@@ -84,14 +88,19 @@ sealed partial class Config
         }
     }
 
-    public static Config Load()
+    public static Config Load() => Load(Paths.ConfigFile);
+
+    internal static Config Load(string configFile)
     {
         for (int i = 0; i < 3; i++)
         {
             try
             {
-                if (!System.IO.File.Exists(Paths.ConfigFile)) return new Config();
-                return Parse(System.IO.File.ReadAllText(Paths.ConfigFile));
+                if (!System.IO.File.Exists(configFile)) return new Config();
+                // Open with FileShare.Delete so concurrent readers never block atomic File.Move in Config.Save on Windows.
+                using var fs = new FileStream(configFile, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                using var sr = new StreamReader(fs);
+                return Parse(sr.ReadToEnd());
             }
             catch (IOException) when (i < 2) { Thread.Sleep(50); }
         }
@@ -146,20 +155,36 @@ sealed partial class Config
         return root.ToJsonString(new() { WriteIndented = true });
     }
 
-    public void Save()
+    public void Save() => Save(Paths.ConfigFile);
+
+    internal void Save(string configFile)
     {
-        var tmp = $"{Paths.ConfigFile}.{Guid.NewGuid():N}.tmp";
+        var tmp = $"{configFile}.{Guid.NewGuid():N}.tmp";
         try
         {
-            System.IO.File.WriteAllText(tmp, ToJson());
-            System.IO.File.Move(tmp, Paths.ConfigFile, overwrite: true);
+            using (var fs = new FileStream(tmp, FileMode.Create, FileAccess.Write, FileShare.None))
+            {
+                fs.Write(Encoding.UTF8.GetBytes(ToJson()));
+                fs.Flush(flushToDisk: true);
+            }
+            for (int i = 0; i < 5; i++)
+            {
+                try
+                {
+                    System.IO.File.Move(tmp, configFile, overwrite: true);
+                    break;
+                }
+                catch (Exception e) when (i < 4 && e is IOException or UnauthorizedAccessException) { Thread.Sleep(20); }
+            }
         }
         finally { try { if (System.IO.File.Exists(tmp)) System.IO.File.Delete(tmp); } catch { } }
     }
 
     // Load, change and save in one step across service and setup, so concurrent updates don't overwrite each other.
-    public static Config Update(Action<Config> change) =>
-        WithConfigLock(() => { var c = Load(); change(c); c.Save(); return c; });
+    public static Config Update(Action<Config> change) => Update(Paths.ConfigFile, change, @"Global\vmlab-config");
+
+    internal static Config Update(string configFile, Action<Config> change, string? mutexName = null) =>
+        WithConfigLock(() => { var c = Load(configFile); change(c); c.Save(configFile); return c; }, mutexName);
 
     public ImageInfo Image(string name, bool? isArm64 = null) =>
         Images.TryGetValue(name, out var i) ? i : throw new ArgumentException(
