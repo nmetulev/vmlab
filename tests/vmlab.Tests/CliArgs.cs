@@ -758,6 +758,7 @@ public class CliHelpAndFormatting
             ["standbyEnabled"] = true,
             ["images"] = new JsonArray(
                 new JsonObject { ["name"] = "default", ["evalExpires"] = "2027-03-05" },
+                new JsonObject { ["name"] = "with-tools", ["evalExpires"] = "2026-12-22" },
                 new JsonObject { ["name"] = "old-eval", ["evalExpires"] = "2026-12-01" }),
         };
         var list = new JsonObject
@@ -773,15 +774,16 @@ public class CliHelpAndFormatting
         Assert.Equal("Service:  running (v0.5.0)", lines[0]);
         Assert.Equal("VMs:      1 VM running (4 cores, 2.5/4 GB) (1 sleeping)", lines[1]);
         Assert.Equal("Standby:  ready (default)", lines[2]);
-        Assert.Equal("Images:   2 installed (default: default; see 'vmlab images')", lines[3]);
+        Assert.Equal("Images:   3 installed (default: default; see 'vmlab images')", lines[3]);
         Assert.Equal("", lines[4]);
-        Assert.Contains("Image 'default' eval has 85 days left (until 2027-03-05)", output);
-        Assert.Contains("Renew: vmlab image add --eval --force", output);
-        Assert.Contains("Image 'old-eval' eval expired on 2026-12-01", output);
-        Assert.Contains("Renew: vmlab image add --eval --name old-eval --force", output);
-        Assert.DoesNotContain("CLI is", output);
+        Assert.Contains("Note: Image 'default' uses Windows 11 Enterprise evaluation: 85 days left (until 2027-03-05). Build a new image under another name and reapply any customizations; replacing an image deletes its VMs.", output);
+        Assert.Contains("Note: Image 'with-tools' uses Windows 11 Enterprise evaluation: 12 days left (until 2026-12-22). Build a new image under another name and reapply any customizations; replacing an image deletes its VMs.", output);
+        Assert.Contains("Note: Image 'old-eval' uses Windows 11 Enterprise evaluation: expired on 2026-12-01 (VMs shut down every hour). Build a new image under another name and reapply any customizations; replacing an image deletes its VMs.", output);
+        Assert.DoesNotContain("--force", output);
+        Assert.DoesNotContain("Renew:", output);
+        Assert.DoesNotContain("versions differ", output);
 
-        // L3: Version mismatch adapts to portable binary name; clean status with no eval/mismatch has exactly 4 lines.
+        // Clean status with no eval/mismatch has exactly 4 lines.
         var cleanPing = new JsonObject
         {
             ["version"] = "0.4.0",
@@ -789,9 +791,6 @@ public class CliHelpAndFormatting
             ["images"] = new JsonArray(new JsonObject { ["name"] = "default" }),
         };
         var cleanList = new JsonObject { ["standby"] = "off", ["vms"] = new JsonArray() };
-        var mismatch = Cli.FormatStatus(cleanPing, cleanList, cliVersion: "0.5.0", today: new DateTime(2026, 12, 10), processPath: @"C:\Downloads\vmlab-x64.exe");
-        Assert.Contains(@"Note: CLI is 0.5.0 but service is 0.4.0. Update with: .\vmlab-x64.exe setup", mismatch);
-
         var matched = Cli.FormatStatus(cleanPing, cleanList, cliVersion: "0.4.0", today: new DateTime(2026, 12, 10));
         Assert.Equal(4, matched.Split(Environment.NewLine).Length);
 
@@ -818,7 +817,8 @@ public class CliHelpAndFormatting
             cliVersion: "0.5.0",
             today: new DateTime(2026, 12, 10));
         Assert.Contains("Standby:  preparing (default)", preparing);
-        Assert.Contains("has 1 day left (until 2026-12-11)", preparing);
+        Assert.Contains("1 day left (until 2026-12-11)", preparing);
+        Assert.DoesNotContain("--force", preparing);
 
         var pausedAndDayZero = Cli.FormatStatus(
             new JsonObject { ["version"] = "0.5.0", ["defaultImage"] = "default", ["images"] = new JsonArray(new JsonObject { ["name"] = "default", ["evalExpires"] = "2026-12-10" }) },
@@ -826,6 +826,29 @@ public class CliHelpAndFormatting
             cliVersion: "0.5.0",
             today: new DateTime(2026, 12, 10));
         Assert.Contains("Standby:  paused (<=16 GB RAM; resumes when no VMs are running)", pausedAndDayZero);
-        Assert.Contains("eval expired on 2026-12-10", pausedAndDayZero);
+        Assert.Contains("expired on 2026-12-10 (VMs shut down every hour)", pausedAndDayZero);
+        Assert.DoesNotContain("--force", pausedAndDayZero);
+    }
+
+    [Theory]
+    [InlineData("0.6.0", "0.7.0", @"C:\Downloads\vmlab-x64.exe")]
+    [InlineData("0.7.0", "0.6.0", @"C:\Program Files\vmlab\vmlab.exe")]
+    [InlineData("0.7.0-rc1", "0.7.0", @"C:\Downloads\vmlab-x64.exe")]
+    [InlineData("0.7.0", "0.7.0-rc1", @"C:\Downloads\vmlab-x64.exe")]
+    public void StatusVersionMismatchPrintsNeutralNoteWithoutInvokingBinarySetupCommand(string cliVersion, string serviceVersion, string processPath)
+    {
+        var ping = new JsonObject
+        {
+            ["version"] = serviceVersion,
+            ["defaultImage"] = "default",
+            ["images"] = new JsonArray(new JsonObject { ["name"] = "default" }),
+        };
+        var list = new JsonObject { ["standby"] = "off", ["vms"] = new JsonArray() };
+
+        var output = Cli.FormatStatus(ping, list, cliVersion: cliVersion, today: new DateTime(2026, 12, 10), processPath: processPath);
+        Assert.Contains($"Note: CLI and service versions differ (this CLI is {cliVersion}, service is {serviceVersion}). Run 'setup' from the newer package.", output);
+        Assert.DoesNotContain("Update with:", output);
+        Assert.DoesNotContain(@"vmlab-x64.exe setup", output);
+        Assert.DoesNotContain("vmlab setup", output);
     }
 }

@@ -73,7 +73,7 @@ vmlab image add --source C:\path\to\windows.iso  # x64 or Arm64: your own Window
 
 | Source | Good for | How |
 |---|---|---|
-| **Windows 11 Enterprise evaluation** | Trying `vmlab` and short tests. Free, expires after 90 days, for evaluation only. x64 only. | `vmlab image add --eval` downloads the en-US ISO from Microsoft's [Evaluation Center](https://www.microsoft.com/evalcenter/evaluate-windows-11-enterprise) and verifies Microsoft's published SHA-256 hash. `vmlab status` shows days left. `vmlab image add --eval --force` starts a new 90-day period (deletes VMs using that image). After expiry, Windows shuts down every hour. |
+| **Windows 11 Enterprise evaluation** | Trying `vmlab` and short tests. Free, expires after 90 days, for evaluation only. x64 only. | `vmlab image add --eval` downloads the en-US ISO from Microsoft's [Evaluation Center](https://www.microsoft.com/evalcenter/evaluate-windows-11-enterprise) and verifies Microsoft's published SHA-256 hash. `vmlab status` shows days left. After expiry, Windows shuts down every hour. To start a new 90-day period, build a new `--eval` image under another name and reapply any customizations (replacing an image with `--force` deletes its VMs). |
 | **Visual Studio subscription** | Development and testing, if you have a subscription. | Download a Windows 11 ISO (x64 or Arm64) from [my.visualstudio.com](https://my.visualstudio.com/Downloads), then run `vmlab image add --source <iso>`. |
 | **Organization volume license** | Work use covered by your company's agreement. | Request Windows 11 Enterprise media from your IT team, usually via the [Microsoft 365 admin center](https://admin.microsoft.com). |
 | **Retail Windows 11** | Personal use. Each VM is a separate Windows installation and needs its own license. | Download the [Windows 11 ISO](https://www.microsoft.com/software-download/windows11) or [Arm64 ISO](https://www.microsoft.com/software-download/windows11arm64). |
@@ -128,9 +128,9 @@ Standby defaults to **on** on single-user PCs and **off** on multi-user/shared h
 ## Updating vmlab and rebuilding images
 
 - **Update `vmlab` without touching images:**
-  - If installed via `vmlab.msixbundle`: install the new `vmlab.msixbundle`, then run `vmlab setup` to update the background service (`vmlab status` also reminds you if the CLI is newer than the service). On a shared PC where `C:\Program Files\vmlab` is still in Machine `PATH`, open **vmlab** from the Start Menu or run `& "$env:LOCALAPPDATA\Microsoft\WindowsApps\vmlab.exe" setup` so the new MSIX binary runs instead of the old one.
+  - If installed via `vmlab.msixbundle`: install the new `vmlab.msixbundle`, then run `vmlab setup` to update the background service (`vmlab status` also notes when the CLI and service versions differ). On a shared PC where `C:\Program Files\vmlab` is still in Machine `PATH`, open **vmlab** from the Start Menu or run `& "$env:LOCALAPPDATA\Microsoft\WindowsApps\vmlab.exe" setup` so the new MSIX binary runs instead of the old one.
   - Otherwise: run `irm https://raw.githubusercontent.com/nmetulev/vmlab/main/install.ps1 | iex`, or download the new `.exe` and run `.\vmlab-x64.exe setup`.
-- **Rebuild an image:** Run `vmlab image add --source <file> --force` (or `--eval --force`) with `--name <name>` for any image other than `default`. Rebuilding deletes only the VMs made from that image.
+- **Rebuild an image:** Run `vmlab image add --source <file> --force` (or `--eval --force`) with `--name <name>` for any image other than `default`. Rebuilding replaces the image and deletes only the VMs made from it. To keep a customized or saved image and its VMs, build a new image under another name and reapply your customizations.
 - **Check evaluation expiry:** Run `vmlab status` to see days remaining on an evaluation image.
 
 ## Security and isolation boundaries

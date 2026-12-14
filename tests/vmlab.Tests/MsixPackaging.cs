@@ -490,7 +490,7 @@ public class MsixPackaging
         Assert.Contains("background service", stdout.ToString());
         Assert.DoesNotContain("add 'vmlab' to PATH", stdout.ToString());
 
-        // Packaged WindowsApps path resolves to 'vmlab' in Help.SetupExecutable and Cli.FormatStatus.
+        // Packaged WindowsApps path resolves to 'vmlab' in Help.SetupExecutable and Cli.FormatStatus prints a neutral mismatch note.
         Assert.Equal("vmlab", Help.SetupExecutable(winAppsExe));
 
         var ping = new JsonObject
@@ -501,7 +501,8 @@ public class MsixPackaging
         };
         var list = new JsonObject { ["standby"] = "off", ["vms"] = new JsonArray() };
         var status = Cli.FormatStatus(ping, list, cliVersion: "0.7.0", today: new DateTime(2026, 12, 11), processPath: winAppsExe, osArch: Architecture.X64);
-        Assert.Contains("Note: CLI is 0.7.0 but service is 0.6.0. Update with: vmlab setup", status);
+        Assert.Contains("Note: CLI and service versions differ (this CLI is 0.7.0, service is 0.6.0). Run 'setup' from the newer package.", status);
+        Assert.DoesNotContain("vmlab setup", status);
     }
 
     [Fact]
