@@ -208,7 +208,7 @@ public class GuestHelper
                 $ensureCalls = @($ast.FindAll({ param($a) $a -is [Management.Automation.Language.CommandAst] -and $a.GetCommandName() -eq 'Ensure-Spares' }, $true))
                 $callCounts = @($ensureCalls | ForEach-Object { if ($_.CommandElements.Count -gt 1) { [int]$_.CommandElements[1].Extent.Text } else { -1 } })
 
-                foreach ($fn in 'Start-SpareWorker', 'Ensure-Spares', 'Take-SpareWorker', 'Stop-AllSpares') {
+                foreach ($fn in 'Get-ShortSha256', 'Start-SpareWorker', 'Ensure-Spares', 'Take-SpareWorker', 'Stop-AllSpares') {
                   $def = $ast.Find({ param($a) $a -is [Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq $fn }, $true)
                   . ([scriptblock]::Create($def.Extent.Text))
                 }
@@ -447,6 +447,315 @@ public class GuestHelper
             Assert.Contains("native-out", nativeNz.Stdout);
             Assert.Contains("native-err", nativeNz.Stderr);
             AssertCliParity(nativeNz);
+        }
+        finally
+        {
+            try { Directory.Delete(dir, true); } catch { }
+        }
+    }
+
+    [Fact]
+    public void WorkerOnlyUpdateRefreshesConvergenceHashAndFirstDesktopJobRunsNewWorker()
+    {
+        var corePath = Path.Combine(Ps.Scripts, "vmlab-core.ps1").Replace("'", "''");
+        var helperSrc = Path.Combine(Ps.Scripts, "guest-helper.ps1");
+        var workerSrc = Path.Combine(Ps.Scripts, "job-worker.ps1");
+        var dir = Directory.CreateTempSubdirectory("vmlab-m4-worker-").FullName;
+        try
+        {
+            var tmpHelper = Path.Combine(dir, "guest-helper.ps1");
+            var tmpWorker = Path.Combine(dir, "job-worker.ps1");
+            var jobScript = Path.Combine(dir, "job.ps1");
+            File.Copy(helperSrc, tmpHelper);
+
+            var baseWorker = File.ReadAllText(workerSrc);
+            const string markerAnchor = "if (-not $scriptPath) { exit 0 }";
+            Assert.Contains(markerAnchor, baseWorker);
+            var workerV1 = baseWorker.Replace(markerAnchor, markerAnchor + "\n[Console]::Out.WriteLine('WORKER_VER=v1')");
+            var workerV2 = baseWorker.Replace(markerAnchor, markerAnchor + "\n[Console]::Out.WriteLine('WORKER_VER=v2')");
+            File.WriteAllText(tmpWorker, workerV1, new System.Text.UTF8Encoding(false));
+            File.WriteAllText(jobScript, "[Console]::Out.WriteLine('JOB_BODY=ok'); exit 0", new System.Text.UTF8Encoding(false));
+
+            var tmpHelperEsc = tmpHelper.Replace("'", "''");
+            var tmpWorkerEsc = tmpWorker.Replace("'", "''");
+            var jobScriptEsc = jobScript.Replace("'", "''");
+            var workerV2Esc = workerV2.Replace("'", "''");
+
+            var json = Ps.RunCode($$"""
+                $ErrorActionPreference = 'Stop'
+                $helperAst = [Management.Automation.Language.Parser]::ParseFile('{{tmpHelperEsc}}', [ref]$null, [ref]$null)
+                foreach ($fn in 'Get-ShortSha256', 'Get-HelperVersionHash', 'Start-SpareWorker', 'Ensure-Spares', 'Take-SpareWorker', 'Stop-AllSpares', 'Invoke-HelperPing') {
+                  $def = $helperAst.Find({ param($a) $a -is [Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq $fn }, $true)
+                  . ([scriptblock]::Create($def.Extent.Text))
+                }
+
+                # Also verify vmlab-core.ps1's combined $script:helperHash matches guest-helper.ps1's Get-HelperVersionHash
+                # and changes on a job-worker.ps1-only update while $script:helperFileHash stays identical.
+                $coreAst = [Management.Automation.Language.Parser]::ParseFile('{{corePath}}', [ref]$null, [ref]$null)
+                $coreHashAssigns = @(
+                  '$script:helperFileHash', '$script:workerHash', '$script:helperHash' | ForEach-Object {
+                    $name = $_
+                    $coreAst.Find({ param($a) $a -is [Management.Automation.Language.AssignmentStatementAst] -and $a.Left.Extent.Text -eq $name }, $true).Extent.Text
+                  }
+                )
+                $evalCoreHashes = {
+                  $script:helperPath = '{{tmpHelperEsc}}'
+                  $script:workerPath = '{{tmpWorkerEsc}}'
+                  $script:helperBytes = [IO.File]::ReadAllBytes($script:helperPath)
+                  $script:workerBytes = [IO.File]::ReadAllBytes($script:workerPath)
+                  foreach ($stmt in $coreHashAssigns) { . ([scriptblock]::Create($stmt)) }
+                  @{
+                    helperFileHash = $script:helperFileHash
+                    workerHash     = $script:workerHash
+                    helperHash     = $script:helperHash
+                  }
+                }
+
+                $coreV1 = & $evalCoreHashes
+                $guestV1 = Get-HelperVersionHash '{{tmpHelperEsc}}' '{{tmpWorkerEsc}}'
+
+                $script:workerPath = '{{tmpWorkerEsc}}'
+                $script:spares = New-Object System.Collections.Generic.Queue[hashtable]
+                $picked = $null
+                $oldSpareProc = $null
+                try {
+                  # Pre-spawn warm spare running v1 and wait until it is genuinely warm (@ready).
+                  Ensure-Spares 1
+                  $oldSpare = $script:spares.Peek()
+                  $oldSpareProc = $oldSpare.P
+                  $v1WarmReady = $oldSpare.ReadyTask.Wait(15000) -and $oldSpare.ReadyTask.Result -eq '@ready'
+                  $v1SparePid = $oldSpareProc.Id
+
+                  # Worker-only upgrade: overwrite ONLY job-worker.ps1 with v2 (guest-helper.ps1 is untouched).
+                  [IO.File]::WriteAllText('{{tmpWorkerEsc}}', '{{workerV2Esc}}', (New-Object Text.UTF8Encoding $false))
+
+                  $coreV2 = & $evalCoreHashes
+                  $guestV2 = Get-HelperVersionHash '{{tmpHelperEsc}}' '{{tmpWorkerEsc}}'
+
+                  # Very first desktop job after worker-only update MUST run v2 and discard the stale v1 spare.
+                  $picked = Take-SpareWorker
+                  $pickedReady = $picked.ReadyTask.Wait(15000) -and $picked.ReadyTask.Result -eq '@ready'
+                  $picked.P.StandardInput.WriteLine('{{jobScriptEsc}}')
+                  $picked.P.StandardInput.Close()
+                  $firstOut = $picked.P.StandardOutput.ReadToEnd().Trim()
+                  $null = $picked.P.WaitForExit(15000)
+                  $firstExit = $picked.P.ExitCode
+                  $refillHash = if ($script:spares.Count -gt 0) { $script:spares.Peek().WorkerHash } else { '' }
+                  Wait-Process -Id $v1SparePid -Timeout 5 -ErrorAction SilentlyContinue
+                  $oldExited = $null -eq (Get-Process -Id $v1SparePid -ErrorAction SilentlyContinue)
+
+                  Stop-AllSpares
+                  @{
+                    coreV1HelperFile = $coreV1.helperFileHash
+                    coreV2HelperFile = $coreV2.helperFileHash
+                    coreV1Worker     = $coreV1.workerHash
+                    coreV2Worker     = $coreV2.workerHash
+                    coreV1Hash       = $coreV1.helperHash
+                    coreV2Hash       = $coreV2.helperHash
+                    guestV1Hash      = $guestV1
+                    guestV2Hash      = $guestV2
+                    v1WarmReady      = $v1WarmReady
+                    pickedDistinct   = ($picked.P.Id -ne $v1SparePid)
+                    oldExited        = $oldExited
+                    pickedReady      = $pickedReady
+                    firstOut         = $firstOut
+                    firstExit        = $firstExit
+                    refillHash       = $refillHash
+                  } | ConvertTo-Json -Compress
+                } finally {
+                  Stop-AllSpares
+                  if ($picked) {
+                    try { if (-not $picked.P.HasExited) { $picked.P.Kill() } } catch { }
+                    try { $picked.P.Dispose() } catch { }
+                  }
+                  if ($oldSpareProc) {
+                    try { if (-not $oldSpareProc.HasExited) { $oldSpareProc.Kill() } } catch { }
+                    try { $oldSpareProc.Dispose() } catch { }
+                  }
+                }
+                """);
+
+            var res = JsonNode.Parse(json)!.AsObject();
+            Assert.Equal(res["coreV1HelperFile"]!.GetValue<string>(), res["coreV2HelperFile"]!.GetValue<string>());
+            Assert.NotEqual(res["coreV1Worker"]!.GetValue<string>(), res["coreV2Worker"]!.GetValue<string>());
+            Assert.Equal(res["coreV1Hash"]!.GetValue<string>(), res["guestV1Hash"]!.GetValue<string>());
+            Assert.Equal(res["coreV2Hash"]!.GetValue<string>(), res["guestV2Hash"]!.GetValue<string>());
+            Assert.NotEqual(res["coreV1Hash"]!.GetValue<string>(), res["coreV2Hash"]!.GetValue<string>());
+            Assert.True(res["v1WarmReady"]!.GetValue<bool>());
+            Assert.True(res["pickedDistinct"]!.GetValue<bool>());
+            Assert.True(res["oldExited"]!.GetValue<bool>());
+            Assert.True(res["pickedReady"]!.GetValue<bool>());
+            Assert.Equal(0, res["firstExit"]!.GetValue<int>());
+            Assert.Contains("WORKER_VER=v2", res["firstOut"]!.GetValue<string>());
+            Assert.DoesNotContain("WORKER_VER=v1", res["firstOut"]!.GetValue<string>());
+            Assert.Contains("JOB_BODY=ok", res["firstOut"]!.GetValue<string>());
+            Assert.Equal(res["coreV2Worker"]!.GetValue<string>(), res["refillHash"]!.GetValue<string>());
+        }
+        finally
+        {
+            try { Directory.Delete(dir, true); } catch { }
+        }
+    }
+
+    [Fact]
+    public void WorkerOnlyUpdateConvergesViaPingEvenWhenLogonTaskDisabledAndHandlesEnsureSparesAndMissingWorker()
+    {
+        // M3 + M5 + L4 regression tests:
+        // 1. Ensure-FastHelper's real scriptblock converges on a job-worker.ps1-only update even when vmlab-guest task
+        //    is Disabled (because guest-helper.ps1's Invoke-HelperPing refreshes spares and updates its reported ver).
+        // 2. Ensure-Spares 1 evicts a stale spare before any job runs.
+        // 3. Get-HelperVersionHash falls back to helper-only hash when worker is missing, and empty '' hashes never match.
+        var corePath = Path.Combine(Ps.Scripts, "vmlab-core.ps1").Replace("'", "''");
+        var helperSrc = Path.Combine(Ps.Scripts, "guest-helper.ps1");
+        var workerSrc = Path.Combine(Ps.Scripts, "job-worker.ps1");
+        var dir = Directory.CreateTempSubdirectory("vmlab-m3-m5-").FullName;
+        try
+        {
+            var tmpHelper = Path.Combine(dir, "guest-helper.ps1");
+            var tmpWorker = Path.Combine(dir, "job-worker.ps1");
+            var outDir = Path.Combine(dir, "outbox");
+            Directory.CreateDirectory(outDir);
+            File.Copy(helperSrc, tmpHelper);
+
+            var baseWorker = File.ReadAllText(workerSrc);
+            const string markerAnchor = "if (-not $scriptPath) { exit 0 }";
+            var workerV1 = baseWorker.Replace(markerAnchor, markerAnchor + "\n[Console]::Out.WriteLine('W=v1')");
+            var workerV2 = baseWorker.Replace(markerAnchor, markerAnchor + "\n[Console]::Out.WriteLine('W=v2')");
+            var workerV3 = baseWorker.Replace(markerAnchor, markerAnchor + "\n[Console]::Out.WriteLine('W=v3')");
+            File.WriteAllText(tmpWorker, workerV1, new System.Text.UTF8Encoding(false));
+
+            var tmpHelperEsc = tmpHelper.Replace("'", "''");
+            var tmpWorkerEsc = tmpWorker.Replace("'", "''");
+            var outDirEsc = outDir.Replace("'", "''");
+            var workerV2Esc = workerV2.Replace("'", "''");
+            var workerV3Esc = workerV3.Replace("'", "''");
+            var dirEsc = dir.Replace("'", "''");
+
+            var json = Ps.RunCode($$"""
+                $ErrorActionPreference = 'Stop'
+                $helperAst = [Management.Automation.Language.Parser]::ParseFile('{{tmpHelperEsc}}', [ref]$null, [ref]$null)
+                foreach ($fn in 'Get-ShortSha256', 'Get-HelperVersionHash', 'Start-SpareWorker', 'Ensure-Spares', 'Take-SpareWorker', 'Stop-AllSpares', 'Invoke-HelperPing') {
+                  $def = $helperAst.Find({ param($a) $a -is [Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq $fn }, $true)
+                  . ([scriptblock]::Create($def.Extent.Text))
+                }
+
+                # Extract Ensure-FastHelper's real remote scriptblock from vmlab-core.ps1
+                $coreAst = [Management.Automation.Language.Parser]::ParseFile('{{corePath}}', [ref]$null, [ref]$null)
+                $efhFn = $coreAst.Find({ param($a) $a -is [Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq 'Ensure-FastHelper' }, $true)
+                $sbAst = $efhFn.Find({ param($a) $a -is [Management.Automation.Language.ScriptBlockExpressionAst] -and $null -ne $a.ScriptBlock.ParamBlock }, $true)
+                $rawSb = $sbAst.ScriptBlock.Extent.Text
+                $patchedSbText = $rawSb.Substring(1, $rawSb.Length - 2).
+                  Replace('C:\vmlab\job-worker.ps1', '{{tmpWorkerEsc}}').
+                  Replace('C:\vmlab\guest-helper.ps1', '{{tmpHelperEsc}}').
+                  Replace('C:\vmlab\cancel', '{{dirEsc}}\cancel').
+                  Replace('C:\vmlab\admin\helper.pid', '{{dirEsc}}\helper.pid')
+                $ensureSb = [scriptblock]::Create($patchedSbText)
+
+                $out = '{{outDirEsc}}'
+                $script:workerPath = '{{tmpWorkerEsc}}'
+                $script:loadedHelperHash = Get-ShortSha256 '{{tmpHelperEsc}}'
+                $script:myHash = Get-HelperVersionHash '{{tmpHelperEsc}}' '{{tmpWorkerEsc}}'
+                $script:spares = New-Object System.Collections.Generic.Queue[hashtable]
+                $script:schtasksRunCount = 0
+                try {
+                  # Start warm spare at v1
+                  Ensure-Spares 1
+                  $v1Pid = $script:spares.Peek().P.Id
+                  $null = $script:spares.Peek().ReadyTask.Wait(15000)
+
+                  # 1. M3 + M5: Run Ensure-FastHelper's real scriptblock with a worker-only update (v2) while logon task is Disabled.
+                  $hBytes = [IO.File]::ReadAllBytes('{{tmpHelperEsc}}')
+                  $wV2Bytes = [Text.Encoding]::UTF8.GetBytes('{{workerV2Esc}}')
+                  $hFileHash = Get-ShortSha256 '{{tmpHelperEsc}}'
+                  $sha = [Security.Cryptography.SHA256]::Create()
+                  $wV2Hash = ([BitConverter]::ToString($sha.ComputeHash($wV2Bytes)).Replace('-', '')).Substring(0, 16)
+                  $sha.Dispose()
+                  $expectedCombinedV2 = "$hFileHash-$wV2Hash"
+
+                  $mockInit = "function Protect-VmlabTree { }`nfunction Protect-HelperFile { param([string]`$p) }`nfunction Write-FileFlushed { param([string]`$p, [byte[]]`$b) [IO.File]::WriteAllBytes(`$p, `$b) }`nfunction Sync-GuestHelperTask { param(`$e, `$a) @{ state = 'Disabled'; changed = `$false } }`nfunction Test-HelperHeadlessHost { param([int]`$id) `$true }`nfunction Invoke-VerifiedPipe { param([string]`$payload, [int]`$c, [int]`$r) @{ ok = `$true; data = (Invoke-HelperPing) } }"
+                  $disabledTaskOk = & $ensureSb $mockInit $hBytes $wV2Bytes $expectedCombinedV2 $hFileHash $wV2Hash 'conhost.exe' '--headless' 5
+                  $afterPingPid = $script:spares.Peek().P.Id
+                  $afterPingHash = $script:spares.Peek().WorkerHash
+                  Wait-Process -Id $v1Pid -Timeout 5 -ErrorAction SilentlyContinue
+                  $v1GoneAfterPing = $null -eq (Get-Process -Id $v1Pid -ErrorAction SilentlyContinue)
+
+                  # 1b. L3: Modifying guest-helper.ps1 on disk MUST NOT change Invoke-HelperPing's pinned $script:loadedHelperHash,
+                  # so Ensure-FastHelper with a Disabled task refuses to falsely converge on a helper-only update.
+                  $hBytesNew = [Text.Encoding]::UTF8.GetBytes(([IO.File]::ReadAllText('{{tmpHelperEsc}}') + "`n# helper-v2"))
+                  $shaH = [Security.Cryptography.SHA256]::Create()
+                  $hNewHash = ([BitConverter]::ToString($shaH.ComputeHash($hBytesNew)).Replace('-', '')).Substring(0, 16)
+                  $shaH.Dispose()
+                  $expectedCombinedNewHelper = "$hNewHash-$wV2Hash"
+                  [IO.File]::WriteAllBytes('{{tmpHelperEsc}}', $hBytesNew)
+                  $pingAfterHelperEdit = (Invoke-HelperPing)['ver']
+                  $helperUpdateDisabledOk = & $ensureSb $mockInit $hBytesNew $wV2Bytes $expectedCombinedNewHelper $hNewHash $wV2Hash 'conhost.exe' '--headless' 5
+                  # Restore original tmpHelper for remaining checks.
+                  [IO.File]::WriteAllBytes('{{tmpHelperEsc}}', $hBytes)
+
+                  # 2. M5: Ensure-Spares 1 directly evicts stale spare on worker update (v2 -> v3) before any job runs.
+                  [IO.File]::WriteAllText('{{tmpWorkerEsc}}', '{{workerV3Esc}}', (New-Object Text.UTF8Encoding $false))
+                  $wV3Hash = Get-ShortSha256 '{{tmpWorkerEsc}}'
+                  Ensure-Spares 1
+                  $afterEnsurePid = $script:spares.Peek().P.Id
+                  $afterEnsureHash = $script:spares.Peek().WorkerHash
+                  Wait-Process -Id $afterPingPid -Timeout 5 -ErrorAction SilentlyContinue
+                  $v2GoneAfterEnsure = $null -eq (Get-Process -Id $afterPingPid -ErrorAction SilentlyContinue)
+
+                  # 3. L4 + M5: Missing worker falls back to helper-only hash; empty WorkerHash ('') is never treated as a match.
+                  $missingHash = Get-HelperVersionHash '{{tmpHelperEsc}}' '{{dirEsc}}\does-not-exist.ps1'
+                  $fakeSpare = Start-SpareWorker ''
+                  $fakeSpare.WorkerHash = ''
+                  Stop-AllSpares
+                  $script:spares.Enqueue($fakeSpare)
+                  $fakePid = $fakeSpare.P.Id
+                  # Temporarily make Get-ShortSha256 return '' by passing empty hash and checking Ensure-Spares rejects '' -eq ''.
+                  $origFn = (Get-Item Function:\Get-ShortSha256).ScriptBlock
+                  Set-Item Function:\Get-ShortSha256 -Value { param([string]$Path) '' }
+                  try {
+                    Ensure-Spares 0
+                  } finally {
+                    Set-Item Function:\Get-ShortSha256 -Value $origFn
+                  }
+                  Wait-Process -Id $fakePid -Timeout 5 -ErrorAction SilentlyContinue
+                  $emptyHashEvicted = ($script:spares.Count -eq 0) -and ($null -eq (Get-Process -Id $fakePid -ErrorAction SilentlyContinue))
+
+                  Stop-AllSpares
+                  @{
+                    disabledTaskOk         = [bool]$disabledTaskOk
+                    v1ReplacedByPing       = ($afterPingPid -ne $v1Pid)
+                    v1GoneAfterPing        = $v1GoneAfterPing
+                    afterPingHash          = $afterPingHash
+                    expectedW2Hash         = $wV2Hash
+                    helperVerFile          = (Get-Content -LiteralPath "$out\helper.ver" -Raw).Trim()
+                    expectedCombined       = $expectedCombinedV2
+                    pingAfterHelperEdit    = $pingAfterHelperEdit
+                    helperUpdateDisabledOk = [bool]$helperUpdateDisabledOk
+                    v2ReplacedByEnsure     = ($afterEnsurePid -ne $afterPingPid)
+                    v2GoneAfterEnsure      = $v2GoneAfterEnsure
+                    afterEnsureHash        = $afterEnsureHash
+                    expectedW3Hash         = $wV3Hash
+                    missingHash            = $missingHash
+                    hFileHash              = $hFileHash
+                    emptyHashEvicted       = $emptyHashEvicted
+                  } | ConvertTo-Json -Compress
+                } finally {
+                  Stop-AllSpares
+                }
+                """);
+
+            var res = JsonNode.Parse(json)!.AsObject();
+            Assert.True(res["disabledTaskOk"]!.GetValue<bool>());
+            Assert.True(res["v1ReplacedByPing"]!.GetValue<bool>());
+            Assert.True(res["v1GoneAfterPing"]!.GetValue<bool>());
+            Assert.Equal(res["expectedW2Hash"]!.GetValue<string>(), res["afterPingHash"]!.GetValue<string>());
+            Assert.Equal(res["expectedCombined"]!.GetValue<string>(), res["helperVerFile"]!.GetValue<string>());
+            Assert.Equal(res["expectedCombined"]!.GetValue<string>(), res["pingAfterHelperEdit"]!.GetValue<string>());
+            Assert.False(res["helperUpdateDisabledOk"]!.GetValue<bool>());
+            Assert.True(res["v2ReplacedByEnsure"]!.GetValue<bool>());
+            Assert.True(res["v2GoneAfterEnsure"]!.GetValue<bool>());
+            Assert.Equal(res["expectedW3Hash"]!.GetValue<string>(), res["afterEnsureHash"]!.GetValue<string>());
+            Assert.Equal(res["hFileHash"]!.GetValue<string>(), res["missingHash"]!.GetValue<string>());
+            Assert.True(res["emptyHashEvicted"]!.GetValue<bool>());
         }
         finally
         {

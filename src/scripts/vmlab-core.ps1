@@ -24,8 +24,10 @@ $script:helperExe  = 'C:\Windows\System32\conhost.exe'
 $script:helperArgs = '--headless powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\vmlab\guest-helper.ps1'
 $script:helperBytes = if (Test-Path -LiteralPath $script:helperPath) { [IO.File]::ReadAllBytes($script:helperPath) } else { $null }
 $script:workerBytes = if (Test-Path -LiteralPath $script:workerPath) { [IO.File]::ReadAllBytes($script:workerPath) } else { $null }
-$script:helperHash = if ($script:helperBytes) { (Get-FileHash -LiteralPath $script:helperPath -Algorithm SHA256).Hash.Substring(0, 16) } else { '' }
+$script:helperFileHash = if ($script:helperBytes) { (Get-FileHash -LiteralPath $script:helperPath -Algorithm SHA256).Hash.Substring(0, 16) } else { '' }
 $script:workerHash = if ($script:workerBytes) { (Get-FileHash -LiteralPath $script:workerPath -Algorithm SHA256).Hash.Substring(0, 16) } else { '' }
+# Combine guest-helper.ps1 and job-worker.ps1 hashes so worker-only upgrades restart the helper and refresh its warm spare.
+$script:helperHash = if ($script:helperFileHash -and $script:workerHash) { "$($script:helperFileHash)-$($script:workerHash)" } else { $script:helperFileHash }
 
 . (Join-Path $PSScriptRoot 'network.ps1')
 
@@ -1295,8 +1297,8 @@ function Invoke-VerifiedPipe([string]$payloadJson, [int]$connectMs = 5000, [int]
 function Ensure-FastHelper([int]$WaitSec = 30) {
   if (-not $script:helperBytes -or -not $script:workerBytes) { return $false }
   if ($helperReady[$Name] -eq $script:helperHash) { return $true }
-  $ok = Invoke-Vm -AllowRetry -ArgumentList @($script:GuestClientInit, $script:helperBytes, $script:workerBytes, $script:helperHash, $script:workerHash, $script:helperExe, $script:helperArgs, $WaitSec) -ScriptBlock {
-    param([string]$init, [byte[]]$hBytes, [byte[]]$wBytes, [string]$expectedHash, [string]$expectedWorkerHash, [string]$helperExe, [string]$helperArgs, [int]$waitSec)
+  $ok = Invoke-Vm -AllowRetry -ArgumentList @($script:GuestClientInit, $script:helperBytes, $script:workerBytes, $script:helperHash, $script:helperFileHash, $script:workerHash, $script:helperExe, $script:helperArgs, $WaitSec) -ScriptBlock {
+    param([string]$init, [byte[]]$hBytes, [byte[]]$wBytes, [string]$expectedHash, [string]$expectedHelperFileHash, [string]$expectedWorkerHash, [string]$helperExe, [string]$helperArgs, [int]$waitSec)
     . ([scriptblock]::Create($init))
     Protect-VmlabTree
     # Clean up old desktop cancel flags (> 30 s) inside read-only-for-Users C:\vmlab\cancel.
@@ -1326,7 +1328,7 @@ function Ensure-FastHelper([int]$WaitSec = 30) {
     if ($taskInfo.state -in 'Disabled', 'Missing') { return $false }
     $helperPath = 'C:\vmlab\guest-helper.ps1'
     $curHelperHash = if (Test-Path -LiteralPath $helperPath) { try { (Get-FileHash -LiteralPath $helperPath -Algorithm SHA256).Hash.Substring(0, 16) } catch { '' } } else { '' }
-    if ($curHelperHash -ne $expectedHash) {
+    if ($curHelperHash -ne $expectedHelperFileHash) {
       Write-FileFlushed $helperPath $hBytes
       Protect-HelperFile $helperPath
       try { Write-VolumeCache -DriveLetter C -ErrorAction SilentlyContinue } catch { }

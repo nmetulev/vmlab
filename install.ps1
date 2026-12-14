@@ -90,6 +90,7 @@ param(
 )
 
 & {
+    param([bool]$DirectFileInvocation)
     Set-StrictMode -Version Latest
     $ErrorActionPreference = 'Stop'
     $ProgressPreference = 'SilentlyContinue'
@@ -978,9 +979,36 @@ param(
         return "& ([scriptblock]::Create((irm $Url))) $($parts -join ' ')"
     }
 
+    function Test-VmlabSetupRebootRequired {
+        param(
+            [Parameter(Mandatory)]
+            [int]$ExitCode,
+            [bool]$HadVmmsBefore = $true,
+            [bool]$SawLegacyDism3010 = $false,
+            [AllowEmptyString()]
+            [string]$Tag = ''
+        )
+
+        if ($ExitCode -eq 3010) {
+            return $true
+        }
+        if ($ExitCode -ne 0) {
+            # Legacy <= v0.6.0 fallback: v0.5.0 exited 1 when DISM returned 3010.
+            if (-not $HadVmmsBefore -and $SawLegacyDism3010 -and -not (Test-VmlabIsImageLessRelease -Tag $Tag)) {
+                return $true
+            }
+            throw "vmlab setup failed (exit code $ExitCode)."
+        }
+        if (-not $HadVmmsBefore) {
+            return $true
+        }
+        return $false
+    }
+
     function Get-VmlabNextStepMessage {
         param(
             [bool]$Installed = $true,
+            [switch]$RebootRequired,
             [AllowEmptyString()]
             [string]$RerunCommand = '',
             [AllowEmptyString()]
@@ -992,6 +1020,9 @@ param(
         )
 
         if (-not $Installed) {
+            if ($RebootRequired) {
+                return "Hyper-V enabled. Restart your PC. After restarting, run setup again:`n  $RerunCommand"
+            }
             return "vmlab setup has not finished installing yet (for example, a restart is needed after enabling Hyper-V). After restarting, run:`n  $RerunCommand"
         }
         if ($NeedsImage) {
@@ -1926,10 +1957,13 @@ exit `$__exitCode
         $elevExitCode = Invoke-VmlabElevation -Version $requestedTag -Eval:$Eval -Image $resolvedImage -Name $Name -User $User -UserSid $elevUserSid -PipeOwnerSid $pipeOwnerSid -Standby $Standby -Force:$Force -AllowUnsigned:$AllowUnsigned -ExpectedScriptHash $expectedScriptHash -RerunCommand $rerunCommand -ScriptUrl $scriptUrl
 
         if ($elevExitCode -eq 3010) {
-            Write-Host (Get-VmlabNextStepMessage -Installed $false -RerunCommand $rerunCommand)
+            Write-Host (Get-VmlabNextStepMessage -Installed $false -RebootRequired -RerunCommand $rerunCommand)
+            $global:LASTEXITCODE = 3010
+            if ($DirectFileInvocation) { exit 3010 }
             return
         }
 
+        $global:LASTEXITCODE = 0
         $currentPath = [Environment]::GetEnvironmentVariable('PATH', 'Process')
         if ($null -eq $currentPath) { $currentPath = '' }
         $env:PATH = Add-VmlabPathEntry -CurrentPath $currentPath -Directory $installDir
@@ -2021,15 +2055,7 @@ exit `$__exitCode
             Pop-Location
         }
 
-        if ($exitCode -ne 0) {
-            if (-not $hadVmmsBefore -and $sawDism3010) {
-                $needsHyperVRestart = $true
-            } else {
-                throw "vmlab setup failed (exit code $exitCode)."
-            }
-        } elseif (-not $hadVmmsBefore) {
-            $needsHyperVRestart = $true
-        }
+        $needsHyperVRestart = Test-VmlabSetupRebootRequired -ExitCode $exitCode -HadVmmsBefore $hadVmmsBefore -SawLegacyDism3010 $sawDism3010 -Tag $tag
     } finally {
         if ($null -ne $exeLock) {
             $exeLock.Dispose()
@@ -2049,7 +2075,11 @@ exit `$__exitCode
             $bootstrap['Outcome'] = if ($needsHyperVRestart) { 'reboot' } else { 'not-installed' }
             return
         }
-        Write-Host (Get-VmlabNextStepMessage -Installed $false -RerunCommand $rerunCommand)
+        Write-Host (Get-VmlabNextStepMessage -Installed $false -RebootRequired:$needsHyperVRestart -RerunCommand $rerunCommand)
+        if ($needsHyperVRestart) {
+            $global:LASTEXITCODE = 3010
+            if ($DirectFileInvocation) { exit 3010 }
+        }
         return
     }
 
@@ -2063,4 +2093,4 @@ exit `$__exitCode
     $env:PATH = Add-VmlabPathEntry -CurrentPath $currentPath -Directory $installDir
 
     Write-Host (Get-VmlabNextStepMessage -Installed $true -Name $Name -Eval:$Eval -NeedsImage $needsImageAfterInstall -Arch $arch -SharedPc $sharedPcNextStep)
-}
+} ((-not [string]::IsNullOrWhiteSpace($PSCommandPath)) -and ($MyInvocation.InvocationName -ne '.'))
