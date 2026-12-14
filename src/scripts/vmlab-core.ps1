@@ -1036,7 +1036,7 @@ function Get-RecordingToken([string]$resultText) {
     $parsed = $resultText | ConvertFrom-Json
     if ($null -ne $parsed -and $parsed.PSObject.Properties['recordingId'] -and -not [string]::IsNullOrWhiteSpace("$($parsed.recordingId)")) {
       $id = "$($parsed.recordingId)".Trim()
-      if ($id.Length -le 128) { return $id }
+      if ($id -cmatch '^[A-Za-z0-9._-]{1,128}$') { return $id }
     }
   } catch { }
   $sha = [System.Security.Cryptography.SHA256]::Create()
@@ -1049,19 +1049,24 @@ function Get-RecordingToken([string]$resultText) {
 }
 function Clear-RecordingFiles([string]$dir = 'C:\vmlab\rec') {
   # Delete only known flat non-reparse-point recording files by verified handle (never path-based delete on Users-writable dirs).
-  # Delete result.json first so a partial cleanup never leaves a dangling result pointing at a missing recording.mp4.
-  if (-not (Test-Path -LiteralPath $dir)) { return }
-  if (([IO.File]::GetAttributes($dir) -band [IO.FileAttributes]::ReparsePoint) -ne 0) { return }
-  foreach ($f in 'result.json', 'result.json.tmp', 'recording.mp4', 'started', 'stop') {
+  # Delete result.json first; if it exists and cannot be deleted (e.g. locked), abort so recording.mp4 stays intact for retry.
+  if (-not (Test-Path -LiteralPath $dir)) { return $true }
+  if (([IO.File]::GetAttributes($dir) -band [IO.FileAttributes]::ReparsePoint) -ne 0) { return $false }
+  $resultFile = Join-Path $dir 'result.json'
+  if (Test-Path -LiteralPath $resultFile -PathType Leaf) {
+    if (-not [VmlabAdminNet]::DeleteFileNoReparse($resultFile)) { return $false }
+  }
+  foreach ($f in 'result.json.tmp', 'recording.mp4', 'started', 'stop') {
     $null = [VmlabAdminNet]::DeleteFileNoReparse((Join-Path $dir $f))
   }
+  return $true
 }
 function Clear-RecordingIfMatch([string]$expectedId, [string]$dir = 'C:\vmlab\rec', [string]$stopFile = 'C:\vmlab\cancel\record.stop') {
   if ([string]::IsNullOrWhiteSpace($expectedId)) { return $false }
   if (-not (Test-Path -LiteralPath $dir)) { return $false }
   if (([IO.File]::GetAttributes($dir) -band [IO.FileAttributes]::ReparsePoint) -ne 0) { return $false }
   $resultFile = Join-Path $dir 'result.json'
-  if (-not (Test-Path -LiteralPath $resultFile)) { return $false }
+  if (-not (Test-Path -LiteralPath $resultFile -PathType Leaf)) { return $false }
   try {
     $raw = [VmlabAdminNet]::ReadTextBoundedNoReparse($resultFile, 65536)
   } catch {
@@ -1069,8 +1074,8 @@ function Clear-RecordingIfMatch([string]$expectedId, [string]$dir = 'C:\vmlab\re
   }
   $actualId = Get-RecordingToken $raw
   if (-not [StringComparer]::Ordinal.Equals($actualId, $expectedId)) { return $false }
+  if (-not (Clear-RecordingFiles $dir)) { return $false }
   if ($stopFile) { $null = [VmlabAdminNet]::DeleteFileNoReparse($stopFile) }
-  Clear-RecordingFiles $dir
   return $true
 }
 function Set-ProtectedDirAcl([string]$path, [string]$usersRights) {
@@ -1983,6 +1988,27 @@ try {
         Remove-Item -LiteralPath $Dst -Force -ErrorAction SilentlyContinue
         $msg = "$($_.Exception.Message)".Trim().TrimEnd('.')
         if (-not $msg) { $msg = 'Failed to pull recording from VM' }
+        $permanent = ($msg -like '*refusing to trust reparse point*') -or ($msg -like '*refusing to trust non-disk file*')
+        if (-not $permanent) {
+          try {
+            $permanent = Invoke-Vm -AllowRetry -ArgumentList @($script:GuestClientInit) -ScriptBlock {
+              param([string]$init)
+              . ([scriptblock]::Create($init))
+              -not (Test-Path -LiteralPath 'C:\vmlab\rec\recording.mp4' -PathType Leaf)
+            }
+          } catch { }
+        }
+        if ($permanent) {
+          try {
+            Invoke-Vm -AllowRetry -ArgumentList @($script:GuestClientInit, $recordingId) -ScriptBlock {
+              param([string]$init, [string]$expectedId)
+              . ([scriptblock]::Create($init))
+              Protect-VmlabTree
+              $null = Clear-RecordingIfMatch $expectedId 'C:\vmlab\rec' 'C:\vmlab\cancel\record.stop'
+            }
+          } catch { }
+          throw $msg
+        }
         throw "$msg. Recording kept in VM. Retry 'vmlab record $Name --stop <other-path>'."
       }
       Done @{ recordingId = $recordingId; frames = $rec.frames; fps = $rec.fps; width = $rec.width; height = $rec.height; seconds = $rec.seconds; bytes = $rec.bytes; stopReason = $rec.stopReason }

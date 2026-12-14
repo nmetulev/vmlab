@@ -108,7 +108,7 @@ public class Recording
             var resRetry = Path.Combine(dir, "res-retry.json");
             var resAck = Path.Combine(dir, "res-ack.json");
 
-            Ps.RunCode(RecordCoreHarness(guestRec, guestStop) + $$"""
+            var output = Ps.RunCode(RecordCoreHarness(guestRec, guestStop) + $$"""
                 $script:pullCalls = 0
                 function Pull-File([string]$vmPath, [string]$hostFile, [switch]$TryCompress, [switch]$NoReparsePoint) {
                   $script:pullCalls++
@@ -130,6 +130,7 @@ public class Recording
                 Invoke-Request -Verb 'record-ack' -Name 'vm1' -RecordingId '{{recId}}' -Owner 'S-1-5-21-1' -Admin 'false' -Result '{{resAck.Replace("'", "''")}}'
                 "afterFail=$afterFailExists;stageCleaned=$stageFailCleaned;afterRetryKept=$afterRetryStillKept"
                 """);
+            Assert.Equal("afterFail=True;stageCleaned=True;afterRetryKept=True", output);
 
             var failObj = JsonNode.Parse(File.ReadAllText(resFail).TrimStart('\uFEFF'))!.AsObject();
             Assert.False(failObj["ok"]!.GetValue<bool>());
@@ -384,5 +385,359 @@ public class Recording
         Assert.True(res["ok"]!.GetValue<bool>());
         Assert.Single(logs);
         Assert.Contains("rec-ack-fail-1", logs[0]);
+        Assert.Contains("guest cleanup in vm1 did not finish", res["warning"]!.GetValue<string>());
+    }
+
+    [Fact]
+    public void LockedResultJsonAbortsCleanupAndKeepsMp4ForRetry()
+    {
+        var dir = Directory.CreateTempSubdirectory("vmlab-rec-h1-").FullName;
+        try
+        {
+            var guestRec = Path.Combine(dir, "guest-rec");
+            var guestCancel = Path.Combine(dir, "guest-cancel");
+            Directory.CreateDirectory(guestRec);
+            Directory.CreateDirectory(guestCancel);
+
+            var mp4Bytes = "keep-me-when-result-is-locked"u8.ToArray();
+            var guestMp4 = Path.Combine(guestRec, "recording.mp4");
+            var guestResult = Path.Combine(guestRec, "result.json");
+            var guestStarted = Path.Combine(guestRec, "started");
+            var guestStop = Path.Combine(guestCancel, "record.stop");
+            File.WriteAllBytes(guestMp4, mp4Bytes);
+            File.WriteAllText(guestStarted, "");
+            File.WriteAllText(guestStop, "1");
+            File.WriteAllText(guestResult, new JsonObject { ["ok"] = true, ["recordingId"] = "rec-locked-h1" }.ToJsonString());
+
+            var ackLockedRes = Path.Combine(dir, "ack-locked.json");
+            var ackUnlockedRes = Path.Combine(dir, "ack-unlocked.json");
+
+            // Hold result.json open with FileShare.Read (no FileShare.Delete) to simulate an AV scanner or reader.
+            using (new FileStream(guestResult, FileMode.Open, FileAccess.Read, FileShare.Read))
+            {
+                Ps.RunCode(RecordCoreHarness(guestRec, guestStop) + $$"""
+                    Invoke-Request -Verb 'record-ack' -Name 'vm1' -RecordingId 'rec-locked-h1' -Owner 'S-1-5-21-1' -Admin 'false' -Result '{{ackLockedRes.Replace("'", "''")}}'
+                    """);
+            }
+
+            var lockedObj = JsonNode.Parse(File.ReadAllText(ackLockedRes).TrimStart('\uFEFF'))!.AsObject();
+            Assert.True(lockedObj["ok"]!.GetValue<bool>());
+            Assert.False(lockedObj["cleared"]!.GetValue<bool>());
+            Assert.True(File.Exists(guestResult));
+            Assert.True(File.Exists(guestMp4));
+            Assert.Equal(mp4Bytes, File.ReadAllBytes(guestMp4));
+            Assert.True(File.Exists(guestStop));
+
+            // Once unlocked, record-ack clears all files cleanly.
+            Ps.RunCode(RecordCoreHarness(guestRec, guestStop) + $$"""
+                Invoke-Request -Verb 'record-ack' -Name 'vm1' -RecordingId 'rec-locked-h1' -Owner 'S-1-5-21-1' -Admin 'false' -Result '{{ackUnlockedRes.Replace("'", "''")}}'
+                """);
+            var unlockedObj = JsonNode.Parse(File.ReadAllText(ackUnlockedRes).TrimStart('\uFEFF'))!.AsObject();
+            Assert.True(unlockedObj["ok"]!.GetValue<bool>());
+            Assert.True(unlockedObj["cleared"]!.GetValue<bool>());
+            Assert.False(File.Exists(guestResult));
+            Assert.False(File.Exists(guestMp4));
+            Assert.False(File.Exists(guestStarted));
+            Assert.False(File.Exists(guestStop));
+        }
+        finally { try { Directory.Delete(dir, true); } catch { } }
+    }
+
+    [Fact]
+    public void PermanentPullFailuresClearBrokenResultJsonAndDoNotClaimKept()
+    {
+        var dir = Directory.CreateTempSubdirectory("vmlab-rec-m6-").FullName;
+        try
+        {
+            var guestRec = Path.Combine(dir, "guest-rec");
+            var guestCancel = Path.Combine(dir, "guest-cancel");
+            Directory.CreateDirectory(guestRec);
+            Directory.CreateDirectory(guestCancel);
+
+            var guestResult = Path.Combine(guestRec, "result.json");
+            var guestMp4 = Path.Combine(guestRec, "recording.mp4");
+            var guestStop = Path.Combine(guestCancel, "record.stop");
+
+            // 1) Missing recording.mp4: permanent guest error must clear result.json and omit "Recording kept in VM".
+            File.WriteAllText(guestResult, new JsonObject { ["ok"] = true, ["recordingId"] = "rec-missing-mp4", ["frames"] = 1 }.ToJsonString());
+            File.WriteAllText(guestStop, "1");
+            var resMissing = Path.Combine(dir, "res-missing.json");
+            var stageMissing = Path.Combine(dir, "stage-missing.mp4");
+            Ps.RunCode(RecordCoreHarness(guestRec, guestStop) + $$"""
+                function Pull-File([string]$vmPath, [string]$hostFile, [switch]$TryCompress, [switch]$NoReparsePoint) {
+                  $null = [VmlabAdminNet]::OpenFileNoReparse($vmPath, $false)
+                }
+                Invoke-Request -Verb 'record-stop' -Name 'vm1' -Dst '{{stageMissing.Replace("'", "''")}}' -Owner 'S-1-5-21-1' -Admin 'false' -Result '{{resMissing.Replace("'", "''")}}'
+                """);
+            var missingObj = JsonNode.Parse(File.ReadAllText(resMissing).TrimStart('\uFEFF'))!.AsObject();
+            Assert.False(missingObj["ok"]!.GetValue<bool>());
+            Assert.DoesNotContain("Recording kept in VM", missingObj["error"]!.GetValue<string>());
+            Assert.False(File.Exists(guestResult));
+            Assert.False(File.Exists(guestStop));
+
+            // 2) Reparse-point pull rejection: clears non-reparse result.json and omits "Recording kept in VM".
+            File.WriteAllText(guestResult, new JsonObject { ["ok"] = true, ["recordingId"] = "rec-reparse", ["frames"] = 1 }.ToJsonString());
+            File.WriteAllText(guestMp4, "stub");
+            var resReparse = Path.Combine(dir, "res-reparse.json");
+            var stageReparse = Path.Combine(dir, "stage-reparse.mp4");
+            Ps.RunCode(RecordCoreHarness(guestRec, guestStop) + $$"""
+                function Pull-File([string]$vmPath, [string]$hostFile, [switch]$TryCompress, [switch]$NoReparsePoint) {
+                  throw "refusing to trust reparse point at $vmPath"
+                }
+                Invoke-Request -Verb 'record-stop' -Name 'vm1' -Dst '{{stageReparse.Replace("'", "''")}}' -Owner 'S-1-5-21-1' -Admin 'false' -Result '{{resReparse.Replace("'", "''")}}'
+                """);
+            var reparseObj = JsonNode.Parse(File.ReadAllText(resReparse).TrimStart('\uFEFF'))!.AsObject();
+            Assert.False(reparseObj["ok"]!.GetValue<bool>());
+            Assert.Contains("refusing to trust reparse point", reparseObj["error"]!.GetValue<string>());
+            Assert.DoesNotContain("Recording kept in VM", reparseObj["error"]!.GetValue<string>());
+            Assert.False(File.Exists(guestResult));
+        }
+        finally { try { Directory.Delete(dir, true); } catch { } }
+    }
+
+    [Fact]
+    public async Task FailedRecordingResultCleansUpGuestAndSkipsExportAndAck()
+    {
+        var dir = Directory.CreateTempSubdirectory("vmlab-rec-m5-").FullName;
+        try
+        {
+            var guestRec = Path.Combine(dir, "guest-rec");
+            var guestCancel = Path.Combine(dir, "guest-cancel");
+            Directory.CreateDirectory(guestRec);
+            Directory.CreateDirectory(guestCancel);
+
+            var guestMp4 = Path.Combine(guestRec, "recording.mp4");
+            var guestResult = Path.Combine(guestRec, "result.json");
+            var guestStarted = Path.Combine(guestRec, "started");
+            var guestStop = Path.Combine(guestCancel, "record.stop");
+            File.WriteAllText(guestMp4, "partial");
+            File.WriteAllText(guestStarted, "");
+            File.WriteAllText(guestStop, "1");
+            File.WriteAllText(guestResult, new JsonObject { ["ok"] = false, ["recordingId"] = "rec-failed-1", ["error"] = "encoder init failed" }.ToJsonString());
+
+            var resFile = Path.Combine(dir, "res-err.json");
+            Ps.RunCode(RecordCoreHarness(guestRec, guestStop) + $$"""
+                function Pull-File { throw 'Pull-File must not be called when rec.ok is false' }
+                Invoke-Request -Verb 'record-stop' -Name 'vm1' -Dst '{{Path.Combine(dir, "stage.mp4").Replace("'", "''")}}' -Owner 'S-1-5-21-1' -Admin 'false' -Result '{{resFile.Replace("'", "''")}}'
+                """);
+
+            var stopRes = JsonNode.Parse(File.ReadAllText(resFile).TrimStart('\uFEFF'))!.AsObject();
+            Assert.False(stopRes["ok"]!.GetValue<bool>());
+            Assert.Equal("the recording failed: encoder init failed", stopRes["error"]!.GetValue<string>());
+            Assert.False(File.Exists(guestResult));
+            Assert.False(File.Exists(guestMp4));
+            Assert.False(File.Exists(guestStarted));
+            Assert.False(File.Exists(guestStop));
+
+            bool exportCalled = false, ackCalled = false;
+            var completed = await PipeServer.CompleteRecordStopAsync(
+                "vm1",
+                stopRes,
+                exportAction: () => exportCalled = true,
+                ackAction: _ => { ackCalled = true; return Task.CompletedTask; });
+            Assert.Same(stopRes, completed);
+            Assert.False(exportCalled);
+            Assert.False(ackCalled);
+        }
+        finally { try { Directory.Delete(dir, true); } catch { } }
+    }
+
+    [Fact]
+    public void RecordAckIsInternalOnlyAndEnforcesRecordingIdAndOwner()
+    {
+        Assert.DoesNotContain("record-ack", PipeServer.Verbs);
+
+        var dir = Directory.CreateTempSubdirectory("vmlab-rec-m7-").FullName;
+        try
+        {
+            var guestRec = Path.Combine(dir, "guest-rec");
+            var guestCancel = Path.Combine(dir, "guest-cancel");
+            Directory.CreateDirectory(guestRec);
+            Directory.CreateDirectory(guestCancel);
+
+            var guestMp4 = Path.Combine(guestRec, "recording.mp4");
+            var guestResult = Path.Combine(guestRec, "result.json");
+            var guestStop = Path.Combine(guestCancel, "record.stop");
+            File.WriteAllText(guestMp4, "owned-bytes");
+            File.WriteAllText(guestResult, new JsonObject { ["ok"] = true, ["recordingId"] = "rec-owned-1" }.ToJsonString());
+
+            var resEmpty = Path.Combine(dir, "ack-empty.json");
+            var resWrongOwner = Path.Combine(dir, "ack-wrong-owner.json");
+
+            Ps.RunCode(RecordCoreHarness(guestRec, guestStop) + $$"""
+                Invoke-Request -Verb 'record-ack' -Name 'vm1' -RecordingId '' -Owner 'S-1-5-21-1' -Admin 'false' -Result '{{resEmpty.Replace("'", "''")}}'
+                Invoke-Request -Verb 'record-ack' -Name 'vm1' -RecordingId 'rec-owned-1' -Owner 'S-1-5-21-999' -Admin 'false' -Result '{{resWrongOwner.Replace("'", "''")}}'
+                """);
+
+            var emptyObj = JsonNode.Parse(File.ReadAllText(resEmpty).TrimStart('\uFEFF'))!.AsObject();
+            Assert.False(emptyObj["ok"]!.GetValue<bool>());
+            Assert.Equal("missing RecordingId", emptyObj["error"]!.GetValue<string>());
+
+            var ownerObj = JsonNode.Parse(File.ReadAllText(resWrongOwner).TrimStart('\uFEFF'))!.AsObject();
+            Assert.False(ownerObj["ok"]!.GetValue<bool>());
+            Assert.Contains("no VM named 'vm1'", ownerObj["error"]!.GetValue<string>());
+
+            Assert.True(File.Exists(guestMp4));
+            Assert.True(File.Exists(guestResult));
+        }
+        finally { try { Directory.Delete(dir, true); } catch { } }
+    }
+
+    [Fact]
+    public void GetRecordingTokenRejectsControlCharsAndFallsBackToSha256()
+    {
+        var dir = Directory.CreateTempSubdirectory("vmlab-rec-l2-").FullName;
+        try
+        {
+            var output = Ps.RunCode(RecordCoreHarness(dir, Path.Combine(dir, "stop")) + """
+                $tValid = Get-RecordingToken '{"ok":true,"recordingId":"a1b2._-Z9"}'
+                $tNewline = Get-RecordingToken ('{"ok":true,"recordingId":"id1\r\n2026-01-01T00:00:00Z forged"}')
+                $tSpace = Get-RecordingToken '{"ok":true,"recordingId":"has space"}'
+                $tLong = Get-RecordingToken ('{"ok":true,"recordingId":"' + ('a' * 129) + '"}')
+                $hasNl = $tNewline.IndexOfAny([char[]]@("`r", "`n")) -ge 0
+                "valid=$tValid;nlSha=$($tNewline.StartsWith('sha256:'));hasNl=$hasNl;spaceSha=$($tSpace.StartsWith('sha256:'));longSha=$($tLong.StartsWith('sha256:'))"
+                """);
+            Assert.Equal("valid=a1b2._-Z9;nlSha=True;hasNl=False;spaceSha=True;longSha=True", output);
+        }
+        finally { try { Directory.Delete(dir, true); } catch { } }
+    }
+
+    [Fact]
+    public async Task AtomicExportPreservesDaclHandlesDirectoryReadOnlyInvalidPathsAndMidCopyError()
+    {
+        var dir = Directory.CreateTempSubdirectory("vmlab-rec-m3m4-").FullName;
+        var outDir = Path.Combine(dir, "out");
+        var subDir = Path.Combine(outDir, "folder-target");
+        Directory.CreateDirectory(outDir);
+        Directory.CreateDirectory(subDir);
+        var roFile = Path.Combine(outDir, "readonly.mp4");
+        try
+        {
+            var srcFile = Path.Combine(dir, "staged.mp4");
+            var newBytes = "new-atomic-export-payload"u8.ToArray();
+            var oldBytes = "old-payload-must-remain"u8.ToArray();
+            File.WriteAllBytes(srcFile, newBytes);
+
+            // 1) Unlocked overwrite of an existing file with a protected explicit DACL preserves the DACL (M4).
+            var aclFile = Path.Combine(outDir, "protected.mp4");
+            File.WriteAllBytes(aclFile, oldBytes);
+            var me = WindowsIdentity.GetCurrent().User!;
+            var sec = new System.Security.AccessControl.FileSecurity();
+            sec.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
+            sec.AddAccessRule(new System.Security.AccessControl.FileSystemAccessRule(
+                me,
+                System.Security.AccessControl.FileSystemRights.FullControl,
+                System.Security.AccessControl.AccessControlType.Allow));
+            new FileInfo(aclFile).SetAccessControl(sec);
+            Assert.True(new FileInfo(aclFile).GetAccessControl().AreAccessRulesProtected);
+
+            // 2) Read-only destination file.
+            File.WriteAllBytes(roFile, oldBytes);
+            File.SetAttributes(roFile, FileAttributes.ReadOnly);
+
+            // 3) Target for mid-copy failure (after temp file is created, opening src fails because src is locked exclusively).
+            var midFailDst = Path.Combine(outDir, "midfail.mp4");
+            File.WriteAllBytes(midFailDst, oldBytes);
+            var lockedSrc = Path.Combine(dir, "locked-src.mp4");
+            File.WriteAllBytes(lockedSrc, newBytes);
+
+            await WithPipe(pipe =>
+            {
+                // Unlocked overwrite + DACL preservation
+                UserFiles.Export(pipe, srcFile, aclFile, "recording.mp4");
+                Assert.Equal(newBytes, File.ReadAllBytes(aclFile));
+                Assert.True(new FileInfo(aclFile).GetAccessControl().AreAccessRulesProtected);
+                Assert.Empty(Directory.GetFiles(outDir, "*.tmp"));
+
+                // Directory target with leaf writes inside the directory
+                UserFiles.Export(pipe, srcFile, subDir, "recording.mp4");
+                Assert.Equal(newBytes, File.ReadAllBytes(Path.Combine(subDir, "recording.mp4")));
+                Assert.Empty(Directory.GetFiles(subDir, "*.tmp"));
+
+                // Invalid destination paths (drive root and trailing separator with null leaf)
+                Assert.Throws<ArgumentException>(() => UserFiles.Export(pipe, srcFile, Path.GetPathRoot(outDir)!, leaf: null));
+                Assert.Throws<ArgumentException>(() => UserFiles.Export(pipe, srcFile, subDir + Path.DirectorySeparatorChar, leaf: null));
+
+                // Read-only destination fails without truncating and leaves no temp file
+                Assert.Throws<UnauthorizedAccessException>(() => UserFiles.Export(pipe, srcFile, roFile, "recording.mp4"));
+                Assert.Equal(oldBytes, File.ReadAllBytes(roFile));
+                Assert.Empty(Directory.GetFiles(outDir, "*.tmp"));
+
+                // Failure after sibling temp file creation cleans up the temp file and keeps existing destination intact
+                using (new FileStream(lockedSrc, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+                {
+                    Assert.Throws<IOException>(() => UserFiles.Export(pipe, lockedSrc, midFailDst, "recording.mp4"));
+                }
+                Assert.Equal(oldBytes, File.ReadAllBytes(midFailDst));
+                Assert.Empty(Directory.GetFiles(outDir, "*.tmp"));
+            });
+        }
+        finally
+        {
+            if (File.Exists(roFile)) try { File.SetAttributes(roFile, FileAttributes.Normal); } catch { }
+            try { Directory.Delete(dir, true); } catch { }
+        }
+    }
+
+    [Fact]
+    public void ActiveRecorderStopWaitsForResultAndRecordStartRefusesUnacknowledgedResult()
+    {
+        var dir = Directory.CreateTempSubdirectory("vmlab-rec-l4-").FullName;
+        try
+        {
+            var guestRec = Path.Combine(dir, "guest-rec");
+            var guestCancel = Path.Combine(dir, "guest-cancel");
+            Directory.CreateDirectory(guestRec);
+            Directory.CreateDirectory(guestCancel);
+
+            var guestMp4 = Path.Combine(guestRec, "recording.mp4");
+            var guestResult = Path.Combine(guestRec, "result.json");
+            var guestStop = Path.Combine(guestCancel, "record.stop");
+            var mp4Bytes = "active-recorder-mp4-bytes"u8.ToArray();
+            File.WriteAllBytes(guestMp4, mp4Bytes);
+
+            var stageFile = Path.Combine(dir, "stage-active.mp4");
+            var resStop = Path.Combine(dir, "res-active-stop.json");
+            var resStart = Path.Combine(dir, "res-refused-start.json");
+
+            var output = Ps.RunCode(RecordCoreHarness(guestRec, guestStop) + $$"""
+                $script:activeRecorder = $true
+                function Get-CimInstance {
+                  param($ClassName, $Filter)
+                  if ($script:activeRecorder) { @([pscustomobject]@{ CommandLine = 'vmlab-ui.exe __record 15 0 0 0' }) } else { @() }
+                }
+                function Start-Sleep {
+                  param($Milliseconds)
+                  if ((Test-Path -LiteralPath '{{guestStop.Replace("'", "''")}}') -and -not (Test-Path -LiteralPath '{{guestResult.Replace("'", "''")}}')) {
+                    $script:activeRecorder = $false
+                    [IO.File]::WriteAllText('{{guestResult.Replace("'", "''")}}', '{"ok":true,"recordingId":"rec-active-1","frames":30,"width":1920,"height":1080,"fps":15,"seconds":2.0,"bytes":25,"stopReason":"cancelled"}')
+                  }
+                }
+                function Pull-File([string]$vmPath, [string]$hostFile, [switch]$TryCompress, [switch]$NoReparsePoint) {
+                  $src = [VmlabAdminNet]::OpenFileNoReparse($vmPath, $false)
+                  try {
+                    $dst = [IO.File]::Create($hostFile)
+                    try { $src.CopyTo($dst) } finally { $dst.Dispose() }
+                  } finally { $src.Dispose() }
+                }
+                Invoke-Request -Verb 'record-stop' -Name 'vm1' -Dst '{{stageFile.Replace("'", "''")}}' -Owner 'S-1-5-21-1' -Admin 'false' -Result '{{resStop.Replace("'", "''")}}'
+                $stopFlagAfterStop = Test-Path -LiteralPath '{{guestStop.Replace("'", "''")}}'
+                # Without record-ack, result.json remains and record-start must refuse to overwrite the unacknowledged recording.
+                Invoke-Request -Verb 'record-start' -Name 'vm1' -Owner 'S-1-5-21-1' -Admin 'false' -Result '{{resStart.Replace("'", "''")}}'
+                "stopFlag=$stopFlagAfterStop"
+                """);
+            Assert.Equal("stopFlag=True", output);
+
+            var stopObj = JsonNode.Parse(File.ReadAllText(resStop).TrimStart('\uFEFF'))!.AsObject();
+            Assert.True(stopObj["ok"]!.GetValue<bool>());
+            Assert.Equal("rec-active-1", stopObj["recordingId"]!.GetValue<string>());
+            Assert.Equal(mp4Bytes, File.ReadAllBytes(stageFile));
+            Assert.True(File.Exists(guestResult));
+
+            var startObj = JsonNode.Parse(File.ReadAllText(resStart).TrimStart('\uFEFF'))!.AsObject();
+            Assert.False(startObj["ok"]!.GetValue<bool>());
+            Assert.Contains("hasn't been saved yet", startObj["error"]!.GetValue<string>());
+        }
+        finally { try { Directory.Delete(dir, true); } catch { } }
     }
 }

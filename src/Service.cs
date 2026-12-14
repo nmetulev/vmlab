@@ -369,7 +369,9 @@ sealed partial class PipeServer : BackgroundService
                                 };
                                 var ackRes = await RunCoreAsync(ackArgs, 60, null, stop, name);
                                 if (ackRes["ok"]?.GetValue<bool>() != true)
-                                    Log($"record-ack for {name} ({recordingId}) failed: {ackRes["error"]}");
+                                    throw new InvalidOperationException(ackRes["error"]?.GetValue<string>() ?? "record-ack failed");
+                                if (ackRes["cleared"]?.GetValue<bool>() != true)
+                                    throw new InvalidOperationException("guest recording files were not cleared");
                             },
                             Log);
                         exported = true;
@@ -652,6 +654,7 @@ sealed partial class PipeServer : BackgroundService
             catch (Exception e)
             {
                 log?.Invoke($"record-ack for {vmName} ({recordingId}) failed after export: {e.Message}");
+                stopResult["warning"] = $"Recording saved, but guest cleanup in {vmName} did not finish ({e.Message}).";
             }
         }
         return stopResult;
@@ -1202,7 +1205,15 @@ static partial class UserFiles
                 src.CopyTo(outStream);
                 outStream.Flush(flushToDisk: true);
             }
-            pipe.RunAsClient(() => File.Move(tmpFile, fullDst, overwrite: true));
+            pipe.RunAsClient(() =>
+            {
+                if (File.Exists(fullDst) && (File.GetAttributes(fullDst) & FileAttributes.ReparsePoint) == 0)
+                {
+                    try { File.Replace(tmpFile, fullDst, destinationBackupFileName: null, ignoreMetadataErrors: true); return; }
+                    catch (FileNotFoundException) when (!File.Exists(fullDst)) { }
+                }
+                File.Move(tmpFile, fullDst, overwrite: true);
+            });
             tmpCreated = false;
         }
         catch
