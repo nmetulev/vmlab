@@ -1031,13 +1031,47 @@ function Ensure-GuestDir([string]$path) {
   $null = [IO.Directory]::CreateDirectory($path)
   Assert-NoReparsePointInPath $path
 }
+function Get-RecordingToken([string]$resultText) {
+  try {
+    $parsed = $resultText | ConvertFrom-Json
+    if ($null -ne $parsed -and $parsed.PSObject.Properties['recordingId'] -and -not [string]::IsNullOrWhiteSpace("$($parsed.recordingId)")) {
+      $id = "$($parsed.recordingId)".Trim()
+      if ($id.Length -le 128) { return $id }
+    }
+  } catch { }
+  $sha = [System.Security.Cryptography.SHA256]::Create()
+  try {
+    $hash = $sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($resultText))
+    return 'sha256:' + ([BitConverter]::ToString($hash).Replace('-', '').ToLowerInvariant())
+  } finally {
+    $sha.Dispose()
+  }
+}
 function Clear-RecordingFiles([string]$dir = 'C:\vmlab\rec') {
   # Delete only known flat non-reparse-point recording files by verified handle (never path-based delete on Users-writable dirs).
+  # Delete result.json first so a partial cleanup never leaves a dangling result pointing at a missing recording.mp4.
   if (-not (Test-Path -LiteralPath $dir)) { return }
   if (([IO.File]::GetAttributes($dir) -band [IO.FileAttributes]::ReparsePoint) -ne 0) { return }
-  foreach ($f in 'started', 'recording.mp4', 'result.json', 'result.json.tmp', 'stop') {
+  foreach ($f in 'result.json', 'result.json.tmp', 'recording.mp4', 'started', 'stop') {
     $null = [VmlabAdminNet]::DeleteFileNoReparse((Join-Path $dir $f))
   }
+}
+function Clear-RecordingIfMatch([string]$expectedId, [string]$dir = 'C:\vmlab\rec', [string]$stopFile = 'C:\vmlab\cancel\record.stop') {
+  if ([string]::IsNullOrWhiteSpace($expectedId)) { return $false }
+  if (-not (Test-Path -LiteralPath $dir)) { return $false }
+  if (([IO.File]::GetAttributes($dir) -band [IO.FileAttributes]::ReparsePoint) -ne 0) { return $false }
+  $resultFile = Join-Path $dir 'result.json'
+  if (-not (Test-Path -LiteralPath $resultFile)) { return $false }
+  try {
+    $raw = [VmlabAdminNet]::ReadTextBoundedNoReparse($resultFile, 65536)
+  } catch {
+    return $false
+  }
+  $actualId = Get-RecordingToken $raw
+  if (-not [StringComparer]::Ordinal.Equals($actualId, $expectedId)) { return $false }
+  if ($stopFile) { $null = [VmlabAdminNet]::DeleteFileNoReparse($stopFile) }
+  Clear-RecordingFiles $dir
+  return $true
 }
 function Set-ProtectedDirAcl([string]$path, [string]$usersRights) {
   $adminSid = New-Object System.Security.Principal.SecurityIdentifier 'S-1-5-32-544'
@@ -1479,7 +1513,7 @@ function Try-ClaimStandby([string]$targetName, [string]$expectedNote, [string]$o
 function Invoke-Request([string]$Verb, [string]$Name, [string]$Script, [string]$Src, [string]$Dst,
                         [int]$Timeout = 600, [int]$Cpu = 4, [int]$MemGB = 4, [string]$Offline, [string]$StaticMemory, [string]$Owner, [string]$Admin, [string]$UiArgs,
                         [int]$Fps = 15, [int]$MaxEdge, [string]$Cursor, [int]$Duration, [string]$Image, [string]$NewImage,
-                        [string]$JobId, [string]$JobKind = '', [int]$VmGen = 0, [string]$AllowStandby = 'true', [string]$BuildingOnly = 'false', [string]$ExpectMissing = 'false', [string]$Result) {
+                        [string]$JobId, [string]$JobKind = '', [string]$RecordingId = '', [int]$VmGen = 0, [string]$AllowStandby = 'true', [string]$BuildingOnly = 'false', [string]$ExpectMissing = 'false', [string]$Result) {
 $sw = [Diagnostics.Stopwatch]::StartNew()
 try {
   Read-Images
@@ -1916,7 +1950,7 @@ try {
         $stopFile = 'C:\vmlab\cancel\record.stop'
         $resultFile = "$d\result.json"
         $running = @(Get-CimInstance Win32_Process -Filter "Name='vmlab-ui.exe'" | Where-Object CommandLine -match '__record').Count
-        if (-not $running -and -not (Test-Path -LiteralPath $resultFile)) { return 'none' }
+        if (-not $running -and -not (Test-Path -LiteralPath $resultFile)) { return @{ status = 'none' } }
         if ($running) {
           Assert-NoReparsePoint $stopFile
           Set-Content -LiteralPath $stopFile -Value '1' -Encoding ASCII
@@ -1924,27 +1958,44 @@ try {
         $t0 = Get-Date
         while (-not (Test-Path -LiteralPath $resultFile) -and ((Get-Date) - $t0).TotalSeconds -lt 120) { Start-Sleep -Milliseconds 200 }
         if (Test-Path -LiteralPath $resultFile) {
-          [VmlabAdminNet]::ReadTextBoundedNoReparse($resultFile, 65536)
-        } else { 'timeout' }
+          $raw = [VmlabAdminNet]::ReadTextBoundedNoReparse($resultFile, 65536)
+          @{ status = 'ok'; raw = $raw; recordingId = (Get-RecordingToken $raw) }
+        } else { @{ status = 'timeout' } }
       }
-      if ($res -eq 'none') { throw "$Name isn't being recorded. Start a recording first: vmlab record $Name --start" }
-      if ($res -eq 'timeout') { throw "the recorder in $Name didn't finish within 2 minutes" }
-      $rec = $res | ConvertFrom-Json
-      try {
-        if (-not $rec.ok) { throw "the recording failed: $($rec.error)" }
-        Pull-File 'C:\vmlab\rec\recording.mp4' $Dst -NoReparsePoint
-      } finally {
+      if ($res.status -eq 'none') { throw "$Name isn't being recorded. Start a recording first: vmlab record $Name --start" }
+      if ($res.status -eq 'timeout') { throw "the recorder in $Name didn't finish within 2 minutes" }
+      $recordingId = "$($res.recordingId)"
+      $rec = $res.raw | ConvertFrom-Json
+      if (-not $rec.ok) {
         try {
-          Invoke-Vm -AllowRetry -ArgumentList @($script:GuestClientInit) -ScriptBlock {
-            param([string]$init)
+          Invoke-Vm -AllowRetry -ArgumentList @($script:GuestClientInit, $recordingId) -ScriptBlock {
+            param([string]$init, [string]$expectedId)
             . ([scriptblock]::Create($init))
             Protect-VmlabTree
-            Remove-Item -LiteralPath 'C:\vmlab\cancel\record.stop' -Force -ErrorAction SilentlyContinue
-            Clear-RecordingFiles 'C:\vmlab\rec'
+            $null = Clear-RecordingIfMatch $expectedId 'C:\vmlab\rec' 'C:\vmlab\cancel\record.stop'
           }
         } catch { }
+        throw "the recording failed: $($rec.error)"
       }
-      Done @{ frames = $rec.frames; fps = $rec.fps; width = $rec.width; height = $rec.height; seconds = $rec.seconds; bytes = $rec.bytes; stopReason = $rec.stopReason }
+      try {
+        Pull-File 'C:\vmlab\rec\recording.mp4' $Dst -NoReparsePoint
+      } catch {
+        Remove-Item -LiteralPath $Dst -Force -ErrorAction SilentlyContinue
+        $msg = "$($_.Exception.Message)".Trim().TrimEnd('.')
+        if (-not $msg) { $msg = 'Failed to pull recording from VM' }
+        throw "$msg. Recording kept in VM. Retry 'vmlab record $Name --stop <other-path>'."
+      }
+      Done @{ recordingId = $recordingId; frames = $rec.frames; fps = $rec.fps; width = $rec.width; height = $rec.height; seconds = $rec.seconds; bytes = $rec.bytes; stopReason = $rec.stopReason }
+    }
+    'record-ack' {
+      if (-not $RecordingId) { throw 'missing RecordingId' }
+      $cleared = Invoke-Vm -AllowRetry -ArgumentList @($script:GuestClientInit, $RecordingId) -ScriptBlock {
+        param([string]$init, [string]$expectedId)
+        . ([scriptblock]::Create($init))
+        Protect-VmlabTree
+        Clear-RecordingIfMatch $expectedId 'C:\vmlab\rec' 'C:\vmlab\cancel\record.stop'
+      }
+      Done @{ cleared = [bool]$cleared }
     }
     'exec-admin' {
       # Run elevated inside an on-demand isolated powershell.exe child (full OS-process isolation: Add-Type,

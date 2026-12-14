@@ -319,6 +319,7 @@ sealed partial class PipeServer : BackgroundService
             }
             // Commands for one VM run one at a time, except rm (deleting a stuck VM shouldn't wait) and screenshot
             // (host-side Hyper-V WMI only; never touches PowerShell Direct or the guest helper).
+            bool exported = false;
             JsonObject r = await RunWithVmLockAsync(verb, name, progress, gone, async () =>
             {
                 bool claimedStandbySlot = false;
@@ -331,9 +332,10 @@ sealed partial class PipeServer : BackgroundService
                         claimedStandbySlot = standbyEligible && _standbyClaimLock.Wait(0);
                         args.AddRange(["-AllowStandby", claimedStandbySlot ? "true" : "false"]);
                     }
+                    int gen = 0;
                     if (name is not null)
                     {
-                        int gen = ShouldBumpVmGen(verb) ? _vmGen.AddOrUpdate(name, 1, (_, v) => v + 1) : _vmGen.GetOrAdd(name, 1);
+                        gen = ShouldBumpVmGen(verb) ? _vmGen.AddOrUpdate(name, 1, (_, v) => v + 1) : _vmGen.GetOrAdd(name, 1);
                         args.AddRange(["-VmGen", gen.ToString()]);
                     }
                     // Do not kill the worker on caller disconnect during 'reset' so Restore-VMSnapshot + Notes re-apply cannot be torn.
@@ -346,6 +348,31 @@ sealed partial class PipeServer : BackgroundService
                         var cancelArgs = new List<string> { "-Verb", "cancel", "-Name", name!, "-Owner", owner, "-Admin", admin ? "true" : "false", "-JobKind", verb == "exec-admin" ? "admin" : "desktop" };
                         if (jobId is not null) cancelArgs.AddRange(["-JobId", jobId]);
                         await RunCoreAsync(cancelArgs, 120, null, stop, name);
+                    }
+                    if (verb == "record-stop")
+                    {
+                        // Export atomically and acknowledge/clear the exact guest recording while still holding the VM lock.
+                        res = await CompleteRecordStopAsync(
+                            name!,
+                            res,
+                            () => UserFiles.Export(pipe, exportFrom!, exportTo!, exportLeaf),
+                            async recordingId =>
+                            {
+                                var ackArgs = new List<string>
+                                {
+                                    "-Verb", "record-ack",
+                                    "-Name", name!,
+                                    "-Owner", owner,
+                                    "-Admin", admin ? "true" : "false",
+                                    "-RecordingId", recordingId,
+                                    "-VmGen", gen.ToString(),
+                                };
+                                var ackRes = await RunCoreAsync(ackArgs, 60, null, stop, name);
+                                if (ackRes["ok"]?.GetValue<bool>() != true)
+                                    Log($"record-ack for {name} ({recordingId}) failed: {ackRes["error"]}");
+                            },
+                            Log);
+                        exported = true;
                     }
                     return res;
                 }
@@ -362,7 +389,7 @@ sealed partial class PipeServer : BackgroundService
                 if (ShouldScheduleStandbyReplenish(verb))
                     ScheduleStandbyReplenish(stop, startupDelayMs: 60_000, idleDelayMs: 60_000);
             }
-            if (r["ok"]?.GetValue<bool>() == true && exportFrom is not null)
+            if (!exported && r["ok"]?.GetValue<bool>() == true && exportFrom is not null)
             {
                 if (r["dir"]?.GetValue<bool>() == true) UserFiles.ExportZip(pipe, exportFrom, exportTo!, gone);
                 else UserFiles.Export(pipe, exportFrom, exportTo!, exportLeaf);
@@ -587,6 +614,47 @@ sealed partial class PipeServer : BackgroundService
         if (!ImageBuilder.CanModifyImage(cfg, info, owner, admin))
             throw new UnauthorizedAccessException($"image '{name}' was made by another user; only they or an administrator (elevated) can delete it");
         return canRemoveBrokenOnlyDefault;
+    }
+
+    internal static string RecordKeptError(string vmName, string reason)
+    {
+        var prefix = string.IsNullOrWhiteSpace(reason) ? "Failed to save recording" : reason.Trim().TrimEnd('.');
+        return $"{prefix}. Recording kept in VM. Retry 'vmlab record {vmName} --stop <other-path>'.";
+    }
+
+    internal static async Task<JsonObject> CompleteRecordStopAsync(
+        string vmName,
+        JsonObject stopResult,
+        Action exportAction,
+        Func<string, Task> ackAction,
+        Action<string>? log = null)
+    {
+        if (stopResult["ok"]?.GetValue<bool>() != true)
+            return stopResult;
+
+        try
+        {
+            exportAction();
+        }
+        catch (Exception e)
+        {
+            return new JsonObject { ["ok"] = false, ["error"] = RecordKeptError(vmName, e.Message) };
+        }
+
+        // Export succeeded and is committed on disk. Best-effort clear the exact recording ID in the VM.
+        var recordingId = stopResult["recordingId"]?.GetValue<string>();
+        if (!string.IsNullOrWhiteSpace(recordingId))
+        {
+            try
+            {
+                await ackAction(recordingId);
+            }
+            catch (Exception e)
+            {
+                log?.Invoke($"record-ack for {vmName} ({recordingId}) failed after export: {e.Message}");
+            }
+        }
+        return stopResult;
     }
 
     internal static void ApplyImageDefault(Config c, string? image, string owner, bool admin)
@@ -1051,10 +1119,10 @@ static partial class UserFiles
     }
 
     // A file from the VM (or a screenshot) to dst. Copying a file onto an existing folder puts it inside, as leaf.
-    public static void Export(NamedPipeServerStream pipe, string from, string dst, string? leaf)
+    public static void Export(NamedPipeServerStream pipe, string from, string dst, string? leaf, Func<string, long>? getBudget = null)
     {
         if (leaf is not null) pipe.RunAsClient(() => { if (Directory.Exists(dst)) dst = Path.Combine(dst, leaf); });
-        CopyTo(pipe, from, dst);
+        CopyTo(pipe, from, dst, getBudget);
     }
 
     // A folder from the VM, zipped by the VM: its contents go into dst. The VM chose the names in the zip, so each one
@@ -1110,11 +1178,41 @@ static partial class UserFiles
         using (src) using (var dst = File.Create(systemFile)) src!.CopyTo(dst);
     }
 
-    static void CopyTo(NamedPipeServerStream pipe, string systemFile, string userFile)
+    static void CopyTo(NamedPipeServerStream pipe, string systemFile, string userFile, Func<string, long>? getBudget = null)
     {
-        FileStream? dst = null;
-        if (new FileInfo(systemFile).Length > Budget(Path.GetFullPath(userFile))) throw new IOException("not enough free disk space on this PC");
-        pipe.RunAsClient(() => { Directory.CreateDirectory(Path.GetDirectoryName(userFile)!); dst = new FileStream(userFile, FileMode.Create, FileAccess.Write, FileShare.None); });
-        using (dst) using (var src = File.OpenRead(systemFile)) src.CopyTo(dst!);
+        var fullDst = Path.GetFullPath(userFile);
+        var dir = Path.GetDirectoryName(fullDst) ?? throw new ArgumentException($"bad destination path: {userFile}");
+        if (string.IsNullOrEmpty(Path.GetFileName(fullDst))) throw new ArgumentException($"bad destination path: {userFile}");
+        if (new FileInfo(systemFile).Length > (getBudget ?? Budget)(fullDst)) throw new IOException("not enough free disk space on this PC");
+
+        var tmpFile = Path.Combine(dir, $".vmlab-{Guid.NewGuid():N}.tmp");
+        bool tmpCreated = false;
+        try
+        {
+            FileStream? dst = null;
+            pipe.RunAsClient(() =>
+            {
+                Directory.CreateDirectory(dir);
+                dst = new FileStream(tmpFile, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+                tmpCreated = true;
+            });
+            using (var outStream = dst!)
+            using (var src = File.OpenRead(systemFile))
+            {
+                src.CopyTo(outStream);
+                outStream.Flush(flushToDisk: true);
+            }
+            pipe.RunAsClient(() => File.Move(tmpFile, fullDst, overwrite: true));
+            tmpCreated = false;
+        }
+        catch
+        {
+            if (tmpCreated)
+            {
+                try { pipe.RunAsClient(() => { if (File.Exists(tmpFile)) File.Delete(tmpFile); }); }
+                catch { }
+            }
+            throw;
+        }
     }
 }
