@@ -3151,18 +3151,24 @@ public class CoreFunctions
                 $retryCount = $script:probes.Count
                 $pickedWasLast = ($picked -eq $script:probes[-1])
 
-                # 2) All 20 attempts collide -> falls back cleanly to <adj>-<noun>-<4hex>.
+                # 2) All 20 base attempts + 1st 4-hex fallback collide -> verifies uniqueness and picks 2nd <adj>-<noun>-<4hex>.
                 $script:probes = @()
                 function Get-VM {
                   param([string]$Name, $ErrorAction)
                   $script:probes += $Name
-                  return [pscustomobject]@{ Name = $Name }
+                  if ($script:probes.Count -le 21) { return [pscustomobject]@{ Name = $Name } }
+                  return $null
                 }
                 $fallback = New-RandomVmName
                 $fallbackAttempts = $script:probes.Count
 
-                # 3) L3: MaxAttempts <= 0 skips Get-VM probes and still returns valid <adj>-<noun>-<4hex>.
+                # 3) L3: MaxAttempts <= 0 skips base loop and returns verified <adj>-<noun>-<4hex>.
                 $script:probes = @()
+                function Get-VM {
+                  param([string]$Name, $ErrorAction)
+                  $script:probes += $Name
+                  return $null
+                }
                 $zeroFallback = New-RandomVmName 0
                 $zeroAttempts = $script:probes.Count
 
@@ -3202,11 +3208,11 @@ public class CoreFunctions
 
             Assert.Matches("^[a-z]+-[a-z]+-[0-9a-f]{4}$", parts["fallback"]);
             Assert.True(Config.ValidName(parts["fallback"]));
-            Assert.Equal("20", parts["fallbackAttempts"]);
+            Assert.Equal("22", parts["fallbackAttempts"]);
 
             Assert.Matches("^[a-z]+-[a-z]+-[0-9a-f]{4}$", parts["zeroFallback"]);
             Assert.True(Config.ValidName(parts["zeroFallback"]));
-            Assert.Equal("0", parts["zeroAttempts"]);
+            Assert.Equal("1", parts["zeroAttempts"]);
             Assert.True(int.Parse(parts["newProbes"]) >= 3);
 
             var jNew = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(rNew))!.AsObject();
@@ -3236,8 +3242,9 @@ public class CoreFunctions
             Directory.CreateDirectory(cloneDir);
             File.WriteAllText(Path.Combine(imgDir, "default.vhdx"), "base");
 
-            // Part A: Rollback safety + -VM targeting.
-            var rFailVhd = Path.Combine(dir, "fail-vhd.json");
+            // Part A: Rollback safety (collision rejection, New-VM failure VHD cleanup, Start-VM ID-scoped rollback) + -VM targeting.
+            var rFailCollide = Path.Combine(dir, "fail-collide.json");
+            var rFailNewVm = Path.Combine(dir, "fail-newvm.json");
             var rFailStart = Path.Combine(dir, "fail-start.json");
             var codeA = $$"""
                 $ErrorActionPreference = 'Stop'
@@ -3282,17 +3289,35 @@ public class CoreFunctions
                 function Stop-VM { param($VM, [switch]$TurnOff, [switch]$Force, $ErrorAction) $VM.State = 'Off' }
                 function Remove-VM { param($VM, [switch]$Force, $ErrorAction) $script:removedIds += $VM.Id; $script:vms.Remove($VM.Id) }
 
-                # Case 1: Simulate a candidate colliding with Alice's VM right before New-VHD throws; Alice's VM must survive!
+                # Case 1: Candidate collides with Alice's VM under lock -> rejected before New-VHD; Alice's VM survives!
                 function New-RandomVmName { 'swift-otter' }
-                function New-VHD { param($Path, $ParentPath, [switch]$Differencing) throw 'vhd boom' }
-                Invoke-Request -Verb 'new' -Owner 'S-1-5-21-BOB' -Admin 'false' -AllowStandby 'false' -Result '{{rFailVhd}}'
-                $aliceAliveAfterVhd = $script:vms.ContainsKey($aliceId)
-                $aliceNotesAfterVhd = $script:vms[$aliceId].Notes
+                function New-VHD { param($Path, $ParentPath, [switch]$Differencing) throw 'should not run New-VHD on collision' }
+                Invoke-Request -Verb 'new' -Owner 'S-1-5-21-BOB' -Admin 'false' -AllowStandby 'false' -Result '{{rFailCollide}}'
+                $aliceAliveAfterCollide = $script:vms.ContainsKey($aliceId)
+                $aliceNotesAfterCollide = $script:vms[$aliceId].Notes
 
-                # Case 2: Bob creates a new VM (Id = bobId) even if Alice's VM shares the name, Set-VM uses -VM $vmObj,
-                # and when Start-VM fails, rollback removes ONLY bobId (and Bob's VHD), leaving Alice's VM intact.
+                # Case 2 (L4): New-VHD succeeds (creating .vhdx/.mrt/.rct) then New-VM fails -> all 3 files cleaned up, Alice survives!
+                $script:newVmFailVhd = ''
+                function New-RandomVmName { 'calm-falcon' }
+                function New-VHD {
+                  param($Path, $ParentPath, [switch]$Differencing)
+                  $script:newVmFailVhd = $Path
+                  Set-Content -LiteralPath $Path -Value 'vhd'
+                  Set-Content -LiteralPath ([IO.Path]::ChangeExtension($Path, '.mrt')) -Value 'mrt'
+                  Set-Content -LiteralPath ([IO.Path]::ChangeExtension($Path, '.rct')) -Value 'rct'
+                }
+                function New-VM { param($Name, $Generation, $MemoryStartupBytes, $VHDPath, $SwitchName) throw 'new-vm boom' }
+                Invoke-Request -Verb 'new' -Owner 'S-1-5-21-BOB' -Admin 'false' -AllowStandby 'false' -Result '{{rFailNewVm}}'
+                $failNewVmFilesGone = (-not (Test-Path -LiteralPath $script:newVmFailVhd)) -and
+                                      (-not (Test-Path -LiteralPath ([IO.Path]::ChangeExtension($script:newVmFailVhd, '.mrt')))) -and
+                                      (-not (Test-Path -LiteralPath ([IO.Path]::ChangeExtension($script:newVmFailVhd, '.rct'))))
+
+                # Case 3: Bob creates a VM (Id = bobId), Set-VM uses -VM $vmObj, an external duplicate-named VM (extId)
+                # appears before Start-VM fails -> rollback removes ONLY bobId (and Bob's VHD), leaving Alice and extId intact.
                 $bobId = [guid]::NewGuid()
+                $extId = [guid]::NewGuid()
                 $script:bobVhd = ''
+                function New-RandomVmName { 'bright-fox' }
                 function New-VHD { param($Path, $ParentPath, [switch]$Differencing) $script:bobVhd = $Path; Set-Content -LiteralPath $Path -Value 'bob' }
                 function New-VM {
                   param($Name, $Generation, $MemoryStartupBytes, $VHDPath, $SwitchName)
@@ -3306,18 +3331,23 @@ public class CoreFunctions
                   $script:setVmUsedObj = $true
                   $VM.Notes = $Notes
                 }
-                function Start-VM { param($Name) throw 'start boom' }
+                function Start-VM {
+                  param($Name)
+                  $script:vms[$extId] = [pscustomobject]@{ Id = $extId; Name = $Name; Notes = 'vmlab;S-1-5-21-ALICE'; State = 'Running' }
+                  throw 'start boom'
+                }
                 Invoke-Request -Verb 'new' -Owner 'S-1-5-21-BOB' -Admin 'false' -AllowStandby 'false' -Result '{{rFailStart}}'
-                $aliceAliveAfterStart = $script:vms.ContainsKey($aliceId)
+                $aliceAliveAfterStart = $script:vms.ContainsKey($aliceId) -and $script:vms.ContainsKey($extId)
                 $aliceNotesAfterStart = $script:vms[$aliceId].Notes
                 $bobRemoved = (-not $script:vms.ContainsKey($bobId)) -and ($script:removedIds -contains $bobId)
                 $bobVhdCleaned = -not (Test-Path -LiteralPath $script:bobVhd)
-                "a1=$aliceAliveAfterVhd;n1=$aliceNotesAfterVhd;a2=$aliceAliveAfterStart;n2=$aliceNotesAfterStart;setObj=$($script:setVmUsedObj);bobRm=$bobRemoved;vhdClean=$bobVhdCleaned"
+                "a1=$aliceAliveAfterCollide;n1=$aliceNotesAfterCollide;f2=$failNewVmFilesGone;a2=$aliceAliveAfterStart;n2=$aliceNotesAfterStart;setObj=$($script:setVmUsedObj);bobRm=$bobRemoved;vhdClean=$bobVhdCleaned"
                 """;
             Assert.Equal(
-                "a1=True;n1=vmlab;S-1-5-21-ALICE;a2=True;n2=vmlab;S-1-5-21-ALICE;setObj=True;bobRm=True;vhdClean=True",
+                "a1=True;n1=vmlab;S-1-5-21-ALICE;f2=True;a2=True;n2=vmlab;S-1-5-21-ALICE;setObj=True;bobRm=True;vhdClean=True",
                 RunPs(codeA));
-            Assert.False(System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(rFailVhd))!["ok"]!.GetValue<bool>());
+            Assert.False(System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(rFailCollide))!["ok"]!.GetValue<bool>());
+            Assert.False(System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(rFailNewVm))!["ok"]!.GetValue<bool>());
             Assert.False(System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(rFailStart))!["ok"]!.GetValue<bool>());
 
             // Part B: Two parallel processes running unnamed 'new' contend on the same candidate name via a shared
@@ -3504,6 +3534,236 @@ public class CoreFunctions
                 RunPs(code));
             Assert.True(System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(rCold))!["ok"]!.GetValue<bool>());
             Assert.True(System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(rSb))!["ok"]!.GetValue<bool>());
+        }
+        finally { try { Directory.Delete(dir, true); } catch { } }
+    }
+
+    [Fact]
+    public void ColdNewAppliesNetworkIsolationBeforeOwnerNotesAndProgress()
+    {
+        // Round-2 H1 regression test: cold 'new' registers with non-owned sentinel Notes ('vmlab-creating'),
+        // applies Set-InternetOnly (online) or Remove-VMNetworkAdapter (--offline) BEFORE stamping 'vmlab;<owner>'
+        // and BEFORE emitting '@progress Creating ...', so disconnecting on progress never exposes an un-isolated VM.
+        var corePath = Path.Combine(ScriptsDir, "vmlab-core.ps1");
+        var dir = Directory.CreateTempSubdirectory("vmlab-r2-h1-").FullName;
+        try
+        {
+            var imgDir = Path.Combine(dir, "images");
+            var cloneDir = Path.Combine(dir, "clones");
+            Directory.CreateDirectory(imgDir);
+            Directory.CreateDirectory(cloneDir);
+            File.WriteAllText(Path.Combine(imgDir, "default.vhdx"), "base");
+            var rOnline = Path.Combine(dir, "online.json");
+            var rOffline = Path.Combine(dir, "offline.json");
+
+            var code = $$"""
+                $ErrorActionPreference = 'Stop'
+                Set-StrictMode -Version Latest
+                $ast = [Management.Automation.Language.Parser]::ParseFile('{{corePath}}', [ref]$null, [ref]$null)
+                foreach ($fn in 'Clear-VmCache','Test-Owner','Test-UserVmlabVm','Test-StandbyEnabled','Get-VmMemoryConfig','Set-VmMemoryMode','New-AdminMutexSecurity','New-StandbyMutex','Invoke-WithStandbyLock','Done','Invoke-Request') {
+                  . ([scriptblock]::Create($ast.Find({ param($a) $a -is [Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq $fn }, $true).Extent.Text))
+                }
+                $images = '{{imgDir}}'; $clones = '{{cloneDir}}'
+                $script:standbyMutexName = 'Local\vmlab-test-{{Guid.NewGuid():N}}'
+                $sessions = @{}; $vmSessionMeta = @{}; $vssds = @{}; $uiDeployed = @{}; $gsiEnabled = @{}; $helperReady = @{}; $noWinRe = @{}; $vmGens = @{}
+                function Read-Images {
+                  $script:cfg = [pscustomobject]@{ standby = $false }
+                  $script:defaultImage = 'default'
+                  $script:imageInfo = @{ default = [pscustomobject]@{ file = 'default.vhdx'; windows = 'Windows 11' } }
+                }
+                function Get-VM { param([string]$Name, $ErrorAction) $null }
+                function Get-CimInstance($ClassName) { [pscustomobject]@{ FreePhysicalMemory = 16MB } }
+                function Get-FreeDiskGB($p) { 50.0 }
+                function New-VHD { param($Path, $ParentPath, [switch]$Differencing) }
+                function Set-VMMemory { param($VMName, [bool]$DynamicMemoryEnabled, $StartupBytes, $MinimumBytes, $MaximumBytes, $Buffer) }
+                function Set-VMKeyProtector { param($VMName, [switch]$NewLocalKeyProtector) }
+                function Enable-VMTPM { param($VMName) }
+                function Set-VMVideo { param($VMName, $HorizontalResolution, $VerticalResolution, $ResolutionType) }
+                function Enable-VMIntegrationService { param($VMName, $Name) }
+                function Wait-Desktop { }
+
+                $script:events = New-Object System.Collections.Generic.List[string]
+                function New-VM {
+                  param($Name, $Generation, $MemoryStartupBytes, $VHDPath, $SwitchName)
+                  $script:events.Add('New-VM')
+                  [pscustomobject]@{ Id = [guid]::NewGuid(); Name = $Name; Notes = ''; State = 'Off' }
+                }
+                function Set-VM {
+                  param($VM, $Name, $ProcessorCount, $CheckpointType, $AutomaticCheckpointsEnabled, $AutomaticStopAction, $AutomaticStartAction, $Notes)
+                  if ($VM) { $VM.Notes = $Notes }
+                  $script:events.Add("Set-VM:$Notes")
+                }
+                function Set-InternetOnly($n) { $script:events.Add('Set-InternetOnly') }
+                function Remove-VMNetworkAdapter { param($VMName) $script:events.Add('Remove-VMNetworkAdapter') }
+                function Progress($m) { if ($m -like 'Creating *') { $script:events.Add('Progress') } }
+                function Start-VM { param($Name) $script:events.Add('Start-VM') }
+
+                $sentinelVm = [pscustomobject]@{ Name = 'swift-otter'; Notes = 'vmlab-creating'; State = 'Off' }
+                $sentinelOwner = Test-Owner 'vmlab-creating' 'S-1-5-21-1' 'true' -AllowAdmin
+                $sentinelUser = Test-UserVmlabVm $sentinelVm
+
+                function New-RandomVmName { 'swift-otter' }
+                Invoke-Request -Verb 'new' -Owner 'S-1-5-21-1' -Admin 'false' -AllowStandby 'false' -Result '{{rOnline}}'
+                $evOnline = $script:events -join '>'
+
+                $script:events.Clear()
+                function New-RandomVmName { 'calm-falcon' }
+                Invoke-Request -Verb 'new' -Owner 'S-1-5-21-1' -Admin 'false' -Offline 'true' -AllowStandby 'false' -Result '{{rOffline}}'
+                $evOffline = $script:events -join '>'
+
+                "so=$sentinelOwner;su=$sentinelUser;on=$evOnline;off=$evOffline"
+                """;
+            Assert.Equal(
+                "so=False;su=False;on=New-VM>Set-VM:vmlab-creating>Set-InternetOnly>Set-VM:vmlab;S-1-5-21-1>Progress>Start-VM;off=New-VM>Set-VM:vmlab-creating>Remove-VMNetworkAdapter>Set-VM:vmlab;S-1-5-21-1>Progress>Start-VM",
+                RunPs(code));
+            Assert.True(System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(rOnline))!["ok"]!.GetValue<bool>());
+            Assert.True(System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(rOffline))!["ok"]!.GetValue<bool>());
+        }
+        finally { try { Directory.Delete(dir, true); } catch { } }
+    }
+
+    [Fact]
+    public void RemoveVmAndDisksWithMissingVmIdPreservesReplacementVmDisk()
+    {
+        // Round-2 H2 + L4 regression test: when -VmId is no longer present in Hyper-V, Remove-VmAndDisks must NOT
+        // delete -FallbackVhd (which may belong to a replacement VM that reused '<name>.vhdx').
+        var corePath = Path.Combine(ScriptsDir, "vmlab-core.ps1");
+        var dir = Directory.CreateTempSubdirectory("vmlab-r2-h2-").FullName;
+        try
+        {
+            var bobVhd = Path.Combine(dir, "swift-otter.vhdx");
+            var bobMrt = Path.Combine(dir, "swift-otter.mrt");
+            var bobRct = Path.Combine(dir, "swift-otter.rct");
+            File.WriteAllText(bobVhd, "bob-disk");
+            File.WriteAllText(bobMrt, "bob-mrt");
+            File.WriteAllText(bobRct, "bob-rct");
+
+            var code = $$"""
+                $ErrorActionPreference = 'Stop'
+                Set-StrictMode -Version Latest
+                $ast = [Management.Automation.Language.Parser]::ParseFile('{{corePath}}', [ref]$null, [ref]$null)
+                foreach ($fn in 'Clear-VmCache','Get-VmCloneFiles','Remove-VmAndDisks') {
+                  . ([scriptblock]::Create($ast.Find({ param($a) $a -is [Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq $fn }, $true).Extent.Text))
+                }
+                $clones = '{{dir}}'
+                $sessions = @{}; $vmSessionMeta = @{}; $vssds = @{}; $uiDeployed = @{}; $gsiEnabled = @{}; $helperReady = @{}; $noWinRe = @{}
+                $aliceMissingId = [guid]::NewGuid()
+                $bobId = [guid]::NewGuid()
+                $script:vms = @{
+                  $bobId = [pscustomobject]@{ Id = $bobId; Name = 'swift-otter'; Notes = 'vmlab;S-1-5-21-BOB'; State = 'Off' }
+                }
+                function Get-VM {
+                  param([string]$Name, [guid]$Id, $ErrorAction)
+                  if ($PSBoundParameters.ContainsKey('Id')) { return $(if ($script:vms.ContainsKey($Id)) { $script:vms[$Id] } else { $null }) }
+                  if ($Name) { return @($script:vms.Values | Where-Object { $_.Name -eq $Name }) }
+                  return @($script:vms.Values)
+                }
+                function Remove-VM { param($VM, [switch]$Force, $ErrorAction) throw 'should not remove replacement VM' }
+
+                # 1) Missing VmId with -IgnoreMissing and -FallbackVhd must leave Bob's VM and disk files untouched.
+                Remove-VmAndDisks 'swift-otter' -VmId $aliceMissingId -FallbackVhd '{{bobVhd}}' -IgnoreMissing
+                $ok1 = $script:vms.ContainsKey($bobId) -and (Test-Path -LiteralPath '{{bobVhd}}') -and (Test-Path -LiteralPath '{{bobMrt}}') -and (Test-Path -LiteralPath '{{bobRct}}')
+
+                # 2) Missing VmId without -IgnoreMissing throws and still leaves Bob's VM and disk files untouched.
+                $threw = $false
+                try { Remove-VmAndDisks 'swift-otter' -VmId $aliceMissingId -FallbackVhd '{{bobVhd}}' } catch { $threw = ($_.Exception.Message -eq "no VM named 'swift-otter'") }
+                $ok2 = $threw -and $script:vms.ContainsKey($bobId) -and (Test-Path -LiteralPath '{{bobVhd}}')
+
+                "ok1=$ok1;ok2=$ok2"
+                """;
+            Assert.Equal("ok1=True;ok2=True", RunPs(code));
+        }
+        finally { try { Directory.Delete(dir, true); } catch { } }
+    }
+
+    [Fact]
+    public void StandbyClaimNewCapturesVmIdAndRollsBackByIdOnStartFailure()
+    {
+        // Round-2 M3 + L2 regression test: real Try-ClaimStandby (-AlreadyLocked) inside unnamed 'new' captures
+        // $claimedVmId and rolls back strictly by VM Id if Start-VM fails, leaving other VMs untouched.
+        var corePath = Path.Combine(ScriptsDir, "vmlab-core.ps1");
+        var dir = Directory.CreateTempSubdirectory("vmlab-r2-m3-").FullName;
+        try
+        {
+            var imgDir = Path.Combine(dir, "images");
+            var cloneDir = Path.Combine(dir, "clones");
+            Directory.CreateDirectory(imgDir);
+            Directory.CreateDirectory(cloneDir);
+            File.WriteAllText(Path.Combine(imgDir, "default.vhdx"), "base");
+            var rFail = Path.Combine(dir, "sb-fail.json");
+            var rOk = Path.Combine(dir, "sb-ok.json");
+
+            var code = $$"""
+                $ErrorActionPreference = 'Stop'
+                Set-StrictMode -Version Latest
+                $ast = [Management.Automation.Language.Parser]::ParseFile('{{corePath}}', [ref]$null, [ref]$null)
+                foreach ($fn in 'Clear-VmCache','Get-VmCloneFiles','Remove-VmAndDisks','Test-StandbyEnabled','Get-VmMemoryConfig','Get-ImageFileIdentity','Get-ExpectedStandbyNote','New-AdminMutexSecurity','New-StandbyMutex','Invoke-WithStandbyLock','Try-ClaimStandby','New-RandomVmName','Done','Invoke-Request') {
+                  . ([scriptblock]::Create($ast.Find({ param($a) $a -is [Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq $fn }, $true).Extent.Text))
+                }
+                $images = '{{imgDir}}'; $clones = '{{cloneDir}}'
+                $script:standbyMutexName = 'Local\vmlab-test-{{Guid.NewGuid():N}}'
+                $script:helperHash = 'h1'
+                $sessions = @{}; $vmSessionMeta = @{}; $vssds = @{}; $uiDeployed = @{}; $gsiEnabled = @{}; $helperReady = @{}; $noWinRe = @{}; $vmGens = @{}
+                function Read-Images {
+                  $script:cfg = [pscustomobject]@{ standby = $true }
+                  $script:defaultImage = 'default'
+                  $script:imageInfo = @{ default = [pscustomobject]@{ file = 'default.vhdx'; windows = 'Windows 11' } }
+                }
+                Read-Images
+                $expectedNote = Get-ExpectedStandbyNote 'default' '172.25.0.1'
+                function Get-DefaultSwitchGateway { '172.25.0.1' }
+                function Get-CimInstance($ClassName) { [pscustomobject]@{ FreePhysicalMemory = 16MB } }
+                function Get-FreeDiskGB($p) { 50.0 }
+                function Progress($m) { }
+                function Get-VMHardDiskDrive { param($VM, $VMSnapshot, $ErrorAction) @() }
+                function Get-VMSnapshot { param($VM, $ErrorAction) @() }
+
+                $aliceId = [guid]::NewGuid()
+                $sb1Id = [guid]::NewGuid()
+                $sb2Id = [guid]::NewGuid()
+                $script:vms = @{
+                  $aliceId = [pscustomobject]@{ Id = $aliceId; Name = 'alice-vm'; Notes = 'vmlab;S-1-5-21-ALICE'; State = 'Running' }
+                  $sb1Id   = [pscustomobject]@{ Id = $sb1Id;   Name = 'vmlab-standby-111111'; Notes = $expectedNote; State = 'Saved' }
+                }
+                $script:removedIds = @()
+                function Get-VM {
+                  param([string]$Name, [guid]$Id, $ErrorAction)
+                  if ($PSBoundParameters.ContainsKey('Id')) { return $(if ($script:vms.ContainsKey($Id)) { $script:vms[$Id] } else { $null }) }
+                  if ($Name) { return @($script:vms.Values | Where-Object { $_.Name -eq $Name }) }
+                  return @($script:vms.Values)
+                }
+                function Set-VM { param($VM, [string]$Notes, $ErrorAction) $VM.Notes = $Notes }
+                function Rename-VM { param($VM, [string]$NewName, $ErrorAction) $VM.Name = $NewName }
+                function Stop-VM { param($VM, [switch]$TurnOff, [switch]$Force, $ErrorAction) $VM.State = 'Off' }
+                function Remove-VM { param($VM, [switch]$Force, $ErrorAction) $script:removedIds += $VM.Id; $script:vms.Remove($VM.Id) }
+
+                # 1) Claim standby sb1Id then fail in Start-VM -> sb1Id removed by ID, Alice's VM untouched.
+                function Start-VM { param($Name) throw 'resume boom' }
+                function Wait-Desktop { param([switch]$Resuming) }
+                Invoke-Request -Verb 'new' -Owner 'S-1-5-21-BOB' -Admin 'false' -Result '{{rFail}}'
+                $sb1RolledBack = (-not $script:vms.ContainsKey($sb1Id)) -and ($script:removedIds -contains $sb1Id)
+                $aliceSafe = $script:vms.ContainsKey($aliceId)
+
+                # 2) Claim standby sb2Id and succeed -> renamed to friendly name with Bob's owner Notes.
+                $script:vms[$sb2Id] = [pscustomobject]@{ Id = $sb2Id; Name = 'vmlab-standby-222222'; Notes = $expectedNote; State = 'Saved' }
+                function Start-VM { param($Name) }
+                Invoke-Request -Verb 'new' -Owner 'S-1-5-21-BOB' -Admin 'false' -Result '{{rOk}}'
+                $sb2Name = $script:vms[$sb2Id].Name
+                $sb2Notes = $script:vms[$sb2Id].Notes
+
+                "rb=$sb1RolledBack|alice=$aliceSafe|sb2Name=$sb2Name|sb2Notes=$sb2Notes"
+                """;
+            var parts = RunPs(code).Split('|').Select(p => p.Split('=', 2)).ToDictionary(kv => kv[0], kv => kv[1]);
+            Assert.Equal("True", parts["rb"]);
+            Assert.Equal("True", parts["alice"]);
+            Assert.Matches("^[a-z]+-[a-z]+$", parts["sb2Name"]);
+            Assert.Equal("vmlab;S-1-5-21-BOB", parts["sb2Notes"]);
+
+            Assert.False(System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(rFail))!["ok"]!.GetValue<bool>());
+            var jOk = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(rOk))!.AsObject();
+            Assert.True(jOk["ok"]!.GetValue<bool>());
+            Assert.True(jOk["standby"]!.GetValue<bool>());
+            Assert.Equal(parts["sb2Name"], jOk["name"]!.GetValue<string>());
         }
         finally { try { Directory.Delete(dir, true); } catch { } }
     }

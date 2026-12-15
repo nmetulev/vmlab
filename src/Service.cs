@@ -76,6 +76,9 @@ sealed partial class PipeServer : BackgroundService
 
     protected override async Task ExecuteAsync(CancellationToken stop)
     {
+        // Hold the admin-ACL Global\vmlab-standby-claim mutex open for the service lifetime so a non-admin user
+        // cannot squat the kernel object between worker calls and block 'vmlab new'.
+        using var standbyLockAnchor = TryCreateAdminMutex(@"Global\vmlab-standby-claim");
         Directory.CreateDirectory(_tmp);
         // Staging left over from a crash (setup's own folders belong to a setup that may be running).
         foreach (var d in Directory.GetDirectories(_tmp).Where(d => !Path.GetFileName(d).StartsWith("setup-"))) try { Directory.Delete(d, true); } catch { }
@@ -112,6 +115,12 @@ sealed partial class PipeServer : BackgroundService
         {
             try { await activeTcs.Task.WaitAsync(timeout); } catch { }
         }
+    }
+
+    static Mutex? TryCreateAdminMutex(string name)
+    {
+        try { return Config.CreateAdminMutex(name); }
+        catch { return null; }
     }
 
     static PipeSecurity Security()

@@ -171,7 +171,7 @@ function Invoke-WithStandbyLock([scriptblock]$Body, [int]$TimeoutMs = 30000) {
   $locked = $false
   try {
     try { $locked = $mtx.WaitOne($TimeoutMs) } catch [System.Threading.AbandonedMutexException] { $locked = $true }
-    if (-not $locked) { throw 'timed out waiting for standby lock' }
+    if (-not $locked) { throw 'timed out waiting for another VM operation to finish; try again in a moment' }
     & $Body
   } finally {
     if ($locked) { try { $mtx.ReleaseMutex() } catch { } }
@@ -297,7 +297,9 @@ function Remove-VmAndDisks([string]$vmName, [string]$FallbackVhd = '', [switch]$
   } elseif (-not $IgnoreMissing) {
     throw "no VM named '$vmName'"
   }
-  if ($FallbackVhd) {
+  # Only delete FallbackVhd when no specific VmId was requested OR that VmId was actually found and removed;
+  # if VmId is already gone, a replacement VM may now own a reused <name>.vhdx path.
+  if ($FallbackVhd -and ($null -eq $VmId -or $null -ne $v)) {
     foreach ($f in $FallbackVhd, ([IO.Path]::ChangeExtension($FallbackVhd, '.mrt')), ([IO.Path]::ChangeExtension($FallbackVhd, '.rct'))) {
       Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue
     }
@@ -1473,8 +1475,8 @@ function Test-Owner([string]$notes, [string]$owner, [string]$admin, [switch]$All
 }
 
 # Atomically claims a Saved-State standby VM under a machine-wide named mutex and re-verifies ownership by VM Id.
-function Try-ClaimStandby([string]$targetName, [string]$expectedNote, [string]$owner) {
-  Invoke-WithStandbyLock {
+function Try-ClaimStandby([string]$targetName, [string]$expectedNote, [string]$owner, [switch]$AlreadyLocked) {
+  $body = {
     if (Get-VM -Name $targetName -ErrorAction SilentlyContinue) { throw "a VM named '$targetName' already exists" }
     $allVms = @(Get-VM)
     if (Get-Command Remove-StrandedStandbyClaims -ErrorAction SilentlyContinue) {
@@ -1503,6 +1505,7 @@ function Try-ClaimStandby([string]$targetName, [string]$expectedNote, [string]$o
       return $false
     }
   }
+  if ($AlreadyLocked) { & $body } else { Invoke-WithStandbyLock $body }
 }
 
 # Generates a friendly lowercase '<adjective>-<noun>' name for unnamed 'vmlab new', retrying on Hyper-V VM name
@@ -1540,7 +1543,11 @@ function New-RandomVmName([int]$MaxAttempts = 20) {
       $noun = $nouns[[int]([BitConverter]::ToUInt32($buf, 4) % [uint32]$nouns.Count)]
       $lastBase = "$adj-$noun"
     }
-    return "$lastBase-$([guid]::NewGuid().ToString('N').Substring(0, 4))"
+    for ($j = 0; $j -lt 10; $j++) {
+      $fallback = "$lastBase-$([guid]::NewGuid().ToString('N').Substring(0, 4))"
+      if (-not (Get-VM -Name $fallback -ErrorAction SilentlyContinue)) { return $fallback }
+    }
+    return "$lastBase-$([guid]::NewGuid().ToString('N').Substring(0, 8))"
   } finally {
     $rng.Dispose()
   }
@@ -1620,7 +1627,7 @@ try {
         if ($expectedNote) {
           $claimRes = Invoke-WithStandbyLock {
             $cand = if ($autoNamed) { New-RandomVmName } else { $Name }
-            if (Try-ClaimStandby $cand $expectedNote $Owner) {
+            if (Try-ClaimStandby $cand $expectedNote $Owner -AlreadyLocked) {
               $claimed = @(Get-VM -Name $cand -ErrorAction SilentlyContinue) | Select-Object -First 1
               $cid = if ($claimed -and $claimed.PSObject.Properties['Id'] -and $claimed.Id) { [guid]$claimed.Id } else { $null }
               @{ ok = $true; name = $cand; id = $cid }
@@ -1652,11 +1659,11 @@ try {
         $reg = @{ name = $Name; vhd = ''; createdVhd = $false; vm = $null; vmId = $null }
         try {
           # Serialize name selection + Hyper-V VM registration across concurrent workers so parallel unnamed
-          # (or named) 'new' calls never collide or modify another caller's VM, and track the created VM by Id.
+          # (or named) 'new' calls never collide or modify another caller's VM. Keep non-owned sentinel Notes
+          # ('vmlab-creating') until network isolation finishes so disconnecting early never exposes an un-isolated VM.
           Invoke-WithStandbyLock {
-            if ($autoNamed) {
-              $reg.name = New-RandomVmName
-            } elseif (Get-VM -Name $reg.name -ErrorAction SilentlyContinue) {
+            if ($autoNamed) { $reg.name = New-RandomVmName }
+            if (Get-VM -Name $reg.name -ErrorAction SilentlyContinue) {
               throw "a VM named '$($reg.name)' already exists"
             }
             $n = $reg.name
@@ -1673,29 +1680,32 @@ try {
               $reg.vmId = [guid]$vmObj.Id
             }
             # Throwaway: turned off (not saved) when the PC shuts down, and not started again afterwards.
-            if ($vmObj) {
-              Set-VM -VM $vmObj -ProcessorCount $Cpu -CheckpointType Standard -AutomaticCheckpointsEnabled $false -AutomaticStopAction TurnOff -AutomaticStartAction Nothing -Notes "vmlab;$Owner"
-            } else {
-              Set-VM -Name $n -ProcessorCount $Cpu -CheckpointType Standard -AutomaticCheckpointsEnabled $false -AutomaticStopAction TurnOff -AutomaticStartAction Nothing -Notes "vmlab;$Owner"
+            $vmCfg = @{
+              ProcessorCount              = $Cpu
+              CheckpointType              = 'Standard'
+              AutomaticCheckpointsEnabled = $false
+              AutomaticStopAction         = 'TurnOff'
+              AutomaticStartAction        = 'Nothing'
+              Notes                       = 'vmlab-creating'
             }
+            if ($vmObj) { Set-VM -VM $vmObj @vmCfg } else { Set-VM -Name $n @vmCfg }
           }
           $Name = $reg.name
           if ($autoNamed) { Clear-VmCache $Name }
-          Progress "Creating $Name from image '$Image' ($Cpu $(if ($Cpu -eq 1) { 'core' } else { 'cores' }), $MemGB GB$(if (-not $memCfg.Dynamic) { ' static' }))"
           Set-VmMemoryMode $Name $memCfg
           try { Set-VMKeyProtector -VMName $Name -NewLocalKeyProtector; Enable-VMTPM -VMName $Name } catch { }
           try { Set-VMVideo -VMName $Name -HorizontalResolution 1920 -VerticalResolution 1080 -ResolutionType Single } catch { }
           if ($Offline -eq 'true') { Remove-VMNetworkAdapter -VMName $Name } else { Set-InternetOnly $Name }
           Enable-VMIntegrationService -VMName $Name -Name 'Guest Service Interface'
+          if ($reg.vm) { Set-VM -VM $reg.vm -Notes "vmlab;$Owner" } else { Set-VM -Name $Name -Notes "vmlab;$Owner" }
+          Progress "Creating $Name from image '$Image' ($Cpu $(if ($Cpu -eq 1) { 'core' } else { 'cores' }), $MemGB GB$(if (-not $memCfg.Dynamic) { ' static' }))"
           Start-VM -Name $Name
           Wait-Desktop
         } catch {
           if ($null -ne $reg.vmId) {
             try { Remove-VmAndDisks $reg.name -VmId $reg.vmId -FallbackVhd $(if ($reg.createdVhd) { $reg.vhd } else { '' }) -IgnoreMissing } catch { }
           } elseif ($reg.createdVhd -and $reg.vhd) {
-            foreach ($f in $reg.vhd, ([IO.Path]::ChangeExtension($reg.vhd, '.mrt')), ([IO.Path]::ChangeExtension($reg.vhd, '.rct'))) {
-              Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue
-            }
+            try { Remove-VmAndDisks '' -FallbackVhd $reg.vhd -IgnoreMissing } catch { }
           }
           throw
         }
