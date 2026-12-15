@@ -1056,7 +1056,7 @@ public class Images
                 $errs = $null
                 $ast = [Management.Automation.Language.Parser]::ParseFile('{{corePath}}', [ref]$null, [ref]$errs)
                 if ($errs.Count -ne 0) { throw "parse errors: $($errs.Count)" }
-                foreach ($fnName in 'Read-Images', 'Test-IsArm64', 'Format-NoImagesError', 'Format-UnknownImageError', 'Format-MissingImageError', 'Test-StandbyEnabled', 'Get-ImageFileIdentity', 'Get-ExpectedStandbyNote', 'Get-VmMemoryConfig', 'Invoke-Request') {
+                foreach ($fnName in 'Read-Images', 'Test-IsArm64', 'Format-NoImagesError', 'Format-UnknownImageError', 'Format-MissingImageError', 'Test-StandbyEnabled', 'Get-ImageFileIdentity', 'Get-ExpectedStandbyNote', 'Get-VmMemoryConfig', 'New-RandomVmName', 'Invoke-Request') {
                   $fn = $ast.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $fnName }, $true)
                   if ($fn) { . ([scriptblock]::Create($fn.Extent.Text)) }
                 }

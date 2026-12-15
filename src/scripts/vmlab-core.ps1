@@ -1503,6 +1503,47 @@ function Try-ClaimStandby([string]$targetName, [string]$expectedNote, [string]$o
   }
 }
 
+# Generates a friendly lowercase '<adjective>-<noun>' name for unnamed 'vmlab new', retrying on Hyper-V VM name
+# collisions and falling back to '<adjective>-<noun>-<4hex>' so unnamed creation never fails on collision.
+function New-RandomVmName([int]$MaxAttempts = 20) {
+  $adjectives = @(
+    'amber', 'bold', 'brisk', 'bright', 'calm', 'clever', 'cozy', 'crisp',
+    'eager', 'fair', 'fresh', 'gentle', 'glad', 'golden', 'happy', 'jolly',
+    'keen', 'kind', 'lively', 'lucky', 'merry', 'neat', 'nimble', 'noble',
+    'peppy', 'quiet', 'rapid', 'smart', 'sunny', 'swift', 'vivid', 'warm'
+  )
+  $nouns = @(
+    'badger', 'beaver', 'bison', 'bobcat', 'condor', 'crane', 'dolphin', 'eagle',
+    'falcon', 'ferret', 'finch', 'fox', 'gecko', 'heron', 'husky', 'iguana',
+    'jaguar', 'koala', 'lemur', 'lynx', 'marmot', 'newt', 'osprey', 'otter',
+    'owl', 'panda', 'puffin', 'quail', 'robin', 'seal', 'toucan', 'wren'
+  )
+  $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+  try {
+    $buf = New-Object byte[] 8
+    $lastBase = $null
+    for ($i = 0; $i -lt $MaxAttempts; $i++) {
+      $rng.GetBytes($buf)
+      $adj = $adjectives[[int]([BitConverter]::ToUInt32($buf, 0) % [uint32]$adjectives.Count)]
+      $noun = $nouns[[int]([BitConverter]::ToUInt32($buf, 4) % [uint32]$nouns.Count)]
+      $candidate = "$adj-$noun"
+      $lastBase = $candidate
+      if (-not (Get-VM -Name $candidate -ErrorAction SilentlyContinue)) {
+        return $candidate
+      }
+    }
+    if (-not $lastBase) {
+      $rng.GetBytes($buf)
+      $adj = $adjectives[[int]([BitConverter]::ToUInt32($buf, 0) % [uint32]$adjectives.Count)]
+      $noun = $nouns[[int]([BitConverter]::ToUInt32($buf, 4) % [uint32]$nouns.Count)]
+      $lastBase = "$adj-$noun"
+    }
+    return "$lastBase-$([guid]::NewGuid().ToString('N').Substring(0, 4))"
+  } finally {
+    $rng.Dispose()
+  }
+}
+
 function Invoke-Request([string]$Verb, [string]$Name, [string]$Script, [string]$Src, [string]$Dst,
                         [int]$Timeout = 600, [int]$Cpu = 4, [int]$MemGB = 4, [string]$Offline, [string]$StaticMemory, [string]$Owner, [string]$Admin, [string]$UiArgs,
                         [int]$Fps = 15, [int]$MaxEdge, [string]$Cursor, [int]$Duration, [string]$Image, [string]$NewImage,
@@ -1548,7 +1589,7 @@ try {
   switch ($Verb) {
     'new' {
       if (-not $Owner) { throw 'missing owner' }
-      if (-not $Name) { $Name = 'vm-' + [guid]::NewGuid().ToString('N').Substring(0, 6) }
+      if (-not $Name) { $Name = New-RandomVmName }
       if ($Name -like 'vmlab-standby*') { throw "VM names starting with 'vmlab-standby' are reserved for internal standby VMs" }
       if (Get-VM -Name $Name -ErrorAction SilentlyContinue) { throw "a VM named '$Name' already exists" }
       $memCfg = Get-VmMemoryConfig $MemGB ($StaticMemory -eq 'true')
@@ -2145,7 +2186,11 @@ try {
       $null = Assert-VmRunning $Name
       Invoke-Vm -AllowRetry -ScriptBlock {
         foreach ($svc in 'TermService', 'vmicrdv') {
-          if ((Get-Service $svc -ErrorAction SilentlyContinue).StartType -ne 'Disabled') { Set-Service $svc -StartupType Disabled; Stop-Service $svc -Force -ErrorAction SilentlyContinue }
+          $s = Get-Service -Name $svc -ErrorAction SilentlyContinue
+          if ($s -and $s.StartType -ne 'Disabled') {
+            Set-Service -Name $svc -StartupType Disabled -ErrorAction SilentlyContinue
+            Stop-Service -Name $svc -Force -ErrorAction SilentlyContinue
+          }
         }
       }
       Done @{}

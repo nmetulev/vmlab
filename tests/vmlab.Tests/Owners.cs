@@ -2958,4 +2958,196 @@ public class CoreFunctions
         }
         finally { try { Directory.Delete(dir, true); } catch { } }
     }
+
+    [Fact]
+    public void ConsoleSkipsMissingAndDisabledServicesAndDisablesEnabledOnes()
+    {
+        var corePath = Path.Combine(ScriptsDir, "vmlab-core.ps1");
+        var dir = Directory.CreateTempSubdirectory("vmlab-console-").FullName;
+        try
+        {
+            var rMissingVmic = Path.Combine(dir, "missing-vmic.json");
+            var rMissingBoth = Path.Combine(dir, "missing-both.json");
+            var rMixed = Path.Combine(dir, "mixed.json");
+            var rAllDisabled = Path.Combine(dir, "all-disabled.json");
+
+            var code = $$"""
+                $ErrorActionPreference = 'Stop'
+                $ast = [Management.Automation.Language.Parser]::ParseFile('{{corePath}}', [ref]$null, [ref]$null)
+                foreach ($fn in 'Clear-VmCache','Assert-VmRunning','Test-UserVmlabVm','Test-Owner','Done','Invoke-Request') {
+                  . ([scriptblock]::Create($ast.Find({ param($a) $a -is [Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq $fn }, $true).Extent.Text))
+                }
+                $sessions = @{}; $vmSessionMeta = @{}; $vssds = @{}; $uiDeployed = @{}; $gsiEnabled = @{}; $helperReady = @{}; $noWinRe = @{}; $vmGens = @{}
+                $script:vmObj = [pscustomobject]@{ Id = [guid]::NewGuid(); Name = 'vm1'; Notes = 'vmlab;S-1-5-21-1'; State = 'Running'; Uptime = [TimeSpan]::FromMinutes(2) }
+                function Read-Images { $script:cfg = [pscustomobject]@{}; $script:defaultImage = 'default'; $script:imageInfo = @{} }
+                function Get-VM { param([string]$Name, $ErrorAction) if (-not $Name -or $Name -eq 'vm1') { $script:vmObj } }
+                function Invoke-Vm { param([scriptblock]$ScriptBlock, [object[]]$ArgumentList, [switch]$AllowRetry) & $ScriptBlock }
+
+                $script:services = @{}
+                $script:setCalls = @()
+                $script:stopCalls = @()
+                function Get-Service {
+                  param([string]$Name, $ErrorAction)
+                  if ($script:services.ContainsKey($Name)) { return $script:services[$Name] }
+                  if ($ErrorAction -ne 'SilentlyContinue') { throw "Service $Name was not found on computer '.'." }
+                  return $null
+                }
+                function Set-Service {
+                  param([string]$Name, [string]$StartupType, $ErrorAction)
+                  if (-not $script:services.ContainsKey($Name)) { throw "Service $Name was not found on computer '.'." }
+                  $script:setCalls += "${Name}:${StartupType}"
+                }
+                function Stop-Service {
+                  param([string]$Name, [switch]$Force, $ErrorAction)
+                  if (-not $script:services.ContainsKey($Name)) { throw "Service $Name was not found on computer '.'." }
+                  $script:stopCalls += "${Name}:$($Force.IsPresent)"
+                }
+
+                # 1) TermService enabled, vmicrdv missing (e.g. Arm64 / newer Windows 11 builds).
+                $script:services = @{ TermService = [pscustomobject]@{ Name = 'TermService'; StartType = 'Manual' } }
+                $script:setCalls = @(); $script:stopCalls = @()
+                Invoke-Request -Verb 'console' -Name 'vm1' -Owner 'S-1-5-21-1' -Admin 'false' -Result '{{rMissingVmic}}'
+                $c1 = ($script:setCalls -join ',') + '|' + ($script:stopCalls -join ',')
+
+                # 2) Both services missing.
+                $script:services = @{}
+                $script:setCalls = @(); $script:stopCalls = @()
+                Invoke-Request -Verb 'console' -Name 'vm1' -Owner 'S-1-5-21-1' -Admin 'false' -Result '{{rMissingBoth}}'
+                $c2 = ($script:setCalls -join ',') + '|' + ($script:stopCalls -join ',')
+
+                # 3) TermService already Disabled, vmicrdv Automatic.
+                $script:services = @{
+                  TermService = [pscustomobject]@{ Name = 'TermService'; StartType = 'Disabled' }
+                  vmicrdv     = [pscustomobject]@{ Name = 'vmicrdv'; StartType = 'Automatic' }
+                }
+                $script:setCalls = @(); $script:stopCalls = @()
+                Invoke-Request -Verb 'console' -Name 'vm1' -Owner 'S-1-5-21-1' -Admin 'false' -Result '{{rMixed}}'
+                $c3 = ($script:setCalls -join ',') + '|' + ($script:stopCalls -join ',')
+
+                # 4) Both services already Disabled.
+                $script:services = @{
+                  TermService = [pscustomobject]@{ Name = 'TermService'; StartType = 'Disabled' }
+                  vmicrdv     = [pscustomobject]@{ Name = 'vmicrdv'; StartType = 'Disabled' }
+                }
+                $script:setCalls = @(); $script:stopCalls = @()
+                Invoke-Request -Verb 'console' -Name 'vm1' -Owner 'S-1-5-21-1' -Admin 'false' -Result '{{rAllDisabled}}'
+                $c4 = ($script:setCalls -join ',') + '|' + ($script:stopCalls -join ',')
+
+                "c1=$c1;c2=$c2;c3=$c3;c4=$c4"
+                """;
+            Assert.Equal(
+                "c1=TermService:Disabled|TermService:True;c2=|;c3=vmicrdv:Disabled|vmicrdv:True;c4=|",
+                RunPs(code));
+
+            foreach (var p in new[] { rMissingVmic, rMissingBoth, rMixed, rAllDisabled })
+            {
+                var j = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(p))!.AsObject();
+                Assert.True(j["ok"]!.GetValue<bool>(), p);
+            }
+        }
+        finally { try { Directory.Delete(dir, true); } catch { } }
+    }
+
+    [Fact]
+    public void NewRandomVmNameGeneratesValidVariedFriendlyNames()
+    {
+        var script = @"
+          Set-StrictMode -Version Latest
+          function Get-VM { param([string]$Name, $ErrorAction) $null }
+          $names = @(1..40 | ForEach-Object { New-RandomVmName })
+          $names -join ','"
+        ;
+        var names = Ps.Run("vmlab-core.ps1", "New-RandomVmName", script).Split(',');
+        Assert.Equal(40, names.Length);
+        foreach (var name in names)
+        {
+            Assert.Matches("^[a-z]+-[a-z]+$", name);
+            Assert.True(Config.ValidName(name), $"Expected Config.ValidName to accept '{name}'");
+            Assert.False(name.StartsWith("vmlab-standby", StringComparison.OrdinalIgnoreCase), $"Reserved prefix in '{name}'");
+            Assert.False(name.StartsWith("rv-", StringComparison.OrdinalIgnoreCase), $"Reserved prefix in '{name}'");
+        }
+        Assert.True(names.Distinct(StringComparer.Ordinal).Count() >= 20, "Expected varied random VM names");
+    }
+
+    [Fact]
+    public void NewRandomVmNameRetriesOnCollisionAndFallsBackWithHexSuffix()
+    {
+        var corePath = Path.Combine(ScriptsDir, "vmlab-core.ps1");
+        var dir = Directory.CreateTempSubdirectory("vmlab-randname-").FullName;
+        try
+        {
+            var rNew = Path.Combine(dir, "new.json");
+            var baseImg = Path.Combine(dir, "default.vhdx");
+            File.WriteAllText(baseImg, "base");
+
+            var code = $$"""
+                $ErrorActionPreference = 'Stop'
+                Set-StrictMode -Version Latest
+                $ast = [Management.Automation.Language.Parser]::ParseFile('{{corePath}}', [ref]$null, [ref]$null)
+                foreach ($fn in 'New-RandomVmName','Get-VmMemoryConfig','Test-StandbyEnabled','Done','Invoke-Request') {
+                  . ([scriptblock]::Create($ast.Find({ param($a) $a -is [Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq $fn }, $true).Extent.Text))
+                }
+
+                # 1) First 3 candidates collide, 4th is free.
+                $script:probes = @()
+                function Get-VM {
+                  param([string]$Name, $ErrorAction)
+                  $script:probes += $Name
+                  if ($script:probes.Count -le 3) { return [pscustomobject]@{ Name = $Name } }
+                  return $null
+                }
+                $picked = New-RandomVmName
+                $retryCount = $script:probes.Count
+                $pickedWasLast = ($picked -eq $script:probes[-1])
+
+                # 2) All 20 attempts collide -> falls back cleanly to <adj>-<noun>-<4hex>.
+                $script:probes = @()
+                function Get-VM {
+                  param([string]$Name, $ErrorAction)
+                  $script:probes += $Name
+                  return [pscustomobject]@{ Name = $Name }
+                }
+                $fallback = New-RandomVmName
+                $fallbackAttempts = $script:probes.Count
+
+                # 3) Unnamed 'new' verb uses New-RandomVmName and returns the friendly name.
+                $images = '{{dir}}'; $clones = '{{dir}}'; $data = '{{dir}}'
+                $sessions = @{}; $vmSessionMeta = @{}; $vssds = @{}; $uiDeployed = @{}; $gsiEnabled = @{}; $helperReady = @{}; $noWinRe = @{}; $vmGens = @{}
+                function Read-Images {
+                  $script:cfg = [pscustomobject]@{ standby = $true }
+                  $script:defaultImage = 'default'
+                  $script:imageInfo = @{ default = [pscustomobject]@{ file = 'default.vhdx'; windows = 'Windows 11, 26100.1' } }
+                }
+                function Get-VM { param([string]$Name, $ErrorAction) $null }
+                function Get-CimInstance { param($ClassName) [pscustomobject]@{ FreePhysicalMemory = 16MB } }
+                function Get-FreeDiskGB($p) { 50.0 }
+                function Get-DefaultSwitchGateway { '172.25.0.1' }
+                function Get-ExpectedStandbyNote($img, $gw) { 'vmlab-standby;default;id;172.25.0.1;h;dyn' }
+                function Try-ClaimStandby($n, $e, $o) { $true }
+                function Progress($m) { }
+                function Start-VM { param([string]$Name) }
+                function Wait-Desktop { param([switch]$Resuming) }
+                Invoke-Request -Verb 'new' -Owner 'S-1-5-21-1' -Admin 'false' -Result '{{rNew}}'
+
+                "picked=$picked;retryCount=$retryCount;pickedWasLast=$pickedWasLast;fallback=$fallback;fallbackAttempts=$fallbackAttempts"
+                """;
+            var output = RunPs(code);
+            var parts = output.Split(';').Select(p => p.Split('=', 2)).ToDictionary(kv => kv[0], kv => kv[1]);
+            Assert.Matches("^[a-z]+-[a-z]+$", parts["picked"]);
+            Assert.True(Config.ValidName(parts["picked"]));
+            Assert.Equal("4", parts["retryCount"]);
+            Assert.Equal("True", parts["pickedWasLast"]);
+
+            Assert.Matches("^[a-z]+-[a-z]+-[0-9a-f]{4}$", parts["fallback"]);
+            Assert.True(Config.ValidName(parts["fallback"]));
+            Assert.Equal("20", parts["fallbackAttempts"]);
+
+            var jNew = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(rNew))!.AsObject();
+            Assert.True(jNew["ok"]!.GetValue<bool>());
+            var createdName = jNew["name"]!.GetValue<string>();
+            Assert.Matches("^[a-z]+-[a-z]+$", createdName);
+            Assert.True(Config.ValidName(createdName));
+        }
+        finally { try { Directory.Delete(dir, true); } catch { } }
+    }
 }
