@@ -382,31 +382,20 @@ function Remove-StrandedStandbyClaims([object[]]$Vms = $null) {
   }
 }
 
-# True only when a 'vmlab-creating;<Owner>;<PID>;<StartTicks>' VM's creator worker process is still running.
-function Test-CreatingVmOwnerAlive([string]$notes) {
-  if ($notes -notmatch '^vmlab-creating;[^;]+;(\d+);(\d+)$') { return $false }
-  $creatorPid = [int]$Matches[1]
-  $creatorTicks = [long]$Matches[2]
-  if ($creatorPid -le 0) { return $false }
-  $dp = try { [System.Diagnostics.Process]::GetProcessById($creatorPid) } catch { $null }
-  if (-not $dp) { return $false }
-  try {
-    if ($dp.HasExited) { return $false }
-    return ($dp.StartTime.ToUniversalTime().Ticks -eq $creatorTicks)
-  } catch {
-    return $false
-  } finally {
-    $dp.Dispose()
-  }
+# Anchored predicate for cold-creation sentinel Notes ('vmlab-creating' or 'vmlab-creating;<Owner>').
+function Test-CreatingVm($vm) {
+  return [bool]($vm -and $vm.Notes -match '^vmlab-creating(;|$)')
 }
 
-# Sweeps abandoned 'vmlab-creating*' VMs whose creator worker died before finishing network isolation.
-function Remove-AbandonedCreatingVms([string]$ImageFilter = '', [switch]$AlreadyLocked) {
+# Sweeps abandoned 'vmlab-creating' VMs left behind if a worker was killed mid-creation.
+# Because off-VM setup runs inside Invoke-WithStandbyLock, any matching VM seen while holding the lock is abandoned.
+function Remove-AbandonedCreatingVms([string]$ImageFilter = '', [string]$NameFilter = '', [switch]$AlreadyLocked, [switch]$ThrowOnError) {
   $body = {
-    foreach ($cand in @(Get-VM | Where-Object { $_ -and $_.Notes -like 'vmlab-creating*' })) {
-      if (Test-CreatingVmOwnerAlive $cand.Notes) { continue }
+    foreach ($cand in @(Get-VM | Where-Object { Test-CreatingVm $_ })) {
+      if ($NameFilter -and $cand.Name -ine $NameFilter) { continue }
       if ($ImageFilter -and (Image-Of $cand.Name) -ne $ImageFilter) { continue }
-      try { Remove-VmAndDisks $cand.Name -VmId $cand.Id -IgnoreMissing } catch { }
+      if ($ThrowOnError) { Remove-VmAndDisks $cand.Name -VmId $cand.Id -IgnoreMissing }
+      else { try { Remove-VmAndDisks $cand.Name -VmId $cand.Id -IgnoreMissing } catch { } }
     }
   }
   if ($AlreadyLocked) { & $body } else { Invoke-WithStandbyLock $body }
@@ -1507,6 +1496,9 @@ function Test-Owner([string]$notes, [string]$owner, [string]$admin, [switch]$All
 # Atomically claims a Saved-State standby VM under a machine-wide named mutex and re-verifies ownership by VM Id.
 function Try-ClaimStandby([string]$targetName, [string]$expectedNote, [string]$owner, [switch]$AlreadyLocked) {
   $body = {
+    if (Get-Command Remove-AbandonedCreatingVms -ErrorAction SilentlyContinue) {
+      Remove-AbandonedCreatingVms -NameFilter $targetName -AlreadyLocked
+    }
     if (Get-VM -Name $targetName -ErrorAction SilentlyContinue) { throw "a VM named '$targetName' already exists" }
     $allVms = @(Get-VM)
     if (Get-Command Remove-StrandedStandbyClaims -ErrorAction SilentlyContinue) {
@@ -1609,13 +1601,13 @@ try {
     }
     $isUserVm = if ($vm) { if (Get-Command Test-UserVmlabVm -ErrorAction SilentlyContinue) { Test-UserVmlabVm $vm } else { $vm.Name -notlike 'vmlab-standby-*' } } else { $false }
     $canRemoveAbandonedCreating = $false
-    if ($Verb -eq 'rm' -and $vm -and $vm.Notes -like 'vmlab-creating*') {
-      $isCreatorOrAdmin = ($Admin -eq 'true') -or ($Owner -and $vm.Notes -like "vmlab-creating;$Owner;*")
+    if ($Verb -eq 'rm' -and $vm -and (Get-Command Test-CreatingVm -ErrorAction SilentlyContinue) -and (Test-CreatingVm $vm)) {
+      $isCreatorOrAdmin = ($Admin -eq 'true') -or ($Owner -and $vm.Notes -eq "vmlab-creating;$Owner")
       if ($isCreatorOrAdmin) {
-        if ((Get-Command Test-CreatingVmOwnerAlive -ErrorAction SilentlyContinue) -and (Test-CreatingVmOwnerAlive $vm.Notes)) {
-          throw "VM '$Name' is still being created; try again in a moment"
-        }
-        $canRemoveAbandonedCreating = $true
+        $probed = try { [bool](Invoke-WithStandbyLock -TimeoutMs 0 { $true }) } catch { $false }
+        if (-not $probed) { throw "VM '$Name' is still being created; try again in a moment" }
+        $vm = if ($vm.PSObject.Properties['Id'] -and $vm.Id) { Get-VM -Id $vm.Id -ErrorAction SilentlyContinue } else { Get-VM -Name $Name -ErrorAction SilentlyContinue }
+        if ($vm -and (Test-CreatingVm $vm)) { $canRemoveAbandonedCreating = $true }
       }
     }
     if (-not $vm -or (-not $canRemoveAbandonedCreating -and (-not $isUserVm -or -not (Test-Owner $vm.Notes $Owner $Admin -AllowAdmin)))) {
@@ -1642,10 +1634,9 @@ try {
       if (-not $autoNamed) {
         if ($Name -like 'vmlab-standby*') { throw "VM names starting with 'vmlab-standby' are reserved for internal standby VMs" }
         foreach ($existing in @(Get-VM -Name $Name -ErrorAction SilentlyContinue | Where-Object { $_ })) {
-          $isAbandonedCreating = ($existing.Notes -like 'vmlab-creating*') -and
-            (Get-Command Test-CreatingVmOwnerAlive -ErrorAction SilentlyContinue) -and
-            (-not (Test-CreatingVmOwnerAlive $existing.Notes))
-          if (-not $isAbandonedCreating) { throw "a VM named '$Name' already exists" }
+          if (-not ((Get-Command Test-CreatingVm -ErrorAction SilentlyContinue) -and (Test-CreatingVm $existing))) {
+            throw "a VM named '$Name' already exists"
+          }
         }
       }
       $memCfg = Get-VmMemoryConfig $MemGB ($StaticMemory -eq 'true')
@@ -1703,17 +1694,16 @@ try {
         if ($diskGB -lt 20) { throw ('not enough free disk space for a VM ({0:N1} GB free, 20 GB needed). Delete VMs (vmlab rm) or disable standby (vmlab setup --standby off) to free space.' -f $diskGB) }
         $reg = @{ name = $Name; vhd = ''; createdVhd = $false; vm = $null; vmId = $null }
         try {
-          # Serialize name selection + Hyper-V VM registration across concurrent workers so parallel unnamed
-          # (or named) 'new' calls never collide or modify another caller's VM. Keep non-owned sentinel Notes
-          # ('vmlab-creating') until network isolation finishes so disconnecting early never exposes an un-isolated VM.
+          # Serialize name selection + off-VM setup (including network isolation) under Invoke-WithStandbyLock.
+          # Non-owned sentinel Notes ('vmlab-creating;<Owner>') protect against early disconnect; any matching VM
+          # observed while holding the lock is proven abandoned and can be swept cleanly.
           Invoke-WithStandbyLock {
             if ($autoNamed) { $reg.name = New-RandomVmName }
-            foreach ($existing in @(Get-VM -Name $reg.name -ErrorAction SilentlyContinue | Where-Object { $_ })) {
-              if ($existing.Notes -like 'vmlab-creating*' -and (Get-Command Test-CreatingVmOwnerAlive -ErrorAction SilentlyContinue) -and -not (Test-CreatingVmOwnerAlive $existing.Notes)) {
-                Remove-VmAndDisks $existing.Name -VmId $existing.Id -IgnoreMissing
-              } else {
-                throw "a VM named '$($reg.name)' already exists"
-              }
+            if (Get-Command Remove-AbandonedCreatingVms -ErrorAction SilentlyContinue) {
+              Remove-AbandonedCreatingVms -NameFilter $reg.name -AlreadyLocked
+            }
+            if (Get-VM -Name $reg.name -ErrorAction SilentlyContinue) {
+              throw "a VM named '$($reg.name)' already exists"
             }
             $n = $reg.name
             $vPath = Join-Path $clones "$n.vhdx"
@@ -1728,7 +1718,6 @@ try {
             if ($vmObj -and $vmObj.PSObject.Properties['Id'] -and $vmObj.Id) {
               $reg.vmId = [guid]$vmObj.Id
             }
-            $creatorTicks = [Diagnostics.Process]::GetCurrentProcess().StartTime.ToUniversalTime().Ticks
             # Throwaway: turned off (not saved) when the PC shuts down, and not started again afterwards.
             $vmCfg = @{
               ProcessorCount              = $Cpu
@@ -1736,18 +1725,18 @@ try {
               AutomaticCheckpointsEnabled = $false
               AutomaticStopAction         = 'TurnOff'
               AutomaticStartAction        = 'Nothing'
-              Notes                       = "vmlab-creating;$Owner;$PID;$creatorTicks"
+              Notes                       = "vmlab-creating;$Owner"
             }
             if ($vmObj) { Set-VM -VM $vmObj @vmCfg } else { Set-VM -Name $n @vmCfg }
+            Set-VmMemoryMode $n $memCfg
+            try { Set-VMKeyProtector -VMName $n -NewLocalKeyProtector; Enable-VMTPM -VMName $n } catch { }
+            try { Set-VMVideo -VMName $n -HorizontalResolution 1920 -VerticalResolution 1080 -ResolutionType Single } catch { }
+            if ($Offline -eq 'true') { Remove-VMNetworkAdapter -VMName $n } else { Set-InternetOnly $n }
+            Enable-VMIntegrationService -VMName $n -Name 'Guest Service Interface'
+            if ($vmObj) { Set-VM -VM $vmObj -Notes "vmlab;$Owner" } else { Set-VM -Name $n -Notes "vmlab;$Owner" }
           }
           $Name = $reg.name
           if ($autoNamed) { Clear-VmCache $Name }
-          Set-VmMemoryMode $Name $memCfg
-          try { Set-VMKeyProtector -VMName $Name -NewLocalKeyProtector; Enable-VMTPM -VMName $Name } catch { }
-          try { Set-VMVideo -VMName $Name -HorizontalResolution 1920 -VerticalResolution 1080 -ResolutionType Single } catch { }
-          if ($Offline -eq 'true') { Remove-VMNetworkAdapter -VMName $Name } else { Set-InternetOnly $Name }
-          Enable-VMIntegrationService -VMName $Name -Name 'Guest Service Interface'
-          if ($reg.vm) { Set-VM -VM $reg.vm -Notes "vmlab;$Owner" } else { Set-VM -Name $Name -Notes "vmlab;$Owner" }
           Progress "Creating $Name from image '$Image' ($Cpu $(if ($Cpu -eq 1) { 'core' } else { 'cores' }), $MemGB GB$(if (-not $memCfg.Dynamic) { ' static' }))"
           Start-VM -Name $Name
           Wait-Desktop
@@ -1963,10 +1952,11 @@ try {
           }
         }
         if (Get-Command Remove-AbandonedCreatingVms -ErrorAction SilentlyContinue) {
-          Remove-AbandonedCreatingVms -ImageFilter $Image -AlreadyLocked
+          Remove-AbandonedCreatingVms -ImageFilter $Image -AlreadyLocked -ThrowOnError
         }
         $usingMine = @(); $usingOthers = 0; $unknownMine = @(); $unknownOthers = 0
-        foreach ($v in @(Get-VM | Where-Object { Test-UserVmlabVm $_ })) {
+        $hasCreatingFn = [bool](Get-Command Test-CreatingVm -ErrorAction SilentlyContinue)
+        foreach ($v in @(Get-VM | Where-Object { (Test-UserVmlabVm $_) -or ($hasCreatingFn -and (Test-CreatingVm $_)) })) {
           $imgOf = Image-Of $v.Name
           $canSee = Test-Owner $v.Notes $Owner $Admin -AllowAdmin
           if ($imgOf -eq $Image) {
@@ -2497,7 +2487,7 @@ try {
     'list' {
       $all = @(Get-VM)
       $hasStranded = (Get-Command Remove-StrandedStandbyClaims -ErrorAction SilentlyContinue) -and @($all | Where-Object { Test-StrandedStandbyClaim $_ }).Count -gt 0
-      $hasCreating = (Get-Command Remove-AbandonedCreatingVms -ErrorAction SilentlyContinue) -and @($all | Where-Object { $_ -and $_.Notes -like 'vmlab-creating*' }).Count -gt 0
+      $hasCreating = (Get-Command Test-CreatingVm -ErrorAction SilentlyContinue) -and (Get-Command Remove-AbandonedCreatingVms -ErrorAction SilentlyContinue) -and @($all | Where-Object { Test-CreatingVm $_ }).Count -gt 0
       if ($hasStranded -or $hasCreating) {
         try {
           Invoke-WithStandbyLock -TimeoutMs 0 {

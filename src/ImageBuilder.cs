@@ -854,11 +854,13 @@ static partial class ImageBuilder
         Func<string, (Guid Id, string Name)[]>? getStandbyVms = null,
         Action<Guid, bool>? removeVm = null,
         CancellationToken cancel = default,
-        Func<string, bool>? fileExists = null)
+        Func<string, bool>? fileExists = null,
+        Func<string, (Guid Id, string Name)[]>? getCreatingVms = null)
     {
         loadConfig ??= Config.Load;
         updateConfig ??= Config.Update;
         getVmlabVms ??= f => VmlabVmsWithOwners(f, displayName: name);
+        getCreatingVms ??= getStandbyVms is null ? Setup.CreatingVms : _ => [];
         getStandbyVms ??= Setup.StandbyVms;
         removeVm ??= (id, sb) => Setup.RemoveVmById(id, sb, alreadyHoldsStandbyLock: sb);
         var exists = fileExists ?? File.Exists;
@@ -918,9 +920,12 @@ static partial class ImageBuilder
 
             cancel.ThrowIfCancellationRequested();
 
-            // Remove standby VMs first so a stuck standby fails before touching any user VMs.
+            // Remove standby and abandoned creating VMs first so a stuck internal VM fails before touching user VMs.
             foreach (var vm in getStandbyVms(before.File)) removeVm(vm.Id, true);
-            var leftStandby = getStandbyVms(before.File).Select(v => v.Name).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+            foreach (var vm in getCreatingVms(before.File)) removeVm(vm.Id, false);
+            var leftStandby = getStandbyVms(before.File).Select(v => v.Name)
+                .Concat(getCreatingVms(before.File).Select(v => v.Name))
+                .Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
             if (leftStandby.Length > 0)
             {
                 Setup.TryDelete(newImage);
@@ -930,6 +935,7 @@ static partial class ImageBuilder
             foreach (var vm in vms) removeVm(vm.Id, false);
             var left = getVmlabVms(before.File).Select(v => v.Name)
                 .Concat(getStandbyVms(before.File).Select(v => v.Name))
+                .Concat(getCreatingVms(before.File).Select(v => v.Name))
                 .Distinct(StringComparer.OrdinalIgnoreCase)
                 .ToArray();
             if (left.Length > 0)

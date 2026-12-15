@@ -1260,7 +1260,7 @@ static partial class Setup
     internal const string StrandedClaimPred = "$_.Name -like 'vmlab-standby-*' -and $_.Notes -match '^vmlab(;|$)' -and $_.State -eq 'Saved' -and [bool](Get-VMSnapshot -VM $_ -Name 'vmlab-clean' -EA SilentlyContinue)";
     internal const string UserVmFilter = "$_.Notes -match '^vmlab(;|$)' -and -not (" + StrandedClaimPred + ")";
     internal const string StandbyVmFilter = "$_.Name -like 'vmlab-standby-*' -and ($_.Notes -like 'vmlab-standby*' -or (" + StrandedClaimPred + "))";
-    internal const string CreatingVmFilter = "$_.Notes -like 'vmlab-creating*'";
+    internal const string CreatingVmFilter = "$_.Notes -match '^vmlab-creating(;|$)'";
 
     internal const string RepairResetScript =
         "$data=$env:VMLAB_DATA; $mName=$env:VMLAB_MUTEX; $skipMtx=$env:VMLAB_SKIP_MUTEX -eq '1'; $mtx=$null; $locked=$false; " +
@@ -1340,9 +1340,16 @@ static partial class Setup
         foreach (var vm in StandbyVms()) RemoveVmById(vm.Id, requireStandby: true);
     }
 
-    static (Guid Id, string Name)[] CreatingVms() =>
-        ParseVmLines(RunPsWithEnv($"Get-VM | ? {{ {CreatingVmFilter} }} | % {{ \"$($_.Id)|$($_.Name)\" }}", [])
+    internal static (Guid Id, string Name)[] CreatingVms(string? imageFile = null)
+    {
+        if (imageFile is null)
+            return ParseVmLines(RunPsWithEnv($"Get-VM | ? {{ {CreatingVmFilter} }} | % {{ \"$($_.Id)|$($_.Name)\" }}", [])
+                .Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries));
+        return ParseVmLines(RunPsWithEnv(
+            $"$t=$env:VMLAB_TARGET; Get-VM | ? {{ {CreatingVmFilter} }} | ? {{ $c=(@(Get-VMHardDiskDrive -VM $_)[0]).Path; $ok=$false; for ($i=0; $i -lt 64 -and $c; $i++) {{ $p=(Get-VHD -Path $c -EA SilentlyContinue).ParentPath; if (-not $p) {{ break }}; if ([IO.Path]::GetFullPath($p) -ieq $t) {{ $ok=$true; break }}; $c=$p }}; $ok }} | % {{ \"$($_.Id)|$($_.Name)\" }}",
+            new() { ["VMLAB_TARGET"] = Path.GetFullPath(Path.Combine(Paths.Images, imageFile)) })
             .Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries));
+    }
 
     internal const string RemoveVmByIdScript =
         "$id=[guid]$env:VMLAB_VM_ID; $reqSb=$env:VMLAB_REQ_SB -eq '1'; $skipSbLock=$env:VMLAB_SKIP_SB_LOCK -eq '1'; $cl=[IO.Path]::GetFullPath($env:VMLAB_CLONES).TrimEnd('\\') + '\\'; " +

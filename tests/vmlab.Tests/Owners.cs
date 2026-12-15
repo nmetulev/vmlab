@@ -3622,7 +3622,7 @@ public class CoreFunctions
                 function Set-VM {
                   param($VM, $Name, $ProcessorCount, $CheckpointType, $AutomaticCheckpointsEnabled, $AutomaticStopAction, $AutomaticStartAction, $Notes)
                   if ($VM) { $VM.Notes = $Notes }
-                  $tag = if ($Notes -match '^vmlab-creating;S-1-5-21-1;\d+;\d+$') { 'vmlab-creating' } else { $Notes }
+                  $tag = if ($Notes -eq 'vmlab-creating;S-1-5-21-1') { 'vmlab-creating' } else { $Notes }
                   $script:events.Add("Set-VM:$tag")
                 }
                 function Set-InternetOnly($n) { $script:events.Add('Set-InternetOnly') }
@@ -3630,7 +3630,7 @@ public class CoreFunctions
                 function Progress($m) { if ($m -like 'Creating *') { $script:events.Add('Progress') } }
                 function Start-VM { param($Name) $script:events.Add('Start-VM') }
 
-                $sentinelVm = [pscustomobject]@{ Name = 'swift-otter'; Notes = 'vmlab-creating;S-1-5-21-1;999;1'; State = 'Off' }
+                $sentinelVm = [pscustomobject]@{ Name = 'swift-otter'; Notes = 'vmlab-creating;S-1-5-21-1'; State = 'Off' }
                 $sentinelOwner = Test-Owner $sentinelVm.Notes 'S-1-5-21-1' 'true' -AllowAdmin
                 $sentinelUser = Test-UserVmlabVm $sentinelVm
 
@@ -3809,14 +3809,15 @@ public class CoreFunctions
     [Fact]
     public void AbandonedCreatingVmIsUnstartableAndRecoverableAcrossVerbsAndUninstall()
     {
-        // Round-3 H1 regression test:
-        // - Abandoned 'vmlab-creating' VMs remain un-startable (start/console reject them), cannot be removed by
-        //   other non-admin users, and ARE cleanly removed by owner/admin 'rm', 'list', 'standby-prune', 'image-rm',
-        //   named 'new' retry, and Setup.CreatingVmFilter (used by uninstall).
-        // - Live 'vmlab-creating' VMs (matching current PID + StartTicks) remain un-startable and untouched by
-        //   sweeps and 'rm'.
+        // Round-4 H1 + M2 + M3 + M4 + M5 regression test:
+        // - Abandoned 'vmlab-creating;<Owner>' VMs remain un-startable, reject non-admin other-user 'rm', and are
+        //   cleanly recovered by owner/admin 'rm', 'list', 'standby-prune', 'image-rm' (with -ImageFilter & fail-closed),
+        //   named 'new' retry WITH standby enabled (both cold fallback & standby claim), and Setup.CreatingVmFilter.
+        // - While the standby/registration mutex is held by a live 'new', 'rm' refuses ("still being created") and
+        //   'list' leaves the creating VM untouched.
+        // - Unrelated VMs with 'vmlab-creating-custom' Notes are never matched or touched (M4).
         var corePath = Path.Combine(ScriptsDir, "vmlab-core.ps1");
-        var dir = Directory.CreateTempSubdirectory("vmlab-r3-h1-").FullName;
+        var dir = Directory.CreateTempSubdirectory("vmlab-r4-h1-").FullName;
         try
         {
             var imgDir = Path.Combine(dir, "images");
@@ -3826,34 +3827,85 @@ public class CoreFunctions
             var baseVhd = Path.Combine(imgDir, "default.vhdx");
             File.WriteAllText(baseVhd, "base");
 
+            var mutexName = "Local\\vmlab-r4-test-" + Guid.NewGuid().ToString("N");
             var rStartDead = Path.Combine(dir, "start-dead.json");
             var rRmBob = Path.Combine(dir, "rm-bob.json");
-            var rRmLive = Path.Combine(dir, "rm-live.json");
+            var rRmHeld = Path.Combine(dir, "rm-held.json");
+            var rListHeld = Path.Combine(dir, "list-held.json");
             var rRmAlice = Path.Combine(dir, "rm-alice.json");
+            var rRmAdmin = Path.Combine(dir, "rm-admin.json");
             var rList = Path.Combine(dir, "list.json");
             var rPrune = Path.Combine(dir, "prune.json");
-            var rNewRetry = Path.Combine(dir, "new-retry.json");
-            var rImgRm = Path.Combine(dir, "img-rm.json");
+            var rNewRetryColdSbOn = Path.Combine(dir, "new-retry-cold-sbon.json");
+            var rNewRetryClaimSbOn = Path.Combine(dir, "new-retry-claim-sbon.json");
+            var rImgRmFailClosed = Path.Combine(dir, "img-rm-fail.json");
+            var rImgRmOk = Path.Combine(dir, "img-rm-ok.json");
 
+            // 1) While another thread holds the registration mutex, 'rm' reports "still being created" and 'list' skips sweep.
+            using (var holder = new Mutex(true, mutexName))
+            {
+                var heldCode = $$"""
+                    $ErrorActionPreference = 'Stop'
+                    Set-StrictMode -Version Latest
+                    $ast = [Management.Automation.Language.Parser]::ParseFile('{{corePath}}', [ref]$null, [ref]$null)
+                    foreach ($fn in 'Clear-VmCache','Get-VmCloneFiles','Remove-VmAndDisks','Test-Owner','Test-UserVmlabVm','Test-StandbyVm','Test-StandbyEnabled','Get-VmMemoryInfo','Get-HostTotalMemoryGB','Test-StandbyBlockedByLowRam','New-AdminMutexSecurity','New-StandbyMutex','Invoke-WithStandbyLock','Test-CreatingVm','Remove-AbandonedCreatingVms','Done','Invoke-Request') {
+                      . ([scriptblock]::Create($ast.Find({ param($a) $a -is [Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq $fn }, $true).Extent.Text))
+                    }
+                    $images = '{{imgDir}}'; $clones = '{{cloneDir}}'; $data = '{{dir}}'
+                    $script:standbyMutexName = '{{mutexName}}'
+                    $sessions = @{}; $vmSessionMeta = @{}; $vssds = @{}; $uiDeployed = @{}; $gsiEnabled = @{}; $helperReady = @{}; $noWinRe = @{}; $vmGens = @{}
+                    function Read-Images { $script:cfg = [pscustomobject]@{ standby = $false }; $script:defaultImage = 'default'; $script:imageInfo = @{ default = [pscustomobject]@{ file = 'default.vhdx'; windows = 'Windows 11' } } }
+                    function Get-CimInstance($ClassName) { [pscustomobject]@{ TotalVisibleMemorySize = 32MB } }
+                    function Image-Of($vmName) { 'default' }
+                    $liveId = [guid]::NewGuid()
+                    $script:vms = @{
+                      $liveId = [pscustomobject]@{ Id = $liveId; Name = 'live-vm'; Notes = 'vmlab-creating;S-1-5-21-ALICE'; State = 'Off'; Uptime = [TimeSpan]::Zero; ProcessorCount = 4; DynamicMemoryEnabled = $true; MemoryStartup = 2GB; MemoryMaximum = 4GB; MemoryAssigned = 0L }
+                    }
+                    function Get-VM {
+                      param([string]$Name, [guid]$Id, $ErrorAction)
+                      if ($PSBoundParameters.ContainsKey('Id')) { return $(if ($script:vms.ContainsKey($Id)) { $script:vms[$Id] } else { $null }) }
+                      if ($Name) { return @($script:vms.Values | Where-Object { $_.Name -eq $Name }) }
+                      return @($script:vms.Values)
+                    }
+                    function Remove-VM { param($VM, [switch]$Force, $ErrorAction) throw 'must not remove live creating VM' }
+                    Invoke-Request -Verb 'rm' -Name 'live-vm' -Owner 'S-1-5-21-ALICE' -Admin 'true' -Result '{{rRmHeld}}'
+                    Invoke-Request -Verb 'list' -Owner 'S-1-5-21-ALICE' -Admin 'false' -Result '{{rListHeld}}'
+                    "liveSafe=$($script:vms.ContainsKey($liveId))"
+                    """;
+                Assert.Equal("liveSafe=True", RunPs(heldCode));
+                holder.ReleaseMutex();
+            }
+            var jRmHeld = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(rRmHeld))!.AsObject();
+            Assert.False(jRmHeld["ok"]!.GetValue<bool>());
+            Assert.Contains("still being created", jRmHeld["error"]!.GetValue<string>());
+            Assert.True(System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(rListHeld))!["ok"]!.GetValue<bool>());
+
+            // 2) Once the mutex is free (abandoned creator), verify all recovery verbs, H1 standby-enabled retry,
+            //    M3 image-rm -ImageFilter + fail-closed, and M4 anchored predicate preserving 'vmlab-creating-custom'.
             var code = $$"""
                 $ErrorActionPreference = 'Stop'
                 Set-StrictMode -Version Latest
                 $ast = [Management.Automation.Language.Parser]::ParseFile('{{corePath}}', [ref]$null, [ref]$null)
-                foreach ($fn in 'Clear-VmCache','Get-VmCloneFiles','Remove-VmAndDisks','Test-Owner','Test-UserVmlabVm','Test-StandbyVm','Test-StandbyEnabled','Get-VmMemoryConfig','Set-VmMemoryMode','Get-VmMemoryInfo','Get-HostTotalMemoryGB','Test-StandbyBlockedByLowRam','New-AdminMutexSecurity','New-StandbyMutex','Invoke-WithStandbyLock','Remove-StandbyVms','Test-CreatingVmOwnerAlive','Remove-AbandonedCreatingVms','Done','Invoke-Request') {
+                foreach ($fn in 'Clear-VmCache','Get-VmCloneFiles','Remove-VmAndDisks','Test-Owner','Test-UserVmlabVm','Test-StandbyVm','Test-StandbyEnabled','Get-VmMemoryConfig','Set-VmMemoryMode','Get-VmMemoryInfo','Get-ImageFileIdentity','Get-ExpectedStandbyNote','Get-HostTotalMemoryGB','Test-StandbyBlockedByLowRam','New-AdminMutexSecurity','New-StandbyMutex','Invoke-WithStandbyLock','Remove-StandbyVms','Try-ClaimStandby','Test-CreatingVm','Remove-AbandonedCreatingVms','Done','Invoke-Request') {
                   . ([scriptblock]::Create($ast.Find({ param($a) $a -is [Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq $fn }, $true).Extent.Text))
                 }
                 $images = '{{imgDir}}'; $clones = '{{cloneDir}}'; $data = '{{dir}}'
-                $script:standbyMutexName = 'Local\vmlab-test-{{Guid.NewGuid():N}}'
+                $script:standbyMutexName = '{{mutexName}}'
+                $script:helperHash = 'h1'
                 $sessions = @{}; $vmSessionMeta = @{}; $vssds = @{}; $uiDeployed = @{}; $gsiEnabled = @{}; $helperReady = @{}; $noWinRe = @{}; $vmGens = @{}
                 function Read-Images {
-                  $script:cfg = [pscustomobject]@{ standby = $false }
+                  $script:cfg = [pscustomobject]@{ standby = $true }
                   $script:defaultImage = 'default'
                   $script:imageInfo = @{ default = [pscustomobject]@{ file = 'default.vhdx'; windows = 'Windows 11' } }
                 }
+                Read-Images
+                $expectedNote = Get-ExpectedStandbyNote 'default' '172.25.0.1'
                 function Progress($m) { }
+                function Get-DefaultSwitchGateway { '172.25.0.1' }
                 function Get-CimInstance($ClassName) { [pscustomobject]@{ FreePhysicalMemory = 16MB; TotalVisibleMemorySize = 32MB } }
                 function Get-FreeDiskGB($p) { 50.0 }
-                function Image-Of($vmName) { 'default' }
+                $script:imgMap = @{}
+                function Image-Of($vmName) { if ($script:imgMap.ContainsKey($vmName)) { $script:imgMap[$vmName] } else { 'default' } }
                 function Get-VMHardDiskDrive { param($VM, $VMSnapshot, $ErrorAction) @() }
                 function Get-VMSnapshot { param($VM, $ErrorAction) @() }
                 function New-VHD { param($Path, $ParentPath, [switch]$Differencing) }
@@ -3864,23 +3916,30 @@ public class CoreFunctions
                 function Set-InternetOnly($n) { }
                 function Enable-VMIntegrationService { param($VMName, $Name) }
                 function Start-VM { param($Name) }
-                function Wait-Desktop { }
+                function Wait-Desktop { param([switch]$Resuming) }
 
-                $me = [Diagnostics.Process]::GetCurrentProcess()
-                $liveNote = "vmlab-creating;S-1-5-21-ALICE;$($me.Id);$($me.StartTime.ToUniversalTime().Ticks)"
-                $deadNote = 'vmlab-creating;S-1-5-21-ALICE;999999;1'
+                $deadNote = 'vmlab-creating;S-1-5-21-ALICE'
+                function MakeVm([guid]$id, [string]$n, [string]$notes, [string]$st = 'Off') {
+                  [pscustomobject]@{ Id = $id; Name = $n; Notes = $notes; State = $st; Uptime = [TimeSpan]::Zero; ProcessorCount = 4; DynamicMemoryEnabled = $true; MemoryStartup = 2GB; MemoryMaximum = 4GB; MemoryAssigned = 0L }
+                }
 
-                $liveId = [guid]::NewGuid()
+                $customId = [guid]::NewGuid()
                 $deadRmId = [guid]::NewGuid()
+                $deadAdminId = [guid]::NewGuid()
                 $deadListId = [guid]::NewGuid()
                 $deadPruneId = [guid]::NewGuid()
-                $deadRetryId = [guid]::NewGuid()
-                $deadImgId = [guid]::NewGuid()
+                $deadRetryColdId = [guid]::NewGuid()
+                $deadRetryClaimId = [guid]::NewGuid()
+                $sbReadyId = [guid]::NewGuid()
+                $deadImgDefId = [guid]::NewGuid()
+                $deadImgOtherId = [guid]::NewGuid()
 
                 $script:vms = @{
-                  $liveId     = [pscustomobject]@{ Id = $liveId;     Name = 'live-creating'; Notes = $liveNote; State = 'Off'; Uptime = [TimeSpan]::Zero; ProcessorCount = 4; DynamicMemoryEnabled = $true; MemoryStartup = 2GB; MemoryMaximum = 4GB; MemoryAssigned = 0L }
-                  $deadRmId   = [pscustomobject]@{ Id = $deadRmId;   Name = 'dead-rm';       Notes = $deadNote; State = 'Off'; Uptime = [TimeSpan]::Zero; ProcessorCount = 4; DynamicMemoryEnabled = $true; MemoryStartup = 2GB; MemoryMaximum = 4GB; MemoryAssigned = 0L }
+                  $customId    = MakeVm $customId    'custom-vm'  'vmlab-creating-custom'
+                  $deadRmId    = MakeVm $deadRmId    'dead-rm'    $deadNote
+                  $deadAdminId = MakeVm $deadAdminId 'dead-admin' $deadNote
                 }
+                $script:failRemoveId = $null
                 function Get-VM {
                   param([string]$Name, [guid]$Id, $ErrorAction)
                   if ($PSBoundParameters.ContainsKey('Id')) { return $(if ($script:vms.ContainsKey($Id)) { $script:vms[$Id] } else { $null }) }
@@ -3889,70 +3948,141 @@ public class CoreFunctions
                 }
                 function New-VM {
                   param($Name, $Generation, $MemoryStartupBytes, $VHDPath, $SwitchName)
-                  $v = [pscustomobject]@{ Id = [guid]::NewGuid(); Name = $Name; Notes = ''; State = 'Off'; Uptime = [TimeSpan]::Zero; ProcessorCount = 4; DynamicMemoryEnabled = $true; MemoryStartup = 2GB; MemoryMaximum = 4GB; MemoryAssigned = 0L }
+                  $v = MakeVm ([guid]::NewGuid()) $Name ''
                   $script:vms[$v.Id] = $v
                   return $v
                 }
-                function Set-VM { param($VM, $Name, $ProcessorCount, $CheckpointType, $AutomaticCheckpointsEnabled, $AutomaticStopAction, $AutomaticStartAction, $Notes) if ($VM) { $VM.Notes = $Notes } }
+                function Set-VM { param($VM, $Name, $ProcessorCount, $CheckpointType, $AutomaticCheckpointsEnabled, $AutomaticStopAction, $AutomaticStartAction, $Notes, $ErrorAction) if ($VM) { $VM.Notes = $Notes } }
+                function Rename-VM { param($VM, [string]$NewName, $ErrorAction) $VM.Name = $NewName }
                 function Stop-VM { param($VM, [switch]$TurnOff, [switch]$Force, $ErrorAction) $VM.State = 'Off' }
-                function Remove-VM { param($VM, [switch]$Force, $ErrorAction) $script:vms.Remove($VM.Id) }
+                function Remove-VM {
+                  param($VM, [switch]$Force, $ErrorAction)
+                  if ($null -ne $script:failRemoveId -and $VM.Id -eq $script:failRemoveId) { throw 'hyperv busy' }
+                  $script:vms.Remove($VM.Id)
+                }
 
-                # 1) Abandoned creating VM cannot be started; Bob (non-admin other user) cannot rm it; live creating VM cannot be rm'd.
+                # 1) Abandoned creating VM cannot be started; Bob (non-admin) cannot rm it; owner Alice & admin CAN rm it.
                 Invoke-Request -Verb 'start' -Name 'dead-rm' -Owner 'S-1-5-21-ALICE' -Admin 'true' -Result '{{rStartDead}}'
                 Invoke-Request -Verb 'rm' -Name 'dead-rm' -Owner 'S-1-5-21-BOB' -Admin 'false' -Result '{{rRmBob}}'
-                Invoke-Request -Verb 'rm' -Name 'live-creating' -Owner 'S-1-5-21-ALICE' -Admin 'true' -Result '{{rRmLive}}'
-                $liveSafe1 = $script:vms.ContainsKey($liveId)
-                $deadStillAfterBob = $script:vms.ContainsKey($deadRmId)
-
-                # 2) Owner Alice CAN rm her abandoned creating VM.
+                $deadAfterBob = $script:vms.ContainsKey($deadRmId)
                 Invoke-Request -Verb 'rm' -Name 'dead-rm' -Owner 'S-1-5-21-ALICE' -Admin 'false' -Result '{{rRmAlice}}'
-                $deadRemovedByAlice = -not $script:vms.ContainsKey($deadRmId)
+                Invoke-Request -Verb 'rm' -Name 'dead-admin' -Owner 'S-1-5-21-BOB' -Admin 'true' -Result '{{rRmAdmin}}'
+                $rmOk = (-not $script:vms.ContainsKey($deadRmId)) -and (-not $script:vms.ContainsKey($deadAdminId))
 
-                # 3) 'list' sweeps abandoned creating VMs while leaving live creating VM untouched.
-                $script:vms[$deadListId] = [pscustomobject]@{ Id = $deadListId; Name = 'dead-list'; Notes = $deadNote; State = 'Off'; Uptime = [TimeSpan]::Zero; ProcessorCount = 4; DynamicMemoryEnabled = $true; MemoryStartup = 2GB; MemoryMaximum = 4GB; MemoryAssigned = 0L }
+                # 2) 'list' and 'standby-prune' sweep abandoned creating VMs while leaving 'vmlab-creating-custom' untouched (M4).
+                $script:vms[$deadListId] = MakeVm $deadListId 'dead-list' $deadNote
                 Invoke-Request -Verb 'list' -Owner 'S-1-5-21-ALICE' -Admin 'false' -Result '{{rList}}'
-                $sweptByList = (-not $script:vms.ContainsKey($deadListId)) -and $script:vms.ContainsKey($liveId)
+                $sweptList = (-not $script:vms.ContainsKey($deadListId)) -and $script:vms.ContainsKey($customId)
 
-                # 4) 'standby-prune' (service startup sweep) sweeps abandoned creating VMs while leaving live creating VM untouched.
-                $script:vms[$deadPruneId] = [pscustomobject]@{ Id = $deadPruneId; Name = 'dead-prune'; Notes = $deadNote; State = 'Off'; Uptime = [TimeSpan]::Zero; ProcessorCount = 4; DynamicMemoryEnabled = $true; MemoryStartup = 2GB; MemoryMaximum = 4GB; MemoryAssigned = 0L }
+                $script:vms[$deadPruneId] = MakeVm $deadPruneId 'dead-prune' $deadNote
                 Invoke-Request -Verb 'standby-prune' -BuildingOnly 'true' -Result '{{rPrune}}'
-                $sweptByPrune = (-not $script:vms.ContainsKey($deadPruneId)) -and $script:vms.ContainsKey($liveId)
+                $sweptPrune = (-not $script:vms.ContainsKey($deadPruneId)) -and $script:vms.ContainsKey($customId)
 
-                # 5) Retrying 'new retry-vm' sweeps an abandoned creating VM with that name and succeeds.
-                $script:vms[$deadRetryId] = [pscustomobject]@{ Id = $deadRetryId; Name = 'retry-vm'; Notes = $deadNote; State = 'Off'; Uptime = [TimeSpan]::Zero; ProcessorCount = 4; DynamicMemoryEnabled = $true; MemoryStartup = 2GB; MemoryMaximum = 4GB; MemoryAssigned = 0L }
-                Invoke-Request -Verb 'new' -Name 'retry-vm' -Owner 'S-1-5-21-ALICE' -Admin 'false' -AllowStandby 'false' -Result '{{rNewRetry}}'
-                $retriedCleanly = (-not $script:vms.ContainsKey($deadRetryId)) -and (@($script:vms.Values | Where-Object { $_.Name -eq 'retry-vm' -and $_.Notes -eq 'vmlab;S-1-5-21-ALICE' }).Count -eq 1)
+                # 3) Round-4 H1: Retrying named 'new' with standby ENABLED (both 0-standby cold fallback AND ready standby claim).
+                $script:vms[$deadRetryColdId] = MakeVm $deadRetryColdId 'retry-sbon-cold' $deadNote
+                Invoke-Request -Verb 'new' -Name 'retry-sbon-cold' -Owner 'S-1-5-21-ALICE' -Admin 'false' -AllowStandby 'true' -Result '{{rNewRetryColdSbOn}}'
+                $retryColdOk = (-not $script:vms.ContainsKey($deadRetryColdId)) -and (@($script:vms.Values | Where-Object { $_.Name -eq 'retry-sbon-cold' -and $_.Notes -eq 'vmlab;S-1-5-21-ALICE' }).Count -eq 1)
 
-                # 6) 'image-rm' sweeps abandoned creating VMs using that image before deleting the base VHDX.
+                $script:vms[$deadRetryClaimId] = MakeVm $deadRetryClaimId 'retry-sbon-claim' $deadNote
+                $script:vms[$sbReadyId] = MakeVm $sbReadyId 'vmlab-standby-123456' $expectedNote 'Saved'
+                Invoke-Request -Verb 'new' -Name 'retry-sbon-claim' -Owner 'S-1-5-21-ALICE' -Admin 'false' -AllowStandby 'true' -Result '{{rNewRetryClaimSbOn}}'
+                $retryClaimOk = (-not $script:vms.ContainsKey($deadRetryClaimId)) -and ($script:vms[$sbReadyId].Name -eq 'retry-sbon-claim') -and ($script:vms[$sbReadyId].Notes -eq 'vmlab;S-1-5-21-ALICE')
+
+                # 4) Round-4 M3: 'image-rm' fails closed if removing a creating VM fails, preserves other-image creating VMs,
+                #    and deletes default's creating VM + base VHDX when removal succeeds.
                 $script:vms.Clear()
-                $script:vms[$deadImgId] = [pscustomobject]@{ Id = $deadImgId; Name = 'dead-img'; Notes = $deadNote; State = 'Off'; Uptime = [TimeSpan]::Zero; ProcessorCount = 4; DynamicMemoryEnabled = $true; MemoryStartup = 2GB; MemoryMaximum = 4GB; MemoryAssigned = 0L }
-                Invoke-Request -Verb 'image-rm' -Image 'default' -Owner 'S-1-5-21-ALICE' -Admin 'true' -Result '{{rImgRm}}'
-                $sweptByImgRm = (-not $script:vms.ContainsKey($deadImgId)) -and (-not (Test-Path -LiteralPath '{{baseVhd}}'))
+                $script:vms[$customId] = MakeVm $customId 'custom-vm' 'vmlab-creating-custom'
+                $script:vms[$deadImgDefId] = MakeVm $deadImgDefId 'dead-def' $deadNote
+                $script:vms[$deadImgOtherId] = MakeVm $deadImgOtherId 'dead-other' $deadNote
+                $script:imgMap['dead-def'] = 'default'
+                $script:imgMap['dead-other'] = 'other'
+                $script:failRemoveId = $deadImgDefId
+                Invoke-Request -Verb 'image-rm' -Image 'default' -Owner 'S-1-5-21-ALICE' -Admin 'true' -Result '{{rImgRmFailClosed}}'
+                $failClosedOk = (Test-Path -LiteralPath '{{baseVhd}}') -and $script:vms.ContainsKey($deadImgDefId)
 
-                # 7) Setup.CreatingVmFilter matches vmlab-creating* VMs and excludes user/non-vmlab VMs.
+                $script:failRemoveId = $null
+                Invoke-Request -Verb 'image-rm' -Image 'default' -Owner 'S-1-5-21-ALICE' -Admin 'true' -Result '{{rImgRmOk}}'
+                $imgRmOk = (-not $script:vms.ContainsKey($deadImgDefId)) -and $script:vms.ContainsKey($deadImgOtherId) -and $script:vms.ContainsKey($customId) -and (-not (Test-Path -LiteralPath '{{baseVhd}}'))
+
+                # 5) Setup.CreatingVmFilter is anchored: matches 'vmlab-creating' & 'vmlab-creating;<sid>', excludes 'vmlab-creating-custom'.
                 $filterSample = @(
                   [pscustomobject]@{ Name = 'c1'; Notes = $deadNote }
+                  [pscustomobject]@{ Name = 'c2'; Notes = 'vmlab-creating' }
+                  [pscustomobject]@{ Name = 'bad'; Notes = 'vmlab-creating-custom' }
                   [pscustomobject]@{ Name = 'u1'; Notes = 'vmlab;S-1-5-21-ALICE' }
-                  [pscustomobject]@{ Name = 'o1'; Notes = 'other' }
                 )
                 $filterMatched = @($filterSample | Where-Object { {{Setup.CreatingVmFilter}} } | ForEach-Object Name) -join ','
 
-                "liveSafe=$liveSafe1|deadAfterBob=$deadStillAfterBob|rmAlice=$deadRemovedByAlice|list=$sweptByList|prune=$sweptByPrune|retry=$retriedCleanly|imgRm=$sweptByImgRm|flt=$filterMatched"
+                "deadAfterBob=$deadAfterBob|rm=$rmOk|list=$sweptList|prune=$sweptPrune|retryCold=$retryColdOk|retryClaim=$retryClaimOk|failClosed=$failClosedOk|imgRm=$imgRmOk|flt=$filterMatched"
                 """;
             Assert.Equal(
-                "liveSafe=True|deadAfterBob=True|rmAlice=True|list=True|prune=True|retry=True|imgRm=True|flt=c1",
+                "deadAfterBob=True|rm=True|list=True|prune=True|retryCold=True|retryClaim=True|failClosed=True|imgRm=True|flt=c1,c2",
                 RunPs(code));
 
             Assert.False(System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(rStartDead))!["ok"]!.GetValue<bool>());
             Assert.False(System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(rRmBob))!["ok"]!.GetValue<bool>());
-            var jRmLive = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(rRmLive))!.AsObject();
-            Assert.False(jRmLive["ok"]!.GetValue<bool>());
-            Assert.Contains("still being created", jRmLive["error"]!.GetValue<string>());
             Assert.True(System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(rRmAlice))!["ok"]!.GetValue<bool>());
+            Assert.True(System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(rRmAdmin))!["ok"]!.GetValue<bool>());
             Assert.True(System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(rList))!["ok"]!.GetValue<bool>());
             Assert.True(System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(rPrune))!["ok"]!.GetValue<bool>());
-            Assert.True(System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(rNewRetry))!["ok"]!.GetValue<bool>());
-            Assert.True(System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(rImgRm))!["ok"]!.GetValue<bool>());
+            Assert.True(System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(rNewRetryColdSbOn))!["ok"]!.GetValue<bool>());
+            var jClaim = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(rNewRetryClaimSbOn))!.AsObject();
+            Assert.True(jClaim["ok"]!.GetValue<bool>());
+            Assert.True(jClaim["standby"]!.GetValue<bool>());
+            Assert.False(System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(rImgRmFailClosed))!["ok"]!.GetValue<bool>());
+            Assert.True(System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(rImgRmOk))!["ok"]!.GetValue<bool>());
+
+            // 3) Round-4 M3: ImageBuilder.SwapImage sweeps abandoned creating VMs and fails closed if any remain.
+            var swapDir = Directory.CreateTempSubdirectory("vmlab-r4-swap-").FullName;
+            try
+            {
+                var oldVhdx = Path.Combine(swapDir, "default.vhdx");
+                var staged = Path.Combine(swapDir, ".default.staged.tmp.vhdx");
+                File.WriteAllText(oldVhdx, "old");
+                File.WriteAllText(staged, "new");
+                var cfg = new Config
+                {
+                    AllowedSids = ["S-1-5-21-ALICE"],
+                    DefaultImage = "default",
+                    Images = new(StringComparer.OrdinalIgnoreCase) { ["default"] = new ImageInfo { File = "default.vhdx", Password = "p", Owner = "S-1-5-21-ALICE" } },
+                };
+                var creatingId = Guid.NewGuid();
+                var stuckCreating = new List<(Guid Id, string Name)> { (creatingId, "stuck-creating") };
+                var err = Assert.Throws<InvalidOperationException>(() => ImageBuilder.SwapImage(
+                    "default", staged, new ImageInfo { File = "default.vhdx", Password = "p2", Owner = "S-1-5-21-ALICE" },
+                    allowReplace: true, force: true, callerSid: "S-1-5-21-ALICE", isAdmin: true,
+                    imagesDir: swapDir,
+                    loadConfig: () => cfg,
+                    updateConfig: fn => { fn(cfg); return cfg; },
+                    getVmlabVms: _ => [],
+                    getStandbyVms: _ => [],
+                    getCreatingVms: _ => stuckCreating.ToArray(),
+                    removeVm: (_, _) => { /* simulate stuck removal */ }));
+                Assert.Contains("stuck-creating", err.Message);
+                Assert.True(File.Exists(oldVhdx));
+
+                // When removal succeeds, SwapImage removes creating VM and completes swap.
+                File.WriteAllText(staged, "new");
+                var removedIds = new List<Guid>();
+                ImageBuilder.SwapImage(
+                    "default", staged, new ImageInfo { File = "default.vhdx", Password = "p2", Owner = "S-1-5-21-ALICE" },
+                    allowReplace: true, force: true, callerSid: "S-1-5-21-ALICE", isAdmin: true,
+                    imagesDir: swapDir,
+                    loadConfig: () => cfg,
+                    updateConfig: fn => { fn(cfg); return cfg; },
+                    getVmlabVms: _ => [],
+                    getStandbyVms: _ => [],
+                    getCreatingVms: _ => stuckCreating.ToArray(),
+                    removeVm: (id, _) => { removedIds.Add(id); stuckCreating.RemoveAll(x => x.Id == id); });
+                Assert.Contains(creatingId, removedIds);
+            }
+            finally { try { Directory.Delete(swapDir, true); } catch { } }
+
+            // 4) Round-4 M5: Config.CreateAdminMutex handles !createdNew cleanly on an existing hermetic Local mutex.
+            var localName = "Local\\vmlab-acl-test-" + Guid.NewGuid().ToString("N");
+            using var existing = new Mutex(false, localName);
+            using var reopened = Config.CreateAdminMutex(localName);
+            Assert.NotNull(reopened);
         }
         finally { try { Directory.Delete(dir, true); } catch { } }
     }
