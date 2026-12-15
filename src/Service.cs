@@ -38,6 +38,10 @@ sealed partial class PipeServer : BackgroundService
     internal static bool ShouldCancelStandbyForVerb(string verb, long totalMemoryBytes) =>
         IsLowRamHost(totalMemoryBytes) && verb is "new" or "start" or "reset" or "image-add";
     internal static bool ShouldBumpVmGen(string verb) => verb is "new" or "start" or "sleep" or "reset" or "stop" or "rm";
+    internal static int RecordCreatedVmGen(ConcurrentDictionary<string, int> vmGen, string? requestedName, string? createdName) =>
+        requestedName is null && !string.IsNullOrEmpty(createdName)
+            ? vmGen.AddOrUpdate(createdName, 1, (_, v) => v + 1)
+            : 0;
     internal static bool ShouldScheduleStandbyReplenish(string verb) => verb is "new" or "rm" or "stop" or "sleep" or "image-rm" or "image-add";
     internal static bool ShouldAcquireVmLock(string verb, string? vmName) =>
         vmName is not null && verb is not ("rm" or "screenshot");
@@ -403,8 +407,8 @@ sealed partial class PipeServer : BackgroundService
             });
             if (r["ok"]?.GetValue<bool>() == true)
             {
-                if (verb == "new" && r["name"]?.GetValue<string>() is { Length: > 0 } createdName)
-                    _vmGen.TryAdd(createdName, 1);
+                if (verb == "new")
+                    RecordCreatedVmGen(_vmGen, name, r["name"]?.GetValue<string>());
                 UpdateImages(verb, req, r, image, owner);
                 if (ShouldScheduleStandbyReplenish(verb))
                     ScheduleStandbyReplenish(stop, startupDelayMs: 60_000, idleDelayMs: 60_000);

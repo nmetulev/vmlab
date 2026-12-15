@@ -282,15 +282,17 @@ function Get-VmCloneFiles($vmOrName) {
   @($paths)
 }
 
-function Remove-VmAndDisks([string]$vmName, [string]$FallbackVhd = '', [switch]$IgnoreMissing) {
-  Clear-VmCache $vmName
-  $v = Get-VM -Name $vmName -ErrorAction SilentlyContinue
+function Remove-VmAndDisks([string]$vmName, [string]$FallbackVhd = '', [switch]$IgnoreMissing, [Nullable[guid]]$VmId = $null) {
+  if ($vmName) { Clear-VmCache $vmName }
+  $v = if ($null -ne $VmId) { Get-VM -Id $VmId -ErrorAction SilentlyContinue }
+       elseif ($vmName) { Get-VM -Name $vmName -ErrorAction SilentlyContinue }
+       else { $null }
   if ($v) {
-    $vmId = $v.Id
+    $vmIdVal = $v.Id
     $files = Get-VmCloneFiles $v
     if ($v.State -ne 'Off') { Stop-VM -VM $v -TurnOff -Force -ErrorAction Stop }
     Remove-VM -VM $v -Force -ErrorAction Stop
-    if (Get-VM -Id $vmId -ErrorAction SilentlyContinue) { throw "failed to remove VM '$vmName'" }
+    if (Get-VM -Id $vmIdVal -ErrorAction SilentlyContinue) { throw "failed to remove VM '$vmName'" }
     foreach ($f in $files) { Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue }
   } elseif (-not $IgnoreMissing) {
     throw "no VM named '$vmName'"
@@ -1589,9 +1591,11 @@ try {
   switch ($Verb) {
     'new' {
       if (-not $Owner) { throw 'missing owner' }
-      if (-not $Name) { $Name = New-RandomVmName }
-      if ($Name -like 'vmlab-standby*') { throw "VM names starting with 'vmlab-standby' are reserved for internal standby VMs" }
-      if (Get-VM -Name $Name -ErrorAction SilentlyContinue) { throw "a VM named '$Name' already exists" }
+      $autoNamed = [string]::IsNullOrEmpty($Name)
+      if (-not $autoNamed) {
+        if ($Name -like 'vmlab-standby*') { throw "VM names starting with 'vmlab-standby' are reserved for internal standby VMs" }
+        if (Get-VM -Name $Name -ErrorAction SilentlyContinue) { throw "a VM named '$Name' already exists" }
+      }
       $memCfg = Get-VmMemoryConfig $MemGB ($StaticMemory -eq 'true')
       # Keep room for this PC: static VMs lock MemGB up front; dynamic VMs start at StartupBytes (up to 2 GB) and grow on demand.
       $freeGB = (Get-CimInstance Win32_OperatingSystem).FreePhysicalMemory / 1MB
@@ -1609,36 +1613,75 @@ try {
       # Claiming an already-allocated standby consumes no extra upfront disk (~5.4 GB is already on disk), so allow
       # >= 14 GB free for standby claim while keeping the full 20 GB floor for cold creation.
       $claimedStandby = $false
+      $claimedVmId = $null
       if ($diskGB -ge 14 -and $AllowStandby -ne 'false' -and (Test-StandbyEnabled) -and $Offline -ne 'true' -and $StaticMemory -ne 'true' -and $Cpu -eq 4 -and $MemGB -eq 4 -and $Image -eq $defaultImage) {
         $gw = Get-DefaultSwitchGateway
         $expectedNote = Get-ExpectedStandbyNote $Image $gw
-        if ($expectedNote -and (Try-ClaimStandby $Name $expectedNote $Owner)) {
-          $claimedStandby = $true
-          try {
-            Progress "Starting $Name from image '$Image' (standby)"
-            Start-VM -Name $Name
-            Wait-Desktop -Resuming
-          } catch {
-            try { Remove-VmAndDisks $Name -IgnoreMissing } catch { }
-            throw
+        if ($expectedNote) {
+          $claimRes = Invoke-WithStandbyLock {
+            $cand = if ($autoNamed) { New-RandomVmName } else { $Name }
+            if (Try-ClaimStandby $cand $expectedNote $Owner) {
+              $claimed = @(Get-VM -Name $cand -ErrorAction SilentlyContinue) | Select-Object -First 1
+              $cid = if ($claimed -and $claimed.PSObject.Properties['Id'] -and $claimed.Id) { [guid]$claimed.Id } else { $null }
+              @{ ok = $true; name = $cand; id = $cid }
+            } else {
+              @{ ok = $false }
+            }
+          }
+          if ($claimRes.ok) {
+            $Name = $claimRes.name
+            $claimedVmId = $claimRes.id
+            if ($autoNamed) { Clear-VmCache $Name }
+            $claimedStandby = $true
+            try {
+              Progress "Starting $Name from image '$Image' (standby)"
+              Start-VM -Name $Name
+              Wait-Desktop -Resuming
+            } catch {
+              if ($null -ne $claimedVmId) {
+                try { Remove-VmAndDisks $Name -VmId $claimedVmId -IgnoreMissing } catch { }
+              }
+              throw
+            }
           }
         }
       }
 
       if (-not $claimedStandby) {
         if ($diskGB -lt 20) { throw ('not enough free disk space for a VM ({0:N1} GB free, 20 GB needed). Delete VMs (vmlab rm) or disable standby (vmlab setup --standby off) to free space.' -f $diskGB) }
-        Progress "Creating $Name from image '$Image' ($Cpu $(if ($Cpu -eq 1) { 'core' } else { 'cores' }), $MemGB GB$(if (-not $memCfg.Dynamic) { ' static' }))"
-        $vhd = Join-Path $clones "$Name.vhdx"
-        if (Test-Path -LiteralPath $vhd) {
-          $vhd = Join-Path $clones "$Name-$([guid]::NewGuid().ToString('N').Substring(0, 6)).vhdx"
-        }
-        $createdVhd = $false
+        $reg = @{ name = $Name; vhd = ''; createdVhd = $false; vm = $null; vmId = $null }
         try {
-          New-VHD -Path $vhd -ParentPath $base -Differencing | Out-Null
-          $createdVhd = $true
-          New-VM -Name $Name -Generation 2 -MemoryStartupBytes $memCfg.StartupBytes -VHDPath $vhd -SwitchName 'Default Switch' | Out-Null
-          # Throwaway: turned off (not saved) when the PC shuts down, and not started again afterwards.
-          Set-VM -Name $Name -ProcessorCount $Cpu -CheckpointType Standard -AutomaticCheckpointsEnabled $false -AutomaticStopAction TurnOff -AutomaticStartAction Nothing -Notes "vmlab;$Owner"
+          # Serialize name selection + Hyper-V VM registration across concurrent workers so parallel unnamed
+          # (or named) 'new' calls never collide or modify another caller's VM, and track the created VM by Id.
+          Invoke-WithStandbyLock {
+            if ($autoNamed) {
+              $reg.name = New-RandomVmName
+            } elseif (Get-VM -Name $reg.name -ErrorAction SilentlyContinue) {
+              throw "a VM named '$($reg.name)' already exists"
+            }
+            $n = $reg.name
+            $vPath = Join-Path $clones "$n.vhdx"
+            if (Test-Path -LiteralPath $vPath) {
+              $vPath = Join-Path $clones "$n-$([guid]::NewGuid().ToString('N').Substring(0, 6)).vhdx"
+            }
+            $reg.vhd = $vPath
+            New-VHD -Path $vPath -ParentPath $base -Differencing | Out-Null
+            $reg.createdVhd = $true
+            $vmObj = New-VM -Name $n -Generation 2 -MemoryStartupBytes $memCfg.StartupBytes -VHDPath $vPath -SwitchName 'Default Switch'
+            $reg.vm = $vmObj
+            if ($vmObj -and $vmObj.PSObject.Properties['Id'] -and $vmObj.Id) {
+              $reg.vmId = [guid]$vmObj.Id
+            }
+            # Throwaway: turned off (not saved) when the PC shuts down, and not started again afterwards.
+            if ($vmObj) {
+              Set-VM -VM $vmObj -ProcessorCount $Cpu -CheckpointType Standard -AutomaticCheckpointsEnabled $false -AutomaticStopAction TurnOff -AutomaticStartAction Nothing -Notes "vmlab;$Owner"
+            } else {
+              Set-VM -Name $n -ProcessorCount $Cpu -CheckpointType Standard -AutomaticCheckpointsEnabled $false -AutomaticStopAction TurnOff -AutomaticStartAction Nothing -Notes "vmlab;$Owner"
+            }
+          }
+          $Name = $reg.name
+          if ($autoNamed) { Clear-VmCache $Name }
+          Progress "Creating $Name from image '$Image' ($Cpu $(if ($Cpu -eq 1) { 'core' } else { 'cores' }), $MemGB GB$(if (-not $memCfg.Dynamic) { ' static' }))"
           Set-VmMemoryMode $Name $memCfg
           try { Set-VMKeyProtector -VMName $Name -NewLocalKeyProtector; Enable-VMTPM -VMName $Name } catch { }
           try { Set-VMVideo -VMName $Name -HorizontalResolution 1920 -VerticalResolution 1080 -ResolutionType Single } catch { }
@@ -1647,7 +1690,13 @@ try {
           Start-VM -Name $Name
           Wait-Desktop
         } catch {
-          try { Remove-VmAndDisks $Name -FallbackVhd $(if ($createdVhd) { $vhd } else { '' }) -IgnoreMissing } catch { }
+          if ($null -ne $reg.vmId) {
+            try { Remove-VmAndDisks $reg.name -VmId $reg.vmId -FallbackVhd $(if ($reg.createdVhd) { $reg.vhd } else { '' }) -IgnoreMissing } catch { }
+          } elseif ($reg.createdVhd -and $reg.vhd) {
+            foreach ($f in $reg.vhd, ([IO.Path]::ChangeExtension($reg.vhd, '.mrt')), ([IO.Path]::ChangeExtension($reg.vhd, '.rct'))) {
+              Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue
+            }
+          }
           throw
         }
       }
