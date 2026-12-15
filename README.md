@@ -1,6 +1,6 @@
 # vmlab
 
-Throwaway Windows VMs on Hyper-V, ready in about a minute at a signed-in desktop, for scripts, tests, and AI agents.
+Throwaway Windows VMs on Hyper-V with a signed-in desktop (~13 s from standby, ~1.5 min cold), for scripts, tests, and AI agents.
 Think of it as Windows Sandbox, except you can run several VMs at once, script them, or hand them to an AI agent.
 
 ## Get started
@@ -31,12 +31,29 @@ Requires Windows 10 or 11 Pro, Enterprise, or Education (x64 or Arm64) with Hype
 
 3. **Run your first VM** (day-to-day commands need no admin):
    ```powershell
-   vmlab new demo                                      # fresh VM, ready in ~1 min
+   vmlab new demo                                      # fresh VM (~13 s standby, ~1.5 min cold)
    vmlab cp .\myapp demo:C:\myapp                      # copy files in
    vmlab exec demo -- 'C:\myapp\myapp.exe --version'   # run commands on its desktop
    vmlab cp demo:C:\myapp\log.txt .\log.txt            # copy files out
    vmlab rm demo                                       # delete the VM
    ```
+
+## Measured performance
+
+| Action | Measured time | Notes |
+|---|---|---|
+| `vmlab new` (standby ready) | 12.7 s | Wakes a pre-warmed standby VM to a signed-in desktop |
+| `vmlab new` (cold start) | 98.7 s | Boots from the base image when standby is empty |
+| `vmlab exec` (warm desktop) | 789 ms | Median of 3 warm runs (`Write-Output ok`) |
+| `vmlab exec --admin` | 2.1 to 2.6 s | On-demand elevated PowerShell (no idle admin RAM) |
+| `vmlab cp` (50 MB random file) | 4.1 s in / 4.7 s out | ~12 MB/s in, ~11 MB/s out (incompressible bytes) |
+| `vmlab screenshot` | 1.5 s | 1920x1080 PNG capture |
+| `vmlab ui` (`list-windows` / `inspect`) | 164 ms / 467 ms | Steady state (Notepad inspect); first call deploys helper (1.5 s) |
+| `vmlab sleep` / `start` | 7.9 s / 13.9 s | Frees host RAM from 3.3 GB idle to 0 MB, then wakes |
+| `vmlab reset` | 23.4 s | Restores the VM to its clean desktop checkpoint |
+| `vmlab rm` | 1.9 to 3.3 s | Stops and deletes the VM and its differencing disk |
+
+Measured on Windows 11 x64 (8 cores, 64 GB RAM, SSD) with a Windows 11 Enterprise VM (4 cores, 4 GB dynamic RAM).
 
 ## Core commands
 
