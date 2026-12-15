@@ -12,10 +12,10 @@ This guide covers requirements, installing or upgrading `vmlab`, getting a Windo
 
 Only `vmlab setup`, `vmlab uninstall`, and building from a local `--source` ISO/VHDX require administrator rights. Creating a base image with `vmlab image add --eval` (x64, single-user PC) and all day-to-day VM commands run **without admin** through the `vmlab` service.
 
-## Install with `vmlab.msixbundle` (x64 & Arm64, instant `PATH`)
+## Install with MSIX (instant `PATH`)
 
-1. Download `vmlab.msixbundle` from [Releases](https://github.com/nmetulev/vmlab/releases) (signed releases; one file works on both x64 and Arm64).
-2. Double-click `vmlab.msixbundle` and click **Install** in Windows App Installer.
+1. Download [vmlab-x64.msix](https://github.com/nmetulev/vmlab/releases/latest/download/vmlab-x64.msix) (most PCs) or [vmlab-arm64.msix](https://github.com/nmetulev/vmlab/releases/latest/download/vmlab-arm64.msix) (Arm PCs), or browse [Releases](https://github.com/nmetulev/vmlab/releases).
+2. Double-click the downloaded `.msix` file and click **Install** in Windows App Installer.
    - `vmlab` appears in Windows **Installed Apps** and registers a `WindowsApps` execution alias, so `vmlab` works immediately in **already-open terminals** without restarting them.
 3. Run `vmlab setup` in any terminal (or open **vmlab** from the Start Menu and press Enter) and approve the admin prompt.
    - Setup installs and starts the `vmlab` background service at `C:\Program Files\vmlab\vmlab.exe` (~3 seconds) without adding a duplicate entry to Machine `PATH`.
@@ -43,21 +43,21 @@ vmlab image add --source C:\path\to\windows.iso  # x64 or Arm64: your own Window
 
 ## Manual download and verification
 
-1. Download `vmlab.msixbundle` (universal x64 + Arm64) — or the standalone `vmlab-x64.exe` / `vmlab-arm64.exe` — and `SHA256SUMS.txt` from [Releases](https://github.com/nmetulev/vmlab/releases).
+1. Download `vmlab-x64.msix` or `vmlab-arm64.msix` (or the standalone `vmlab-x64.exe` / `vmlab-arm64.exe`) and `SHA256SUMS.txt` from [Releases](https://github.com/nmetulev/vmlab/releases).
 2. Verify the SHA-256 hash before running setup:
    ```powershell
-   Get-FileHash .\vmlab.msixbundle   # or .\vmlab-x64.exe — Hash must match SHA256SUMS.txt
+   Get-FileHash .\vmlab-x64.msix   # or .\vmlab-arm64.msix / .\vmlab-x64.exe (hash must match SHA256SUMS.txt)
    ```
    Releases are built and published by [GitHub Actions](../.github/workflows/release.yml) from the tagged source, not on anyone's PC. Each release links to the workflow run that built it.
 3. For signed releases, verify the Authenticode signature, publisher, and trusted timestamp:
    ```powershell
-   Get-AuthenticodeSignature .\vmlab.msixbundle | Format-List Status, SignerCertificate, TimeStamperCertificate
+   Get-AuthenticodeSignature .\vmlab-x64.msix | Format-List Status, SignerCertificate, TimeStamperCertificate
    Get-AuthenticodeSignature .\vmlab-x64.exe | Format-List Status, SignerCertificate, TimeStamperCertificate
    ```
    Confirm `Status` is `Valid`, `TimeStamperCertificate` is present, and `SignerCertificate.Subject` matches the publisher listed in the release notes.
    Older unsigned releases may trigger Windows SmartScreen ("Windows protected your PC"). If the SHA-256 hash matches `SHA256SUMS.txt`, choose **More info → Run anyway**.
 4. **Install `vmlab`:**
-   - For `vmlab.msixbundle`: double-click it to install with App Installer, then run `vmlab setup` (or open **vmlab** from Start Menu).
+   - For `.msix` (`vmlab-x64.msix` or `vmlab-arm64.msix`): double-click it to install with App Installer, then run `vmlab setup` (or open **vmlab** from the Start Menu).
    - For standalone `.exe`: double-click `vmlab-x64.exe` (or `vmlab-arm64.exe`) and press Enter at the prompt, or run `.\vmlab-x64.exe setup`.
    Approve the admin prompt. Setup enables Hyper-V if needed (asking you to restart if it just turned Hyper-V on), installs the service at `C:\Program Files\vmlab\vmlab.exe` (and adds `C:\Program Files\vmlab` to Machine `PATH` for standalone `.exe` installs), and starts the `vmlab` service (~3 seconds). You can delete the downloaded file afterwards.
 5. Create your first base image (5–15 min; open a new terminal first if you used a standalone `.exe`):
@@ -82,7 +82,7 @@ Microsoft's ready-made "Windows 11 development environment" VMs are no longer av
 
 ## Arm64 notes
 
-- Use `vmlab.msixbundle`, `install.ps1`, or `vmlab-arm64.exe`.
+- Use `vmlab-arm64.msix`, `install.ps1`, or `vmlab-arm64.exe`.
 - `--eval` is **x64 only** because Microsoft's Evaluation Center only publishes x64 Windows 11 Enterprise evaluation ISOs.
 - Pass a Windows Arm64 `.iso` or sysprepped Arm64 `.vhdx` via `vmlab image add --source <arm64.iso>`. x64 Windows images cannot boot on Arm64 Hyper-V hosts.
 
@@ -114,7 +114,7 @@ Each user sees and controls only their own VMs. Elevated administrators can mana
 On shared multi-user PCs:
 - Creating or replacing the machine-wide default image, changing the default (`vmlab image default`), and using `--provision` or `--source` require an elevated administrator terminal.
 - Non-admin users can still build their own named `--eval` images, and cannot overwrite another user's base image or use `--force` to delete another user's VMs.
-- `vmlab.msixbundle` installs **per user** when installed via App Installer. On a shared PC, each added user should install `vmlab.msixbundle`, run `C:\Program Files\vmlab\vmlab.exe`, or an administrator can provision the bundle machine-wide with `Add-AppxProvisionedPackage`.
+- The MSIX package installs **per user** when installed via App Installer. On a shared PC, each added user should install `vmlab-x64.msix` (or `vmlab-arm64.msix`), run `C:\Program Files\vmlab\vmlab.exe`, or have an administrator provision the package machine-wide with `Add-AppxProvisionedPackage`.
 
 ## Standby pool (`--standby`)
 
@@ -128,7 +128,8 @@ Standby defaults to **on** on single-user PCs and **off** on multi-user/shared h
 ## Updating vmlab and rebuilding images
 
 - **Update `vmlab` without touching images:**
-  - If installed via `vmlab.msixbundle`: install the new `vmlab.msixbundle`, then run `vmlab setup` to update the background service (`vmlab status` also notes when the CLI and service versions differ). On a shared PC where `C:\Program Files\vmlab` is still in Machine `PATH`, open **vmlab** from the Start Menu or run `& "$env:LOCALAPPDATA\Microsoft\WindowsApps\vmlab.exe" setup` so the new MSIX binary runs instead of the old one.
+  - If installed via MSIX: install the new `vmlab-x64.msix` (or `vmlab-arm64.msix`), then run `vmlab setup` to update the background service (`vmlab status` also notes when the CLI and service versions differ). On a shared PC where `C:\Program Files\vmlab` is still in Machine `PATH`, open **vmlab** from the Start Menu or run `& "$env:LOCALAPPDATA\Microsoft\WindowsApps\vmlab.exe" setup` so the new MSIX binary runs instead of the old one.
+    - **Upgrading from `v0.7.0-rc1` or `v0.7.0-rc2` (`vmlab.msixbundle`):** Windows does not allow an in-place upgrade from a `.msixbundle` to a standalone `.msix` package. First remove **vmlab** in Windows **Settings → Apps → Installed apps** (or run `Get-AppxPackage nmetulev.vmlab | Remove-AppxPackage`), then install `vmlab-x64.msix` or `vmlab-arm64.msix` and run `vmlab setup`. Removing the MSIX app keeps your `vmlab` service, base images, and VMs intact (do not run `vmlab uninstall`).
   - Otherwise: run `irm https://raw.githubusercontent.com/nmetulev/vmlab/main/install.ps1 | iex`, or download the new `.exe` and run `.\vmlab-x64.exe setup`.
 - **Rebuild an image:** Run `vmlab image add --source <file> --force` (or `--eval --force`) with `--name <name>` for any image other than `default`. Rebuilding replaces the image and deletes only the VMs made from it. To keep a customized or saved image and its VMs, build a new image under another name and reapply your customizations.
 - **Check evaluation expiry:** Run `vmlab status` to see days remaining on an evaluation image.
@@ -150,7 +151,7 @@ vmlab uninstall --force         # also deletes all vmlab VMs on this PC
 vmlab uninstall --purge         # also deletes base images and C:\ProgramData\vmlab (combine with --force if VMs exist)
 ```
 
-If you installed `vmlab` from `vmlab.msixbundle`, also uninstall **vmlab** from Windows **Settings → Apps → Installed apps** to remove the MSIX package and its `WindowsApps` alias.
+If you installed `vmlab` from an `.msix` package, also uninstall **vmlab** from Windows **Settings → Apps → Installed apps** to remove the MSIX package and its `WindowsApps` alias.
 
 ## Licensing
 

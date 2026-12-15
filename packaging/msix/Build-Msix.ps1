@@ -1,10 +1,9 @@
 <#
 .SYNOPSIS
-Builds vmlab MSIX packages and a universal x64 + Arm64 vmlab.msixbundle using Windows SDK makeappx.exe.
+Builds per-architecture vmlab MSIX packages (vmlab-x64.msix and/or vmlab-arm64.msix) using Windows SDK makeappx.exe.
 
 .DESCRIPTION
-Packages built vmlab-x64.exe and/or vmlab-arm64.exe into per-architecture MSIX packages and, when both
-architectures are present (unless -SingleArch is specified), bundles them into vmlab.msixbundle.
+Packages built vmlab-x64.exe and/or vmlab-arm64.exe into separate per-architecture MSIX packages.
 The Publisher attribute in AppxManifest.xml must match the signing certificate Subject exactly.
 #>
 [CmdletBinding()]
@@ -16,7 +15,6 @@ param(
     [string]$Arm64Exe,
     [string]$OutDir,
     [string]$WorkDir,
-    [switch]$SingleArch,
     [string]$MakeAppxPath
 )
 
@@ -204,23 +202,6 @@ function New-MsixPackage {
     }
 }
 
-function New-MsixBundle {
-    param(
-        [Parameter(Mandatory)][string]$MakeAppx,
-        [Parameter(Mandatory)][string]$PackagesDir,
-        [Parameter(Mandatory)][string]$Version,
-        [Parameter(Mandatory)][string]$OutBundle
-    )
-    $PackagesDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($PackagesDir)
-    $OutBundle = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutBundle)
-    $msixVersion = ConvertTo-MsixVersion -RawVersion $Version
-    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $OutBundle) | Out-Null
-    $output = & $MakeAppx bundle /d $PackagesDir /p $OutBundle /bv $msixVersion /o 2>&1
-    if ($LASTEXITCODE -ne 0) {
-        throw "makeappx bundle failed (exit $LASTEXITCODE):`n$($output -join "`n")"
-    }
-}
-
 function Invoke-MsixBuild {
     $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
     $templatePath = Join-Path $PSScriptRoot 'AppxManifest.xml'
@@ -256,22 +237,12 @@ function Invoke-MsixBuild {
     if ($inputs.Count -eq 0) {
         throw 'No vmlab executable found. Build first with .\build.ps1 or pass -X64Exe / -Arm64Exe.'
     }
-    if (-not $SingleArch -and $inputs.Count -lt 2) {
-        throw 'Universal bundle requires both x64 and arm64 binaries. Pass both -X64Exe and -Arm64Exe, or pass -SingleArch to build a single-architecture .msix.'
-    }
 
     $makeAppx = Find-MakeAppx -ExplicitPath $MakeAppxPath
-    $packagesDir = Join-Path $resolvedWorkDir 'packages'
-    if (Test-Path -LiteralPath $packagesDir) { Remove-Item -LiteralPath $packagesDir -Recurse -Force }
-    New-Item -ItemType Directory -Force -Path $packagesDir | Out-Null
 
     foreach ($arch in $inputs.Keys) {
         $stageDir = Join-Path $resolvedWorkDir "stage-$arch"
-        $pkgPath = if ($SingleArch) {
-            Join-Path $resolvedOutDir "vmlab-$arch.msix"
-        } else {
-            Join-Path $packagesDir "vmlab-$arch.msix"
-        }
+        $pkgPath = Join-Path $resolvedOutDir "vmlab-$arch.msix"
         New-MsixPackage `
             -MakeAppx $makeAppx `
             -ExePath $inputs[$arch] `
@@ -283,16 +254,7 @@ function Invoke-MsixBuild {
             -AssetsDir $assetsDir `
             -StageDir $stageDir `
             -OutMsix $pkgPath
-    }
-
-    if ($SingleArch) {
-        foreach ($arch in $inputs.Keys) {
-            Write-Output (Join-Path $resolvedOutDir "vmlab-$arch.msix")
-        }
-    } else {
-        $bundlePath = Join-Path $resolvedOutDir 'vmlab.msixbundle'
-        New-MsixBundle -MakeAppx $makeAppx -PackagesDir $packagesDir -Version $resolvedVersion -OutBundle $bundlePath
-        Write-Output $bundlePath
+        Write-Output $pkgPath
     }
 }
 

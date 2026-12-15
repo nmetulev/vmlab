@@ -9,7 +9,7 @@ without admin through the service's fixed set of commands.
 
 ```mermaid
 flowchart TD
-    A["Install vmlab.msixbundle (instant WindowsApps PATH)<br/>or double-click vmlab-x64.exe / run setup"] --> B["One UAC prompt:<br/>enable Hyper-V if needed,<br/>install service exe + scripts,<br/>start 'vmlab' service (update PATH for standalone)"]
+    A["Install vmlab-x64.msix / vmlab-arm64.msix (instant WindowsApps PATH)<br/>or double-click vmlab-x64.exe / run setup"] --> B["One UAC prompt:<br/>enable Hyper-V if needed,<br/>install service exe + scripts,<br/>start 'vmlab' service (update PATH for standalone)"]
     B --> C["Create a base image:<br/>vmlab image add --eval (x64, no UAC)<br/>or --source win.iso (admin terminal)"]
     C --> D["Service checks ownership & locks;<br/>stages --source as caller or downloads<br/>Microsoft Eval ISO + checks SHA-256"]
     D --> E["Apply ISO or copy VHDX;<br/>add answer file (vmlab + vmlab-admin),<br/>guest helper, policies offline"]
@@ -17,7 +17,7 @@ flowchart TD
     F --> G["Atomic swap under Global\vmlab-config;<br/>ready for: vmlab new"]
 ```
 
-**Install (`vmlab setup`, admin once, ~3 seconds):** Install the universal `vmlab.msixbundle` (which registers
+**Install (`vmlab setup`, admin once, ~3 seconds):** Install `vmlab-x64.msix` or `vmlab-arm64.msix` (which registers
 `vmlab.exe` in `%LOCALAPPDATA%\Microsoft\WindowsApps` for immediate `PATH` access in already-open terminals) and run
 `vmlab setup` (or open **vmlab** from the Start Menu), or double-click a standalone `vmlab-x64.exe` / `vmlab-arm64.exe`
 from File Explorer (which detects its fresh standalone console and prompts to install). Setup elevates once, enables
@@ -204,17 +204,17 @@ the command ran (`ok`, `script_failed` with the script's own `exit`) or vmlab co
 ## 4. Build and release
 
 ```powershell
-.\build.ps1    # creates dist\vmlab-x64.exe, dist\vmlab-arm64.exe, dist\vmlab.msixbundle, and dist\SHA256SUMS.txt
+.\build.ps1    # creates dist\vmlab-x64.exe, dist\vmlab-arm64.exe, dist\vmlab-x64.msix, dist\vmlab-arm64.msix, and dist\SHA256SUMS.txt
 dotnet test tests\vmlab.Tests
 ```
 
 Release builds use Native AOT and MSIX packaging, so besides the .NET 10 SDK they need Visual Studio's "Desktop
 development with C++" with the x64 and ARM64 build tools and the Windows SDK (`makeappx.exe`). `dotnet build` alone
 does not need them. To build a single-architecture `.msix` locally on an x64-only dev machine, run
-`.\packaging\msix\Build-MsixBundle.ps1 -X64Exe <path-to-vmlab.exe> -SingleArch`.
+`.\packaging\msix\Build-Msix.ps1 -X64Exe <path-to-vmlab.exe>`.
 
 To release, set the version in `src/Program.cs` and `src/vmlab.csproj`, optionally write release notes in `docs/releases/<tag>.md`, and push a
 tag (`git tag v0.5.0; git push origin v0.5.0`; a tag with a `-`, such as `v0.5.0-rc1`, is published as a prerelease).
-The [release workflow](../.github/workflows/release.yml) tests and builds both binaries and `vmlab.msixbundle`, waits
-for approval on the `release` environment, signs the exes and universal `vmlab.msixbundle` (using the signed exe's
+The [release workflow](../.github/workflows/release.yml) tests and builds both binaries and both `.msix` packages, waits
+for approval on the `release` environment, signs both exes and both `.msix` packages (using the signed exe's
 certificate subject as the MSIX `Publisher`) with Azure Artifact Signing, and publishes the release with `SHA256SUMS.txt`.
