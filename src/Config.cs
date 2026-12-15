@@ -54,8 +54,16 @@ sealed partial class Config
         return sec;
     }
 
-    internal static Mutex CreateAdminMutex(string name) =>
-        MutexAcl.Create(false, name, out _, AdminMutexSecurity());
+    internal static Mutex CreateAdminMutex(string name)
+    {
+        var sec = AdminMutexSecurity();
+        var m = MutexAcl.Create(false, name, out bool createdNew, sec);
+        if (!createdNew)
+        {
+            try { m.SetAccessControl(sec); } catch { }
+        }
+        return m;
+    }
 
     static T WithConfigLock<T>(Func<T> action, string? mutexName)
     {

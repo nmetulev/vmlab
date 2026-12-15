@@ -92,6 +92,8 @@ sealed partial class PipeServer : BackgroundService
         {
             try { var w = await Worker.StartAsync(stop); ReturnWorker(w, null); }
             catch (Exception e) { Log($"warmup worker failed: {e.Message}"); }
+            try { await RunCoreAsync(["-Verb", "standby-prune", "-BuildingOnly", "true"], 120, null, stop); }
+            catch (Exception e) { Log($"startup orphan sweep failed: {e.Message}"); }
             ScheduleStandbyReplenish(stop, startupDelayMs: 60_000, idleDelayMs: 60_000);
         }, stop);
         // The first instance fails if another program already holds the pipe name, instead of sharing it.
@@ -120,7 +122,7 @@ sealed partial class PipeServer : BackgroundService
     static Mutex? TryCreateAdminMutex(string name)
     {
         try { return Config.CreateAdminMutex(name); }
-        catch { return null; }
+        catch (Exception e) { Log($"failed to reserve mutex {name}: {e.Message}"); return null; }
     }
 
     static PipeSecurity Security()

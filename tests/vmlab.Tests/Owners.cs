@@ -3162,7 +3162,17 @@ public class CoreFunctions
                 $fallback = New-RandomVmName
                 $fallbackAttempts = $script:probes.Count
 
-                # 3) L3: MaxAttempts <= 0 skips base loop and returns verified <adj>-<noun>-<4hex>.
+                # 3) L1: All 20 base + all 10 4-hex fallback attempts collide -> falls back to <adj>-<noun>-<8hex>.
+                $script:probes = @()
+                function Get-VM {
+                  param([string]$Name, $ErrorAction)
+                  $script:probes += $Name
+                  return [pscustomobject]@{ Name = $Name }
+                }
+                $fallback8 = New-RandomVmName
+                $fallback8Attempts = $script:probes.Count
+
+                # 4) L3: MaxAttempts <= 0 skips base loop and returns verified <adj>-<noun>-<4hex>.
                 $script:probes = @()
                 function Get-VM {
                   param([string]$Name, $ErrorAction)
@@ -3172,7 +3182,7 @@ public class CoreFunctions
                 $zeroFallback = New-RandomVmName 0
                 $zeroAttempts = $script:probes.Count
 
-                # 4) L3: Unnamed 'new' verb with colliding Get-VM probes retries and returns the free friendly name.
+                # 5) L3: Unnamed 'new' verb with colliding Get-VM probes retries and returns the free friendly name.
                 $images = '{{dir}}'; $clones = '{{dir}}'; $data = '{{dir}}'
                 $sessions = @{}; $vmSessionMeta = @{}; $vssds = @{}; $uiDeployed = @{}; $gsiEnabled = @{}; $helperReady = @{}; $noWinRe = @{}; $vmGens = @{}
                 function Read-Images {
@@ -3197,7 +3207,7 @@ public class CoreFunctions
                 function Wait-Desktop { param([switch]$Resuming) }
                 Invoke-Request -Verb 'new' -Owner 'S-1-5-21-1' -Admin 'false' -Result '{{rNew}}'
 
-                "picked=$picked;retryCount=$retryCount;pickedWasLast=$pickedWasLast;fallback=$fallback;fallbackAttempts=$fallbackAttempts;zeroFallback=$zeroFallback;zeroAttempts=$zeroAttempts;newProbes=$($script:newProbes)"
+                "picked=$picked;retryCount=$retryCount;pickedWasLast=$pickedWasLast;fallback=$fallback;fallbackAttempts=$fallbackAttempts;fallback8=$fallback8;fallback8Attempts=$fallback8Attempts;zeroFallback=$zeroFallback;zeroAttempts=$zeroAttempts;newProbes=$($script:newProbes)"
                 """;
             var output = RunPs(code);
             var parts = output.Split(';').Select(p => p.Split('=', 2)).ToDictionary(kv => kv[0], kv => kv[1]);
@@ -3209,6 +3219,10 @@ public class CoreFunctions
             Assert.Matches("^[a-z]+-[a-z]+-[0-9a-f]{4}$", parts["fallback"]);
             Assert.True(Config.ValidName(parts["fallback"]));
             Assert.Equal("22", parts["fallbackAttempts"]);
+
+            Assert.Matches("^[a-z]+-[a-z]+-[0-9a-f]{8}$", parts["fallback8"]);
+            Assert.True(Config.ValidName(parts["fallback8"]));
+            Assert.Equal("30", parts["fallback8Attempts"]);
 
             Assert.Matches("^[a-z]+-[a-z]+-[0-9a-f]{4}$", parts["zeroFallback"]);
             Assert.True(Config.ValidName(parts["zeroFallback"]));
@@ -3355,6 +3369,7 @@ public class CoreFunctions
             var registryFile = Path.Combine(dir, "vms.json");
             File.WriteAllText(registryFile, "[]");
             var mutexName = "Local\\vmlab-h1-race-" + Guid.NewGuid().ToString("N");
+            var regMutexName = "Local\\vmlab-h1-reg-" + Guid.NewGuid().ToString("N");
             var rA = Path.Combine(dir, "race-a.json");
             var rB = Path.Combine(dir, "race-b.json");
 
@@ -3371,6 +3386,18 @@ public class CoreFunctions
                   $script:cfg = [pscustomobject]@{ standby = $false }
                   $script:defaultImage = 'default'
                   $script:imageInfo = @{ default = [pscustomobject]@{ file = 'default.vhdx'; windows = 'Windows 11' } }
+                }
+                function Invoke-WithRegLock([scriptblock]$body) {
+                  $rm = New-Object System.Threading.Mutex($false, '{{regMutexName}}')
+                  $got = $false
+                  try {
+                    try { $got = $rm.WaitOne(15000) } catch [System.Threading.AbandonedMutexException] { $got = $true }
+                    if (-not $got) { throw 'reg lock timeout' }
+                    & $body
+                  } finally {
+                    if ($got) { try { $rm.ReleaseMutex() } catch { } }
+                    $rm.Dispose()
+                  }
                 }
                 function Read-Reg {
                   $raw = Get-Content -LiteralPath '{{registryFile}}' -Raw
@@ -3391,7 +3418,7 @@ public class CoreFunctions
                 }
                 function Get-VM {
                   param([string]$Name, $ErrorAction)
-                  $all = Read-Reg
+                  $all = Invoke-WithRegLock { Read-Reg }
                   if ($Name) { return @($all | Where-Object { $_.Name -eq $Name }) }
                   return $all
                 }
@@ -3403,15 +3430,19 @@ public class CoreFunctions
                   param($Name, $Generation, $MemoryStartupBytes, $VHDPath, $SwitchName)
                   Start-Sleep -Milliseconds 120
                   $v = [pscustomobject]@{ Id = [guid]::NewGuid().ToString('D'); Name = $Name; Notes = '' }
-                  $all = @(Read-Reg) + $v
-                  Write-Reg $all
+                  Invoke-WithRegLock {
+                    $all = @(Read-Reg) + $v
+                    Write-Reg $all
+                  }
                   return $v
                 }
                 function Set-VM {
                   param($VM, $Name, $ProcessorCount, $CheckpointType, $AutomaticCheckpointsEnabled, $AutomaticStopAction, $AutomaticStartAction, $Notes)
-                  $all = @(Read-Reg)
-                  foreach ($item in $all) { if ($item.Id -eq $VM.Id) { $item.Notes = $Notes } }
-                  Write-Reg $all
+                  Invoke-WithRegLock {
+                    $all = @(Read-Reg)
+                    foreach ($item in $all) { if ($item.Id -eq $VM.Id) { $item.Notes = $Notes } }
+                    Write-Reg $all
+                  }
                 }
                 function Set-VMMemory { param($VMName, [bool]$DynamicMemoryEnabled, $StartupBytes, $MinimumBytes, $MaximumBytes, $Buffer) }
                 function Set-VMKeyProtector { param($VMName, [switch]$NewLocalKeyProtector) }
@@ -3591,15 +3622,16 @@ public class CoreFunctions
                 function Set-VM {
                   param($VM, $Name, $ProcessorCount, $CheckpointType, $AutomaticCheckpointsEnabled, $AutomaticStopAction, $AutomaticStartAction, $Notes)
                   if ($VM) { $VM.Notes = $Notes }
-                  $script:events.Add("Set-VM:$Notes")
+                  $tag = if ($Notes -match '^vmlab-creating;S-1-5-21-1;\d+;\d+$') { 'vmlab-creating' } else { $Notes }
+                  $script:events.Add("Set-VM:$tag")
                 }
                 function Set-InternetOnly($n) { $script:events.Add('Set-InternetOnly') }
                 function Remove-VMNetworkAdapter { param($VMName) $script:events.Add('Remove-VMNetworkAdapter') }
                 function Progress($m) { if ($m -like 'Creating *') { $script:events.Add('Progress') } }
                 function Start-VM { param($Name) $script:events.Add('Start-VM') }
 
-                $sentinelVm = [pscustomobject]@{ Name = 'swift-otter'; Notes = 'vmlab-creating'; State = 'Off' }
-                $sentinelOwner = Test-Owner 'vmlab-creating' 'S-1-5-21-1' 'true' -AllowAdmin
+                $sentinelVm = [pscustomobject]@{ Name = 'swift-otter'; Notes = 'vmlab-creating;S-1-5-21-1;999;1'; State = 'Off' }
+                $sentinelOwner = Test-Owner $sentinelVm.Notes 'S-1-5-21-1' 'true' -AllowAdmin
                 $sentinelUser = Test-UserVmlabVm $sentinelVm
 
                 function New-RandomVmName { 'swift-otter' }
@@ -3737,12 +3769,18 @@ public class CoreFunctions
                 function Stop-VM { param($VM, [switch]$TurnOff, [switch]$Force, $ErrorAction) $VM.State = 'Off' }
                 function Remove-VM { param($VM, [switch]$Force, $ErrorAction) $script:removedIds += $VM.Id; $script:vms.Remove($VM.Id) }
 
-                # 1) Claim standby sb1Id then fail in Start-VM -> sb1Id removed by ID, Alice's VM untouched.
-                function Start-VM { param($Name) throw 'resume boom' }
+                # 1) Claim standby sb1Id then fail in Start-VM while another user's same-named VM (extId) exists ->
+                #    only sb1Id is removed by ID; extId and Alice's VM both survive (M4).
+                $extId = [guid]::NewGuid()
+                function Start-VM {
+                  param($Name)
+                  $script:vms[$extId] = [pscustomobject]@{ Id = $extId; Name = $Name; Notes = 'vmlab;S-1-5-21-ALICE'; State = 'Running' }
+                  throw 'resume boom'
+                }
                 function Wait-Desktop { param([switch]$Resuming) }
                 Invoke-Request -Verb 'new' -Owner 'S-1-5-21-BOB' -Admin 'false' -Result '{{rFail}}'
                 $sb1RolledBack = (-not $script:vms.ContainsKey($sb1Id)) -and ($script:removedIds -contains $sb1Id)
-                $aliceSafe = $script:vms.ContainsKey($aliceId)
+                $aliceSafe = $script:vms.ContainsKey($aliceId) -and $script:vms.ContainsKey($extId)
 
                 # 2) Claim standby sb2Id and succeed -> renamed to friendly name with Bob's owner Notes.
                 $script:vms[$sb2Id] = [pscustomobject]@{ Id = $sb2Id; Name = 'vmlab-standby-222222'; Notes = $expectedNote; State = 'Saved' }
@@ -3764,6 +3802,157 @@ public class CoreFunctions
             Assert.True(jOk["ok"]!.GetValue<bool>());
             Assert.True(jOk["standby"]!.GetValue<bool>());
             Assert.Equal(parts["sb2Name"], jOk["name"]!.GetValue<string>());
+        }
+        finally { try { Directory.Delete(dir, true); } catch { } }
+    }
+
+    [Fact]
+    public void AbandonedCreatingVmIsUnstartableAndRecoverableAcrossVerbsAndUninstall()
+    {
+        // Round-3 H1 regression test:
+        // - Abandoned 'vmlab-creating' VMs remain un-startable (start/console reject them), cannot be removed by
+        //   other non-admin users, and ARE cleanly removed by owner/admin 'rm', 'list', 'standby-prune', 'image-rm',
+        //   named 'new' retry, and Setup.CreatingVmFilter (used by uninstall).
+        // - Live 'vmlab-creating' VMs (matching current PID + StartTicks) remain un-startable and untouched by
+        //   sweeps and 'rm'.
+        var corePath = Path.Combine(ScriptsDir, "vmlab-core.ps1");
+        var dir = Directory.CreateTempSubdirectory("vmlab-r3-h1-").FullName;
+        try
+        {
+            var imgDir = Path.Combine(dir, "images");
+            var cloneDir = Path.Combine(dir, "clones");
+            Directory.CreateDirectory(imgDir);
+            Directory.CreateDirectory(cloneDir);
+            var baseVhd = Path.Combine(imgDir, "default.vhdx");
+            File.WriteAllText(baseVhd, "base");
+
+            var rStartDead = Path.Combine(dir, "start-dead.json");
+            var rRmBob = Path.Combine(dir, "rm-bob.json");
+            var rRmLive = Path.Combine(dir, "rm-live.json");
+            var rRmAlice = Path.Combine(dir, "rm-alice.json");
+            var rList = Path.Combine(dir, "list.json");
+            var rPrune = Path.Combine(dir, "prune.json");
+            var rNewRetry = Path.Combine(dir, "new-retry.json");
+            var rImgRm = Path.Combine(dir, "img-rm.json");
+
+            var code = $$"""
+                $ErrorActionPreference = 'Stop'
+                Set-StrictMode -Version Latest
+                $ast = [Management.Automation.Language.Parser]::ParseFile('{{corePath}}', [ref]$null, [ref]$null)
+                foreach ($fn in 'Clear-VmCache','Get-VmCloneFiles','Remove-VmAndDisks','Test-Owner','Test-UserVmlabVm','Test-StandbyVm','Test-StandbyEnabled','Get-VmMemoryConfig','Set-VmMemoryMode','Get-VmMemoryInfo','Get-HostTotalMemoryGB','Test-StandbyBlockedByLowRam','New-AdminMutexSecurity','New-StandbyMutex','Invoke-WithStandbyLock','Remove-StandbyVms','Test-CreatingVmOwnerAlive','Remove-AbandonedCreatingVms','Done','Invoke-Request') {
+                  . ([scriptblock]::Create($ast.Find({ param($a) $a -is [Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq $fn }, $true).Extent.Text))
+                }
+                $images = '{{imgDir}}'; $clones = '{{cloneDir}}'; $data = '{{dir}}'
+                $script:standbyMutexName = 'Local\vmlab-test-{{Guid.NewGuid():N}}'
+                $sessions = @{}; $vmSessionMeta = @{}; $vssds = @{}; $uiDeployed = @{}; $gsiEnabled = @{}; $helperReady = @{}; $noWinRe = @{}; $vmGens = @{}
+                function Read-Images {
+                  $script:cfg = [pscustomobject]@{ standby = $false }
+                  $script:defaultImage = 'default'
+                  $script:imageInfo = @{ default = [pscustomobject]@{ file = 'default.vhdx'; windows = 'Windows 11' } }
+                }
+                function Progress($m) { }
+                function Get-CimInstance($ClassName) { [pscustomobject]@{ FreePhysicalMemory = 16MB; TotalVisibleMemorySize = 32MB } }
+                function Get-FreeDiskGB($p) { 50.0 }
+                function Image-Of($vmName) { 'default' }
+                function Get-VMHardDiskDrive { param($VM, $VMSnapshot, $ErrorAction) @() }
+                function Get-VMSnapshot { param($VM, $ErrorAction) @() }
+                function New-VHD { param($Path, $ParentPath, [switch]$Differencing) }
+                function Set-VMMemory { param($VMName, [bool]$DynamicMemoryEnabled, $StartupBytes, $MinimumBytes, $MaximumBytes, $Buffer) }
+                function Set-VMKeyProtector { param($VMName, [switch]$NewLocalKeyProtector) }
+                function Enable-VMTPM { param($VMName) }
+                function Set-VMVideo { param($VMName, $HorizontalResolution, $VerticalResolution, $ResolutionType) }
+                function Set-InternetOnly($n) { }
+                function Enable-VMIntegrationService { param($VMName, $Name) }
+                function Start-VM { param($Name) }
+                function Wait-Desktop { }
+
+                $me = [Diagnostics.Process]::GetCurrentProcess()
+                $liveNote = "vmlab-creating;S-1-5-21-ALICE;$($me.Id);$($me.StartTime.ToUniversalTime().Ticks)"
+                $deadNote = 'vmlab-creating;S-1-5-21-ALICE;999999;1'
+
+                $liveId = [guid]::NewGuid()
+                $deadRmId = [guid]::NewGuid()
+                $deadListId = [guid]::NewGuid()
+                $deadPruneId = [guid]::NewGuid()
+                $deadRetryId = [guid]::NewGuid()
+                $deadImgId = [guid]::NewGuid()
+
+                $script:vms = @{
+                  $liveId     = [pscustomobject]@{ Id = $liveId;     Name = 'live-creating'; Notes = $liveNote; State = 'Off'; Uptime = [TimeSpan]::Zero; ProcessorCount = 4; DynamicMemoryEnabled = $true; MemoryStartup = 2GB; MemoryMaximum = 4GB; MemoryAssigned = 0L }
+                  $deadRmId   = [pscustomobject]@{ Id = $deadRmId;   Name = 'dead-rm';       Notes = $deadNote; State = 'Off'; Uptime = [TimeSpan]::Zero; ProcessorCount = 4; DynamicMemoryEnabled = $true; MemoryStartup = 2GB; MemoryMaximum = 4GB; MemoryAssigned = 0L }
+                }
+                function Get-VM {
+                  param([string]$Name, [guid]$Id, $ErrorAction)
+                  if ($PSBoundParameters.ContainsKey('Id')) { return $(if ($script:vms.ContainsKey($Id)) { $script:vms[$Id] } else { $null }) }
+                  if ($Name) { return @($script:vms.Values | Where-Object { $_.Name -eq $Name }) }
+                  return @($script:vms.Values)
+                }
+                function New-VM {
+                  param($Name, $Generation, $MemoryStartupBytes, $VHDPath, $SwitchName)
+                  $v = [pscustomobject]@{ Id = [guid]::NewGuid(); Name = $Name; Notes = ''; State = 'Off'; Uptime = [TimeSpan]::Zero; ProcessorCount = 4; DynamicMemoryEnabled = $true; MemoryStartup = 2GB; MemoryMaximum = 4GB; MemoryAssigned = 0L }
+                  $script:vms[$v.Id] = $v
+                  return $v
+                }
+                function Set-VM { param($VM, $Name, $ProcessorCount, $CheckpointType, $AutomaticCheckpointsEnabled, $AutomaticStopAction, $AutomaticStartAction, $Notes) if ($VM) { $VM.Notes = $Notes } }
+                function Stop-VM { param($VM, [switch]$TurnOff, [switch]$Force, $ErrorAction) $VM.State = 'Off' }
+                function Remove-VM { param($VM, [switch]$Force, $ErrorAction) $script:vms.Remove($VM.Id) }
+
+                # 1) Abandoned creating VM cannot be started; Bob (non-admin other user) cannot rm it; live creating VM cannot be rm'd.
+                Invoke-Request -Verb 'start' -Name 'dead-rm' -Owner 'S-1-5-21-ALICE' -Admin 'true' -Result '{{rStartDead}}'
+                Invoke-Request -Verb 'rm' -Name 'dead-rm' -Owner 'S-1-5-21-BOB' -Admin 'false' -Result '{{rRmBob}}'
+                Invoke-Request -Verb 'rm' -Name 'live-creating' -Owner 'S-1-5-21-ALICE' -Admin 'true' -Result '{{rRmLive}}'
+                $liveSafe1 = $script:vms.ContainsKey($liveId)
+                $deadStillAfterBob = $script:vms.ContainsKey($deadRmId)
+
+                # 2) Owner Alice CAN rm her abandoned creating VM.
+                Invoke-Request -Verb 'rm' -Name 'dead-rm' -Owner 'S-1-5-21-ALICE' -Admin 'false' -Result '{{rRmAlice}}'
+                $deadRemovedByAlice = -not $script:vms.ContainsKey($deadRmId)
+
+                # 3) 'list' sweeps abandoned creating VMs while leaving live creating VM untouched.
+                $script:vms[$deadListId] = [pscustomobject]@{ Id = $deadListId; Name = 'dead-list'; Notes = $deadNote; State = 'Off'; Uptime = [TimeSpan]::Zero; ProcessorCount = 4; DynamicMemoryEnabled = $true; MemoryStartup = 2GB; MemoryMaximum = 4GB; MemoryAssigned = 0L }
+                Invoke-Request -Verb 'list' -Owner 'S-1-5-21-ALICE' -Admin 'false' -Result '{{rList}}'
+                $sweptByList = (-not $script:vms.ContainsKey($deadListId)) -and $script:vms.ContainsKey($liveId)
+
+                # 4) 'standby-prune' (service startup sweep) sweeps abandoned creating VMs while leaving live creating VM untouched.
+                $script:vms[$deadPruneId] = [pscustomobject]@{ Id = $deadPruneId; Name = 'dead-prune'; Notes = $deadNote; State = 'Off'; Uptime = [TimeSpan]::Zero; ProcessorCount = 4; DynamicMemoryEnabled = $true; MemoryStartup = 2GB; MemoryMaximum = 4GB; MemoryAssigned = 0L }
+                Invoke-Request -Verb 'standby-prune' -BuildingOnly 'true' -Result '{{rPrune}}'
+                $sweptByPrune = (-not $script:vms.ContainsKey($deadPruneId)) -and $script:vms.ContainsKey($liveId)
+
+                # 5) Retrying 'new retry-vm' sweeps an abandoned creating VM with that name and succeeds.
+                $script:vms[$deadRetryId] = [pscustomobject]@{ Id = $deadRetryId; Name = 'retry-vm'; Notes = $deadNote; State = 'Off'; Uptime = [TimeSpan]::Zero; ProcessorCount = 4; DynamicMemoryEnabled = $true; MemoryStartup = 2GB; MemoryMaximum = 4GB; MemoryAssigned = 0L }
+                Invoke-Request -Verb 'new' -Name 'retry-vm' -Owner 'S-1-5-21-ALICE' -Admin 'false' -AllowStandby 'false' -Result '{{rNewRetry}}'
+                $retriedCleanly = (-not $script:vms.ContainsKey($deadRetryId)) -and (@($script:vms.Values | Where-Object { $_.Name -eq 'retry-vm' -and $_.Notes -eq 'vmlab;S-1-5-21-ALICE' }).Count -eq 1)
+
+                # 6) 'image-rm' sweeps abandoned creating VMs using that image before deleting the base VHDX.
+                $script:vms.Clear()
+                $script:vms[$deadImgId] = [pscustomobject]@{ Id = $deadImgId; Name = 'dead-img'; Notes = $deadNote; State = 'Off'; Uptime = [TimeSpan]::Zero; ProcessorCount = 4; DynamicMemoryEnabled = $true; MemoryStartup = 2GB; MemoryMaximum = 4GB; MemoryAssigned = 0L }
+                Invoke-Request -Verb 'image-rm' -Image 'default' -Owner 'S-1-5-21-ALICE' -Admin 'true' -Result '{{rImgRm}}'
+                $sweptByImgRm = (-not $script:vms.ContainsKey($deadImgId)) -and (-not (Test-Path -LiteralPath '{{baseVhd}}'))
+
+                # 7) Setup.CreatingVmFilter matches vmlab-creating* VMs and excludes user/non-vmlab VMs.
+                $filterSample = @(
+                  [pscustomobject]@{ Name = 'c1'; Notes = $deadNote }
+                  [pscustomobject]@{ Name = 'u1'; Notes = 'vmlab;S-1-5-21-ALICE' }
+                  [pscustomobject]@{ Name = 'o1'; Notes = 'other' }
+                )
+                $filterMatched = @($filterSample | Where-Object { {{Setup.CreatingVmFilter}} } | ForEach-Object Name) -join ','
+
+                "liveSafe=$liveSafe1|deadAfterBob=$deadStillAfterBob|rmAlice=$deadRemovedByAlice|list=$sweptByList|prune=$sweptByPrune|retry=$retriedCleanly|imgRm=$sweptByImgRm|flt=$filterMatched"
+                """;
+            Assert.Equal(
+                "liveSafe=True|deadAfterBob=True|rmAlice=True|list=True|prune=True|retry=True|imgRm=True|flt=c1",
+                RunPs(code));
+
+            Assert.False(System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(rStartDead))!["ok"]!.GetValue<bool>());
+            Assert.False(System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(rRmBob))!["ok"]!.GetValue<bool>());
+            var jRmLive = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(rRmLive))!.AsObject();
+            Assert.False(jRmLive["ok"]!.GetValue<bool>());
+            Assert.Contains("still being created", jRmLive["error"]!.GetValue<string>());
+            Assert.True(System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(rRmAlice))!["ok"]!.GetValue<bool>());
+            Assert.True(System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(rList))!["ok"]!.GetValue<bool>());
+            Assert.True(System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(rPrune))!["ok"]!.GetValue<bool>());
+            Assert.True(System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(rNewRetry))!["ok"]!.GetValue<bool>());
+            Assert.True(System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(rImgRm))!["ok"]!.GetValue<bool>());
         }
         finally { try { Directory.Delete(dir, true); } catch { } }
     }

@@ -982,6 +982,7 @@ static partial class Setup
         if (hadService) Run(SysExe("sc.exe"), "delete vmlab", check: false);
         foreach (var vm in vms) RemoveVmById(vm.Id, requireStandby: false);
         foreach (var vm in StandbyVms()) RemoveVmById(vm.Id, requireStandby: true);
+        foreach (var vm in CreatingVms()) RemoveVmById(vm.Id, requireStandby: false);
         try { RunPsWithEnv(UninstallBuildCleanupScript, new() { ["VMLAB_DATA"] = Paths.Data }); } catch { }
         RemoveFromPath();
         var clonesDir = Path.Combine(Paths.Data, "clones");
@@ -1259,6 +1260,7 @@ static partial class Setup
     internal const string StrandedClaimPred = "$_.Name -like 'vmlab-standby-*' -and $_.Notes -match '^vmlab(;|$)' -and $_.State -eq 'Saved' -and [bool](Get-VMSnapshot -VM $_ -Name 'vmlab-clean' -EA SilentlyContinue)";
     internal const string UserVmFilter = "$_.Notes -match '^vmlab(;|$)' -and -not (" + StrandedClaimPred + ")";
     internal const string StandbyVmFilter = "$_.Name -like 'vmlab-standby-*' -and ($_.Notes -like 'vmlab-standby*' -or (" + StrandedClaimPred + "))";
+    internal const string CreatingVmFilter = "$_.Notes -like 'vmlab-creating*'";
 
     internal const string RepairResetScript =
         "$data=$env:VMLAB_DATA; $mName=$env:VMLAB_MUTEX; $skipMtx=$env:VMLAB_SKIP_MUTEX -eq '1'; $mtx=$null; $locked=$false; " +
@@ -1337,6 +1339,10 @@ static partial class Setup
     {
         foreach (var vm in StandbyVms()) RemoveVmById(vm.Id, requireStandby: true);
     }
+
+    static (Guid Id, string Name)[] CreatingVms() =>
+        ParseVmLines(RunPsWithEnv($"Get-VM | ? {{ {CreatingVmFilter} }} | % {{ \"$($_.Id)|$($_.Name)\" }}", [])
+            .Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries));
 
     internal const string RemoveVmByIdScript =
         "$id=[guid]$env:VMLAB_VM_ID; $reqSb=$env:VMLAB_REQ_SB -eq '1'; $skipSbLock=$env:VMLAB_SKIP_SB_LOCK -eq '1'; $cl=[IO.Path]::GetFullPath($env:VMLAB_CLONES).TrimEnd('\\') + '\\'; " +
