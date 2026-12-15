@@ -12,7 +12,7 @@ public class MsixPackaging
 {
     static readonly string RepoRoot = Path.GetFullPath(Path.Combine(Ps.Scripts, "..", ".."));
     static readonly string MsixDir = Path.Combine(RepoRoot, "packaging", "msix");
-    static readonly string ScriptPath = Path.Combine(MsixDir, "Build-MsixBundle.ps1");
+    static readonly string ScriptPath = Path.Combine(MsixDir, "Build-Msix.ps1");
     static readonly string TemplatePath = Path.Combine(MsixDir, "AppxManifest.xml");
     static readonly string AssetsDir = Path.Combine(MsixDir, "Assets");
 
@@ -506,7 +506,7 @@ public class MsixPackaging
     }
 
     [Fact]
-    public void BuildScriptRejectsMissingExeInvalidMakeAppxAndSingleArchWithoutFlag()
+    public void BuildScriptRejectsMissingExeAndInvalidMakeAppx()
     {
         // M2: Invalid -ExplicitPath in Find-MakeAppx fails cleanly.
         var badMakeAppx = RunMsixFunctions(
@@ -516,20 +516,20 @@ public class MsixPackaging
         Assert.Contains("not found", badMakeAppx, StringComparison.OrdinalIgnoreCase);
 
         // M3: Missing -X64Exe path fails cleanly.
-        var missingRes = RunScriptAllowFailure(ScriptPath, ["-X64Exe", @"C:\nonexistent\vmlab-x64.exe", "-SingleArch"]);
-        Assert.NotEqual(0, missingRes.ExitCode);
-        Assert.Contains("x64 executable not found", missingRes.Output, StringComparison.OrdinalIgnoreCase);
+        var missingX64 = RunScriptAllowFailure(ScriptPath, ["-X64Exe", @"C:\nonexistent\vmlab-x64.exe"]);
+        Assert.NotEqual(0, missingX64.ExitCode);
+        Assert.Contains("x64 executable not found", missingX64.Output, StringComparison.OrdinalIgnoreCase);
 
-        // M3: Single-arch without -SingleArch fails with the universal-bundle error.
-        var singleWithoutFlag = RunScriptAllowFailure(ScriptPath, ["-X64Exe", Environment.ProcessPath!]);
-        Assert.NotEqual(0, singleWithoutFlag.ExitCode);
-        Assert.Contains("Universal bundle requires both x64 and arm64", singleWithoutFlag.Output, StringComparison.OrdinalIgnoreCase);
+        // Missing -Arm64Exe path fails cleanly.
+        var missingArm64 = RunScriptAllowFailure(ScriptPath, ["-Arm64Exe", @"C:\nonexistent\vmlab-arm64.exe"]);
+        Assert.NotEqual(0, missingArm64.ExitCode);
+        Assert.Contains("arm64 executable not found", missingArm64.Output, StringComparison.OrdinalIgnoreCase);
     }
 
     [Fact]
-    public void MakeAppxPacksAndBundlesValidMsixAndUnpacksCleanly()
+    public void MakeAppxPacksSeparateX64AndArm64MsixAndUnpacksCleanly()
     {
-        // M2: Reuse Find-MakeAppx from Build-MsixBundle.ps1; fail in CI if makeappx.exe is missing.
+        // M2: Reuse Find-MakeAppx from Build-Msix.ps1; fail in CI if makeappx.exe is missing.
         var makeAppx = TryFindMakeAppxViaScript();
         bool inCi = !string.IsNullOrEmpty(Environment.GetEnvironmentVariable("CI"))
             || !string.IsNullOrEmpty(Environment.GetEnvironmentVariable("GITHUB_ACTIONS"));
@@ -551,22 +551,24 @@ public class MsixPackaging
             File.Copy(sampleExe, arm64Exe);
 
             var singleOut = Path.Combine(tmp, "single-out");
-            var bundleOut = Path.Combine(tmp, "bundle-out");
+            var dualOut = Path.Combine(tmp, "dual-out");
             var workSingle = Path.Combine(tmp, "work-single");
-            var workBundle = Path.Combine(tmp, "work-bundle");
+            var workDual = Path.Combine(tmp, "work-dual");
+            XNamespace f = "http://schemas.microsoft.com/appx/manifest/foundation/windows10";
 
-            // 1. Single-arch .msix build with explicit -MakeAppxPath
+            // 1. Single-arch x64 .msix build with explicit -MakeAppxPath
             RunScript(ScriptPath, [
                 "-Version", "0.7.0-rc1",
                 "-Publisher", "CN=vmlab-test",
                 "-X64Exe", x64Exe,
                 "-OutDir", singleOut,
                 "-WorkDir", workSingle,
-                "-SingleArch",
                 "-MakeAppxPath", makeAppx,
             ]);
             var singleMsix = Path.Combine(singleOut, "vmlab-x64.msix");
             Assert.True(File.Exists(singleMsix));
+            Assert.False(File.Exists(Path.Combine(singleOut, "vmlab-arm64.msix")));
+            Assert.Empty(Directory.GetFiles(singleOut, "*.msixbundle"));
 
             var unpackedSingle = Path.Combine(tmp, "unpacked-single");
             RunTool(makeAppx, ["unpack", "/p", singleMsix, "/d", unpackedSingle, "/o"]);
@@ -575,33 +577,40 @@ public class MsixPackaging
             Assert.True(File.Exists(Path.Combine(unpackedSingle, "Assets", "Square44x44Logo.png")));
             Assert.True(File.Exists(Path.Combine(unpackedSingle, "Assets", "Square150x150Logo.png")));
             Assert.True(File.Exists(Path.Combine(unpackedSingle, "Assets", "StoreLogo.png")));
+            var singleManifest = XDocument.Load(Path.Combine(unpackedSingle, "AppxManifest.xml"));
+            Assert.Equal("x64", (string?)singleManifest.Root!.Element(f + "Identity")!.Attribute("ProcessorArchitecture"));
+            Assert.Equal("0.7.0.3001", (string?)singleManifest.Root!.Element(f + "Identity")!.Attribute("Version"));
 
-            // 2. Universal x64 + arm64 .msixbundle build omitting -MakeAppxPath so Find-MakeAppx auto-discovery is tested end-to-end.
+            // 2. Separate x64 + arm64 .msix build omitting -MakeAppxPath so Find-MakeAppx auto-discovery is tested end-to-end.
             RunScript(ScriptPath, [
                 "-Version", "0.7.0",
                 "-Publisher", "CN=vmlab-test",
                 "-X64Exe", x64Exe,
                 "-Arm64Exe", arm64Exe,
-                "-OutDir", bundleOut,
-                "-WorkDir", workBundle,
+                "-OutDir", dualOut,
+                "-WorkDir", workDual,
             ]);
-            var bundlePath = Path.Combine(bundleOut, "vmlab.msixbundle");
-            Assert.True(File.Exists(bundlePath));
+            Assert.Empty(Directory.GetFiles(dualOut, "*.msixbundle"));
 
-            var unbundled = Path.Combine(tmp, "unbundled");
-            RunTool(makeAppx, ["unbundle", "/p", bundlePath, "/d", unbundled, "/o"]);
-            Assert.True(File.Exists(Path.Combine(unbundled, "vmlab-x64.msix")));
-            Assert.True(File.Exists(Path.Combine(unbundled, "vmlab-arm64.msix")));
-            Assert.True(File.Exists(Path.Combine(unbundled, "AppxMetadata", "AppxBundleManifest.xml")));
+            foreach (var arch in new[] { "x64", "arm64" })
+            {
+                var msixPath = Path.Combine(dualOut, $"vmlab-{arch}.msix");
+                Assert.True(File.Exists(msixPath), $"Expected {msixPath} to exist.");
 
-            var bundleManifest = XDocument.Load(Path.Combine(unbundled, "AppxMetadata", "AppxBundleManifest.xml"));
-            var arches = bundleManifest.Descendants()
-                .Where(e => e.Name.LocalName == "Package")
-                .Select(e => (string?)e.Attribute("Architecture"))
-                .Where(a => a is not null)
-                .ToHashSet(StringComparer.OrdinalIgnoreCase);
-            Assert.Contains("x64", arches);
-            Assert.Contains("arm64", arches);
+                var unpacked = Path.Combine(tmp, $"unpacked-{arch}");
+                RunTool(makeAppx, ["unpack", "/p", msixPath, "/d", unpacked, "/o"]);
+                Assert.True(File.Exists(Path.Combine(unpacked, "vmlab.exe")));
+                Assert.True(File.Exists(Path.Combine(unpacked, "AppxManifest.xml")));
+                Assert.True(File.Exists(Path.Combine(unpacked, "Assets", "Square44x44Logo.png")));
+                Assert.True(File.Exists(Path.Combine(unpacked, "Assets", "Square150x150Logo.png")));
+                Assert.True(File.Exists(Path.Combine(unpacked, "Assets", "StoreLogo.png")));
+
+                var manifest = XDocument.Load(Path.Combine(unpacked, "AppxManifest.xml"));
+                var identity = manifest.Root!.Element(f + "Identity")!;
+                Assert.Equal(arch, (string?)identity.Attribute("ProcessorArchitecture"));
+                Assert.Equal("0.7.0.10000", (string?)identity.Attribute("Version"));
+                Assert.Equal("CN=vmlab-test", (string?)identity.Attribute("Publisher"));
+            }
 
             // M3: Relative -WorkDir and -OutDir work even when PowerShell $PWD differs from [Environment]::CurrentDirectory.
             var relSubdir = Path.Combine(tmp, "rel-cwd");
@@ -609,7 +618,7 @@ public class MsixPackaging
             var scriptEsc = ScriptPath.Replace("'", "''");
             var x64Esc = x64Exe.Replace("'", "''");
             var relCwdEsc = relSubdir.Replace("'", "''");
-            Ps.RunCode($"Set-Location -LiteralPath '{relCwdEsc}'; & '{scriptEsc}' -Version '0.7.0' -Publisher 'CN=vmlab-test' -X64Exe '{x64Esc}' -OutDir 'rel-out' -WorkDir 'rel-work' -SingleArch | Out-Null");
+            Ps.RunCode($"Set-Location -LiteralPath '{relCwdEsc}'; & '{scriptEsc}' -Version '0.7.0' -Publisher 'CN=vmlab-test' -X64Exe '{x64Esc}' -OutDir 'rel-out' -WorkDir 'rel-work' | Out-Null");
             Assert.True(File.Exists(Path.Combine(relSubdir, "rel-out", "vmlab-x64.msix")));
         }
         finally

@@ -21,4 +21,4 @@ jobs:
           dotnet publish src/vmlab.csproj -c Release -r win-x64 -p:VmlabUi=${{ github.workspace }}/out/ui/vmlab-ui.exe -o out/vmlab
       - name: Package MSIX (x64, unsigned)
         shell: pwsh
-        run: ./packaging/msix/Build-MsixBundle.ps1 -X64Exe out/vmlab/vmlab.exe -OutDir out/msix -SingleArch
+        run: ./packaging/msix/Build-Msix.ps1 -X64Exe out/vmlab/vmlab.exe -OutDir out/msix

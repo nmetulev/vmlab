@@ -228,7 +228,7 @@ static partial class Setup
                     $"Run \"{Paths.Exe}\" uninstall from an Administrator terminal, then remove vmlab from Windows Installed Apps.")
                 : new InvalidOperationException(
                     $"could not start elevated setup from the per-user MSIX package (Win32 error {ex.NativeErrorCode}: {ex.Message}). " +
-                    "If you elevated with a different administrator account, install vmlab.msixbundle for that account (or provision it with Add-AppxProvisionedPackage), or use install.ps1 / standalone vmlab.exe.");
+                    "If you elevated with a different administrator account, install the vmlab MSIX package for that account (or provision it with Add-AppxProvisionedPackage), or use install.ps1 / standalone vmlab.exe.");
         }
         return new InvalidOperationException($"could not start elevated {action} (Win32 error {ex.NativeErrorCode}): {ex.Message}");
     }
@@ -255,12 +255,12 @@ static partial class Setup
 
     internal static string ShadowedMachinePathWarning(bool sharedPc, bool aliasReady) =>
         sharedPc
-            ? $"Note: {Paths.Program} is in Machine PATH and shadows the per-user MSIX 'vmlab' alias. To update the service after installing a newer vmlab.msixbundle, open vmlab from the Start Menu or run: & \"$env:LOCALAPPDATA\\Microsoft\\WindowsApps\\vmlab.exe\" setup (or remove {Paths.Program} from Machine PATH once all users install vmlab.msixbundle)."
-            : $"Note: {Paths.Program} was kept in Machine PATH because the WindowsApps 'vmlab.exe' execution alias is disabled or not on User PATH. To update the service after installing a newer vmlab.msixbundle, open vmlab from the Start Menu or re-enable the vmlab execution alias in Windows Settings.";
+            ? $"Note: {Paths.Program} is in Machine PATH and shadows the per-user MSIX 'vmlab' alias. To update the service after installing a newer vmlab MSIX package, open vmlab from the Start Menu or run: & \"$env:LOCALAPPDATA\\Microsoft\\WindowsApps\\vmlab.exe\" setup (or remove {Paths.Program} from Machine PATH once all users install the vmlab MSIX package)."
+            : $"Note: {Paths.Program} was kept in Machine PATH because the WindowsApps 'vmlab.exe' execution alias is disabled or not on User PATH. To update the service after installing a newer vmlab MSIX package, open vmlab from the Start Menu or re-enable the vmlab execution alias in Windows Settings.";
 
     internal static string? PackagedSharedUserNote(bool packaged, bool addingUser, bool sharedPc) =>
         packaged && (addingUser || sharedPc)
-            ? $"Note: vmlab.msixbundle installs per user. Other allowed users should install vmlab.msixbundle (or an admin can provision it machine-wide with Add-AppxProvisionedPackage) or run {Paths.Exe}."
+            ? $"Note: The vmlab MSIX package installs per user. Other allowed users should install the vmlab MSIX package (or an admin can provision it machine-wide with Add-AppxProvisionedPackage) or run {Paths.Exe}."
             : null;
 
     internal static string UninstallMessage(bool purge, bool packaged)

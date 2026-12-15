@@ -117,13 +117,13 @@ public class ReleaseWorkflowTests
         return dir;
     }
 
-    static string WriteDistArtifacts(string dir, string[]? omitFiles = null, bool omitMsixHash = false)
+    static string WriteDistArtifacts(string dir, string[]? omitFiles = null, string? omitHashForFile = null)
     {
         var omit = new HashSet<string>(omitFiles ?? [], StringComparer.OrdinalIgnoreCase);
         var dist = Path.Combine(dir, "dist");
         Directory.CreateDirectory(dist);
 
-        var signedFiles = new[] { "vmlab-x64.exe", "vmlab-arm64.exe", "vmlab.msixbundle" };
+        var signedFiles = new[] { "vmlab-x64.exe", "vmlab-arm64.exe", "vmlab-x64.msix", "vmlab-arm64.msix" };
         var sumLines = new List<string>();
         foreach (var file in signedFiles)
         {
@@ -131,7 +131,7 @@ public class ReleaseWorkflowTests
             var hash = Convert.ToHexString(SHA256.HashData(content)).ToLowerInvariant();
             if (!omit.Contains(file))
                 File.WriteAllBytes(Path.Combine(dist, file), content);
-            if (!(omitMsixHash && file == "vmlab.msixbundle"))
+            if (!string.Equals(omitHashForFile, file, StringComparison.OrdinalIgnoreCase))
                 sumLines.Add($"{hash}  {file}");
         }
 
@@ -250,29 +250,34 @@ public class ReleaseWorkflowTests
     }
 
     [Theory]
-    [InlineData("false", null, "Valid", true, false)]
-    [InlineData("true", "vmlab-x64.exe", "Valid", true, false)]
-    [InlineData("true", "vmlab-arm64.exe", "Valid", true, false)]
-    [InlineData("true", "vmlab.msixbundle", "Valid", true, false)]
-    [InlineData("true", "SHA256SUMS.txt", "Valid", true, false)]
-    [InlineData("true", null, "NotSigned", true, false)]
-    [InlineData("true", null, "Valid", false, false)]
-    [InlineData("true", null, "Valid", true, true)]
+    [InlineData("false", null, null, "Valid", true, null)]
+    [InlineData("true", "vmlab-x64.exe", null, "Valid", true, null)]
+    [InlineData("true", "vmlab-arm64.exe", null, "Valid", true, null)]
+    [InlineData("true", "vmlab-x64.msix", null, "Valid", true, null)]
+    [InlineData("true", "vmlab-arm64.msix", null, "Valid", true, null)]
+    [InlineData("true", "SHA256SUMS.txt", null, "Valid", true, null)]
+    [InlineData("true", null, "vmlab-x64.msix", "NotSigned", true, null)]
+    [InlineData("true", null, "vmlab-arm64.msix", "NotSigned", true, null)]
+    [InlineData("true", null, null, "Valid", false, null)]
+    [InlineData("true", null, null, "Valid", true, "vmlab-x64.msix")]
+    [InlineData("true", null, null, "Valid", true, "vmlab-arm64.msix")]
     public void VerifyRequiredReleaseArtifactsRejectsUnsignedMissingOrUnhashedAssets(
         string signedEnv,
         string? missingFile,
-        string msixSigStatus,
+        string? badSigFile,
+        string badSigStatus,
         bool hasTimestamp,
-        bool omitMsixHash)
+        string? omitHashForFile)
     {
         var dir = CreateTempDir();
         try
         {
-            WriteDistArtifacts(dir, missingFile is null ? null : [missingFile], omitMsixHash);
+            WriteDistArtifacts(dir, missingFile is null ? null : [missingFile], omitHashForFile);
             var tsExpr = hasTimestamp ? "[pscustomobject]@{ Subject = 'CN=Timestamp' }" : "$null";
+            var badMatch = badSigFile is null ? "$false" : $"$FilePath -like '*{badSigFile}'";
             var stub = $@"
 function Get-AuthenticodeSignature([string]$FilePath) {{
-  $st = if ($FilePath -like '*msixbundle') {{ '{msixSigStatus}' }} else {{ 'Valid' }}
+  $st = if ({badMatch}) {{ '{badSigStatus}' }} else {{ 'Valid' }}
   [pscustomobject]@{{ Status = $st; TimeStamperCertificate = {tsExpr} }}
 }}
 ";
@@ -287,9 +292,46 @@ function Get-AuthenticodeSignature([string]$FilePath) {{
     }
 
     [Theory]
+    [InlineData(null, true, true)]
+    [InlineData("vmlab-x64.msix", true, false)]
+    [InlineData("vmlab-arm64.msix", true, false)]
+    [InlineData(null, false, false)]
+    public void CheckMsixSignaturesStepValidatesBothPackages(string? badSigFile, bool hasTimestamp, bool shouldPass)
+    {
+        var dir = CreateTempDir();
+        try
+        {
+            var tsExpr = hasTimestamp ? "[pscustomobject]@{ Subject = 'CN=Timestamp' }" : "$null";
+            var badMatch = badSigFile is null ? "$false" : $"$FilePath -like '*{badSigFile}'";
+            var stub = $@"
+function Get-AuthenticodeSignature([string]$FilePath) {{
+  $st = if ({badMatch}) {{ 'NotSigned' }} else {{ 'Valid' }}
+  [pscustomobject]@{{ Status = $st; SignerCertificate = [pscustomobject]@{{ Subject = 'CN=vmlab' }}; TimeStamperCertificate = {tsExpr} }}
+}}
+";
+            var script = stub + ExtractStepRunScript("Check MSIX signatures");
+            var (exitCode, stdout, stderr) = RunPowerShellScript(script, dir);
+            if (shouldPass)
+            {
+                Assert.True(exitCode == 0, $"Expected valid signatures to pass, got: {stderr}");
+                Assert.Contains("dist\\vmlab-x64.msix", stdout);
+                Assert.Contains("dist\\vmlab-arm64.msix", stdout);
+            }
+            else
+            {
+                Assert.NotEqual(0, exitCode);
+            }
+        }
+        finally
+        {
+            Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    [Theory]
     [InlineData("v0.7.0", "--latest")]
     [InlineData("v0.7.0-rc1", "--prerelease")]
-    public void CreateReleaseStepPublishesAllFourRequiredAssetsAndRejectsUnsigned(string tag, string expectedKindFlag)
+    public void CreateReleaseStepPublishesAllFiveRequiredAssetsAndRejectsUnsigned(string tag, string expectedKindFlag)
     {
         var dir = CreateTempDir();
         try
@@ -305,7 +347,7 @@ function Get-AuthenticodeSignature([string]$FilePath) {{
             Assert.NotEqual(0, unsignedExit);
             Assert.Equal("", unsignedOut);
 
-            // Signed release must pass all four required assets.
+            // Signed release must pass all five required assets.
             var (signedExit, signedOut, signedErr) = RunPowerShellScript(
                 stub + stepScript,
                 dir,
@@ -315,8 +357,10 @@ function Get-AuthenticodeSignature([string]$FilePath) {{
             var args = signedOut.Split('|');
             Assert.Contains("dist\\vmlab-x64.exe", args);
             Assert.Contains("dist\\vmlab-arm64.exe", args);
-            Assert.Contains("dist\\vmlab.msixbundle", args);
+            Assert.Contains("dist\\vmlab-x64.msix", args);
+            Assert.Contains("dist\\vmlab-arm64.msix", args);
             Assert.Contains("dist\\SHA256SUMS.txt", args);
+            Assert.DoesNotContain("dist\\vmlab.msixbundle", args);
             Assert.Contains(expectedKindFlag, args);
         }
         finally
@@ -334,5 +378,8 @@ function Get-AuthenticodeSignature([string]$FilePath) {{
         Assert.Contains("if: github.ref_type == 'tag' && startsWith(github.ref_name, 'v')", yaml);
         Assert.DoesNotContain("The release will be unsigned", yaml);
         Assert.DoesNotContain("StartsWith(\"$version-\")", yaml);
+        Assert.DoesNotContain("msixbundle", yaml, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains(@"dist\vmlab-x64.msix", yaml);
+        Assert.Contains(@"dist\vmlab-arm64.msix", yaml);
     }
 }
