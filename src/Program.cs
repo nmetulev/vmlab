@@ -6,7 +6,7 @@ namespace Vmlab;
 
 static partial class Program
 {
-    public const string Version = "0.7.0-rc1";
+    public const string Version = "0.7.0-rc2";
 
     static async Task<int> Main(string[] args)
     {
