@@ -78,7 +78,11 @@ static partial class Program
         try
         {
             var a = Parse(argv);
-            using var services = new ServiceCollection().AddLogging().AddWinAppUiAutomation().BuildServiceProvider();
+            using var services = new ServiceCollection()
+                .AddLogging()
+                .AddWinAppUiAutomation()
+                .AddSingleton<IInputDesktopQuery>(Win32InputDesktopQuery.Instance)
+                .BuildServiceProvider();
             return await new Ui(services, a).RunAsync();
         }
         catch (UsageException e) when (e.Message.Length == 0) { Console.WriteLine(Usage); return 0; }
@@ -92,10 +96,50 @@ static partial class Program
 
 sealed class UsageException(string? message) : Exception(message ?? "");
 
+internal interface IInputDesktopQuery
+{
+    bool IsInputDesktopUnlocked();
+}
+
+sealed partial class Win32InputDesktopQuery : IInputDesktopQuery
+{
+    public static readonly Win32InputDesktopQuery Instance = new();
+
+    public bool IsInputDesktopUnlocked() => IsUnlockedDesktopName(GetInputDesktopName());
+
+    internal static bool IsUnlockedDesktopName(string? name) =>
+        string.Equals(name, "Default", StringComparison.OrdinalIgnoreCase);
+
+    static unsafe string? GetInputDesktopName()
+    {
+        nint desk = OpenInputDesktop(0, false, 0x0001 /* DESKTOP_READOBJECTS */);
+        if (desk == 0) return null;
+        try
+        {
+            char* buf = stackalloc char[256];
+            if (!GetUserObjectInformationW(desk, 2 /* UOI_NAME */, buf, 256 * sizeof(char), out uint needed) || needed < sizeof(char))
+                return null;
+            var span = new ReadOnlySpan<char>(buf, Math.Min((int)(needed / sizeof(char)), 256));
+            int nul = span.IndexOf('\0');
+            if (nul >= 0) span = span[..nul];
+            return span.ToString();
+        }
+        finally
+        {
+            CloseDesktop(desk);
+        }
+    }
+
+    [LibraryImport("user32.dll")] private static partial nint OpenInputDesktop(uint flags, [MarshalAs(UnmanagedType.Bool)] bool inherit, uint desiredAccess);
+    [LibraryImport("user32.dll")] [return: MarshalAs(UnmanagedType.Bool)] private static partial bool CloseDesktop(nint desktop);
+    [LibraryImport("user32.dll")] [return: MarshalAs(UnmanagedType.Bool)] private static unsafe partial bool GetUserObjectInformationW(nint obj, int index, void* info, uint length, out uint lengthNeeded);
+}
+
 sealed partial class Ui(IServiceProvider services, Program.Args a)
 {
     readonly IUiAutomation _ui = services.GetRequiredService<IUiAutomation>();
     readonly IUiSelectorParser _parser = services.GetRequiredService<IUiSelectorParser>();
+    readonly IInputDesktopQuery _desktop = services.GetService<IInputDesktopQuery>() ?? Win32InputDesktopQuery.Instance;
     readonly CancellationToken _ct = CancellationToken.None;
     UiTarget _target = null!;
     string Sel => a.Positional.Count > 0 ? a.Positional[0] : $"--type {a.Opt("type")}";
@@ -232,6 +276,8 @@ sealed partial class Ui(IServiceProvider services, Program.Args a)
             hwnd = e.WindowHandle ?? _target.WindowHandle; what = $"{Label(e)} at {x},{y}";
         }
         bool noActivate = a.Has("no-activate");
+        if (hwnd == 0 && !noActivate)
+            throw new InvalidOperationException($"{_target.ProcessName} has no window to click");
         // A click goes wherever the mouse is, so bring the app in front unless it (or a popup it owns) already is, or --no-activate was asked for.
         if (!noActivate) BringToFront(hwnd);
         mouse.MoveCursor(x, y);
@@ -374,10 +420,14 @@ sealed partial class Ui(IServiceProvider services, Program.Args a)
     }
 
     // Checks whether the current foreground window already belongs to the target (including owned popups/menus).
-    internal static ForegroundCheck CheckForeground(ISystemUiQuery query, long targetHwnd)
+    internal static ForegroundCheck CheckForeground(ISystemUiQuery query, long targetHwnd, IInputDesktopQuery desktop)
     {
         long fg = query.GetForegroundWindow();
-        if (fg == 0) return ForegroundCheck.NoInteractiveDesktop;
+        if (fg == 0)
+        {
+            if (!desktop.IsInputDesktopUnlocked()) return ForegroundCheck.NoInteractiveDesktop;
+            return targetHwnd == 0 ? ForegroundCheck.Proceed : ForegroundCheck.ForegroundNotTarget;
+        }
         if (targetHwnd == 0) return ForegroundCheck.Proceed;
         return BelongsToWindow(query, fg, targetHwnd) ? ForegroundCheck.Proceed : ForegroundCheck.ForegroundNotTarget;
     }
@@ -389,10 +439,10 @@ sealed partial class Ui(IServiceProvider services, Program.Args a)
         if (hwnd == 0) return;
         var query = services.GetRequiredService<ISystemUiQuery>();
         var root = Root(query, hwnd);
-        if (CheckForeground(query, root) == ForegroundCheck.Proceed) return;
+        if (CheckForeground(query, root, _desktop) == ForegroundCheck.Proceed) return;
         services.GetRequiredService<IKeyboardInput>().Send(0, KeyStringParser.Parse("alt+f15"), KeyTransport.SendInput);
         Activate(root);
-        for (int i = 0; i < 20 && CheckForeground(query, root) != ForegroundCheck.Proceed; i++) Thread.Sleep(25);
+        for (int i = 0; i < 20 && CheckForeground(query, root, _desktop) != ForegroundCheck.Proceed; i++) Thread.Sleep(25);
     }
 
     static void ActivateWin32(long root)
@@ -405,12 +455,14 @@ sealed partial class Ui(IServiceProvider services, Program.Args a)
     {
         var query = services.GetRequiredService<ISystemUiQuery>();
         var c = noActivate
-            ? (query.GetForegroundWindow() == 0 ? ForegroundCheck.NoInteractiveDesktop : ForegroundCheck.Proceed)
-            : CheckForeground(query, hwnd);
+            ? (_desktop.IsInputDesktopUnlocked() ? ForegroundCheck.Proceed : ForegroundCheck.NoInteractiveDesktop)
+            : CheckForeground(query, hwnd, _desktop);
         if (c != ForegroundCheck.Proceed)
             throw new InvalidOperationException(c == ForegroundCheck.NoInteractiveDesktop
                 ? "the desktop is locked or not signed in, so no input can be sent"
-                : "another window is in front of the app, so the input could go to the wrong place");
+                : query.GetForegroundWindow() == 0
+                    ? "couldn't bring the app to the foreground, so no input was sent"
+                    : "another window is in front of the app, so the input could go to the wrong place");
     }
 
     [LibraryImport("user32.dll")] [return: MarshalAs(UnmanagedType.Bool)] private static partial bool SetForegroundWindow(nint hwnd);
