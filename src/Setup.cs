@@ -1252,26 +1252,30 @@ static partial class Setup
     {
         cancel.ThrowIfCancellationRequested();
         using var p = Process.Start(CreatePsWithEnvStartInfo(script, env))!;
-        using var reg = cancel.CanBeCanceled ? cancel.Register(() => { try { p.Kill(entireProcessTree: true); } catch { } }) : default;
         var errTask = p.StandardError.ReadToEndAsync();
         var outTask = p.StandardOutput.ReadToEndAsync();
-        try
+        while (!p.WaitForExit(cancel.CanBeCanceled ? 50 : Timeout.Infinite))
         {
-            p.WaitForExitAsync(cancel).GetAwaiter().GetResult();
-            var o = outTask.GetAwaiter().GetResult();
-            var err = errTask.GetAwaiter().GetResult();
-            if (p.ExitCode != 0)
-                throw new InvalidOperationException($"PowerShell failed (exit {p.ExitCode}): {(err.Trim() is { Length: > 0 } e ? e : o.Trim())}");
-            return o;
+            if (cancel.IsCancellationRequested)
+            {
+                try { p.Kill(entireProcessTree: true); } catch { }
+                try { p.WaitForExit(2000); } catch { }
+                _ = outTask.ContinueWith(_ => { }, TaskContinuationOptions.OnlyOnFaulted);
+                _ = errTask.ContinueWith(_ => { }, TaskContinuationOptions.OnlyOnFaulted);
+                cancel.ThrowIfCancellationRequested();
+            }
         }
-        catch (OperationCanceledException)
+        if (cancel.IsCancellationRequested)
         {
-            try { p.Kill(entireProcessTree: true); } catch { }
-            try { p.WaitForExit(2000); } catch { }
             _ = outTask.ContinueWith(_ => { }, TaskContinuationOptions.OnlyOnFaulted);
             _ = errTask.ContinueWith(_ => { }, TaskContinuationOptions.OnlyOnFaulted);
-            throw;
+            cancel.ThrowIfCancellationRequested();
         }
+        var o = outTask.GetAwaiter().GetResult();
+        var err = errTask.GetAwaiter().GetResult();
+        if (p.ExitCode != 0)
+            throw new InvalidOperationException($"PowerShell failed (exit {p.ExitCode}): {(err.Trim() is { Length: > 0 } e ? e : o.Trim())}");
+        return o;
     }
 
     internal const string StrandedClaimPred = "$_.Name -like 'vmlab-standby-*' -and $_.Notes -match '^vmlab(;|$)' -and $_.State -eq 'Saved' -and [bool](Get-VMSnapshot -VM $_ -Name 'vmlab-clean' -EA SilentlyContinue)";
