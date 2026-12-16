@@ -208,13 +208,18 @@ public class UiPopupActivation
         Assert.Empty(activated);
         Assert.Equal([(100, 200), (110, 210), (120, 220)], mouse.Clicks);
 
-        // Fails cleanly when the desktop is locked (Winlogon or inaccessible input desktop).
-        foreach (var lockedDesktop in new string?[] { "Winlogon", "Screen-saver", null })
+        // Fails cleanly when the desktop is locked (Winlogon, Screen-saver, or inaccessible input desktop),
+        // even if GetForegroundWindow returns a non-zero handle.
+        foreach (var fg in new long[] { 0, OtherAppHwnd })
         {
-            q.InputDesktopName = lockedDesktop;
-            var err = await Assert.ThrowsAsync<InvalidOperationException>(() =>
-                new UiRunner(sp, UiProgram.Parse(["click", "--at", "100,200", "--no-activate"])) { Activate = activated.Add }.RunAsync());
-            Assert.Contains("locked", err.Message);
+            q.Foreground = fg;
+            foreach (var lockedDesktop in new string?[] { "Winlogon", "Screen-saver", null })
+            {
+                q.InputDesktopName = lockedDesktop;
+                var err = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                    new UiRunner(sp, UiProgram.Parse(["click", "--at", "100,200", "--no-activate"])) { Activate = activated.Add }.RunAsync());
+                Assert.Contains("locked", err.Message);
+            }
         }
     }
 
@@ -335,17 +340,66 @@ public class UiPopupActivation
         q.Foreground = 0;
         var blockedErr = await Assert.ThrowsAsync<InvalidOperationException>(() =>
             new UiRunner(sp, UiProgram.Parse(["send-keys", "text=hi", "-a", "MyApp", "--via", "send-input"])) { Activate = _ => { } }.RunAsync());
-        Assert.Contains("another window is in front", blockedErr.Message);
+        Assert.Contains("couldn't bring the app to the foreground", blockedErr.Message);
 
-        // Still fails cleanly when the desktop is locked (Winlogon or inaccessible input desktop).
+        // Still fails cleanly when the desktop is locked (Winlogon or inaccessible input desktop),
+        // regardless of whether GetForegroundWindow reports 0 or a non-zero handle.
+        foreach (var fg in new long[] { 0, OtherAppHwnd })
+        {
+            foreach (var lockedDesktop in new string?[] { "Winlogon", null })
+            {
+                q.Foreground = fg;
+                q.InputDesktopName = lockedDesktop;
+                var err = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                    new UiRunner(sp, UiProgram.Parse(["send-keys", "win"])) { Activate = activated.Add }.RunAsync());
+                Assert.Contains("locked", err.Message);
+            }
+        }
+    }
+
+    [Fact]
+    public async Task TargetedClickAndSendInputHandleZeroForegroundOnUnlockedAndLockedDesktops()
+    {
+        var q = new FakeSystemUiQuery { Foreground = 0, InputDesktopName = "Default", Pids = { [MainHwnd] = AppPid } };
+        var mouse = new FakeMouseInput();
+        var keys = new FakeKeyboardInput();
+        var activated = new List<long>();
+        void ActivateAndFocus(long h) { activated.Add(h); q.Foreground = h; }
+        using var sp = BuildServices(q, mouse, keys, new UiTarget { ProcessId = AppPid, ProcessName = "MyApp", WindowHandle = MainHwnd });
+
+        // Unlocked desktop with fg == 0: targeted click activates the target and clicks.
+        Assert.Equal(0, await new UiRunner(sp, UiProgram.Parse(["click", "--at", "150,250", "-a", "MyApp"])) { Activate = ActivateAndFocus }.RunAsync());
+        Assert.Equal([MainHwnd], activated);
+        Assert.Equal([(150, 250)], mouse.Clicks);
+
+        // Unlocked desktop with fg == 0 when activation fails: targeted click reports activation failure, not locked.
+        q.Foreground = 0;
+        var clickFail = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            new UiRunner(sp, UiProgram.Parse(["click", "--at", "150,250", "-a", "MyApp"])) { Activate = _ => { } }.RunAsync());
+        Assert.Contains("couldn't bring the app to the foreground", clickFail.Message);
+        Assert.Single(mouse.Clicks);
+
+        // Unlocked desktop with fg == 0: targeted send-input activates the target and sends keys.
+        q.Foreground = 0;
+        Assert.Equal(0, await new UiRunner(sp, UiProgram.Parse(["send-keys", "text=hi", "-a", "MyApp", "--via", "send-input"])) { Activate = ActivateAndFocus }.RunAsync());
+        Assert.Equal([MainHwnd, MainHwnd], activated);
+        Assert.Equal(MainHwnd, keys.Sent[^1].Hwnd);
+        Assert.Equal(KeyTransport.SendInput, keys.Sent[^1].Transport);
+
+        // Locked desktop with fg == 0: both targeted click and targeted send-input fail with "locked".
         foreach (var lockedDesktop in new string?[] { "Winlogon", null })
         {
             q.Foreground = 0;
             q.InputDesktopName = lockedDesktop;
-            var err = await Assert.ThrowsAsync<InvalidOperationException>(() =>
-                new UiRunner(sp, UiProgram.Parse(["send-keys", "win"])) { Activate = activated.Add }.RunAsync());
-            Assert.Contains("locked", err.Message);
+            var clickLocked = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                new UiRunner(sp, UiProgram.Parse(["click", "--at", "150,250", "-a", "MyApp"])) { Activate = _ => { } }.RunAsync());
+            Assert.Contains("locked", clickLocked.Message);
+
+            var keysLocked = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                new UiRunner(sp, UiProgram.Parse(["send-keys", "text=hi", "-a", "MyApp", "--via", "send-input"])) { Activate = _ => { } }.RunAsync());
+            Assert.Contains("locked", keysLocked.Message);
         }
+        Assert.Single(mouse.Clicks);
     }
 
     [Theory]
@@ -384,6 +438,30 @@ public class UiPopupActivation
         Assert.Contains("no window", ex.Message);
     }
 
+    [Fact]
+    public async Task ClickWithoutWindowHandleFailsUnlessNoActivate()
+    {
+        var q = new FakeSystemUiQuery { InputDesktopName = "Default" };
+        var mouse = new FakeMouseInput();
+        using var sp = BuildServices(q, mouse, new FakeKeyboardInput(), new UiTarget { ProcessId = AppPid, ProcessName = "MyApp", WindowHandle = 0 });
+
+        foreach (var fg in new long[] { 0, OtherAppHwnd })
+        {
+            q.Foreground = fg;
+            var ex = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                new UiRunner(sp, UiProgram.Parse(["click", "--at", "100,200", "-a", "MyApp"])).RunAsync());
+            Assert.Contains("no window", ex.Message);
+        }
+        Assert.Empty(mouse.Moves);
+        Assert.Empty(mouse.Clicks);
+
+        // With --no-activate, click --at still works even when the target process has no window handle.
+        q.Foreground = 0;
+        Assert.Equal(0, await new UiRunner(sp, UiProgram.Parse(["click", "--at", "100,200", "-a", "MyApp", "--no-activate"])).RunAsync());
+        Assert.Equal([(100, 200)], mouse.Moves);
+        Assert.Equal([(100, 200)], mouse.Clicks);
+    }
+
     static ServiceProvider BuildServices(FakeSystemUiQuery q, FakeMouseInput mouse, FakeKeyboardInput keys, UiTarget target)
     {
         var sc = new ServiceCollection().AddLogging().AddWinAppUiAutomation();
@@ -404,9 +482,10 @@ public class UiPopupActivation
 
     sealed class FakeMouseInput : IMouseInput
     {
+        public List<(int X, int Y)> Moves { get; } = [];
         public List<(int X, int Y)> Clicks { get; } = [];
         public void Hover(int x, int y) { }
-        public void MoveCursor(int x, int y) { }
+        public void MoveCursor(int x, int y) => Moves.Add((x, y));
         public void Click(int x, int y, bool doubleClick, bool rightClick, int settleMs) => Clicks.Add((x, y));
         public void Drag(int x1, int y1, int x2, int y2, bool rightButton, int steps, int durationMs, int settleMs) { }
         public void ScrollWheel(int x, int y, int delta, int settleMs) { }

@@ -276,6 +276,8 @@ sealed partial class Ui(IServiceProvider services, Program.Args a)
             hwnd = e.WindowHandle ?? _target.WindowHandle; what = $"{Label(e)} at {x},{y}";
         }
         bool noActivate = a.Has("no-activate");
+        if (hwnd == 0 && !noActivate)
+            throw new InvalidOperationException($"{_target.ProcessName} has no window to click");
         // A click goes wherever the mouse is, so bring the app in front unless it (or a popup it owns) already is, or --no-activate was asked for.
         if (!noActivate) BringToFront(hwnd);
         mouse.MoveCursor(x, y);
@@ -458,7 +460,9 @@ sealed partial class Ui(IServiceProvider services, Program.Args a)
         if (c != ForegroundCheck.Proceed)
             throw new InvalidOperationException(c == ForegroundCheck.NoInteractiveDesktop
                 ? "the desktop is locked or not signed in, so no input can be sent"
-                : "another window is in front of the app, so the input could go to the wrong place");
+                : query.GetForegroundWindow() == 0
+                    ? "couldn't bring the app to the foreground, so no input was sent"
+                    : "another window is in front of the app, so the input could go to the wrong place");
     }
 
     [LibraryImport("user32.dll")] [return: MarshalAs(UnmanagedType.Bool)] private static partial bool SetForegroundWindow(nint hwnd);
