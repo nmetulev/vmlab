@@ -159,7 +159,7 @@ static class Cli
                 {
                     if (a.Length != 1) throw new ArgumentException("usage: vmlab status");
                     var r = Client.Check(await Client.Call(new JsonObject { ["verb"] = "ping" }, 10));
-                    var list = Client.Check(await Client.Call(new JsonObject { ["verb"] = "list" }));
+                    var list = Client.Check(await Client.Call(new JsonObject { ["verb"] = "list" }, checkVersion: false));
                     Console.WriteLine(FormatStatus(r, list, Program.Version));
                     return 0;
                 }

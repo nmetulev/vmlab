@@ -52,6 +52,72 @@ public class ErrorMessages
     }
 
     [Fact]
+    public void ServiceVersionMismatchHandlesUpgradeDowngradeUncomparableAndExeName()
+    {
+        var upgrade = Errors.ServiceVersionMismatch("0.7.0", "0.8.0", @"C:\Program Files\vmlab\vmlab.exe");
+        Assert.Equal(
+            "the vmlab service needs to be updated (service is v0.7.0, CLI is v0.8.0). Update it once (requires admin):\n  vmlab setup",
+            upgrade);
+
+        var prereleaseUpgrade = Errors.ServiceVersionMismatch("0.7.0-rc2", "0.7.0", @"C:\Users\alice\Downloads\vmlab-x64.exe");
+        Assert.Equal(
+            "the vmlab service needs to be updated (service is v0.7.0-rc2, CLI is v0.7.0). Update it once (requires admin):\n  .\\vmlab-x64.exe setup",
+            prereleaseUpgrade);
+
+        var olderCli = Errors.ServiceVersionMismatch("0.8.0", "0.7.0", @"C:\Program Files\vmlab\vmlab.exe");
+        Assert.Equal(
+            "this vmlab CLI (v0.7.0) is older than the running service (v0.8.0). Open a new terminal or run the newer vmlab installation.",
+            olderCli);
+        Assert.DoesNotContain("setup", olderCli);
+
+        var olderPrereleaseCli = Errors.ServiceVersionMismatch("0.7.0", "0.7.0-rc2");
+        Assert.Contains("is older than the running service", olderPrereleaseCli);
+        Assert.DoesNotContain("setup", olderPrereleaseCli);
+
+        var uncomparable = Errors.ServiceVersionMismatch("unknown", "0.7.0", @"C:\Program Files\vmlab\vmlab.exe");
+        Assert.Equal(
+            "the vmlab service version (vunknown) does not match this CLI (v0.7.0). Update the service from the newer package (requires admin):\n  vmlab setup",
+            uncomparable);
+
+        var uncomparableDownload = Errors.ServiceVersionMismatch("dev", "0.7.0", @"C:\Downloads\vmlab-arm64.exe");
+        Assert.Contains(@"  .\vmlab-arm64.exe setup", uncomparableDownload);
+    }
+
+    [Fact]
+    public void CompareVersionsOrdersSemVerAndPrereleases()
+    {
+        string[] ordered =
+        [
+            "0.7.0-alpha",
+            "0.7.0-alpha.1",
+            "0.7.0-alpha.beta",
+            "0.7.0-rc1",
+            "0.7.0-rc2",
+            "0.7.0-rc10",
+            "0.7.0",
+            "0.7.1",
+            "0.8.0",
+            "1.0.0",
+        ];
+
+        for (int i = 0; i < ordered.Length; i++)
+        {
+            Assert.Equal(0, Errors.CompareVersions(ordered[i], ordered[i]));
+            for (int j = i + 1; j < ordered.Length; j++)
+            {
+                Assert.True(Errors.CompareVersions(ordered[i], ordered[j]) < 0, $"Expected {ordered[i]} < {ordered[j]}");
+                Assert.True(Errors.CompareVersions(ordered[j], ordered[i]) > 0, $"Expected {ordered[j]} > {ordered[i]}");
+            }
+        }
+
+        Assert.Null(Errors.CompareVersions("unknown", "0.7.0"));
+        Assert.Null(Errors.CompareVersions("0.7.0", "unknown"));
+        Assert.Null(Errors.CompareVersions("0.7", "0.7.0"));
+        Assert.Null(Errors.CompareVersions("0.7.0-", "0.7.0"));
+        Assert.Null(Errors.CompareVersions("", "0.7.0"));
+    }
+
+    [Fact]
     public void ClientScmStateMappingAndMissingServiceQueryWork()
     {
         Assert.Equal(Client.ServiceState.Stopped, Client.MapScmState(1));

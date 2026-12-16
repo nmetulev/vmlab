@@ -128,7 +128,7 @@ Standby defaults to **on** on single-user PCs and **off** on multi-user/shared h
 ## Updating vmlab and rebuilding images
 
 - **Update `vmlab` without touching images:**
-  - If installed via MSIX: install the new `vmlab-x64.msix` (or `vmlab-arm64.msix`), then run `vmlab setup` to update the background service (`vmlab status` also notes when the CLI and service versions differ). On a shared PC where `C:\Program Files\vmlab` is still in Machine `PATH`, open **vmlab** from the Start Menu or run `& "$env:LOCALAPPDATA\Microsoft\WindowsApps\vmlab.exe" setup` so the new MSIX binary runs instead of the old one.
+  - If installed via MSIX: install the new `vmlab-x64.msix` (or `vmlab-arm64.msix`), then run `vmlab setup` to update the background service. Until the service matches the new CLI version, `vmlab` commands stop and prompt you to run `vmlab setup` (`vmlab status` still runs and reports both versions; see [issue #74](https://github.com/nmetulev/vmlab/issues/74)). On a shared PC where `C:\Program Files\vmlab` is still in Machine `PATH`, open **vmlab** from the Start Menu or run `& "$env:LOCALAPPDATA\Microsoft\WindowsApps\vmlab.exe" setup` so the new MSIX binary runs instead of the old one.
     - **Upgrading from `v0.7.0-rc1` or `v0.7.0-rc2` (`vmlab.msixbundle`):** Windows does not allow an in-place upgrade from a `.msixbundle` to a standalone `.msix` package. First remove **vmlab** in Windows **Settings → Apps → Installed apps** (or run `Get-AppxPackage nmetulev.vmlab | Remove-AppxPackage`), then install `vmlab-x64.msix` or `vmlab-arm64.msix` and run `vmlab setup`. Removing the MSIX app keeps your `vmlab` service, base images, and VMs intact (do not run `vmlab uninstall`).
   - Otherwise: run `irm https://raw.githubusercontent.com/nmetulev/vmlab/main/install.ps1 | iex`, or download the new `.exe` and run `.\vmlab-x64.exe setup`.
 - **Rebuild an image:** Run `vmlab image add --source <file> --force` (or `--eval --force`) with `--name <name>` for any image other than `default`. Rebuilding replaces the image and deletes only the VMs made from it. To keep a customized or saved image and its VMs, build a new image under another name and reapply your customizations.
@@ -151,7 +151,7 @@ vmlab uninstall --force         # also deletes all vmlab VMs on this PC
 vmlab uninstall --purge         # also deletes base images and C:\ProgramData\vmlab (combine with --force if VMs exist)
 ```
 
-If you installed `vmlab` from an `.msix` package, also uninstall **vmlab** from Windows **Settings → Apps → Installed apps** to remove the MSIX package and its `WindowsApps` alias.
+If you installed `vmlab` from an `.msix` package, run `vmlab uninstall` manually to remove the background service, and also uninstall **vmlab** from Windows **Settings → Apps → Installed apps** to remove the MSIX package and its `WindowsApps` alias (removing the MSIX app alone does not remove the background service; see [issue #74](https://github.com/nmetulev/vmlab/issues/74)).
 
 ## Licensing
 
