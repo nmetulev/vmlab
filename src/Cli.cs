@@ -18,7 +18,7 @@ static class Cli
                     var req = ParseNewArgs(a);
                     // Progress goes to stderr so scripts can keep using the name printed on stdout.
                     var r = Client.Check(await Client.Call(req, progress: m => Console.Error.WriteLine(m + "...")));
-                    Console.Error.WriteLine($"{r["name"]} is ready ({r["sec"]} s): image '{r["image"]}' ({r["windows"]}), {Cores(r["cpu"])}, {r["memGB"]} GB{(r["dynamicMemory"]?.GetValue<bool>() == false ? " (static)" : "")}");
+                    Console.Error.WriteLine(NewReadyMessage(r));
                     Console.WriteLine(r["name"]);
                     return 0;
                 }
@@ -254,15 +254,21 @@ static class Cli
         (string.Equals(i["adminUser"]?.GetValue<string>(), ImageInfo.LegacyAdminUser, StringComparison.OrdinalIgnoreCase) ? "  (legacy admin desktop)" : "") +
         (i["exists"]?.GetValue<bool>() == false ? "  (file missing)" : "");
 
+    internal static string NewReadyMessage(JsonObject r) =>
+        $"{r["name"]} is ready ({r["sec"]} s): image '{r["image"]}' ({r["windows"]}), {Cores(r["cpu"])}, {r["memGB"]} GB" +
+        (r["dynamicMemory"]?.GetValue<bool>() == false ? " (static)" : "") +
+        (r["secureBoot"]?.GetValue<bool>() == false ? ", no secure boot" : "");
+
     internal static JsonObject ParseNewArgs(string[] a)
     {
-        const string usage = "usage: vmlab new [name] [--image <image>] [--cpu <n>] [--memory <GB>] [--static-memory] [--offline]";
+        const string usage = "usage: vmlab new [name] [--image <image>] [--cpu <n>] [--memory <GB>] [--static-memory] [--offline] [--no-secure-boot]";
         var req = new JsonObject { ["verb"] = "new" };
         for (int i = 1; i < a.Length; i++)
         {
             var flag = a[i];
             if (flag == "--offline") { req["offline"] = true; continue; }
             if (flag == "--static-memory") { req["staticMemory"] = true; continue; }
+            if (flag == "--no-secure-boot") { req["noSecureBoot"] = true; continue; }
             if (flag is "--image" or "--cpu" or "--memory")
             {
                 if (i + 1 >= a.Length) throw new ArgumentException($"{flag} needs a value. {usage}");

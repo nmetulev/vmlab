@@ -1576,7 +1576,7 @@ function New-RandomVmName([int]$MaxAttempts = 20) {
 }
 
 function Invoke-Request([string]$Verb, [string]$Name, [string]$Script, [string]$Src, [string]$Dst,
-                        [int]$Timeout = 600, [int]$Cpu = 4, [int]$MemGB = 4, [string]$Offline, [string]$StaticMemory, [string]$Owner, [string]$Admin, [string]$UiArgs,
+                        [int]$Timeout = 600, [int]$Cpu = 4, [int]$MemGB = 4, [string]$Offline, [string]$StaticMemory, [string]$NoSecureBoot, [string]$Owner, [string]$Admin, [string]$UiArgs,
                         [int]$Fps = 15, [int]$MaxEdge, [string]$Cursor, [int]$Duration, [string]$Image, [string]$NewImage,
                         [string]$JobId, [string]$JobKind = '', [string]$RecordingId = '', [int]$VmGen = 0, [string]$AllowStandby = 'true', [string]$BuildingOnly = 'false', [string]$ExpectMissing = 'false', [string]$Result) {
 $sw = [Diagnostics.Stopwatch]::StartNew()
@@ -1657,7 +1657,7 @@ try {
       # >= 14 GB free for standby claim while keeping the full 20 GB floor for cold creation.
       $claimedStandby = $false
       $claimedVmId = $null
-      if ($diskGB -ge 14 -and $AllowStandby -ne 'false' -and (Test-StandbyEnabled) -and $Offline -ne 'true' -and $StaticMemory -ne 'true' -and $Cpu -eq 4 -and $MemGB -eq 4 -and $Image -eq $defaultImage) {
+      if ($diskGB -ge 14 -and $AllowStandby -ne 'false' -and (Test-StandbyEnabled) -and $Offline -ne 'true' -and $StaticMemory -ne 'true' -and $NoSecureBoot -ne 'true' -and $Cpu -eq 4 -and $MemGB -eq 4 -and $Image -eq $defaultImage) {
         $gw = Get-DefaultSwitchGateway
         $expectedNote = Get-ExpectedStandbyNote $Image $gw
         if ($expectedNote) {
@@ -1733,11 +1733,12 @@ try {
             try { Set-VMVideo -VMName $n -HorizontalResolution 1920 -VerticalResolution 1080 -ResolutionType Single } catch { }
             if ($Offline -eq 'true') { Remove-VMNetworkAdapter -VMName $n } else { Set-InternetOnly $n }
             Enable-VMIntegrationService -VMName $n -Name 'Guest Service Interface'
+            if ($NoSecureBoot -eq 'true') { Set-VMFirmware -VMName $n -EnableSecureBoot Off }
             if ($vmObj) { Set-VM -VM $vmObj -Notes "vmlab;$Owner" } else { Set-VM -Name $n -Notes "vmlab;$Owner" }
           }
           $Name = $reg.name
           if ($autoNamed) { Clear-VmCache $Name }
-          Progress "Creating $Name from image '$Image' ($Cpu $(if ($Cpu -eq 1) { 'core' } else { 'cores' }), $MemGB GB$(if (-not $memCfg.Dynamic) { ' static' }))"
+          Progress "Creating $Name from image '$Image' ($Cpu $(if ($Cpu -eq 1) { 'core' } else { 'cores' }), $MemGB GB$(if (-not $memCfg.Dynamic) { ' static' })$(if ($NoSecureBoot -eq 'true') { ', no secure boot' }))"
           Start-VM -Name $Name
           Wait-Desktop
         } catch {
@@ -1758,7 +1759,7 @@ try {
           "$((Get-CimInstance Win32_OperatingSystem).Caption -replace '^Microsoft ', ''), $($v.CurrentBuild).$($v.UBR)"
         }
       }
-      Done @{ name = $Name; image = $Image; cpu = $Cpu; memGB = $MemGB; dynamicMemory = [bool]$memCfg.Dynamic; windows = "$os"; standby = $claimedStandby }
+      Done @{ name = $Name; image = $Image; cpu = $Cpu; memGB = $MemGB; dynamicMemory = [bool]$memCfg.Dynamic; secureBoot = ($NoSecureBoot -ne 'true'); windows = "$os"; standby = $claimedStandby }
     }
     'standby-prepare' {
       # Internal service-only verb: keeps at most 1 Saved-State standby VM (0 GB idle RAM) for the default image.

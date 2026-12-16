@@ -291,6 +291,7 @@ sealed partial class PipeServer : BackgroundService
                         args.AddRange(["-Cpu", cpu.ToString(), "-MemGB", mem.ToString()]);
                         if (req["offline"]?.GetValue<bool>() == true) args.AddRange(["-Offline", "true"]);
                         if (req["staticMemory"]?.GetValue<bool>() == true) args.AddRange(["-StaticMemory", "true"]);
+                        if (req["noSecureBoot"]?.GetValue<bool>() == true) args.AddRange(["-NoSecureBoot", "true"]);
                         if (image is not null) args.AddRange(["-Image", image]);
                         break;
                     }
@@ -538,6 +539,7 @@ sealed partial class PipeServer : BackgroundService
         var image = req["image"]?.GetValue<string>();
         return req["offline"]?.GetValue<bool>() != true
             && req["staticMemory"]?.GetValue<bool>() != true
+            && req["noSecureBoot"]?.GetValue<bool>() != true
             && (req["cpu"]?.GetValue<int>() ?? 4) == 4
             && (req["memGB"]?.GetValue<int>() ?? 4) == 4
             && (image is null || string.Equals(image, defaultImage, StringComparison.OrdinalIgnoreCase));

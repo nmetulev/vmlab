@@ -35,7 +35,7 @@ Untrusted code in a VM could print prompt-injection text asking the agent to cop
 
 | Tool | Purpose |
 |---|---|
-| `vm_new` | Create a VM (`name`, `image`, `cpu`, `memory_gb`, `static_memory`, `offline`) |
+| `vm_new` | Create a VM (`name`, `image`, `cpu`, `memory_gb`, `static_memory`, `offline`, `no_secure_boot`) |
 | `vm_images` | List base images with Windows edition/build, size, default marker, and expiry |
 | `vm_list` | List your VMs with state, uptime, CPUs, memory, and image |
 | `vm_exec` | Run PowerShell on the VM desktop as Standard User `vmlab` (`timeout_sec`: 10–3600) |
