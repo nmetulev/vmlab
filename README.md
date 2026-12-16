@@ -49,6 +49,7 @@ Requires Windows 10 or 11 Pro, Enterprise, or Education (x64 or Arm64) with Hype
 | `vmlab screenshot <vm> <file.png>` | Save a PNG screenshot (works while `exec` or `ui` is running) |
 | `vmlab record <vm> --start` / `--stop <file.mp4>` | Record the VM screen to MP4 in the background |
 | `vmlab sleep` / `start` / `stop` / `reset <vm>` | Freeze to 0 MB RAM, wake or start, shut down, or reset to clean desktop |
+| `vmlab net <vm> [on\|off]` | Check or toggle VM internet-only network access |
 | `vmlab list` / `rm <vm>...` | List your VMs (`--json`) or delete them (`--all`) |
 | `vmlab open <vm>` | Open the VM's Hyper-V desktop window |
 | `vmlab images` / `image` | Add, list, save, set default, or remove base images (`image add --eval` / `--source`) |

@@ -51,7 +51,7 @@ static partial class Mcp
         ["name"] = name, ["description"] = desc,
         ["inputSchema"] = new JsonObject { ["type"] = "object", ["properties"] = props, ["required"] = new JsonArray(required.Select(r => (JsonNode)r).ToArray()) },
         ["annotations"] = name is "vm_list" or "vm_wait" or "vm_images" ? new JsonObject { ["readOnlyHint"] = true }
-            : new JsonObject { ["readOnlyHint"] = false, ["destructiveHint"] = name is "vm_rm" or "vm_reset" or "vm_copy_out" or "vm_screenshot" or "vm_record", ["openWorldHint"] = name is "vm_new" or "vm_exec" or "vm_exec_admin" },
+            : new JsonObject { ["readOnlyHint"] = false, ["destructiveHint"] = name is "vm_rm" or "vm_reset" or "vm_copy_out" or "vm_screenshot" or "vm_record", ["openWorldHint"] = name is "vm_new" or "vm_exec" or "vm_exec_admin" or "vm_net" },
     };
     static JsonObject S(string d) => new() { ["type"] = "string", ["description"] = d };
     static JsonObject N(string d) => new() { ["type"] = "number", ["description"] = d };
@@ -78,6 +78,12 @@ static partial class Mcp
         Tool("vm_screenshot", "Save a 1920x1080 PNG of the VM's screen to this PC.", new() { ["vm"] = S("VM name"), ["host_path"] = S("path of the .png on this PC, inside the folder vmlab mcp was started in") }, "vm", "host_path"),
         Tool("vm_start", "Start an off VM or wake a sleeping VM and wait for its desktop.", new() { ["vm"] = S("VM name") }, "vm"),
         Tool("vm_reset", "Reset a VM back to a clean post-boot desktop state (wipes all files and changes made since creation, much faster than vm_rm + vm_new).", new() { ["vm"] = S("VM name") }, "vm"),
+        Tool("vm_net", "Turn a VM's internet-only network access on or off, or check its current state when state is omitted. VMs created with offline=true have no network adapter and cannot enable networking.",
+            new()
+            {
+                ["vm"] = S("VM name"),
+                ["state"] = new JsonObject { ["type"] = "string", ["enum"] = new JsonArray("on", "off"), ["description"] = "set 'on' (internet only) or 'off' (disconnected); omit to check current state" },
+            }, "vm"),
         Tool("vm_rm", "Delete the VM and everything in it.", new() { ["vm"] = S("VM name") }, "vm"),
         Tool("vm_list", "List your VMs with their state, uptime, size and image (with its Windows build).", new()),
         Tool("vm_wait", "Keep waiting for a call that returned a job id (up to ~45 s per call), then return its result.", new() { ["job"] = S("job id") }, "job")
@@ -91,6 +97,15 @@ static partial class Mcp
         ["noSecureBoot"] = a["no_secure_boot"]?.GetValue<bool>() == true,
         ["cpu"] = (int)(a["cpu"]?.GetValue<double>() ?? 4), ["memGB"] = (int)(a["memory_gb"]?.GetValue<double>() ?? 4),
     };
+
+    internal static JsonObject BuildNetRequest(JsonObject a)
+    {
+        var vm = a["vm"]?.GetValue<string>() ?? throw new ArgumentException("missing vm");
+        var req = new JsonObject { ["verb"] = "net", ["name"] = vm };
+        if (PipeServer.ValidateNetState(a) is { } s)
+            req["state"] = s;
+        return req;
+    }
 
     static Task<JsonObject> Start(string tool, JsonObject a)
     {
@@ -106,6 +121,7 @@ static partial class Mcp
             "vm_exec_admin" => Client.Call(new() { ["verb"] = "exec-admin", ["name"] = Arg("vm"), ["script"] = Arg("script"), ["timeout"] = Timeout() }, Timeout() + 180),
             "vm_start" => Client.Call(new() { ["verb"] = "start", ["name"] = Arg("vm") }),
             "vm_reset" => Client.Call(new() { ["verb"] = "reset", ["name"] = Arg("vm") }),
+            "vm_net" => Client.Call(BuildNetRequest(a)),
             "vm_record" => Arg("action") switch
             {
                 "start" => Client.Call(new() { ["verb"] = "record-start", ["name"] = Arg("vm"), ["fps"] = (int)(a["fps"]?.GetValue<double>() ?? 15), ["maxEdge"] = (int)(a["max_edge"]?.GetValue<double>() ?? 0), ["cursor"] = a["cursor"]?.GetValue<bool>() == true, ["durationSec"] = (int)(a["duration_sec"]?.GetValue<double>() ?? 0) }),
@@ -194,7 +210,7 @@ static partial class Mcp
     [GeneratedRegex(@"'?vmlab record ([A-Za-z0-9][A-Za-z0-9_.-]{1,39}) --(start|stop)(?: (<[^>]+>))?'?")]
     private static partial Regex CliRecordRx();
 
-    [GeneratedRegex(@"\bvmlab (?:image list|(start|stop|reset|rm|list|new))\b")]
+    [GeneratedRegex(@"\bvmlab (?:image list|(start|stop|reset|rm|list|new|net))\b")]
     private static partial Regex CliVerbRx();
 
     internal static string FormatError(string error)
@@ -242,6 +258,7 @@ static partial class Mcp
             case "vm_record": return (A("action") == "start" ? $"Recording {A("vm")}'s screen. Call vm_record with action 'stop' to save it." : Cli.RecordSummary(r, HostPath(_root, A("host_path"))) + "." + (r["warning"]?.GetValue<string>() is { Length: > 0 } w ? $" Warning: {w}" : ""), false);
             case "vm_start": return ($"{A("vm")} is running and signed in ({r["sec"]} s).", false);
             case "vm_reset": return ($"Reset VM {A("vm")} to clean desktop ({r["sec"]} s).", false);
+            case "vm_net": return (Cli.FormatNetState(r["name"]?.GetValue<string>() ?? A("vm"), r["state"]?.GetValue<string>()) + ".", false);
             default:
                 return (FormatList(r["vms"]!.AsArray()), false);
         }

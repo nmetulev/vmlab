@@ -586,6 +586,7 @@ public class CoreFunctions
                 function Read-Images { $script:cfg = [pscustomobject]@{}; $script:defaultImage = 'default'; $script:imageInfo = @{} }
                 function Progress($m) { }
                 function Get-VM { param([string]$Name, [guid]$Id, $ErrorAction) if ($Name -eq 'my-vm' -or $Id -eq $script:vmState.Id -or (-not $Name -and -not $Id)) { $script:vmState } }
+                function Get-VMNetworkAdapter { param($VMName, $ErrorAction) @() }
                 function Get-VMSnapshot { param([string]$VMName, [string]$Name, $ErrorAction) [pscustomobject]@{ Name = $Name } }
                 function Restore-VMSnapshot { param($VMSnapshot, [switch]$Confirm) $script:vmState.Notes = 'vmlab-standby-building;default' }
                 function Set-VM { param($VM, [string]$Name, [string]$Notes) $script:vmState.Notes = $Notes }
@@ -998,6 +999,7 @@ public class CoreFunctions
                 $vmObj = [pscustomobject]@{ Id = [guid]::NewGuid(); Name = 'cold1'; Notes = 'vmlab;S-1-5-21-1'; State = 'Off'; Uptime = [TimeSpan]::Zero }
                 function Read-Images { $script:cfg = [pscustomobject]@{}; $script:defaultImage = 'default'; $script:imageInfo = @{} }
                 function Get-VM { param([string]$Name, $ErrorAction) $vmObj }
+                function Get-VMNetworkAdapter { param($VMName, $ErrorAction) @() }
                 function Stop-VM { throw 'should not stop VM on rejected cold reset' }
 
                 # Case 1: unexpected user checkpoint present
@@ -1060,6 +1062,7 @@ public class CoreFunctions
                 }
                 function Progress($m) { }
                 function Get-VM { param([string]$Name, $ErrorAction) $script:vmObj }
+                function Get-VMNetworkAdapter { param($VMName, $ErrorAction) @() }
                 function Get-VMSnapshot { param($VM, [string]$VMName, [string]$Name, $ErrorAction) @() }
                 function Get-VMHardDiskDrive { param($VM, [string]$VMName, $ErrorAction) @([pscustomobject]@{ Path = $script:curPath }) }
                 function Get-VHD { param($Path, $ErrorAction) [pscustomobject]@{ ParentPath = '{{baseVhd}}' } }
@@ -1418,6 +1421,7 @@ public class CoreFunctions
                 function Progress($m) { }
                 function Read-Vm { $o = Get-Content -LiteralPath '{{vmStateFile}}' -Raw | ConvertFrom-Json; [pscustomobject]@{ Id = [guid]$o.Id; Name = $o.Name; Notes = $o.Notes; State = $o.State; Uptime = [TimeSpan]::FromMinutes(1); ProcessorCount = 4; MemoryStartup = 4GB } }
                 function Get-VM { param([string]$Name, [guid]$Id, $ErrorAction) $v = Read-Vm; if ($Name -and $v.Name -ne $Name) { return $null }; if ($Id -and $v.Id -ne $Id) { return $null }; $v }
+                function Get-VMNetworkAdapter { param($VMName, $ErrorAction) @() }
                 function Get-VMSnapshot { param([string]$VMName, [string]$Name, $ErrorAction) [pscustomobject]@{ Name = $Name } }
                 function Restore-VMSnapshot {
                   param($VMSnapshot, [switch]$Confirm)
@@ -1462,6 +1466,7 @@ public class CoreFunctions
                 function Image-Of($n) { 'default' }
                 function Read-Vm { $o = Get-Content -LiteralPath '{{vmStateFile}}' -Raw | ConvertFrom-Json; [pscustomobject]@{ Id = [guid]$o.Id; Name = $o.Name; Notes = $o.Notes; State = $o.State; Uptime = [TimeSpan]::FromMinutes(1); ProcessorCount = 4; MemoryStartup = 4GB } }
                 function Get-VM { param([string]$Name, [guid]$Id, $ErrorAction) $v = Read-Vm; if ($Name -and $v.Name -ne $Name) { return $null }; if ($Id -and $v.Id -ne $Id) { return $null }; $v }
+                function Get-VMNetworkAdapter { param($VMName, $ErrorAction) @() }
                 function Set-VM {
                   param($VM, [string]$Notes, $ErrorAction)
                   $o = Get-Content -LiteralPath '{{vmStateFile}}' -Raw | ConvertFrom-Json

@@ -124,6 +124,13 @@ static class Cli
                     Console.Error.WriteLine($"{vm} is reset ({r["sec"]} s)");
                     return 0;
                 }
+            case "net":
+                {
+                    var req = ParseNetArgs(a);
+                    var r = Client.Check(await Client.Call(req, progress: m => Console.Error.WriteLine(m + "...")));
+                    Console.WriteLine(FormatNetState(r["name"]?.GetValue<string>() ?? req["name"]!.GetValue<string>(), r["state"]?.GetValue<string>()));
+                    return 0;
+                }
             case "screenshot":
                 {
                     var (vm, dst) = ParseScreenshotArgs(a);
@@ -406,20 +413,44 @@ static class Cli
         return json;
     }
 
-    static string[] ParsePositional(string[] a, int start, int count, string firstExpected, string usage)
+    static string[] ParsePositional(string[] a, int start, int count, string firstExpected, string usage, int? maxCount = null)
     {
         if (a.Length > start && a[start].StartsWith('-'))
             throw new ArgumentException($"unknown option '{a[start]}' (expected {firstExpected}). {usage}");
         for (int i = start + 1; i < a.Length; i++)
             if (a[i].StartsWith('-'))
                 throw new ArgumentException($"unknown option '{a[i]}'. {usage}");
-        if (a.Length - start != count)
+        var n = a.Length - start;
+        var max = maxCount ?? count;
+        if (n < count || n > max)
             throw new ArgumentException(usage);
         return a[start..];
     }
 
     internal static string ParseSingleVmArgs(string[] a, string usage) =>
         ParsePositional(a, 1, 1, "a VM name", usage)[0];
+
+    internal static JsonObject ParseNetArgs(string[] a)
+    {
+        const string usage = "usage: vmlab net <vm> [on|off]";
+        var p = ParsePositional(a, 1, 1, "a VM name", usage, maxCount: 2);
+        var req = new JsonObject { ["verb"] = "net", ["name"] = p[0] };
+        if (p.Length == 2)
+        {
+            var state = p[1].ToLowerInvariant();
+            if (state is not ("on" or "off"))
+                throw new ArgumentException($"invalid state '{p[1]}'. {usage}");
+            req["state"] = state;
+        }
+        return req;
+    }
+
+    internal static string FormatNetState(string vm, string? state) => state switch
+    {
+        "on" => $"{vm} network is on (internet only)",
+        "off" => $"{vm} network is off",
+        _ => $"{vm} network is {state ?? "unknown"}",
+    };
 
     internal static (string Vm, string Dst) ParseScreenshotArgs(string[] a)
     {

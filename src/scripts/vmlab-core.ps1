@@ -1489,6 +1489,40 @@ function Progress($m) { Write-Output "@progress $m" }
 # A VM's Notes say 'vmlab;<SID of the user who created it>'. Only that user can use it, or with -AllowAdmin also an
 # elevated administrator. VMs made by vmlab 0.2 and earlier say just 'vmlab' and are shared by all vmlab users.
 # Internal standby VMs ('vmlab-standby...') never match Test-Owner and never appear in listings.
+# Reapplies the pre-reset network connection state after a snapshot restore or disk swap, preserving 'net off'
+# and ensuring 'net on' always has intact internet-only ACLs without ever mutating ACLs on a connected port.
+function Sync-VmNetworkState([string]$vmName, [bool]$hadNic, [bool]$wasConnected) {
+  if (-not $hadNic) { return }
+  $postNics = @(Get-VMNetworkAdapter -VMName $vmName -ErrorAction Stop | Where-Object { $_ })
+  if ($postNics.Count -eq 0) { return }
+  if (-not $wasConnected) {
+    foreach ($n in $postNics) {
+      if ($n.SwitchName) {
+        Disconnect-VMNetworkAdapter -VMNetworkAdapter $n -ErrorAction Stop
+      }
+    }
+    return
+  }
+  $primary = $postNics | Select-Object -First 1
+  if ($postNics.Count -eq 1 -and $primary.SwitchName -eq 'Default Switch' -and (Test-InternetOnly $vmName $primary)) {
+    return
+  }
+  try {
+    foreach ($n in $postNics) {
+      if ($n.SwitchName) {
+        Disconnect-VMNetworkAdapter -VMNetworkAdapter $n -ErrorAction Stop
+      }
+    }
+    Set-InternetOnly $vmName
+    Connect-VMNetworkAdapter -VMNetworkAdapter $primary -SwitchName 'Default Switch' -ErrorAction Stop
+  } catch {
+    foreach ($n in $postNics) {
+      try { Disconnect-VMNetworkAdapter -VMNetworkAdapter $n -ErrorAction SilentlyContinue } catch { }
+    }
+    throw
+  }
+}
+
 function Test-Owner([string]$notes, [string]$owner, [string]$admin, [switch]$AllowAdmin) {
   $notes -eq 'vmlab' -or ($owner -and $notes -eq "vmlab;$owner") -or ($AllowAdmin -and $admin -eq 'true' -and $notes -like 'vmlab;*')
 }
@@ -1578,7 +1612,7 @@ function New-RandomVmName([int]$MaxAttempts = 20) {
 function Invoke-Request([string]$Verb, [string]$Name, [string]$Script, [string]$Src, [string]$Dst,
                         [int]$Timeout = 600, [int]$Cpu = 4, [int]$MemGB = 4, [string]$Offline, [string]$StaticMemory, [string]$NoSecureBoot, [string]$Owner, [string]$Admin, [string]$UiArgs,
                         [int]$Fps = 15, [int]$MaxEdge, [string]$Cursor, [int]$Duration, [string]$Image, [string]$NewImage,
-                        [string]$JobId, [string]$JobKind = '', [string]$RecordingId = '', [int]$VmGen = 0, [string]$AllowStandby = 'true', [string]$BuildingOnly = 'false', [string]$ExpectMissing = 'false', [string]$Result) {
+                        [string]$JobId, [string]$JobKind = '', [string]$RecordingId = '', [int]$VmGen = 0, [string]$AllowStandby = 'true', [string]$BuildingOnly = 'false', [string]$ExpectMissing = 'false', [string]$NetState = '', [string]$Result) {
 $sw = [Diagnostics.Stopwatch]::StartNew()
 try {
   Read-Images
@@ -1849,6 +1883,9 @@ try {
       Done @{}
     }
     'reset' {
+      $preNics = @(Get-VMNetworkAdapter -VMName $Name -ErrorAction Stop | Where-Object { $_ })
+      $hadNic = $preNics.Count -gt 0
+      $wasConnected = @($preNics | Where-Object { $_.SwitchName }).Count -gt 0
       $snap = Get-VMSnapshot -VMName $Name -Name $script:cleanCheckpoint -ErrorAction SilentlyContinue
       Clear-VmCache $Name
       if ($snap) {
@@ -1880,7 +1917,14 @@ try {
             }
           }
         }
-        Ensure-VmRunning $Name
+        $restoredState = (Get-VM -Name $Name).State.ToString()
+        if ($restoredState -eq 'Off') {
+          if ($hadNic) { Sync-VmNetworkState $Name $hadNic $wasConnected }
+          Ensure-VmRunning $Name
+        } else {
+          Ensure-VmRunning $Name
+          if ($hadNic) { Sync-VmNetworkState $Name $hadNic $wasConnected }
+        }
         Wait-Desktop -AllowRetryStart
       } else {
         # Cold-created (or older) VM with no clean checkpoint yet: recreate its differencing disk from the same base
@@ -1925,6 +1969,7 @@ try {
           if (-not $stillUsed.Contains($f)) { Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue }
         }
         Set-VM -Name $Name -CheckpointType Standard
+        if ($hadNic) { Sync-VmNetworkState $Name $hadNic $wasConnected }
         Start-VM -Name $Name
         Wait-Desktop -AllowRetryStart
         Progress 'Snapshotting clean state'
@@ -2307,6 +2352,64 @@ try {
       Ensure-VmRunning $Name
       Wait-Desktop -AllowRetryStart -Resuming:$wasSaved
       Done @{ resumed = $wasSaved }
+    }
+    'net' {
+      if ($NetState -and $NetState -notin 'on', 'off') {
+        throw "invalid network state '$NetState' (expected 'on' or 'off')"
+      }
+      $nics = @(Get-VMNetworkAdapter -VMName $Name -ErrorAction Stop | Where-Object { $_ })
+      $nic = $nics | Select-Object -First 1
+      if (-not $NetState) {
+        $connected = @($nics | Where-Object { $_.SwitchName }).Count -gt 0
+        Done @{ name = $Name; state = $(if ($connected) { 'on' } else { 'off' }) }
+        return
+      }
+      if ($NetState -eq 'off') {
+        $connectedNics = @($nics | Where-Object { $_.SwitchName })
+        if ($connectedNics.Count -eq 0) {
+          Done @{ name = $Name; state = 'off' }
+          return
+        }
+      }
+      if ($NetState -eq 'on' -and -not $nic) {
+        throw "$Name was created with --offline and has no network adapter. Create a standard VM with 'vmlab new' and use 'vmlab net <vm> off' if you want to toggle networking."
+      }
+      $st = if (Get-Command Wait-VmSettled -ErrorAction SilentlyContinue) { Wait-VmSettled $Name 30 } else { $vm.State.ToString() }
+      if ($st -eq 'Saved') {
+        throw "can't change network while VM '$Name' is sleeping (saved state). Wake it first with 'vmlab start $Name'."
+      }
+      if ($st -notin 'Running', 'Off', 'Paused') {
+        throw "can't change network while VM '$Name' is in state '$st'"
+      }
+      if ($NetState -eq 'off') {
+        foreach ($n in $connectedNics) {
+          Disconnect-VMNetworkAdapter -VMNetworkAdapter $n -ErrorAction Stop
+        }
+        Done @{ name = $Name; state = 'off' }
+        return
+      }
+      # If the single primary adapter is already on Default Switch with intact internet-only ACLs,
+      # return idempotently without stripping live ACLs.
+      if ($nics.Count -eq 1 -and $nic.SwitchName -eq 'Default Switch' -and (Test-InternetOnly $Name $nic)) {
+        Done @{ name = $Name; state = 'on' }
+        return
+      }
+      try {
+        # Never mutate ACLs on a connected port: disconnect every adapter first, apply ACLs offline, then connect.
+        foreach ($n in $nics) {
+          if ($n.SwitchName) {
+            Disconnect-VMNetworkAdapter -VMNetworkAdapter $n -ErrorAction Stop
+          }
+        }
+        Set-InternetOnly $Name
+        Connect-VMNetworkAdapter -VMNetworkAdapter $nic -SwitchName 'Default Switch' -ErrorAction Stop
+      } catch {
+        foreach ($n in $nics) {
+          try { Disconnect-VMNetworkAdapter -VMNetworkAdapter $n -ErrorAction SilentlyContinue } catch { }
+        }
+        throw
+      }
+      Done @{ name = $Name; state = 'on' }
     }
     'cancel' {
       # The caller went away (Ctrl+C): cancel ONLY this specific job's process tree, never touching recordings or other jobs.
