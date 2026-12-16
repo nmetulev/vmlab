@@ -54,6 +54,7 @@ sealed partial class PipeServer : BackgroundService
         else knownVms.Add(vmName);
     }
     internal static readonly TimeSpan ImageBuildTimeout = TimeSpan.FromHours(2);
+    internal static readonly TimeSpan PreFlightVmLookupTimeout = TimeSpan.FromSeconds(10);
     internal static bool NeedsSwapGate(string verb) => verb is "new" or "reset" or "image-save" or "image-rm" or "image-default";
     internal SwapGate ImageSwapGate => _swapGate;
     readonly ConcurrentDictionary<string, SemaphoreSlim> _vmLocks = new(StringComparer.OrdinalIgnoreCase);
@@ -61,6 +62,7 @@ sealed partial class PipeServer : BackgroundService
     readonly SemaphoreSlim _standbyGate = new(1, 1);
     readonly SemaphoreSlim _standbyClaimLock = new(1, 1);
     readonly SemaphoreSlim _imageBuildLock = new(1, 1);
+    readonly SemaphoreSlim _preFlightVmLookupLock = new(1, 1);
     readonly SwapGate _swapGate = new();
     readonly StandbyPrepareTracker _standbyPrep = new();
     TaskCompletionSource? _activeImageBuildTcs;
@@ -787,6 +789,13 @@ sealed partial class PipeServer : BackgroundService
         return new ImageBuilder.ProvisionPayload(name, ext, b64);
     }
 
+    internal static bool HasPendingResetJournals(string? dataDir = null)
+    {
+        var dir = dataDir ?? Paths.Data;
+        try { return Directory.Exists(dir) && Directory.GetFiles(dir, "reset-*.notes").Length > 0; }
+        catch { return true; }
+    }
+
     internal Task<JsonObject> HandleImageAddAsync(
         NamedPipeServerStream? pipe,
         JsonObject req,
@@ -799,7 +808,10 @@ sealed partial class PipeServer : BackgroundService
         Func<Action<string>, CancellationToken, ImageBuilder.ImageAddResult>? runner = null,
         TimeSpan? timeoutOverride = null,
         Func<Config>? loadConfig = null,
-        Func<string, ImageBuilder.VmOwnerInfo[]>? getDependentVms = null)
+        Func<string, CancellationToken, ImageBuilder.VmOwnerInfo[]?>? getDependentVms = null,
+        Func<string, bool>? fileExists = null,
+        string? dataDir = null,
+        TimeSpan? preFlightLookupTimeout = null)
     {
         bool eval = req["eval"]?.GetValue<bool>() == true;
         string? source = req["source"]?.GetValue<string>();
@@ -809,7 +821,9 @@ sealed partial class PipeServer : BackgroundService
         ImageBuilder.AuthorizeImageAdd(
             (loadConfig ?? Config.Load)(), eval, source is not null, imageName, force, owner, admin,
             hasProvision: provision is not null,
-            getDependentVms: getDependentVms ?? (f => ImageBuilder.VmlabVmsWithOwners(f, displayName: imageName)));
+            fileExists: fileExists,
+            getDependentVms: file => LookupDependentVmsForPreFlight(
+                file, imageName, gone, stop, getDependentVms, dataDir, preFlightLookupTimeout ?? PreFlightVmLookupTimeout));
 
         if (!_imageBuildLock.Wait(0))
             throw new InvalidOperationException("another image build is already running");
@@ -817,6 +831,44 @@ sealed partial class PipeServer : BackgroundService
         var buildDone = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         Volatile.Write(ref _activeImageBuildTcs, buildDone);
         return RunImageAddLockedAsync(pipe, eval, source, imageName, provision, force, owner, admin, progress, gone, stop, runner, timeoutOverride, buildDone);
+    }
+
+    ImageBuilder.VmOwnerInfo[]? LookupDependentVmsForPreFlight(
+        string imageFile,
+        string imageName,
+        CancellationToken gone,
+        CancellationToken stop,
+        Func<string, CancellationToken, ImageBuilder.VmOwnerInfo[]?>? getDependentVms,
+        string? dataDir,
+        TimeSpan timeout)
+    {
+        if (HasPendingResetJournals(dataDir))
+            return null;
+        if (!_preFlightVmLookupLock.Wait(0))
+            return null;
+        Interlocked.Increment(ref _activeRequests);
+        try
+        {
+            using var cts = CancellationTokenSource.CreateLinkedTokenSource(gone, stop);
+            cts.CancelAfter(timeout);
+            var vms = getDependentVms is not null
+                ? getDependentVms(imageFile, cts.Token)
+                : ImageBuilder.VmlabVmsWithOwners(imageFile, displayName: imageName, cancel: cts.Token);
+            return HasPendingResetJournals(dataDir) ? null : vms;
+        }
+        catch (OperationCanceledException) when (gone.IsCancellationRequested || stop.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch
+        {
+            return null;
+        }
+        finally
+        {
+            Interlocked.Decrement(ref _activeRequests);
+            _preFlightVmLookupLock.Release();
+        }
     }
 
     async Task<JsonObject> RunImageAddLockedAsync(

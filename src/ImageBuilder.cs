@@ -293,7 +293,7 @@ static partial class ImageBuilder
         bool hasProvision = false,
         Architecture? osArch = null,
         Func<string, bool>? fileExists = null,
-        Func<string, VmOwnerInfo[]>? getDependentVms = null)
+        Func<string, VmOwnerInfo[]?>? getDependentVms = null)
     {
         if (!Config.ValidName(imageName))
             throw new ArgumentException("image names are 2-40 letters, digits, '.', '_' or '-'");
@@ -325,7 +325,7 @@ static partial class ImageBuilder
                 if (getDependentVms is not null)
                 {
                     try { dependentVms = getDependentVms(existing.File); }
-                    catch { dependentVms = null; }
+                    catch (Exception ex) when (ex is not OperationCanceledException) { dependentVms = null; }
                 }
                 throw new InvalidOperationException(
                     dependentVms is not null
@@ -335,13 +335,17 @@ static partial class ImageBuilder
         }
     }
 
+    internal static bool IsCallerOwnedVm(VmOwnerInfo vm, string callerSid, bool isAdmin) =>
+        isAdmin
+        || (!string.IsNullOrEmpty(vm.OwnerSid) && string.Equals(vm.OwnerSid, callerSid, StringComparison.OrdinalIgnoreCase));
+
     internal static string FormatImageAlreadyExistsError(string imageName, VmOwnerInfo[] dependentVms, string callerSid, bool isAdmin)
     {
         if (dependentVms.Length == 0)
             return $"image '{imageName}' already exists (no VMs use it). Pass --force to replace it.";
 
         var visible = dependentVms
-            .Where(v => isAdmin || string.IsNullOrEmpty(v.OwnerSid) || string.Equals(v.OwnerSid, callerSid, StringComparison.OrdinalIgnoreCase))
+            .Where(v => IsCallerOwnedVm(v, callerSid, isAdmin))
             .Select(v => v.Name)
             .OrderBy(n => n, StringComparer.OrdinalIgnoreCase)
             .ToArray();
@@ -354,11 +358,12 @@ static partial class ImageBuilder
         }
 
         var otherLabel = otherCount == 1 ? "1 VM owned by another user" : $"{otherCount} VMs owned by other users";
+        var askClause = otherCount == 1 ? "Ask them to delete their VM" : "Ask them to delete their VMs";
         if (visible.Length == 0)
-            return $"image '{imageName}' already exists and is used by {otherLabel}. Ask them to delete their VMs, or run as an elevated administrator with --force to replace it.";
+            return $"image '{imageName}' already exists and is used by {otherLabel}. {askClause}, or run as an elevated administrator with --force to delete {(otherCount == 1 ? "it" : "them")} and replace the image.";
 
-        var visibleLabel = visible.Length == 1 ? $"1 VM ({visible[0]})" : $"{visible.Length} VMs ({string.Join(", ", visible)})";
-        return $"image '{imageName}' already exists and is used by {visibleLabel} plus {otherLabel}. Ask them to delete their VMs, or run as an elevated administrator with --force to replace it.";
+        var visibleLabel = visible.Length == 1 ? $"your VM ({visible[0]})" : $"your {visible.Length} VMs ({string.Join(", ", visible)})";
+        return $"image '{imageName}' already exists and is used by {visibleLabel} plus {otherLabel}. {askClause}, or run as an elevated administrator with --force to delete them and replace the image.";
     }
 
     internal static bool CanModifyImage(Config cfg, ImageInfo existing, string callerSid, bool isAdmin) =>
@@ -368,10 +373,10 @@ static partial class ImageBuilder
 
     internal static void AuthorizeVmDeletionForReplace(string imageName, VmOwnerInfo[] vms, bool force, string callerSid, bool isAdmin, bool existingFileMissing = false)
     {
-        if (vms.Length == 0) return;
+        if (vms.Length == 0 && (force || existingFileMissing)) return;
         if (!isAdmin)
         {
-            int otherUsers = vms.Count(v => !string.Equals(v.OwnerSid, callerSid, StringComparison.OrdinalIgnoreCase));
+            int otherUsers = vms.Count(v => !IsCallerOwnedVm(v, callerSid, isAdmin: false));
             if (otherUsers > 0)
                 throw new UnauthorizedAccessException($"cannot replace image '{imageName}': it is used by {otherUsers} VM(s) belonging to another user. Ask them to delete their VMs or run as an elevated administrator with --force.");
         }
@@ -473,13 +478,21 @@ static partial class ImageBuilder
         "for ($i=0; $i -lt 64 -and $c; $i++) { $p=(Get-VHD -Path $c -EA SilentlyContinue).ParentPath; if (-not $p) { break }; $pf=[IO.Path]::GetFullPath($p); if ($pf -ieq $t) { $m=$true; $r=$true; break }; if ($pf.StartsWith($imgDir,'OrdinalIgnoreCase')) { $r=$true; break }; $c=$p }; " +
         "if ($m) { \"M:$($_.Id)|$($_.Name)|$($_.Notes)\" } elseif (-not $r) { \"U:$($_.Name)\" } }";
 
-    internal static VmOwnerInfo[] VmlabVmsWithOwners(string imageFile, string? imagesDir = null, Func<string, Dictionary<string, string>, string>? runPs = null, string? displayName = null)
+    internal static VmOwnerInfo[] VmlabVmsWithOwners(
+        string imageFile,
+        string? imagesDir = null,
+        Func<string, Dictionary<string, string>, string>? runPs = null,
+        string? displayName = null,
+        CancellationToken cancel = default)
     {
         var dir = imagesDir ?? Paths.Images;
-        var lines = (runPs ?? Setup.RunPsWithEnv)(
-            VmlabVmsWithOwnersScript,
-            new() { ["VMLAB_TARGET"] = Path.GetFullPath(Path.Combine(dir, imageFile)), ["VMLAB_IMGDIR"] = Path.GetFullPath(dir).TrimEnd('\\') + "\\" })
-            .Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        var env = new Dictionary<string, string>
+        {
+            ["VMLAB_TARGET"] = Path.GetFullPath(Path.Combine(dir, imageFile)),
+            ["VMLAB_IMGDIR"] = Path.GetFullPath(dir).TrimEnd('\\') + "\\",
+        };
+        var raw = runPs is not null ? runPs(VmlabVmsWithOwnersScript, env) : Setup.RunPsWithEnv(VmlabVmsWithOwnersScript, env, cancel);
+        var lines = raw.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
         var unknown = lines.Where(l => l.StartsWith("U:")).Select(l => l[2..]).ToArray();
         if (unknown.Length > 0)
             throw new InvalidOperationException($"can't tell which image VM(s) use ({string.Join(", ", unknown)}); delete or fix them before replacing '{displayName ?? imageFile}'");
@@ -551,7 +564,7 @@ static partial class ImageBuilder
         AuthorizeImageAdd(
             initialCfg, eval, sourcePath is not null, imageName, force, callerSid, isAdmin,
             hasProvision: provision is not null,
-            getDependentVms: f => VmlabVmsWithOwners(f, displayName: imageName));
+            getDependentVms: f => VmlabVmsWithOwners(f, displayName: imageName, cancel: cancel));
 
         var oldFile = initialCfg.Images.TryGetValue(imageName, out var existing) ? existing.File : null;
         bool hadImageBeforeBuild = oldFile is not null;
@@ -956,11 +969,6 @@ static partial class ImageBuilder
             var vms = getVmlabVms(before.File);
             try { AuthorizeVmDeletionForReplace(name, vms, force, callerSid, isAdmin, existingFileMissing: beforeFileMissing); }
             catch { Setup.TryDelete(newImage); throw; }
-            if (!force && !beforeFileMissing)
-            {
-                Setup.TryDelete(newImage);
-                throw new InvalidOperationException(FormatImageAlreadyExistsError(name, vms, callerSid, isAdmin));
-            }
 
             cancel.ThrowIfCancellationRequested();
 
