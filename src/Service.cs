@@ -45,6 +45,7 @@ sealed partial class PipeServer : BackgroundService
     internal static bool ShouldScheduleStandbyReplenish(string verb) => verb is "new" or "rm" or "stop" or "sleep" or "image-rm" or "image-add";
     internal static bool ShouldAcquireVmLock(string verb, string? vmName) =>
         vmName is not null && verb is not ("rm" or "screenshot");
+    internal static bool ShouldIgnoreCallerDisconnect(string verb) => verb is "reset" or "net";
     internal static string? ValidateNetState(JsonObject req)
     {
         if (req["state"] is null) return null;
@@ -385,8 +386,8 @@ sealed partial class PipeServer : BackgroundService
                         gen = ShouldBumpVmGen(verb) ? _vmGen.AddOrUpdate(name, 1, (_, v) => v + 1) : _vmGen.GetOrAdd(name, 1);
                         args.AddRange(["-VmGen", gen.ToString()]);
                     }
-                    // Do not kill the worker on caller disconnect during 'reset' so Restore-VMSnapshot + Notes re-apply cannot be torn.
-                    var runCancel = verb == "reset" ? stop : gone;
+                    // Do not kill the worker on caller disconnect during 'reset' or 'net' so snapshot restore or ACL transitions cannot be torn.
+                    var runCancel = ShouldIgnoreCallerDisconnect(verb) ? stop : gone;
                     var res = await RunCoreAsync(args, timeout + 300, progress, runCancel, WorkerAffinityVm(verb, name),
                         dropAffinity: ShouldDropWorkerAffinity(verb));
                     // The caller left before the command finished: stop ONLY this job in the VM so recordings keep running.

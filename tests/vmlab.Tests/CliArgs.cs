@@ -281,6 +281,7 @@ public class CliArgs
     [InlineData("--badflag", "net", "--badflag")]
     [InlineData("--badflag", "net", "--badflag", "on")]
     [InlineData("--json", "net", "vm1", "--json")]
+    [InlineData("--json", "net", "vm1", "on", "--json")]
     [InlineData("--badflag", "open", "--badflag")]
     [InlineData("--badflag", "rm", "--badflag")]
     [InlineData("--badflag", "rm", "--badflag", "vm1")]

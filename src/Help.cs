@@ -227,7 +227,7 @@ static class Help
               off    Disconnect the VM network adapter
 
             Omit on/off to show the current state. VMs created with --offline
-            have no adapter and must be stopped before running 'on'.
+            have no network adapter and cannot enable networking later.
 
             Examples:
               vmlab net myvm

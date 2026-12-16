@@ -51,7 +51,7 @@ static partial class Mcp
         ["name"] = name, ["description"] = desc,
         ["inputSchema"] = new JsonObject { ["type"] = "object", ["properties"] = props, ["required"] = new JsonArray(required.Select(r => (JsonNode)r).ToArray()) },
         ["annotations"] = name is "vm_list" or "vm_wait" or "vm_images" ? new JsonObject { ["readOnlyHint"] = true }
-            : new JsonObject { ["readOnlyHint"] = false, ["destructiveHint"] = name is "vm_rm" or "vm_reset" or "vm_copy_out" or "vm_screenshot" or "vm_record", ["openWorldHint"] = name is "vm_new" or "vm_exec" or "vm_exec_admin" },
+            : new JsonObject { ["readOnlyHint"] = false, ["destructiveHint"] = name is "vm_rm" or "vm_reset" or "vm_copy_out" or "vm_screenshot" or "vm_record", ["openWorldHint"] = name is "vm_new" or "vm_exec" or "vm_exec_admin" or "vm_net" },
     };
     static JsonObject S(string d) => new() { ["type"] = "string", ["description"] = d };
     static JsonObject N(string d) => new() { ["type"] = "number", ["description"] = d };
@@ -78,7 +78,7 @@ static partial class Mcp
         Tool("vm_screenshot", "Save a 1920x1080 PNG of the VM's screen to this PC.", new() { ["vm"] = S("VM name"), ["host_path"] = S("path of the .png on this PC, inside the folder vmlab mcp was started in") }, "vm", "host_path"),
         Tool("vm_start", "Start an off VM or wake a sleeping VM and wait for its desktop.", new() { ["vm"] = S("VM name") }, "vm"),
         Tool("vm_reset", "Reset a VM back to a clean post-boot desktop state (wipes all files and changes made since creation, much faster than vm_rm + vm_new).", new() { ["vm"] = S("VM name") }, "vm"),
-        Tool("vm_net", "Turn a VM's internet-only network access on or off, or check its current state when state is omitted. VMs created with offline=true have no adapter and must be stopped with vm_stop before turning network on.",
+        Tool("vm_net", "Turn a VM's internet-only network access on or off, or check its current state when state is omitted. VMs created with offline=true have no network adapter and cannot enable networking.",
             new()
             {
                 ["vm"] = S("VM name"),
@@ -102,12 +102,8 @@ static partial class Mcp
     {
         var vm = a["vm"]?.GetValue<string>() ?? throw new ArgumentException("missing vm");
         var req = new JsonObject { ["verb"] = "net", ["name"] = vm };
-        if (a["state"] is { } sNode)
-        {
-            if (sNode is not JsonValue v || !v.TryGetValue<string>(out var s) || s is not ("on" or "off"))
-                throw new ArgumentException("state must be 'on' or 'off'");
+        if (PipeServer.ValidateNetState(a) is { } s)
             req["state"] = s;
-        }
         return req;
     }
 

@@ -34,11 +34,15 @@ public class NetTests
             new[] { "net", "vm1", "on", "extra" },
             new[] { "net", "--flag" },
             new[] { "net", "vm1", "--flag" },
+            new[] { "net", "vm1", "on", "--json" },
         })
         {
             var ex = Assert.Throws<ArgumentException>(() => Cli.ParseNetArgs(bad));
             Assert.Contains("usage: vmlab net <vm> [on|off]", ex.Message);
         }
+
+        var flagAfterState = Assert.Throws<ArgumentException>(() => Cli.ParseNetArgs(["net", "vm1", "on", "--json"]));
+        Assert.Contains("unknown option '--json'", flagAfterState.Message);
 
         Assert.Equal("vm1 network is on (internet only)", Cli.FormatNetState("vm1", "on"));
         Assert.Equal("vm1 network is off", Cli.FormatNetState("vm1", "off"));
@@ -54,16 +58,22 @@ public class NetTests
         Assert.Contains("Options:", help);
         Assert.Contains("Examples:", help);
         Assert.Contains("--offline", help);
+        Assert.Contains("cannot enable networking", help);
         Assert.DoesNotContain("\u2014", help);
     }
 
     [Fact]
-    public void ServiceVerbsLockAndValidateNetState()
+    public void ServiceVerbsLockCallerDisconnectAndValidateNetState()
     {
         Assert.Contains("net", PipeServer.Verbs);
         Assert.True(PipeServer.ShouldAcquireVmLock("net", "vm1"));
+        Assert.True(PipeServer.ShouldIgnoreCallerDisconnect("net"));
+        Assert.True(PipeServer.ShouldIgnoreCallerDisconnect("reset"));
+        Assert.False(PipeServer.ShouldIgnoreCallerDisconnect("exec"));
+        Assert.False(PipeServer.ShouldIgnoreCallerDisconnect("stop"));
 
         Assert.Null(PipeServer.ValidateNetState(new JsonObject { ["verb"] = "net", ["name"] = "vm1" }));
+        Assert.Null(PipeServer.ValidateNetState(new JsonObject { ["verb"] = "net", ["name"] = "vm1", ["state"] = null }));
         Assert.Equal("on", PipeServer.ValidateNetState(new JsonObject { ["verb"] = "net", ["name"] = "vm1", ["state"] = "on" }));
         Assert.Equal("off", PipeServer.ValidateNetState(new JsonObject { ["verb"] = "net", ["name"] = "vm1", ["state"] = "off" }));
 
@@ -88,6 +98,7 @@ public class NetTests
         Assert.NotNull(net);
         Assert.Equal(false, net!["annotations"]?["readOnlyHint"]?.GetValue<bool>());
         Assert.Equal(false, net["annotations"]?["destructiveHint"]?.GetValue<bool>());
+        Assert.Equal(true, net["annotations"]?["openWorldHint"]?.GetValue<bool>());
 
         var required = net["inputSchema"]?["required"]?.AsArray().Select(x => x!.GetValue<string>()).ToArray() ?? [];
         Assert.Equal(["vm"], required);
@@ -104,10 +115,17 @@ public class NetTests
         Assert.Equal("vm1", qReq["name"]?.GetValue<string>());
         Assert.Null(qReq["state"]);
 
+        var nullStateReq = Mcp.BuildNetRequest(new JsonObject { ["vm"] = "vm1", ["state"] = null });
+        Assert.Null(nullStateReq["state"]);
+
+        var onReq = Mcp.BuildNetRequest(new JsonObject { ["vm"] = "vm1", ["state"] = "on" });
+        Assert.Equal("on", onReq["state"]?.GetValue<string>());
+
         var offReq = Mcp.BuildNetRequest(new JsonObject { ["vm"] = "vm1", ["state"] = "off" });
         Assert.Equal("off", offReq["state"]?.GetValue<string>());
 
         Assert.Throws<ArgumentException>(() => Mcp.BuildNetRequest(new JsonObject()));
+        Assert.Throws<ArgumentException>(() => Mcp.BuildNetRequest(new JsonObject { ["vm"] = "vm1", ["state"] = "ON" }));
         Assert.Throws<ArgumentException>(() => Mcp.BuildNetRequest(new JsonObject { ["vm"] = "vm1", ["state"] = "invalid" }));
         Assert.Throws<ArgumentException>(() => Mcp.BuildNetRequest(new JsonObject { ["vm"] = "vm1", ["state"] = 42 }));
 
@@ -119,15 +137,17 @@ public class NetTests
         Assert.False(offErr);
         Assert.Equal("demo network is off.", offText);
 
-        var rewritten = Mcp.FormatError("demo was created with --offline. Stop it first with 'vmlab stop demo', then run 'vmlab net demo on'.");
-        Assert.Contains("vm_stop demo", rewritten);
-        Assert.Contains("vm_net demo on", rewritten);
-        Assert.DoesNotContain("vmlab stop", rewritten);
+        var rewritten = Mcp.FormatError("demo was created with --offline. Create a standard VM with 'vmlab new' and use 'vmlab net <vm> off'. Wake with 'vmlab start demo'.");
+        Assert.Contains("vm_new", rewritten);
+        Assert.Contains("vm_net <vm> off", rewritten);
+        Assert.Contains("vm_start demo", rewritten);
+        Assert.DoesNotContain("vmlab new", rewritten);
         Assert.DoesNotContain("vmlab net", rewritten);
+        Assert.DoesNotContain("vmlab start", rewritten);
     }
 
     [Fact]
-    public void SetInternetOnlyIsIdempotentAndFailsClosedWithoutGateway()
+    public void SetInternetOnlyIsIdempotentEnforcesUniqueWeightsAndFailsClosed()
     {
         var netPath = Path.Combine(Ps.Scripts, "network.ps1").Replace("'", "''");
         var code = $$"""
@@ -136,18 +156,25 @@ public class NetTests
 
             $script:gw = '172.25.0.1'
             $script:acls = New-Object System.Collections.Generic.List[object]
-            $script:guardCalls = New-Object System.Collections.Generic.List[string]
+            $script:nic = [pscustomobject]@{ VMName = 'vm1'; DhcpGuard = 'Off'; RouterGuard = 'Off' }
             $script:removedCount = 0
+            $script:failGet = $false
+            $script:failRemove = $false
+            $script:failAddAt = 0
+            $script:addCalls = 0
 
             function Get-DefaultSwitchGateway { $script:gw }
             function Get-VMNetworkAdapterExtendedAcl {
-              param($VMName, $ErrorAction)
+              [CmdletBinding()]
+              param($VMName)
+              if ($script:failGet) { throw 'WMI get ACL error' }
               @($script:acls.ToArray())
             }
             function Remove-VMNetworkAdapterExtendedAcl {
               [CmdletBinding()]
               param([Parameter(ValueFromPipeline)]$InputObject)
               process {
+                if ($script:failRemove) { throw 'WMI remove ACL error' }
                 if ($null -ne $InputObject) {
                   $null = $script:acls.Remove($InputObject)
                   $script:removedCount++
@@ -155,53 +182,121 @@ public class NetTests
               }
             }
             function Set-VMNetworkAdapter {
+              [CmdletBinding()]
               param($VMName, $DhcpGuard, $RouterGuard)
-              $script:guardCalls.Add("$VMName`:$DhcpGuard`:$RouterGuard")
+              $script:nic.DhcpGuard = $DhcpGuard
+              $script:nic.RouterGuard = $RouterGuard
             }
             function Add-VMNetworkAdapterExtendedAcl {
+              [CmdletBinding()]
               param($VMName, $Action, $Direction, $RemoteIPAddress, $Protocol, $RemotePort, $Weight)
+              $script:addCalls++
+              if ($script:failAddAt -gt 0 -and $script:addCalls -eq $script:failAddAt) { throw 'WMI mid-loop add error' }
+              # Hyper-V rejects duplicate (Direction, Weight) rules on the same adapter.
+              foreach ($existing in $script:acls) {
+                if ($existing.Direction -eq $Direction -and $existing.Weight -eq $Weight) {
+                  throw "duplicate ACL Direction=$Direction Weight=$Weight"
+                }
+              }
+              # Emulate Hyper-V storing numeric protocol codes ('6'/'17') and 'ANY' defaults.
+              $protoVal = switch ("$Protocol") { 'TCP' { '6' } 'UDP' { '17' } default { 'ANY' } }
+              $portVal = if ($null -ne $RemotePort) { "$RemotePort" } else { 'ANY' }
               $script:acls.Add([pscustomobject]@{
                 VMName = $VMName; Action = $Action; Direction = $Direction;
-                RemoteIPAddress = $RemoteIPAddress; Protocol = $Protocol; RemotePort = $RemotePort; Weight = $Weight
+                RemoteIPAddress = $RemoteIPAddress; LocalIPAddress = 'ANY';
+                Protocol = $protoVal; RemotePort = $portVal; LocalPort = 'ANY'; Weight = $Weight
               })
             }
 
             Set-InternetOnly 'vm1'
             $firstCount = $script:acls.Count
+            $testIntact = Test-InternetOnly 'vm1' $script:nic
 
-            # Repeated call removes previous ACLs and ends with the exact same count (no duplicates).
+            # Repeated call removes previous ACLs and succeeds without duplicate (Direction, Weight) collisions.
             Set-InternetOnly 'vm1'
             $secondCount = $script:acls.Count
             $removedAfterSecond = $script:removedCount
+
+            # Test-InternetOnly detects gateway drift, stale extra rule, or disabled guard.
+            $script:gw = '172.25.0.99'
+            $testGwDrift = Test-InternetOnly 'vm1' $script:nic
+            $script:gw = '172.25.0.1'
+
+            $script:acls.Add([pscustomobject]@{
+              VMName = 'vm1'; Action = 'Allow'; Direction = 'Outbound';
+              RemoteIPAddress = '10.0.0.0/8'; LocalIPAddress = 'ANY';
+              Protocol = 'ANY'; RemotePort = 'ANY'; LocalPort = 'ANY'; Weight = 500
+            })
+            $testExtraRule = Test-InternetOnly 'vm1' $script:nic
+            $null = $script:acls.RemoveAt($script:acls.Count - 1)
+
+            $script:nic.DhcpGuard = 'Off'
+            $testGuardOff = Test-InternetOnly 'vm1' $script:nic
+            $script:nic.DhcpGuard = 'On'
 
             # Missing gateway throws BEFORE removing existing ACLs.
             $script:gw = $null
             $gwFailed = $false
             try { Set-InternetOnly 'vm1' } catch { $gwFailed = $true }
             $countAfterFailedGw = $script:acls.Count
+            $script:gw = '172.25.0.1'
 
-            "first=$firstCount;second=$secondCount;removed=$removedAfterSecond;guards=$($script:guardCalls -join ',');gwFailed=$gwFailed;afterGwFail=$countAfterFailedGw"
+            # Get/Remove WMI errors propagate (-ErrorAction Stop, never swallowed).
+            $script:failGet = $true
+            $getFailed = $false
+            try { Set-InternetOnly 'vm1' } catch { $getFailed = $true }
+            $script:failGet = $false
+
+            $script:failRemove = $true
+            $rmFailed = $false
+            try { Set-InternetOnly 'vm1' } catch { $rmFailed = $true }
+            $script:failRemove = $false
+
+            # Mid-loop Add failure propagates immediately.
+            $script:addCalls = 0
+            $script:failAddAt = 5
+            $midFailed = $false
+            try { Set-InternetOnly 'vm1' } catch { $midFailed = $true }
+            $countAfterMidFail = $script:acls.Count
+
+            @(
+              "first=$firstCount;second=$secondCount;removed=$removedAfterSecond"
+              "intact=$testIntact;gwDrift=$testGwDrift;extra=$testExtraRule;guardOff=$testGuardOff"
+              "gwFailed=$gwFailed;afterGwFail=$countAfterFailedGw;getFailed=$getFailed;rmFailed=$rmFailed;midFailed=$midFailed;afterMidFail=$countAfterMidFail"
+            ) -join "`n"
             """;
 
         var output = Ps.RunCode(code);
-        Assert.Contains("first=29;second=29;removed=29;", output);
-        Assert.Contains("guards=vm1:On:On,vm1:On:On;", output);
-        Assert.Contains("gwFailed=True;afterGwFail=29", output);
+        Assert.Contains("first=29;second=29;removed=29", output);
+        Assert.Contains("intact=True;gwDrift=False;extra=False;guardOff=False", output);
+        Assert.Contains("gwFailed=True;afterGwFail=29;getFailed=True;rmFailed=True;midFailed=True;afterMidFail=4", output);
     }
 
     [Fact]
-    public void CoreNetVerbHandlesQueryOffOnOfflineSavedAndAclFailureRollback()
+    public void CoreNetVerbEnforcesZeroWindowInvariantMultiNicSafetyStatesAndOwnership()
     {
+        var netPath = Path.Combine(Ps.Scripts, "network.ps1").Replace("'", "''");
         var corePath = Path.Combine(Ps.Scripts, "vmlab-core.ps1").Replace("'", "''");
         var dir = Directory.CreateTempSubdirectory("vmlab-net-").FullName;
         try
         {
             var r = new Dictionary<string, string>();
-            foreach (var key in new[] { "qOn", "qOff", "qNoNic", "unowned", "offLive", "offAlready", "offSaved", "onFromDisc", "onAlready", "onSaved", "onOfflineRun", "onOfflineOff", "failOfflineOff", "failDisc", "failAlready" })
+            foreach (var key in new[]
+            {
+                "qOn", "qOff", "qNoNic", "invalidState", "wmiGetNicFail",
+                "unownedQuery", "unownedOff", "adminOff", "nonVmlabAdmin",
+                "offLive", "offAlready", "offSaved",
+                "onFromDisc", "onIdempotentIntact", "onDriftedLive", "onSaved",
+                "onOfflineRun", "onOfflineOff", "offOfflineRun",
+                "pausedOff", "pausedOn", "stoppedOff", "stoppedOn",
+                "disallowedState", "settledPollOff",
+                "multiNicOn", "multiNicAclFail", "multiNicConnectFail",
+            })
                 r[key] = Path.Combine(dir, $"{key}.json");
 
             var code = $$"""
                 $ErrorActionPreference = 'Stop'
+                . '{{netPath}}'
                 $ast = [Management.Automation.Language.Parser]::ParseFile('{{corePath}}', [ref]$null, [ref]$null)
                 foreach ($fn in 'Clear-VmCache','Test-Owner','Test-UserVmlabVm','Wait-VmSettled','Done','Invoke-Request') {
                   . ([scriptblock]::Create($ast.Find({ param($a) $a -is [Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq $fn }, $true).Extent.Text))
@@ -215,69 +310,149 @@ public class NetTests
                   $script:imageInfo = @{}
                 }
 
+                $script:gw = '172.25.0.1'
                 $script:vms = @{
-                  online     = [pscustomobject]@{ Id = [guid]::NewGuid(); Name = 'online';     Notes = 'vmlab;S-1-5-21-1'; State = 'Running'; Uptime = [TimeSpan]::FromMinutes(5) }
-                  disc       = [pscustomobject]@{ Id = [guid]::NewGuid(); Name = 'disc';       Notes = 'vmlab;S-1-5-21-1'; State = 'Running'; Uptime = [TimeSpan]::FromMinutes(5) }
-                  savedConn  = [pscustomobject]@{ Id = [guid]::NewGuid(); Name = 'savedConn';  Notes = 'vmlab;S-1-5-21-1'; State = 'Saved';   Uptime = [TimeSpan]::Zero }
-                  offRun     = [pscustomobject]@{ Id = [guid]::NewGuid(); Name = 'offRun';     Notes = 'vmlab;S-1-5-21-1'; State = 'Running'; Uptime = [TimeSpan]::FromMinutes(2) }
-                  offStopped = [pscustomobject]@{ Id = [guid]::NewGuid(); Name = 'offStopped'; Notes = 'vmlab;S-1-5-21-1'; State = 'Off';     Uptime = [TimeSpan]::Zero }
-                  otherUser  = [pscustomobject]@{ Id = [guid]::NewGuid(); Name = 'otherUser';  Notes = 'vmlab;S-1-5-21-9'; State = 'Running'; Uptime = [TimeSpan]::FromMinutes(1) }
+                  online     = [pscustomobject]@{ Id = [guid]::NewGuid(); Name = 'online';     Notes = 'vmlab;S-1-5-21-1'; State = 'Running';  Uptime = [TimeSpan]::FromMinutes(5) }
+                  disc       = [pscustomobject]@{ Id = [guid]::NewGuid(); Name = 'disc';       Notes = 'vmlab;S-1-5-21-1'; State = 'Running';  Uptime = [TimeSpan]::FromMinutes(5) }
+                  savedConn  = [pscustomobject]@{ Id = [guid]::NewGuid(); Name = 'savedConn';  Notes = 'vmlab;S-1-5-21-1'; State = 'Saved';    Uptime = [TimeSpan]::Zero }
+                  offRun     = [pscustomobject]@{ Id = [guid]::NewGuid(); Name = 'offRun';     Notes = 'vmlab;S-1-5-21-1'; State = 'Running';  Uptime = [TimeSpan]::FromMinutes(2) }
+                  offStopped = [pscustomobject]@{ Id = [guid]::NewGuid(); Name = 'offStopped'; Notes = 'vmlab;S-1-5-21-1'; State = 'Off';      Uptime = [TimeSpan]::Zero }
+                  pausedVm   = [pscustomobject]@{ Id = [guid]::NewGuid(); Name = 'pausedVm';   Notes = 'vmlab;S-1-5-21-1'; State = 'Paused';   Uptime = [TimeSpan]::FromMinutes(3) }
+                  stoppedNic = [pscustomobject]@{ Id = [guid]::NewGuid(); Name = 'stoppedNic'; Notes = 'vmlab;S-1-5-21-1'; State = 'Off';      Uptime = [TimeSpan]::Zero }
+                  badState   = [pscustomobject]@{ Id = [guid]::NewGuid(); Name = 'badState';   Notes = 'vmlab;S-1-5-21-1'; State = 'Other';    Uptime = [TimeSpan]::Zero }
+                  settling   = [pscustomobject]@{ Id = [guid]::NewGuid(); Name = 'settling';   Notes = 'vmlab;S-1-5-21-1'; State = 'Starting'; Uptime = [TimeSpan]::Zero }
+                  multi      = [pscustomobject]@{ Id = [guid]::NewGuid(); Name = 'multi';      Notes = 'vmlab;S-1-5-21-1'; State = 'Running';  Uptime = [TimeSpan]::FromMinutes(4) }
+                  otherUser  = [pscustomobject]@{ Id = [guid]::NewGuid(); Name = 'otherUser';  Notes = 'vmlab;S-1-5-21-9'; State = 'Running';  Uptime = [TimeSpan]::FromMinutes(1) }
+                  foreignVm  = [pscustomobject]@{ Id = [guid]::NewGuid(); Name = 'foreignVm';  Notes = 'user-created';     State = 'Running';  Uptime = [TimeSpan]::FromMinutes(1) }
                 }
                 $script:nics = @{
-                  online     = @([pscustomobject]@{ VMName = 'online';     SwitchName = 'Default Switch' })
-                  disc       = @([pscustomobject]@{ VMName = 'disc';       SwitchName = $null })
-                  savedConn  = @([pscustomobject]@{ VMName = 'savedConn';  SwitchName = 'Default Switch' })
+                  online     = @([pscustomobject]@{ VMName = 'online';     Id = 'n1'; SwitchName = 'Default Switch'; DhcpGuard = 'On';  RouterGuard = 'On' })
+                  disc       = @([pscustomobject]@{ VMName = 'disc';       Id = 'n1'; SwitchName = $null;            DhcpGuard = 'Off'; RouterGuard = 'Off' })
+                  savedConn  = @([pscustomobject]@{ VMName = 'savedConn';  Id = 'n1'; SwitchName = 'Default Switch'; DhcpGuard = 'On';  RouterGuard = 'On' })
                   offRun     = @()
                   offStopped = @()
-                  otherUser  = @([pscustomobject]@{ VMName = 'otherUser';  SwitchName = 'Default Switch' })
+                  pausedVm   = @([pscustomobject]@{ VMName = 'pausedVm';   Id = 'n1'; SwitchName = 'Default Switch'; DhcpGuard = 'On';  RouterGuard = 'On' })
+                  stoppedNic = @([pscustomobject]@{ VMName = 'stoppedNic'; Id = 'n1'; SwitchName = 'Default Switch'; DhcpGuard = 'On';  RouterGuard = 'On' })
+                  badState   = @([pscustomobject]@{ VMName = 'badState';   Id = 'n1'; SwitchName = 'Default Switch'; DhcpGuard = 'On';  RouterGuard = 'On' })
+                  settling   = @([pscustomobject]@{ VMName = 'settling';   Id = 'n1'; SwitchName = 'Default Switch'; DhcpGuard = 'On';  RouterGuard = 'On' })
+                  multi      = @(
+                    [pscustomobject]@{ VMName = 'multi'; Id = 'n1'; SwitchName = 'Default Switch'; DhcpGuard = 'On'; RouterGuard = 'On' }
+                    [pscustomobject]@{ VMName = 'multi'; Id = 'n2'; SwitchName = 'Corp Switch';    DhcpGuard = 'Off'; RouterGuard = 'Off' }
+                  )
+                  otherUser  = @([pscustomobject]@{ VMName = 'otherUser';  Id = 'n1'; SwitchName = 'Default Switch'; DhcpGuard = 'On';  RouterGuard = 'On' })
+                  foreignVm  = @([pscustomobject]@{ VMName = 'foreignVm';  Id = 'n1'; SwitchName = 'Default Switch'; DhcpGuard = 'On';  RouterGuard = 'On' })
                 }
+                $script:aclsByVm = @{}
+                foreach ($k in $script:vms.Keys) { $script:aclsByVm[$k] = New-Object System.Collections.Generic.List[object] }
 
                 $script:events = New-Object System.Collections.Generic.List[string]
-                $script:failAcl = $false
+                $script:violations = New-Object System.Collections.Generic.List[string]
+                $script:failGetNic = $false
+                $script:failAddAt = 0
+                $script:addCounter = 0
+                $script:failConnect = $false
+                $script:settlingPolls = 0
 
+                function Assert-AllNicsDisconnected([string]$vmName, [string]$op) {
+                  foreach ($n in @($script:nics[$vmName])) {
+                    if ($n.SwitchName) {
+                      $script:violations.Add("$op while $vmName/$($n.Id) connected to $($n.SwitchName)")
+                    }
+                  }
+                }
+
+                function Get-DefaultSwitchGateway { $script:gw }
                 function Get-VM {
                   param([string]$Name, $ErrorAction)
+                  if ($Name -eq 'settling') {
+                    $script:settlingPolls++
+                    # Poll 1 is Invoke-Request ownership check; Poll 2 is first Wait-VmSettled read ('Starting'); Poll 3 settles to 'Running'.
+                    if ($script:settlingPolls -ge 3) { $script:vms['settling'].State = 'Running' }
+                  }
                   if ($Name) { return $script:vms[$Name] }
                   @($script:vms.Values)
                 }
                 function Get-VMNetworkAdapter {
-                  param([string]$VMName, $ErrorAction)
+                  [CmdletBinding()]
+                  param([string]$VMName)
+                  if ($script:failGetNic) { throw 'simulated WMI Get-VMNetworkAdapter error' }
                   @($script:nics[$VMName])
                 }
+                function Get-VMNetworkAdapterExtendedAcl {
+                  [CmdletBinding()]
+                  param([string]$VMName)
+                  @($script:aclsByVm[$VMName].ToArray())
+                }
+                function Remove-VMNetworkAdapterExtendedAcl {
+                  [CmdletBinding()]
+                  param([Parameter(ValueFromPipeline)]$InputObject)
+                  process {
+                    if ($null -ne $InputObject) {
+                      Assert-AllNicsDisconnected $InputObject.VMName 'RemoveAcl'
+                      $null = $script:aclsByVm[$InputObject.VMName].Remove($InputObject)
+                    }
+                  }
+                }
+                function Set-VMNetworkAdapter {
+                  [CmdletBinding()]
+                  param([string]$VMName, $DhcpGuard, $RouterGuard)
+                  $script:events.Add("Guard:$VMName")
+                  foreach ($n in @($script:nics[$VMName])) {
+                    $n.DhcpGuard = $DhcpGuard
+                    $n.RouterGuard = $RouterGuard
+                  }
+                }
+                function Add-VMNetworkAdapterExtendedAcl {
+                  [CmdletBinding()]
+                  param([string]$VMName, $Action, $Direction, $RemoteIPAddress, $Protocol, $RemotePort, $Weight)
+                  Assert-AllNicsDisconnected $VMName 'AddAcl'
+                  $script:addCounter++
+                  if ($script:failAddAt -gt 0 -and $script:addCounter -eq $script:failAddAt) {
+                    throw 'simulated mid-loop ACL failure'
+                  }
+                  foreach ($ex in $script:aclsByVm[$VMName]) {
+                    if ($ex.Direction -eq $Direction -and $ex.Weight -eq $Weight) {
+                      throw "duplicate ACL $Direction/$Weight on $VMName"
+                    }
+                  }
+                  $script:aclsByVm[$VMName].Add([pscustomobject]@{
+                    VMName = $VMName; Action = $Action; Direction = $Direction;
+                    RemoteIPAddress = $RemoteIPAddress; LocalIPAddress = 'ANY';
+                    Protocol = $(if ($Protocol) { "$Protocol" } else { 'ANY' });
+                    RemotePort = $(if ($null -ne $RemotePort) { "$RemotePort" } else { 'ANY' });
+                    LocalPort = 'ANY'; Weight = $Weight
+                  })
+                }
                 function Disconnect-VMNetworkAdapter {
-                  param($VMNetworkAdapter, $ErrorAction)
-                  $script:events.Add("Disconnect:$($VMNetworkAdapter.VMName)")
+                  [CmdletBinding()]
+                  param($VMNetworkAdapter)
+                  $script:events.Add("Disconnect:$($VMNetworkAdapter.VMName)/$($VMNetworkAdapter.Id)")
                   $VMNetworkAdapter.SwitchName = $null
                 }
                 function Connect-VMNetworkAdapter {
-                  param($VMNetworkAdapter, [string]$SwitchName, $ErrorAction)
-                  $script:events.Add("Connect:$($VMNetworkAdapter.VMName):$SwitchName")
+                  [CmdletBinding()]
+                  param($VMNetworkAdapter, [string]$SwitchName)
+                  $script:events.Add("Connect:$($VMNetworkAdapter.VMName)/$($VMNetworkAdapter.Id):$SwitchName")
+                  if ($script:failConnect) { throw 'simulated Connect failure' }
                   $VMNetworkAdapter.SwitchName = $SwitchName
                 }
-                function Add-VMNetworkAdapter {
-                  param([string]$VMName, [string]$SwitchName, $ErrorAction)
-                  $script:events.Add("Add:$VMName`:$SwitchName")
-                  $n = [pscustomobject]@{ VMName = $VMName; SwitchName = $SwitchName }
-                  $script:nics[$VMName] = @($n)
-                  $n
-                }
-                function Remove-VMNetworkAdapter {
-                  param([string]$VMName, $ErrorAction)
-                  $script:events.Add("Remove:$VMName")
-                  $script:nics[$VMName] = @()
-                }
-                function Set-InternetOnly([string]$vmName) {
-                  $script:events.Add("Acl:$vmName")
-                  if ($script:failAcl) { throw 'simulated ACL failure' }
-                }
 
-                # 1. Query states
+                # 1. Queries, invalid -NetState guard, WMI Get-VMNetworkAdapter failure (M3), and ownership checks
                 Invoke-Request -Verb 'net' -Name 'online'    -Owner 'S-1-5-21-1' -Admin 'false' -Result '{{r["qOn"]}}'
                 Invoke-Request -Verb 'net' -Name 'disc'      -Owner 'S-1-5-21-1' -Admin 'false' -Result '{{r["qOff"]}}'
                 Invoke-Request -Verb 'net' -Name 'offRun'    -Owner 'S-1-5-21-1' -Admin 'false' -Result '{{r["qNoNic"]}}'
-                Invoke-Request -Verb 'net' -Name 'otherUser' -Owner 'S-1-5-21-1' -Admin 'false' -Result '{{r["unowned"]}}'
+                Invoke-Request -Verb 'net' -Name 'online'    -NetState 'bogus' -Owner 'S-1-5-21-1' -Admin 'false' -Result '{{r["invalidState"]}}'
 
-                # 2. Off on online VM, then idempotent off when already disconnected, then off on Saved VM
+                $script:failGetNic = $true
+                Invoke-Request -Verb 'net' -Name 'online' -NetState 'off' -Owner 'S-1-5-21-1' -Admin 'false' -Result '{{r["wmiGetNicFail"]}}'
+                $script:failGetNic = $false
+
+                Invoke-Request -Verb 'net' -Name 'otherUser' -Owner 'S-1-5-21-1' -Admin 'false' -Result '{{r["unownedQuery"]}}'
+                Invoke-Request -Verb 'net' -Name 'otherUser' -NetState 'off' -Owner 'S-1-5-21-1' -Admin 'false' -Result '{{r["unownedOff"]}}'
+                Invoke-Request -Verb 'net' -Name 'otherUser' -NetState 'off' -Owner 'S-1-5-21-1' -Admin 'true'  -Result '{{r["adminOff"]}}'
+                Invoke-Request -Verb 'net' -Name 'foreignVm' -NetState 'off' -Owner 'S-1-5-21-1' -Admin 'true'  -Result '{{r["nonVmlabAdmin"]}}'
+
+                # 2. Off on online VM, idempotent off, and off on Saved VM (M5)
                 $script:events.Clear()
                 Invoke-Request -Verb 'net' -Name 'online' -NetState 'off' -Owner 'S-1-5-21-1' -Admin 'false' -Result '{{r["offLive"]}}'
                 $evOffLive = $script:events -join '|'
@@ -288,54 +463,72 @@ public class NetTests
 
                 Invoke-Request -Verb 'net' -Name 'savedConn' -NetState 'off' -Owner 'S-1-5-21-1' -Admin 'false' -Result '{{r["offSaved"]}}'
 
-                # 3. On on disconnected Running VM (must apply ACL BEFORE Connect!), then idempotent on when already connected, then on on Saved VM
+                # 3. H2: On from disconnected -> intact idempotent no-op -> drifted gateway live rebuild (disconnect first!)
                 $script:events.Clear()
                 Invoke-Request -Verb 'net' -Name 'disc' -NetState 'on' -Owner 'S-1-5-21-1' -Admin 'false' -Result '{{r["onFromDisc"]}}'
                 $evOnFromDisc = $script:events -join '|'
 
                 $script:events.Clear()
-                Invoke-Request -Verb 'net' -Name 'disc' -NetState 'on' -Owner 'S-1-5-21-1' -Admin 'false' -Result '{{r["onAlready"]}}'
-                $evOnAlready = $script:events -join '|'
+                Invoke-Request -Verb 'net' -Name 'disc' -NetState 'on' -Owner 'S-1-5-21-1' -Admin 'false' -Result '{{r["onIdempotentIntact"]}}'
+                $evOnIntact = $script:events -join '|'
+
+                # Gateway changes while VM is connected: net on must disconnect FIRST, rebuild ACLs offline, then reconnect.
+                $script:gw = '172.25.0.2'
+                $script:events.Clear()
+                Invoke-Request -Verb 'net' -Name 'disc' -NetState 'on' -Owner 'S-1-5-21-1' -Admin 'false' -Result '{{r["onDriftedLive"]}}'
+                $evOnDrifted = $script:events -join '|'
+                $script:gw = '172.25.0.1'
 
                 Invoke-Request -Verb 'net' -Name 'savedConn' -NetState 'on' -Owner 'S-1-5-21-1' -Admin 'false' -Result '{{r["onSaved"]}}'
 
-                # 4. On on --offline VM: running fails with stop guidance; stopped adds adapter + applies ACLs
-                Invoke-Request -Verb 'net' -Name 'offRun' -NetState 'on' -Owner 'S-1-5-21-1' -Admin 'false' -Result '{{r["onOfflineRun"]}}'
+                # 4. H1 + M4: --offline VM rejects net on (both Running and Off), accepts idempotent net off
+                Invoke-Request -Verb 'net' -Name 'offRun'     -NetState 'on'  -Owner 'S-1-5-21-1' -Admin 'false' -Result '{{r["onOfflineRun"]}}'
+                Invoke-Request -Verb 'net' -Name 'offStopped' -NetState 'on'  -Owner 'S-1-5-21-1' -Admin 'false' -Result '{{r["onOfflineOff"]}}'
+                Invoke-Request -Verb 'net' -Name 'offRun'     -NetState 'off' -Owner 'S-1-5-21-1' -Admin 'false' -Result '{{r["offOfflineRun"]}}'
 
+                # 5. M7: Paused, Off-with-NIC, disallowed state, and Wait-VmSettled polling
+                Invoke-Request -Verb 'net' -Name 'pausedVm'   -NetState 'off' -Owner 'S-1-5-21-1' -Admin 'false' -Result '{{r["pausedOff"]}}'
+                Invoke-Request -Verb 'net' -Name 'pausedVm'   -NetState 'on'  -Owner 'S-1-5-21-1' -Admin 'false' -Result '{{r["pausedOn"]}}'
+                Invoke-Request -Verb 'net' -Name 'stoppedNic' -NetState 'off' -Owner 'S-1-5-21-1' -Admin 'false' -Result '{{r["stoppedOff"]}}'
+                Invoke-Request -Verb 'net' -Name 'stoppedNic' -NetState 'on'  -Owner 'S-1-5-21-1' -Admin 'false' -Result '{{r["stoppedOn"]}}'
+                Invoke-Request -Verb 'net' -Name 'badState'   -NetState 'off' -Owner 'S-1-5-21-1' -Admin 'false' -Result '{{r["disallowedState"]}}'
+                Invoke-Request -Verb 'net' -Name 'settling'   -NetState 'off' -Owner 'S-1-5-21-1' -Admin 'false' -Result '{{r["settledPollOff"]}}'
+
+                # 6. M6: Multi-NIC disconnects extra adapter + primary before ACLs, connects only primary; rollback disconnects ALL NICs
                 $script:events.Clear()
-                Invoke-Request -Verb 'net' -Name 'offStopped' -NetState 'on' -Owner 'S-1-5-21-1' -Admin 'false' -Result '{{r["onOfflineOff"]}}'
-                $evOnOfflineOff = $script:events -join '|'
+                Invoke-Request -Verb 'net' -Name 'multi' -NetState 'on' -Owner 'S-1-5-21-1' -Admin 'false' -Result '{{r["multiNicOn"]}}'
+                $evMultiOn = "$($script:events -join '|')#n1=$($script:nics['multi'][0].SwitchName)#n2=$($script:nics['multi'][1].SwitchName)"
 
-                # 5. ACL failure safety: never leave an unprotected adapter or connection
-                $script:failAcl = $true
-
-                # 5a. --offline Off VM rolls back added adapter
-                $script:nics['offStopped'] = @()
+                # Mid-loop ACL failure on multi-NIC VM leaves both NICs disconnected
+                $script:nics['multi'][0].SwitchName = 'Default Switch'
+                $script:nics['multi'][1].SwitchName = 'Corp Switch'
+                $script:addCounter = 0
+                $script:failAddAt = 10
                 $script:events.Clear()
-                Invoke-Request -Verb 'net' -Name 'offStopped' -NetState 'on' -Owner 'S-1-5-21-1' -Admin 'false' -Result '{{r["failOfflineOff"]}}'
-                $evFailOfflineOff = "$($script:events -join '|')#nics=$($script:nics['offStopped'].Count)"
+                Invoke-Request -Verb 'net' -Name 'multi' -NetState 'on' -Owner 'S-1-5-21-1' -Admin 'false' -Result '{{r["multiNicAclFail"]}}'
+                $script:failAddAt = 0
+                $evMultiAclFail = "$($script:events -join '|')#n1=$($script:nics['multi'][0].SwitchName)#n2=$($script:nics['multi'][1].SwitchName)"
 
-                # 5b. Disconnected Running VM never calls Connect-VMNetworkAdapter when ACL fails
-                $script:nics['disc'][0].SwitchName = $null
+                # Connect failure after Set-InternetOnly leaves both NICs disconnected
+                $script:nics['multi'][0].SwitchName = 'Default Switch'
+                $script:nics['multi'][1].SwitchName = 'Corp Switch'
+                $script:failConnect = $true
                 $script:events.Clear()
-                Invoke-Request -Verb 'net' -Name 'disc' -NetState 'on' -Owner 'S-1-5-21-1' -Admin 'false' -Result '{{r["failDisc"]}}'
-                $evFailDisc = "$($script:events -join '|')#sw=$($script:nics['disc'][0].SwitchName)"
-
-                # 5c. Already-connected Running VM disconnects when ACL refresh fails
-                $script:nics['online'][0].SwitchName = 'Default Switch'
-                $script:events.Clear()
-                Invoke-Request -Verb 'net' -Name 'online' -NetState 'on' -Owner 'S-1-5-21-1' -Admin 'false' -Result '{{r["failAlready"]}}'
-                $evFailAlready = "$($script:events -join '|')#sw=$($script:nics['online'][0].SwitchName)"
+                Invoke-Request -Verb 'net' -Name 'multi' -NetState 'on' -Owner 'S-1-5-21-1' -Admin 'false' -Result '{{r["multiNicConnectFail"]}}'
+                $script:failConnect = $false
+                $evMultiConnectFail = "$($script:events -join '|')#n1=$($script:nics['multi'][0].SwitchName)#n2=$($script:nics['multi'][1].SwitchName)"
 
                 @(
+                  "violations=$($script:violations -join ';')"
+                  "settlingPolls=$($script:settlingPolls)"
                   "offLive=$evOffLive"
                   "offAlready=$evOffAlready"
                   "onFromDisc=$evOnFromDisc"
-                  "onAlready=$evOnAlready"
-                  "onOfflineOff=$evOnOfflineOff"
-                  "failOfflineOff=$evFailOfflineOff"
-                  "failDisc=$evFailDisc"
-                  "failAlready=$evFailAlready"
+                  "onIntact=$evOnIntact"
+                  "onDrifted=$evOnDrifted"
+                  "multiOn=$evMultiOn"
+                  "multiAclFail=$evMultiAclFail"
+                  "multiConnectFail=$evMultiConnectFail"
                 ) -join "`n"
                 """;
 
@@ -344,55 +537,88 @@ public class NetTests
 
             JsonObject Read(string k) => JsonNode.Parse(File.ReadAllText(r[k]))!.AsObject();
 
+            // Strict H2 invariant: ZERO ACL Remove/Add calls while ANY NIC is connected.
+            Assert.Equal("", lines["violations"]);
+
+            // Queries, invalid state guard, WMI failure
             Assert.True(Read("qOn")["ok"]!.GetValue<bool>());
             Assert.Equal("on", Read("qOn")["state"]?.GetValue<string>());
             Assert.Equal("off", Read("qOff")["state"]?.GetValue<string>());
             Assert.Equal("off", Read("qNoNic")["state"]?.GetValue<string>());
+            Assert.False(Read("invalidState")["ok"]!.GetValue<bool>());
+            Assert.Contains("invalid network state", Read("invalidState")["error"]?.GetValue<string>());
+            Assert.False(Read("wmiGetNicFail")["ok"]!.GetValue<bool>());
+            Assert.Contains("simulated WMI Get-VMNetworkAdapter error", Read("wmiGetNicFail")["error"]?.GetValue<string>());
 
-            Assert.False(Read("unowned")["ok"]!.GetValue<bool>());
-            Assert.Contains("no VM named 'otherUser'", Read("unowned")["error"]?.GetValue<string>());
+            // Ownership: non-owner denied (query + mutate), admin allowed on vmlab VM, admin denied on non-vmlab VM
+            Assert.False(Read("unownedQuery")["ok"]!.GetValue<bool>());
+            Assert.False(Read("unownedOff")["ok"]!.GetValue<bool>());
+            Assert.True(Read("adminOff")["ok"]!.GetValue<bool>());
+            Assert.Equal("off", Read("adminOff")["state"]?.GetValue<string>());
+            Assert.False(Read("nonVmlabAdmin")["ok"]!.GetValue<bool>());
 
+            // Live off, idempotent off, Saved off (M5: never directs to vmlab stop)
             Assert.True(Read("offLive")["ok"]!.GetValue<bool>());
             Assert.Equal("off", Read("offLive")["state"]?.GetValue<string>());
-            Assert.Equal("Disconnect:online", lines["offLive"]);
+            Assert.Equal("Disconnect:online/n1", lines["offLive"]);
 
             Assert.True(Read("offAlready")["ok"]!.GetValue<bool>());
             Assert.Equal("off", Read("offAlready")["state"]?.GetValue<string>());
             Assert.Equal("", lines["offAlready"]);
 
             Assert.False(Read("offSaved")["ok"]!.GetValue<bool>());
-            Assert.Contains("Start or stop savedConn first", Read("offSaved")["error"]?.GetValue<string>());
+            Assert.Contains("vmlab start savedConn", Read("offSaved")["error"]?.GetValue<string>());
+            Assert.DoesNotContain("vmlab stop", Read("offSaved")["error"]?.GetValue<string>());
 
-            // Critical security ordering: Set-InternetOnly MUST happen before Connect-VMNetworkAdapter.
+            // H2: Disconnected -> on applies ACLs before Connect; already-intact on is a no-op; drifted gateway disconnects first
             Assert.True(Read("onFromDisc")["ok"]!.GetValue<bool>());
             Assert.Equal("on", Read("onFromDisc")["state"]?.GetValue<string>());
-            Assert.Equal("Acl:disc|Connect:disc:Default Switch", lines["onFromDisc"]);
+            Assert.Equal("Guard:disc|Connect:disc/n1:Default Switch", lines["onFromDisc"]);
 
-            Assert.True(Read("onAlready")["ok"]!.GetValue<bool>());
-            Assert.Equal("on", Read("onAlready")["state"]?.GetValue<string>());
-            Assert.Equal("Acl:disc", lines["onAlready"]);
+            Assert.True(Read("onIdempotentIntact")["ok"]!.GetValue<bool>());
+            Assert.Equal("on", Read("onIdempotentIntact")["state"]?.GetValue<string>());
+            Assert.Equal("", lines["onIntact"]);
+
+            Assert.True(Read("onDriftedLive")["ok"]!.GetValue<bool>());
+            Assert.Equal("on", Read("onDriftedLive")["state"]?.GetValue<string>());
+            Assert.Equal("Disconnect:disc/n1|Guard:disc|Connect:disc/n1:Default Switch", lines["onDrifted"]);
 
             Assert.False(Read("onSaved")["ok"]!.GetValue<bool>());
-            Assert.Contains("Start or stop savedConn first", Read("onSaved")["error"]?.GetValue<string>());
+            Assert.Contains("vmlab start savedConn", Read("onSaved")["error"]?.GetValue<string>());
+            Assert.DoesNotContain("vmlab stop", Read("onSaved")["error"]?.GetValue<string>());
 
-            Assert.False(Read("onOfflineRun")["ok"]!.GetValue<bool>());
-            Assert.Contains("created with --offline", Read("onOfflineRun")["error"]?.GetValue<string>());
-            Assert.Contains("vmlab stop offRun", Read("onOfflineRun")["error"]?.GetValue<string>());
+            // H1 + M4: --offline VMs reject net on (running or stopped) with clear guidance, accept idempotent net off
+            foreach (var k in new[] { "onOfflineRun", "onOfflineOff" })
+            {
+                Assert.False(Read(k)["ok"]!.GetValue<bool>());
+                Assert.Contains("created with --offline and has no network adapter", Read(k)["error"]?.GetValue<string>());
+                Assert.Contains("vmlab new", Read(k)["error"]?.GetValue<string>());
+                Assert.Contains("vmlab net <vm> off", Read(k)["error"]?.GetValue<string>());
+            }
+            Assert.True(Read("offOfflineRun")["ok"]!.GetValue<bool>());
+            Assert.Equal("off", Read("offOfflineRun")["state"]?.GetValue<string>());
 
-            Assert.True(Read("onOfflineOff")["ok"]!.GetValue<bool>());
-            Assert.Equal("on", Read("onOfflineOff")["state"]?.GetValue<string>());
-            Assert.Equal("Add:offStopped:Default Switch|Acl:offStopped", lines["onOfflineOff"]);
+            // M7: Paused, Off-with-NIC, disallowed state, Wait-VmSettled polling
+            Assert.True(Read("pausedOff")["ok"]!.GetValue<bool>());
+            Assert.True(Read("pausedOn")["ok"]!.GetValue<bool>());
+            Assert.True(Read("stoppedOff")["ok"]!.GetValue<bool>());
+            Assert.True(Read("stoppedOn")["ok"]!.GetValue<bool>());
+            Assert.False(Read("disallowedState")["ok"]!.GetValue<bool>());
+            Assert.Contains("in state 'Other'", Read("disallowedState")["error"]?.GetValue<string>());
+            Assert.True(Read("settledPollOff")["ok"]!.GetValue<bool>());
+            Assert.True(int.Parse(lines["settlingPolls"]) >= 3);
 
-            // Fail-closed rollback checks:
-            Assert.False(Read("failOfflineOff")["ok"]!.GetValue<bool>());
-            Assert.Equal("Add:offStopped:Default Switch|Acl:offStopped|Remove:offStopped#nics=0", lines["failOfflineOff"]);
+            // M6: Multi-NIC disconnects extra NIC + primary before ACLs, connects only primary; failures disconnect ALL NICs
+            Assert.True(Read("multiNicOn")["ok"]!.GetValue<bool>());
+            Assert.Equal("Disconnect:multi/n2|Disconnect:multi/n1|Guard:multi|Connect:multi/n1:Default Switch#n1=Default Switch#n2=", lines["multiOn"]);
 
-            Assert.False(Read("failDisc")["ok"]!.GetValue<bool>());
-            Assert.DoesNotContain("Connect:", lines["failDisc"]);
-            Assert.EndsWith("#sw=", lines["failDisc"]);
+            Assert.False(Read("multiNicAclFail")["ok"]!.GetValue<bool>());
+            Assert.Contains("simulated mid-loop ACL failure", Read("multiNicAclFail")["error"]?.GetValue<string>());
+            Assert.EndsWith("#n1=#n2=", lines["multiAclFail"]);
 
-            Assert.False(Read("failAlready")["ok"]!.GetValue<bool>());
-            Assert.Equal("Acl:online|Disconnect:online#sw=", lines["failAlready"]);
+            Assert.False(Read("multiNicConnectFail")["ok"]!.GetValue<bool>());
+            Assert.Contains("simulated Connect failure", Read("multiNicConnectFail")["error"]?.GetValue<string>());
+            Assert.EndsWith("#n1=#n2=", lines["multiConnectFail"]);
         }
         finally { try { Directory.Delete(dir, true); } catch { } }
     }

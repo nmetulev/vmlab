@@ -2312,7 +2312,7 @@ try {
       if ($NetState -and $NetState -notin 'on', 'off') {
         throw "invalid network state '$NetState' (expected 'on' or 'off')"
       }
-      $nics = @(Get-VMNetworkAdapter -VMName $Name -ErrorAction SilentlyContinue | Where-Object { $_ })
+      $nics = @(Get-VMNetworkAdapter -VMName $Name -ErrorAction Stop | Where-Object { $_ })
       $nic = $nics | Select-Object -First 1
       if (-not $NetState) {
         $connected = @($nics | Where-Object { $_.SwitchName }).Count -gt 0
@@ -2325,49 +2325,49 @@ try {
           Done @{ name = $Name; state = 'off' }
           return
         }
-        $st = if (Get-Command Wait-VmSettled -ErrorAction SilentlyContinue) { Wait-VmSettled $Name 30 } else { $vm.State.ToString() }
-        if ($st -eq 'Saved') {
-          throw "can't change network while VM '$Name' is sleeping (saved state). Start or stop $Name first (for example: vmlab start $Name)."
-        }
-        if ($st -notin 'Running', 'Off', 'Paused') {
-          throw "can't change network while VM '$Name' is in state '$st'"
-        }
+      }
+      if ($NetState -eq 'on' -and -not $nic) {
+        throw "$Name was created with --offline and has no network adapter. Create a standard VM with 'vmlab new' and use 'vmlab net <vm> off' if you want to toggle networking."
+      }
+      $st = if (Get-Command Wait-VmSettled -ErrorAction SilentlyContinue) { Wait-VmSettled $Name 30 } else { $vm.State.ToString() }
+      if ($st -eq 'Saved') {
+        throw "can't change network while VM '$Name' is sleeping (saved state). Wake it first with 'vmlab start $Name'."
+      }
+      if ($st -notin 'Running', 'Off', 'Paused') {
+        throw "can't change network while VM '$Name' is in state '$st'"
+      }
+      if ($NetState -eq 'off') {
         foreach ($n in $connectedNics) {
           Disconnect-VMNetworkAdapter -VMNetworkAdapter $n -ErrorAction Stop
         }
         Done @{ name = $Name; state = 'off' }
         return
       }
-      $st = if (Get-Command Wait-VmSettled -ErrorAction SilentlyContinue) { Wait-VmSettled $Name 30 } else { $vm.State.ToString() }
-      if (-not $nic) {
-        if ($st -ne 'Off') {
-          throw "$Name was created with --offline and has no network adapter. Stop it first with 'vmlab stop $Name', then run 'vmlab net $Name on'."
+      # Disconnect any extra adapters first so only the primary adapter can ever stay connected.
+      foreach ($extra in @($nics | Select-Object -Skip 1)) {
+        if ($extra.SwitchName) {
+          Disconnect-VMNetworkAdapter -VMNetworkAdapter $extra -ErrorAction Stop
         }
-        # VM is Off so no traffic can pass while adding the adapter; remove it if applying ACLs fails.
-        Add-VMNetworkAdapter -VMName $Name -SwitchName 'Default Switch' -ErrorAction Stop | Out-Null
-        try {
-          Set-InternetOnly $Name
-        } catch {
-          try { Remove-VMNetworkAdapter -VMName $Name -ErrorAction SilentlyContinue } catch { }
-          throw
-        }
+      }
+      # If the single primary adapter is already on Default Switch with intact internet-only ACLs,
+      # return idempotently without stripping live ACLs.
+      if ($nics.Count -eq 1 -and $nic.SwitchName -eq 'Default Switch' -and (Test-InternetOnly $Name $nic)) {
         Done @{ name = $Name; state = 'on' }
         return
       }
-      if ($st -eq 'Saved') {
-        throw "can't change network while VM '$Name' is sleeping (saved state). Start or stop $Name first (for example: vmlab start $Name)."
-      }
-      if ($st -notin 'Running', 'Off', 'Paused') {
-        throw "can't change network while VM '$Name' is in state '$st'"
-      }
       try {
-        # Apply internet-only ACLs before connecting so a running VM never has an unprotected window.
-        Set-InternetOnly $Name
-        if ($nic.SwitchName -ne 'Default Switch') {
-          Connect-VMNetworkAdapter -VMNetworkAdapter $nic -SwitchName 'Default Switch' -ErrorAction Stop
+        # Never mutate ACLs on a connected port: disconnect every adapter first, apply ACLs offline, then connect.
+        foreach ($n in $nics) {
+          if ($n.SwitchName) {
+            Disconnect-VMNetworkAdapter -VMNetworkAdapter $n -ErrorAction Stop
+          }
         }
+        Set-InternetOnly $Name
+        Connect-VMNetworkAdapter -VMNetworkAdapter $nic -SwitchName 'Default Switch' -ErrorAction Stop
       } catch {
-        try { Disconnect-VMNetworkAdapter -VMNetworkAdapter $nic -ErrorAction SilentlyContinue } catch { }
+        foreach ($n in $nics) {
+          try { Disconnect-VMNetworkAdapter -VMNetworkAdapter $n -ErrorAction SilentlyContinue } catch { }
+        }
         throw
       }
       Done @{ name = $Name; state = 'on' }

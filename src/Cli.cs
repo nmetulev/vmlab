@@ -413,14 +413,16 @@ static class Cli
         return json;
     }
 
-    static string[] ParsePositional(string[] a, int start, int count, string firstExpected, string usage)
+    static string[] ParsePositional(string[] a, int start, int count, string firstExpected, string usage, int? maxCount = null)
     {
         if (a.Length > start && a[start].StartsWith('-'))
             throw new ArgumentException($"unknown option '{a[start]}' (expected {firstExpected}). {usage}");
         for (int i = start + 1; i < a.Length; i++)
             if (a[i].StartsWith('-'))
                 throw new ArgumentException($"unknown option '{a[i]}'. {usage}");
-        if (a.Length - start != count)
+        var n = a.Length - start;
+        var max = maxCount ?? count;
+        if (n < count || n > max)
             throw new ArgumentException(usage);
         return a[start..];
     }
@@ -431,16 +433,13 @@ static class Cli
     internal static JsonObject ParseNetArgs(string[] a)
     {
         const string usage = "usage: vmlab net <vm> [on|off]";
-        if (a.Length < 2) throw new ArgumentException(usage);
-        if (a[1].StartsWith('-')) throw new ArgumentException($"unknown option '{a[1]}' (expected a VM name). {usage}");
-        if (a.Length > 3) throw new ArgumentException(usage);
-        var req = new JsonObject { ["verb"] = "net", ["name"] = a[1] };
-        if (a.Length == 3)
+        var p = ParsePositional(a, 1, 1, "a VM name", usage, maxCount: 2);
+        var req = new JsonObject { ["verb"] = "net", ["name"] = p[0] };
+        if (p.Length == 2)
         {
-            if (a[2].StartsWith('-')) throw new ArgumentException($"unknown option '{a[2]}'. {usage}");
-            var state = a[2].ToLowerInvariant();
+            var state = p[1].ToLowerInvariant();
             if (state is not ("on" or "off"))
-                throw new ArgumentException($"invalid state '{a[2]}'. {usage}");
+                throw new ArgumentException($"invalid state '{p[1]}'. {usage}");
             req["state"] = state;
         }
         return req;
