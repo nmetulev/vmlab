@@ -151,6 +151,14 @@ public class Images
             var afterReplace = Enrich();
             Assert.NotEqual(legacyId1, afterReplace[0]!["id"]!.GetValue<string>());
             Assert.Equal("2026-04-02T09:10:11Z", afterReplace[0]!["created"]!.GetValue<string>());
+
+            // Entries removed concurrently from config.json are dropped cleanly instead of throwing.
+            var withRemoved = new JsonArray(
+                new JsonObject { ["name"] = "legacy", ["sizeGB"] = 1.0, ["vms"] = 0, ["exists"] = true },
+                new JsonObject { ["name"] = "removed-concurrently", ["sizeGB"] = 1.0, ["vms"] = 0, ["exists"] = false });
+            PipeServer.EnrichImagesResponse(withRemoved, cfg, imagesDir: dir);
+            var remaining = Assert.Single(withRemoved)!.AsObject();
+            Assert.Equal("legacy", remaining["name"]!.GetValue<string>());
         }
         finally { DeleteDirForce(dir); }
     }
@@ -158,6 +166,7 @@ public class Images
     [Fact]
     public void RebuildAndImageSaveAssignDistinctIdsAndValidUtcCreated()
     {
+        const string oldCreated = "2020-01-01T00:00:00Z";
         var dir = Directory.CreateTempSubdirectory("vmlab-img-rebuild-id-").FullName;
         var cfgPath = Path.Combine(dir, "config.json");
         try
@@ -181,13 +190,16 @@ public class Images
             Assert.False(string.IsNullOrWhiteSpace(id1));
             Assert.Matches(@"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$", created1);
 
-            // Force rebuild under the same name MUST assign a new Id even if caller reuses the old ImageInfo.
+            // Seed an earlier Created timestamp before --force rebuild to prove Created refreshes.
+            var seededBeforeForce = Config.Update(cfgPath, c => c.Images["default"].Created = oldCreated);
+
+            // Force rebuild under the same name MUST assign a new Id and refreshed Created even if caller reuses the old ImageInfo.
             var staged2 = Path.Combine(dir, ".default.tmp2.vhdx");
             File.WriteAllText(staged2, "v2");
             var cfg2 = ImageBuilder.SwapImage(
                 "default",
                 staged2,
-                cfg1.Image("default") with { File = "default.vhdx" },
+                seededBeforeForce.Image("default") with { File = "default.vhdx" },
                 force: true,
                 allowReplace: true,
                 callerSid: "S-1-5-21-1",
@@ -203,13 +215,43 @@ public class Images
             var created2 = cfg2.Image("default").Created;
             Assert.False(string.IsNullOrWhiteSpace(id2));
             Assert.NotEqual(id1, id2);
+            Assert.NotEqual(oldCreated, created2);
             Assert.Matches(@"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$", created2);
 
-            // image save assigns a fresh Id distinct from the source image and a valid UTC Created timestamp.
-            PipeServer.RecordSavedImage(cfg2, "default", "saved-copy", "saved-copy.vhdx", "S-1-5-21-1");
-            var saved = cfg2.Image("saved-copy");
+            // Missing-file repair (force: false, allowReplace: true) also assigns a fresh Id and refreshed Created.
+            var seededBeforeRepair = Config.Update(cfgPath, c => c.Images["default"].Created = oldCreated);
+            var staged3 = Path.Combine(dir, ".default.tmp3.vhdx");
+            File.WriteAllText(staged3, "v3");
+            var cfg3 = ImageBuilder.SwapImage(
+                "default",
+                staged3,
+                seededBeforeRepair.Image("default") with { File = "default.vhdx" },
+                force: false,
+                allowReplace: true,
+                callerSid: "S-1-5-21-1",
+                isAdmin: true,
+                imagesDir: dir,
+                loadConfig: () => Config.Load(cfgPath),
+                updateConfig: change => Config.Update(cfgPath, change),
+                getVmlabVms: _ => [],
+                getStandbyVms: _ => [],
+                fileExists: _ => false,
+                getCreatingVms: _ => []);
+
+            var id3 = cfg3.Image("default").Id;
+            var created3 = cfg3.Image("default").Created;
+            Assert.False(string.IsNullOrWhiteSpace(id3));
+            Assert.NotEqual(id2, id3);
+            Assert.NotEqual(oldCreated, created3);
+            Assert.Matches(@"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$", created3);
+
+            // image save assigns a fresh Id and refreshed UTC Created distinct from the source image.
+            cfg3.Images["default"].Created = oldCreated;
+            PipeServer.RecordSavedImage(cfg3, "default", "saved-copy", "saved-copy.vhdx", "S-1-5-21-1");
+            var saved = cfg3.Image("saved-copy");
             Assert.False(string.IsNullOrWhiteSpace(saved.Id));
-            Assert.NotEqual(id2, saved.Id);
+            Assert.NotEqual(id3, saved.Id);
+            Assert.NotEqual(oldCreated, saved.Created);
             Assert.Matches(@"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$", saved.Created);
         }
         finally { DeleteDirForce(dir); }
@@ -1274,6 +1316,7 @@ public class Images
         // H1 regression test: racing EnterExclusive cancellation against concurrent EnterRequestAsync must never AB-BA deadlock.
         Assert.True(PipeServer.NeedsSwapGate("new"));
         Assert.True(PipeServer.NeedsSwapGate("reset"));
+        Assert.True(PipeServer.NeedsSwapGate("images"));
         Assert.True(PipeServer.NeedsSwapGate("image-save"));
         Assert.True(PipeServer.NeedsSwapGate("image-rm"));
         Assert.True(PipeServer.NeedsSwapGate("image-default"));

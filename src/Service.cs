@@ -63,7 +63,7 @@ sealed partial class PipeServer : BackgroundService
     }
     internal static readonly TimeSpan ImageBuildTimeout = TimeSpan.FromHours(2);
     internal static readonly TimeSpan PreFlightVmLookupTimeout = TimeSpan.FromSeconds(10);
-    internal static bool NeedsSwapGate(string verb) => verb is "new" or "reset" or "image-save" or "image-rm" or "image-default";
+    internal static bool NeedsSwapGate(string verb) => verb is "new" or "reset" or "images" or "image-save" or "image-rm" or "image-default";
     internal SwapGate ImageSwapGate => _swapGate;
     readonly ConcurrentDictionary<string, SemaphoreSlim> _vmLocks = new(StringComparer.OrdinalIgnoreCase);
     readonly ConcurrentDictionary<string, int> _vmGen = new(StringComparer.OrdinalIgnoreCase);
@@ -540,10 +540,15 @@ sealed partial class PipeServer : BackgroundService
 
     internal static void EnrichImagesResponse(JsonArray images, Config c, string? imagesDir = null)
     {
-        foreach (var i in images)
+        for (int idx = images.Count - 1; idx >= 0; idx--)
         {
-            var name = i!["name"]!.GetValue<string>();
-            var info = c.Image(name);
+            var i = images[idx]!.AsObject();
+            var name = i["name"]!.GetValue<string>();
+            if (!c.Images.TryGetValue(name, out var info))
+            {
+                images.RemoveAt(idx);
+                continue;
+            }
             var (id, created) = ImageInfo.ResolveMetadata(info, imagesDir);
             i["id"] = id;
             i["created"] = created;
