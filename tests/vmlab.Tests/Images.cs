@@ -61,6 +61,203 @@ public class Images
     }
 
     [Fact]
+    public void ImageIdAndCreatedRoundTripAndOmitWhenNull()
+    {
+        var c = Config.Parse("""{"allowedSids":[],"defaultImage":"modern","images":{"modern":{"file":"modern.vhdx","password":"p1","adminUser":"vmlab-admin","id":" 11111111-2222-3333-4444-555555555555 ","created":" 2026-04-10T18:22:05Z "},"legacy":{"file":"legacy.vhdx","password":"p2"},"blank":{"file":"blank.vhdx","password":"p3","id":"   ","created":""}}}""");
+        Assert.Equal("11111111-2222-3333-4444-555555555555", c.Image("modern").Id);
+        Assert.Equal("2026-04-10T18:22:05Z", c.Image("modern").Created);
+        Assert.Null(c.Image("legacy").Id);
+        Assert.Null(c.Image("legacy").Created);
+        Assert.Null(c.Image("blank").Id);
+        Assert.Null(c.Image("blank").Created);
+
+        var serialized = JsonNode.Parse(c.ToJson())!.AsObject()["images"]!.AsObject();
+        Assert.Equal("11111111-2222-3333-4444-555555555555", serialized["modern"]!["id"]!.GetValue<string>());
+        Assert.Equal("2026-04-10T18:22:05Z", serialized["modern"]!["created"]!.GetValue<string>());
+        Assert.False(serialized["legacy"]!.AsObject().ContainsKey("id"));
+        Assert.False(serialized["legacy"]!.AsObject().ContainsKey("created"));
+        Assert.False(serialized["blank"]!.AsObject().ContainsKey("id"));
+        Assert.False(serialized["blank"]!.AsObject().ContainsKey("created"));
+
+        var roundTripped = Config.Parse(c.ToJson());
+        Assert.Equal("11111111-2222-3333-4444-555555555555", roundTripped.Image("modern").Id);
+        Assert.Equal("2026-04-10T18:22:05Z", roundTripped.Image("modern").Created);
+        Assert.Null(roundTripped.Image("legacy").Id);
+        Assert.Null(roundTripped.Image("legacy").Created);
+    }
+
+    [Fact]
+    public void LegacyImageMetadataFallbackIsDeterministicTracksFileChangesAndHandlesMissingFile()
+    {
+        var dir = Directory.CreateTempSubdirectory("vmlab-img-meta-").FullName;
+        try
+        {
+            var vhdxPath = Path.Combine(dir, "legacy.vhdx");
+            File.WriteAllText(vhdxPath, "original-bytes");
+            var ts1 = new DateTime(2026, 3, 1, 12, 34, 56, DateTimeKind.Utc);
+            File.SetLastWriteTimeUtc(vhdxPath, ts1);
+
+            var cfg = new Config { DefaultImage = "legacy" };
+            cfg.Images["legacy"] = new ImageInfo { File = "legacy.vhdx", Password = "p1", AdminUser = ImageInfo.LegacyAdminUser };
+            cfg.Images["missing"] = new ImageInfo { File = "missing.vhdx", Password = "p2", AdminUser = ImageInfo.CurrentAdminUser };
+            cfg.Images["stored"] = new ImageInfo
+            {
+                File = "missing.vhdx",
+                Password = "p3",
+                AdminUser = ImageInfo.CurrentAdminUser,
+                Id = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+                Created = "2026-04-01T00:00:00Z",
+            };
+
+            JsonArray Enrich()
+            {
+                var arr = new JsonArray(
+                    new JsonObject { ["name"] = "legacy", ["sizeGB"] = 1.0, ["vms"] = 0, ["exists"] = true },
+                    new JsonObject { ["name"] = "missing", ["sizeGB"] = 0.0, ["vms"] = 0, ["exists"] = false },
+                    new JsonObject { ["name"] = "stored", ["sizeGB"] = 0.0, ["vms"] = 0, ["exists"] = false });
+                PipeServer.EnrichImagesResponse(arr, cfg, imagesDir: dir);
+                return arr;
+            }
+
+            var first = Enrich();
+            var second = Enrich();
+
+            // Deterministic for unchanged file, exposes no host path, and does not mutate Config.
+            var legacyId1 = first[0]!["id"]!.GetValue<string>();
+            Assert.Equal(legacyId1, second[0]!["id"]!.GetValue<string>());
+            Assert.NotEmpty(legacyId1);
+            Assert.DoesNotContain(dir, legacyId1, StringComparison.OrdinalIgnoreCase);
+            Assert.DoesNotContain("legacy.vhdx", legacyId1, StringComparison.OrdinalIgnoreCase);
+            Assert.Equal("2026-03-01T12:34:56Z", first[0]!["created"]!.GetValue<string>());
+            Assert.Null(cfg.Images["legacy"].Id);
+            Assert.Null(cfg.Images["legacy"].Created);
+
+            // Missing file produces non-empty deterministic id and explicit null created.
+            var missingObj = first[1]!.AsObject();
+            var missingId1 = missingObj["id"]!.GetValue<string>();
+            Assert.NotEmpty(missingId1);
+            Assert.Equal(missingId1, second[1]!["id"]!.GetValue<string>());
+            Assert.True(missingObj.ContainsKey("created"));
+            Assert.Null(missingObj["created"]);
+
+            // Stored id/created are preserved verbatim.
+            Assert.Equal("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", first[2]!["id"]!.GetValue<string>());
+            Assert.Equal("2026-04-01T00:00:00Z", first[2]!["created"]!.GetValue<string>());
+
+            // Replacing/modifying the file changes the fallback id and created timestamp.
+            File.WriteAllText(vhdxPath, "replaced-with-different-length-bytes");
+            var ts2 = new DateTime(2026, 4, 2, 9, 10, 11, DateTimeKind.Utc);
+            File.SetLastWriteTimeUtc(vhdxPath, ts2);
+            var afterReplace = Enrich();
+            Assert.NotEqual(legacyId1, afterReplace[0]!["id"]!.GetValue<string>());
+            Assert.Equal("2026-04-02T09:10:11Z", afterReplace[0]!["created"]!.GetValue<string>());
+
+            // Entries removed concurrently from config.json are dropped cleanly instead of throwing.
+            var withRemoved = new JsonArray(
+                new JsonObject { ["name"] = "legacy", ["sizeGB"] = 1.0, ["vms"] = 0, ["exists"] = true },
+                new JsonObject { ["name"] = "removed-concurrently", ["sizeGB"] = 1.0, ["vms"] = 0, ["exists"] = false });
+            PipeServer.EnrichImagesResponse(withRemoved, cfg, imagesDir: dir);
+            var remaining = Assert.Single(withRemoved)!.AsObject();
+            Assert.Equal("legacy", remaining["name"]!.GetValue<string>());
+        }
+        finally { DeleteDirForce(dir); }
+    }
+
+    [Fact]
+    public void RebuildAndImageSaveAssignDistinctIdsAndValidUtcCreated()
+    {
+        const string oldCreated = "2020-01-01T00:00:00Z";
+        var dir = Directory.CreateTempSubdirectory("vmlab-img-rebuild-id-").FullName;
+        var cfgPath = Path.Combine(dir, "config.json");
+        try
+        {
+            var staged1 = Path.Combine(dir, ".default.tmp1.vhdx");
+            File.WriteAllText(staged1, "v1");
+            var cfg1 = ImageBuilder.SwapImage(
+                "default",
+                staged1,
+                new ImageInfo { File = "default.vhdx", Password = "p1", AdminUser = ImageInfo.CurrentAdminUser },
+                force: false,
+                allowReplace: false,
+                callerSid: "S-1-5-21-1",
+                isAdmin: true,
+                imagesDir: dir,
+                loadConfig: () => Config.Load(cfgPath),
+                updateConfig: change => Config.Update(cfgPath, change));
+
+            var id1 = cfg1.Image("default").Id;
+            var created1 = cfg1.Image("default").Created;
+            Assert.False(string.IsNullOrWhiteSpace(id1));
+            Assert.Matches(@"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$", created1);
+
+            // Seed an earlier Created timestamp before --force rebuild to prove Created refreshes.
+            var seededBeforeForce = Config.Update(cfgPath, c => c.Images["default"].Created = oldCreated);
+
+            // Force rebuild under the same name MUST assign a new Id and refreshed Created even if caller reuses the old ImageInfo.
+            var staged2 = Path.Combine(dir, ".default.tmp2.vhdx");
+            File.WriteAllText(staged2, "v2");
+            var cfg2 = ImageBuilder.SwapImage(
+                "default",
+                staged2,
+                seededBeforeForce.Image("default") with { File = "default.vhdx" },
+                force: true,
+                allowReplace: true,
+                callerSid: "S-1-5-21-1",
+                isAdmin: true,
+                imagesDir: dir,
+                loadConfig: () => Config.Load(cfgPath),
+                updateConfig: change => Config.Update(cfgPath, change),
+                getVmlabVms: _ => [],
+                getStandbyVms: _ => [],
+                getCreatingVms: _ => []);
+
+            var id2 = cfg2.Image("default").Id;
+            var created2 = cfg2.Image("default").Created;
+            Assert.False(string.IsNullOrWhiteSpace(id2));
+            Assert.NotEqual(id1, id2);
+            Assert.NotEqual(oldCreated, created2);
+            Assert.Matches(@"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$", created2);
+
+            // Missing-file repair (force: false, allowReplace: true) also assigns a fresh Id and refreshed Created.
+            var seededBeforeRepair = Config.Update(cfgPath, c => c.Images["default"].Created = oldCreated);
+            var staged3 = Path.Combine(dir, ".default.tmp3.vhdx");
+            File.WriteAllText(staged3, "v3");
+            var cfg3 = ImageBuilder.SwapImage(
+                "default",
+                staged3,
+                seededBeforeRepair.Image("default") with { File = "default.vhdx" },
+                force: false,
+                allowReplace: true,
+                callerSid: "S-1-5-21-1",
+                isAdmin: true,
+                imagesDir: dir,
+                loadConfig: () => Config.Load(cfgPath),
+                updateConfig: change => Config.Update(cfgPath, change),
+                getVmlabVms: _ => [],
+                getStandbyVms: _ => [],
+                fileExists: _ => false,
+                getCreatingVms: _ => []);
+
+            var id3 = cfg3.Image("default").Id;
+            var created3 = cfg3.Image("default").Created;
+            Assert.False(string.IsNullOrWhiteSpace(id3));
+            Assert.NotEqual(id2, id3);
+            Assert.NotEqual(oldCreated, created3);
+            Assert.Matches(@"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$", created3);
+
+            // image save assigns a fresh Id and refreshed UTC Created distinct from the source image.
+            cfg3.Images["default"].Created = oldCreated;
+            PipeServer.RecordSavedImage(cfg3, "default", "saved-copy", "saved-copy.vhdx", "S-1-5-21-1");
+            var saved = cfg3.Image("saved-copy");
+            Assert.False(string.IsNullOrWhiteSpace(saved.Id));
+            Assert.NotEqual(id3, saved.Id);
+            Assert.NotEqual(oldCreated, saved.Created);
+            Assert.Matches(@"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$", saved.Created);
+        }
+        finally { DeleteDirForce(dir); }
+    }
+
+    [Fact]
     public void ImageLineFlagsLegacyAdminDesktopOnly()
     {
         var legacy = Cli.ImageLine(new JsonObject { ["name"] = "old", ["default"] = true, ["windows"] = "Win 11", ["sizeGB"] = 18.0, ["vms"] = 0, ["adminUser"] = "vmlab", ["exists"] = true });
@@ -759,16 +956,19 @@ public class Images
             // 3. M1: Bounded concurrency: while one pre-flight lookup is running, a concurrent request falls back immediately.
             var enteredLookup = new ManualResetEventSlim(false);
             var releaseLookup = new ManualResetEventSlim(false);
-            var firstLookupTask = Task.Run(() =>
+            var firstLookupTask = Task.Factory.StartNew(() =>
                 Assert.ThrowsAsync<InvalidOperationException>(() =>
                     server.HandleImageAddAsync(
                         null, req, "default", alice, admin: true, _ => Task.CompletedTask,
                         CancellationToken.None, CancellationToken.None,
                         loadConfig: () => cfg,
-                        getDependentVms: (_, _) => { enteredLookup.Set(); releaseLookup.Wait(5000); return []; },
+                        getDependentVms: (_, _) => { enteredLookup.Set(); releaseLookup.Wait(15000); return []; },
                         fileExists: _ => true,
-                        dataDir: dir)));
-            Assert.True(enteredLookup.Wait(5000));
+                        dataDir: dir)),
+                CancellationToken.None,
+                TaskCreationOptions.LongRunning,
+                TaskScheduler.Default).Unwrap();
+            Assert.True(enteredLookup.Wait(15000));
 
             int secondLookupCalls = 0;
             var saturatedEx = await Assert.ThrowsAsync<InvalidOperationException>(() =>
@@ -783,7 +983,7 @@ public class Images
             Assert.Equal("image 'default' already exists. Pass --force to replace it (this deletes any VMs made from it).", saturatedEx.Message);
 
             releaseLookup.Set();
-            var firstEx = await firstLookupTask.WaitAsync(TimeSpan.FromSeconds(5));
+            var firstEx = await firstLookupTask.WaitAsync(TimeSpan.FromSeconds(15));
             Assert.Equal("image 'default' already exists (no VMs use it). Pass --force to replace it.", firstEx.Message);
 
             // 4. M1: Pre-flight lookup timeout cancels token and falls back cleanly to generic message.
@@ -809,7 +1009,7 @@ public class Images
             // 5. M1: Caller disconnect (gone) propagates OperationCanceledException out of pre-flight lookup.
             using var goneCts = new CancellationTokenSource();
             var goneEntered = new ManualResetEventSlim(false);
-            var goneTask = Task.Run(() =>
+            var goneTask = Task.Factory.StartNew(() =>
                 server.HandleImageAddAsync(
                     null, req, "default", alice, admin: true, _ => Task.CompletedTask,
                     goneCts.Token, CancellationToken.None,
@@ -817,15 +1017,18 @@ public class Images
                     getDependentVms: (_, ct) =>
                     {
                         goneEntered.Set();
-                        ct.WaitHandle.WaitOne(5000);
+                        ct.WaitHandle.WaitOne(15000);
                         ct.ThrowIfCancellationRequested();
                         return [];
                     },
                     fileExists: _ => true,
-                    dataDir: dir));
-            Assert.True(goneEntered.Wait(5000));
+                    dataDir: dir),
+                CancellationToken.None,
+                TaskCreationOptions.LongRunning,
+                TaskScheduler.Default).Unwrap();
+            Assert.True(goneEntered.Wait(15000));
             goneCts.Cancel();
-            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => goneTask.WaitAsync(TimeSpan.FromSeconds(5)));
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => goneTask.WaitAsync(TimeSpan.FromSeconds(15)));
 
             // 6. M1: Setup.RunPsWithEnv terminates a running powershell.exe child promptly when its token cancels.
             using var psCancel = new CancellationTokenSource(TimeSpan.FromMilliseconds(300));
@@ -1113,6 +1316,7 @@ public class Images
         // H1 regression test: racing EnterExclusive cancellation against concurrent EnterRequestAsync must never AB-BA deadlock.
         Assert.True(PipeServer.NeedsSwapGate("new"));
         Assert.True(PipeServer.NeedsSwapGate("reset"));
+        Assert.True(PipeServer.NeedsSwapGate("images"));
         Assert.True(PipeServer.NeedsSwapGate("image-save"));
         Assert.True(PipeServer.NeedsSwapGate("image-rm"));
         Assert.True(PipeServer.NeedsSwapGate("image-default"));

@@ -37,15 +37,12 @@ static class Cli
                     return 0;
                 }
             case "images":
-                {
-                    if (a.Length != 1) throw new ArgumentException("usage: vmlab images");
-                    return await ListImagesAsync();
-                }
+                return await ListImagesAsync(ParseImagesArgs(a));
             case "image":
                 {
                     var p = ParseImageArgs(a);
                     if (p.Verb == "images")
-                        return await ListImagesAsync();
+                        return await ListImagesAsync(p.Json);
                     if (p.Verb == "image-add")
                     {
                         var req = BuildImageAddRequest(p);
@@ -506,10 +503,28 @@ static class Cli
         return (false, a[1..]);
     }
 
-    static async Task<int> ListImagesAsync()
+    internal static bool ParseImagesArgs(string[] a)
     {
-        var images = Client.Check(await Client.Call(new JsonObject { ["verb"] = "images" }))["images"]!.AsArray();
-        Console.WriteLine(FormatImageList(images, Help.IsArm64()));
+        const string usage = "usage: vmlab images [--json]";
+        bool json = false;
+        for (int i = 1; i < a.Length; i++)
+        {
+            if (a[i] == "--json") json = true;
+            else if (a[i].StartsWith('-')) throw new ArgumentException($"unknown option '{a[i]}'. {usage}");
+            else throw new ArgumentException(usage);
+        }
+        return json;
+    }
+
+    internal static async Task<int> ListImagesAsync(
+        bool json = false,
+        TextWriter? stdout = null,
+        Func<JsonObject, Task<JsonObject>>? call = null,
+        bool? isArm64 = null)
+    {
+        var invoke = call ?? (req => Client.Call(req));
+        var images = Client.Check(await invoke(new JsonObject { ["verb"] = "images" }))["images"]!.AsArray();
+        (stdout ?? Console.Out).WriteLine(json ? images.ToJsonString() : FormatImageList(images, isArm64 ?? Help.IsArm64()));
         return 0;
     }
 
@@ -527,18 +542,25 @@ static class Cli
         bool Eval = false,
         string? Source = null,
         string? Provision = null,
-        bool Force = false);
+        bool Force = false,
+        bool Json = false);
 
     internal static ImageArgs ParseImageArgs(string[] a)
     {
-        const string usage = "usage: vmlab image add (--eval | --source <iso|vhdx>) [--name <image>] [--provision <file>] [--force]  |  vmlab image list  |  vmlab image save <vm> --name <image>  |  vmlab image default <image>  |  vmlab image rm <image>";
+        const string usage = "usage: vmlab image add (--eval | --source <iso|vhdx>) [--name <image>] [--provision <file>] [--force]  |  vmlab image list [--json]  |  vmlab image save <vm> --name <image>  |  vmlab image default <image>  |  vmlab image rm <image>";
         const string addUsage = "usage: vmlab image add (--eval | --source <windows.iso | windows.vhdx>) [--name <image>] [--provision <file>] [--force]";
         if (a.Length < 2) throw new ArgumentException(usage);
         if (a[1] == "list")
         {
-            if (a.Length != 2)
-                throw new ArgumentException(a[2].StartsWith('-') ? $"unknown option '{a[2]}'. usage: vmlab image list" : "usage: vmlab image list");
-            return new ImageArgs("images");
+            const string listUsage = "usage: vmlab image list [--json]";
+            bool json = false;
+            for (int i = 2; i < a.Length; i++)
+            {
+                if (a[i] == "--json") json = true;
+                else if (a[i].StartsWith('-')) throw new ArgumentException($"unknown option '{a[i]}'. {listUsage}");
+                else throw new ArgumentException(listUsage);
+            }
+            return new ImageArgs("images", Json: json);
         }
         if (a[1] == "add")
         {

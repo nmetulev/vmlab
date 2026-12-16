@@ -62,7 +62,7 @@ static partial class Mcp
                 ["static_memory"] = new JsonObject { ["type"] = "boolean", ["description"] = "pin full memory_gb up front instead of Hyper-V Dynamic Memory (default false)" },
                 ["offline"] = new JsonObject { ["type"] = "boolean", ["description"] = "no network at all (default false: internet only)" },
                 ["no_secure_boot"] = new JsonObject { ["type"] = "boolean", ["description"] = "disable UEFI Secure Boot on the VM, e.g. for test-signed drivers (default false)" } }),
-        Tool("vm_images", "List the base images: name, Windows edition and build, size, how many VMs use each, which is the default, evaluation expiry, and '(legacy admin desktop)' for older single-account images.", new()),
+        Tool("vm_images", "List the base images: name, id, created timestamp, Windows edition and build, size, how many VMs use each, which is the default, evaluation expiry, and '(legacy admin desktop)' for older single-account images.", new()),
         Tool("vm_stop", "Shut the VM down cleanly and keep its disk; vm_start boots it back to its signed-in desktop with everything copied into it still there.", new() { ["vm"] = S("VM name") }, "vm"),
         Tool("vm_sleep", "Save the VM's memory to disk (0 MB RAM, 0% CPU) while keeping its full desktop state; vm_start wakes it cleanly in ~8-10 s.", new() { ["vm"] = S("VM name") }, "vm"),
         Tool("vm_exec", "Run a PowerShell script in the VM's signed-in desktop session as vmlab (Standard User on newly built images, not elevated; older images keep the legacy admin desktop until rebuilt). UI automation, screen recording, and per-user installs such as MSIX (Add-AppxPackage) work here. Returns the exit code (the script's 'exit N', else the last program's), stdout and stderr.", new() { ["vm"] = S("VM name"), ["script"] = S("PowerShell script"), ["timeout_sec"] = N("10-3600, default 600") }, "vm", "script"),
@@ -250,7 +250,7 @@ static partial class Mcp
                 var images = r["images"]!.AsArray();
                 return (images.Count == 0
                     ? Errors.NoBaseImages(Help.IsArm64())
-                    : string.Join("\n", images.Select(i => Cli.ImageLine(i!.AsObject()))) + "\n(* = the default image)", false);
+                    : string.Join("\n", images.Select(i => FormatMcpImageLine(i!.AsObject()))) + "\n(* = the default image)", false);
             case "vm_copy_in": return ($"Copied {HostPath(_root, A("host_path"))} to {A("vm")}:{A("vm_path")}.", false);
             case "vm_copy_out": return ($"Copied {A("vm")}:{A("vm_path")} to {HostPath(_root, A("host_path"))}.", false);
             case "vm_screenshot": return ($"Saved {HostPath(_root, A("host_path"))}.", false);
@@ -263,6 +263,11 @@ static partial class Mcp
                 return (FormatList(r["vms"]!.AsArray()), false);
         }
     }
+
+    internal static string FormatMcpImageLine(JsonObject i) =>
+        Cli.ImageLine(i) +
+        (i["id"]?.GetValue<string>() is { Length: > 0 } id ? $"  id={id}" : "") +
+        (i["created"]?.GetValue<string>() is { Length: > 0 } created ? $"  created={created}" : "");
 
     internal static string FormatList(JsonArray vms) =>
         vms.Count == 0 ? "No VMs." : string.Join("\n", vms.Select(v => $"{v!["name"]}: {v["state"]}, up {v["uptime"]} min, {Cli.Cores(v["cpu"])}, {Cli.Memory(v.AsObject())}, image '{v["image"]}'{(v["windows"] is { } w ? $" ({w})" : "")}"));
