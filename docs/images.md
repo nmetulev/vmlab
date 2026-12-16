@@ -82,11 +82,20 @@ vmlab new bench --memory 8 --static-memory
 
 `vmlab list` displays both assigned and configured max memory. `vmlab list --json` includes `memGB`, `memAssignedMB`, and `dynamicMemory`.
 
+## Secure Boot (`--no-secure-boot`)
+
+New Generation 2 VMs boot with UEFI Secure Boot enabled by default. Pass `--no-secure-boot` (or MCP `no_secure_boot: true`) to disable UEFI Secure Boot on the VM, for example when loading test-signed drivers or custom OS binaries:
+```powershell
+vmlab new driver-test --no-secure-boot
+```
+
+Secure Boot stays off across `vmlab stop`, `vmlab start`, `vmlab sleep`, and `vmlab reset`.
+
 ## Standby pool
 
 When enabled, `vmlab` keeps at most one **saved-state standby VM** (0 GB idle RAM, hidden from `vmlab list`) built from the default image. A default `vmlab new` claims it atomically and resumes in seconds instead of booting cold.
 
 - **Defaults:** Enabled by default on single-user PCs; disabled by default on multi-user/shared hosts.
 - **Toggle:** `vmlab setup --standby on|off` (inspect with `vmlab status`).
-- **When standby is bypassed:** VMs created with `--offline`, `--static-memory`, custom `--cpu` or `--memory`, or a non-default `--image` boot cold without using the standby VM.
+- **When standby is bypassed:** VMs created with `--offline`, `--static-memory`, `--no-secure-boot`, custom `--cpu` or `--memory`, or a non-default `--image` boot cold without using the standby VM.
 - **Low-RAM safeguard:** Standby replenishes after 60 seconds of idleness. On PCs with 16 GB or less total RAM, replenishment waits until no user VMs are running (and any in-flight standby build is cancelled before a foreground `new`, `start`, or `reset`) so background standby never competes for RAM with active VMs.

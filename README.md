@@ -42,7 +42,7 @@ Requires Windows 10 or 11 Pro, Enterprise, or Education (x64 or Arm64) with Hype
 
 | Command | What it does |
 |---|---|
-| `vmlab new [name]` | Create a fresh VM (`--image`, `--cpu`, `--memory`, `--static-memory`, `--offline`) |
+| `vmlab new [name]` | Create a fresh VM (`--image`, `--cpu`, `--memory`, `--static-memory`, `--offline`, `--no-secure-boot`) |
 | `vmlab exec <vm> -- '<cmd>'` | Run PowerShell on the VM desktop (`--admin`, `--file`, `--timeout`, `--json`) |
 | `vmlab cp <src> <dst>` | Copy files or folders between this PC and `<vm>:<path>` (`--json`) |
 | `vmlab ui <vm> <cmd> ...` | Drive app UI (`inspect`, `click`, `set-value`, `invoke`, `wait-for`, `send-keys`) |

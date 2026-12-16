@@ -129,16 +129,20 @@ static class Help
               vmlab new [name] [options]
 
             Options:
-              --image <image>   Base image name (default: the default image)
-              --cpu <n>         Virtual CPUs, 1-16 (default: 4)
-              --memory <GB>     Max RAM in GB, 2-32 (default: 4, dynamic memory)
-              --static-memory   Pin full RAM up front instead of dynamic memory
-              --offline         Disable all network access (default: internet only)
+              --image <image>    Base image name (default: the default image)
+              --cpu <n>          Virtual CPUs, 1-16 (default: 4)
+              --memory <GB>      Max RAM in GB, 2-32 (default: 4, dynamic memory)
+              --static-memory    Pin full RAM up front instead of dynamic memory
+              --offline          Disable all network access (default: internet only)
+              --no-secure-boot   Disable UEFI Secure Boot (for test-signed drivers)
+
+            Secure Boot stays off across stop, start, sleep, and reset.
 
             Examples:
               vmlab new
               vmlab new demo --memory 8 --cpu 6
               vmlab new bench --image win10 --static-memory --offline
+              vmlab new driver-test --no-secure-boot
             """),
 
         new("Manage VMs", "list", "List your VMs with state, resources, and image", (_, _) => """

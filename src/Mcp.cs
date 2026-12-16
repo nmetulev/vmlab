@@ -60,7 +60,8 @@ static partial class Mcp
         Tool("vm_new", "Create a fresh throwaway Windows VM (signed in, unlocked desktop, internet only) from a base image (see vm_images; default: the default image). Takes about a minute; delete it with vm_rm when done. Returns its name, image and Windows build. If you omit name (auto-generated), wait for vm_new to return the name before calling other VM tools.",
             new() { ["name"] = S("optional name (auto-generated if omitted)"), ["image"] = S("base image name (default: the default image)"), ["cpu"] = N("virtual processors, 1-16 (default 4)"), ["memory_gb"] = N("maximum memory in GB, 2-32 (default 4; Hyper-V Dynamic Memory by default)"),
                 ["static_memory"] = new JsonObject { ["type"] = "boolean", ["description"] = "pin full memory_gb up front instead of Hyper-V Dynamic Memory (default false)" },
-                ["offline"] = new JsonObject { ["type"] = "boolean", ["description"] = "no network at all (default false: internet only)" } }),
+                ["offline"] = new JsonObject { ["type"] = "boolean", ["description"] = "no network at all (default false: internet only)" },
+                ["no_secure_boot"] = new JsonObject { ["type"] = "boolean", ["description"] = "disable UEFI Secure Boot on the VM, e.g. for test-signed drivers (default false)" } }),
         Tool("vm_images", "List the base images: name, Windows edition and build, size, how many VMs use each, which is the default, evaluation expiry, and '(legacy admin desktop)' for older single-account images.", new()),
         Tool("vm_stop", "Shut the VM down cleanly and keep its disk; vm_start boots it back to its signed-in desktop with everything copied into it still there.", new() { ["vm"] = S("VM name") }, "vm"),
         Tool("vm_sleep", "Save the VM's memory to disk (0 MB RAM, 0% CPU) while keeping its full desktop state; vm_start wakes it cleanly in ~8-10 s.", new() { ["vm"] = S("VM name") }, "vm"),
@@ -87,6 +88,7 @@ static partial class Mcp
         ["verb"] = "new", ["name"] = a["name"]?.GetValue<string>(), ["image"] = a["image"]?.GetValue<string>(),
         ["offline"] = a["offline"]?.GetValue<bool>() == true,
         ["staticMemory"] = a["static_memory"]?.GetValue<bool>() == true,
+        ["noSecureBoot"] = a["no_secure_boot"]?.GetValue<bool>() == true,
         ["cpu"] = (int)(a["cpu"]?.GetValue<double>() ?? 4), ["memGB"] = (int)(a["memory_gb"]?.GetValue<double>() ?? 4),
     };
 
@@ -223,7 +225,7 @@ static partial class Mcp
                 if (r["stdout"]?.GetValue<string>() is { Length: > 0 } o) text += "\n" + o.TrimEnd();
                 if (r["stderr"]?.GetValue<string>() is { Length: > 0 } e) text += "\n--- stderr ---\n" + e.TrimEnd();
                 return (text, exit != "0");
-            case "vm_new": return ($"Created VM {r["name"]} in {r["sec"]} s from image '{r["image"]}' ({r["windows"]}), {Cli.Cores(r["cpu"])}, {r["memGB"]} GB{(r["dynamicMemory"]?.GetValue<bool>() == false ? " (static)" : "")}.", false);
+            case "vm_new": return ($"Created VM {r["name"]} in {r["sec"]} s from image '{r["image"]}' ({r["windows"]}), {Cli.Cores(r["cpu"])}, {r["memGB"]} GB{(r["dynamicMemory"]?.GetValue<bool>() == false ? " (static)" : "")}{(r["secureBoot"]?.GetValue<bool>() == false ? ", no secure boot" : "")}.", false);
             case "vm_stop": return ($"{A("vm")} is off; its disk is kept. vm_start boots it again.", false);
             case "vm_sleep": return (r["alreadySaved"]?.GetValue<bool>() == true
                 ? $"{A("vm")} is already sleeping (0 MB RAM). vm_start wakes it."

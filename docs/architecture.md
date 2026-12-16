@@ -100,7 +100,7 @@ second:
   60 s of real idleness; on hosts with `<= 16 GB` total physical RAM, replenishment also skips while any user VM is
   running/active, and any in-flight standby build is cancelled and pruned before a foreground `new`/`start`/`reset`
   starts so both never hold RAM together, resuming once VMs are slept, stopped, or removed). Default `vmlab new` claims
-  it atomically in a few seconds; `--offline`, `--static-memory`,
+  it atomically in a few seconds; `--offline`, `--static-memory`, `--no-secure-boot`,
   custom `--cpu`/`--memory`, or non-default `--image` boot cold without checkpoint overhead. `vmlab reset` restores a
   VM's `vmlab-clean` Hyper-V Standard Checkpoint in seconds (journaling VM ownership in `C:\ProgramData\vmlab` before
   restore so an interrupted reset recovers automatically, or recreating a cold VM's differencing disk and snapshotting
