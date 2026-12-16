@@ -56,6 +56,27 @@ Requires Windows 10 or 11 Pro, Enterprise, or Education (x64 or Arm64) with Hype
 
 Run `vmlab <command> --help` for full options and examples.
 
+## Performance
+
+Measured on idle Windows 11 hosts running 1 VM at a time (4 vCPUs, 4 GB Dynamic Memory, fresh trimmed Standard User base image, `vmlab 0.7.0`):
+
+- **x64:** 16-core x64, 64 GB RAM, SSD (Windows 11 Enterprise Evaluation, 26300.9457)
+- **Arm64:** 12-core Arm64, 32 GB RAM, NVMe SSD (Windows 11 Enterprise LTSC, 28000.1)
+
+| Operation | x64 | Arm64 |
+|---|---|---|
+| `vmlab new` (standby) | 11.2 s | 6.8 s |
+| `vmlab new` (cold) | 53.5 s | 32.8 s |
+| `vmlab exec` (warm desktop, median of 5) | 567 ms | 1.22 s |
+| `vmlab exec --admin` (median of 3) | 2.88 s | 2.03 s |
+| `vmlab cp` (50 MB random, in / out) | 3.4 s / 3.5 s | 1.2 s / 4.8 s |
+| `vmlab screenshot` (1920x1080 PNG) | 1.60 s | 0.58 s |
+| `vmlab ui` (`list-windows` / `inspect`) | 183 ms / 681 ms | 242 ms / 348 ms |
+| `vmlab sleep` / `vmlab start` | 4.6 s / 12.2 s | 2.0 s / 7.7 s |
+| `vmlab reset` | 54.6 s | 31.7 s |
+| `vmlab rm` | 2.8 s | 1.5 s |
+| Idle VM host RAM (after 30 s) | 2.04 GB | 2.74 GB |
+
 ## More docs
 
 - [Setup guide](docs/setup.md) — requirements, installer options, manual downloads and verification, Windows images, `--provision`, multi-user setup, standby pool, Arm64, uninstall, and licensing.
