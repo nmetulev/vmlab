@@ -798,14 +798,18 @@ sealed partial class PipeServer : BackgroundService
         CancellationToken stop,
         Func<Action<string>, CancellationToken, ImageBuilder.ImageAddResult>? runner = null,
         TimeSpan? timeoutOverride = null,
-        Func<Config>? loadConfig = null)
+        Func<Config>? loadConfig = null,
+        Func<string, ImageBuilder.VmOwnerInfo[]>? getDependentVms = null)
     {
         bool eval = req["eval"]?.GetValue<bool>() == true;
         string? source = req["source"]?.GetValue<string>();
         bool force = req["force"]?.GetValue<bool>() == true;
         var provision = ParseProvisionFromRequest(req);
 
-        ImageBuilder.AuthorizeImageAdd((loadConfig ?? Config.Load)(), eval, source is not null, imageName, force, owner, admin, hasProvision: provision is not null);
+        ImageBuilder.AuthorizeImageAdd(
+            (loadConfig ?? Config.Load)(), eval, source is not null, imageName, force, owner, admin,
+            hasProvision: provision is not null,
+            getDependentVms: getDependentVms ?? (f => ImageBuilder.VmlabVmsWithOwners(f, displayName: imageName)));
 
         if (!_imageBuildLock.Wait(0))
             throw new InvalidOperationException("another image build is already running");

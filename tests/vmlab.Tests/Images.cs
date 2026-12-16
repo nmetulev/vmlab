@@ -522,6 +522,131 @@ public class Images
     }
 
     [Fact]
+    public void ImageAlreadyExistsErrorListsDependentVmsAndRespectsMultiUserPrivacy()
+    {
+        const string alice = "S-1-5-21-1-1001";
+        const string bob = "S-1-5-21-1-1002";
+
+        // 0 VMs
+        Assert.Equal(
+            "image 'default' already exists (no VMs use it). Pass --force to replace it.",
+            ImageBuilder.FormatImageAlreadyExistsError("default", [], alice, isAdmin: false));
+
+        // 1 VM
+        var oneVm = new[] { new ImageBuilder.VmOwnerInfo(Guid.NewGuid(), "dev-box", alice) };
+        Assert.Equal(
+            "image 'default' already exists. Pass --force to replace it (this deletes 1 VM made from it: dev-box).",
+            ImageBuilder.FormatImageAlreadyExistsError("default", oneVm, alice, isAdmin: false));
+
+        // Multiple VMs (sorted case-insensitively, including legacy unowned VM)
+        var multiVms = new[]
+        {
+            new ImageBuilder.VmOwnerInfo(Guid.NewGuid(), "zebra", alice),
+            new ImageBuilder.VmOwnerInfo(Guid.NewGuid(), "Alpha", null),
+            new ImageBuilder.VmOwnerInfo(Guid.NewGuid(), "beta", alice),
+        };
+        Assert.Equal(
+            "image 'default' already exists. Pass --force to replace it (this deletes 3 VMs made from it: Alpha, beta, zebra).",
+            ImageBuilder.FormatImageAlreadyExistsError("default", multiVms, alice, isAdmin: false));
+
+        // Multi-user non-admin privacy: only other user's VM(s) -> never leaks other user's VM name
+        var bobOnlyOne = new[] { new ImageBuilder.VmOwnerInfo(Guid.NewGuid(), "secret-bob-vm", bob) };
+        var bobOnlyMsg = ImageBuilder.FormatImageAlreadyExistsError("alice-img", bobOnlyOne, alice, isAdmin: false);
+        Assert.DoesNotContain("secret-bob-vm", bobOnlyMsg);
+        Assert.Contains("1 VM owned by another user", bobOnlyMsg);
+        Assert.Contains("--force", bobOnlyMsg);
+
+        // Multi-user non-admin privacy: caller's own VM + multiple other-user VMs
+        var mixedVms = new[]
+        {
+            new ImageBuilder.VmOwnerInfo(Guid.NewGuid(), "alice-vm", alice),
+            new ImageBuilder.VmOwnerInfo(Guid.NewGuid(), "secret-bob-1", bob),
+            new ImageBuilder.VmOwnerInfo(Guid.NewGuid(), "secret-bob-2", bob),
+        };
+        var mixedMsg = ImageBuilder.FormatImageAlreadyExistsError("alice-img", mixedVms, alice, isAdmin: false);
+        Assert.Contains("alice-vm", mixedMsg);
+        Assert.Contains("2 VMs owned by other users", mixedMsg);
+        Assert.DoesNotContain("secret-bob-1", mixedMsg);
+        Assert.DoesNotContain("secret-bob-2", mixedMsg);
+
+        // Admin sees all dependent VMs sorted
+        Assert.Equal(
+            "image 'alice-img' already exists. Pass --force to replace it (this deletes 3 VMs made from it: alice-vm, secret-bob-1, secret-bob-2).",
+            ImageBuilder.FormatImageAlreadyExistsError("alice-img", mixedVms, alice, isAdmin: true));
+
+        // AuthorizeImageAdd wiring with getDependentVms callback (0 VMs, multiple VMs, non-admin privacy, query failure fallback)
+        var singleCfg = new Config { AllowedSids = [alice] };
+        singleCfg.Images["default"] = new ImageInfo { File = "default.vhdx", Password = "p", Owner = alice };
+        var noVmEx = Assert.Throws<InvalidOperationException>(() =>
+            ImageBuilder.AuthorizeImageAdd(singleCfg, eval: true, hasSource: false, "default", force: false, alice, isAdmin: false,
+                osArch: Architecture.X64, fileExists: _ => true, getDependentVms: _ => []));
+        Assert.Equal("image 'default' already exists (no VMs use it). Pass --force to replace it.", noVmEx.Message);
+
+        var twoVmEx = Assert.Throws<InvalidOperationException>(() =>
+            ImageBuilder.AuthorizeImageAdd(singleCfg, eval: true, hasSource: false, "default", force: false, alice, isAdmin: false,
+                osArch: Architecture.X64, fileExists: _ => true,
+                getDependentVms: _ => [new(Guid.NewGuid(), "vm-b", alice), new(Guid.NewGuid(), "vm-a", alice)]));
+        Assert.Equal("image 'default' already exists. Pass --force to replace it (this deletes 2 VMs made from it: vm-a, vm-b).", twoVmEx.Message);
+
+        var sharedCfg = new Config { AllowedSids = [alice, bob] };
+        sharedCfg.Images["default"] = new ImageInfo { File = "default.vhdx", Password = "p", Owner = alice };
+        sharedCfg.Images["alice-img"] = new ImageInfo { File = "alice-img.vhdx", Password = "p", Owner = alice };
+        var nonAdminEx = Assert.Throws<InvalidOperationException>(() =>
+            ImageBuilder.AuthorizeImageAdd(sharedCfg, eval: true, hasSource: false, "alice-img", force: false, alice, isAdmin: false,
+                osArch: Architecture.X64, fileExists: _ => true, getDependentVms: _ => mixedVms));
+        Assert.Contains("alice-vm", nonAdminEx.Message);
+        Assert.DoesNotContain("secret-bob-1", nonAdminEx.Message);
+        Assert.DoesNotContain("secret-bob-2", nonAdminEx.Message);
+
+        var fallbackEx = Assert.Throws<InvalidOperationException>(() =>
+            ImageBuilder.AuthorizeImageAdd(singleCfg, eval: true, hasSource: false, "default", force: false, alice, isAdmin: false,
+                osArch: Architecture.X64, fileExists: _ => true, getDependentVms: _ => throw new InvalidOperationException("ps failed")));
+        Assert.Contains("already exists", fallbackEx.Message);
+        Assert.Contains("--force", fallbackEx.Message);
+
+        // SwapImage commit-time check lists dependent VMs (and preserves UnauthorizedAccessException for other users' VMs).
+        var dir = Directory.CreateTempSubdirectory("vmlab-already-exists-").FullName;
+        try
+        {
+            File.WriteAllText(Path.Combine(dir, "default.vhdx"), "existing");
+            File.WriteAllText(Path.Combine(dir, "alice-img.vhdx"), "existing");
+
+            var tmp0 = Path.Combine(dir, ".default.0.tmp.vhdx");
+            File.WriteAllText(tmp0, "new");
+            var swap0 = Assert.Throws<InvalidOperationException>(() =>
+                ImageBuilder.SwapImage("default", tmp0, new ImageInfo { File = "default.vhdx", Password = "p", Owner = alice },
+                    force: false, allowReplace: true, callerSid: alice, isAdmin: false, imagesDir: dir,
+                    loadConfig: () => singleCfg, updateConfig: change => { change(singleCfg); return singleCfg; },
+                    getVmlabVms: _ => [], getStandbyVms: _ => [], removeVm: (_, _) => { }));
+            Assert.Equal("image 'default' already exists (no VMs use it). Pass --force to replace it.", swap0.Message);
+            Assert.False(File.Exists(tmp0));
+
+            var tmp2 = Path.Combine(dir, ".default.2.tmp.vhdx");
+            File.WriteAllText(tmp2, "new");
+            var swap2 = Assert.Throws<InvalidOperationException>(() =>
+                ImageBuilder.SwapImage("default", tmp2, new ImageInfo { File = "default.vhdx", Password = "p", Owner = alice },
+                    force: false, allowReplace: true, callerSid: alice, isAdmin: false, imagesDir: dir,
+                    loadConfig: () => singleCfg, updateConfig: change => { change(singleCfg); return singleCfg; },
+                    getVmlabVms: _ => [new(Guid.NewGuid(), "vm-b", alice), new(Guid.NewGuid(), "vm-a", alice)],
+                    getStandbyVms: _ => [], removeVm: (_, _) => { }));
+            Assert.Equal("image 'default' already exists. Pass --force to replace it (this deletes 2 VMs made from it: vm-a, vm-b).", swap2.Message);
+            Assert.False(File.Exists(tmp2));
+
+            var tmpOther = Path.Combine(dir, ".alice-img.other.tmp.vhdx");
+            File.WriteAllText(tmpOther, "new");
+            var swapOther = Assert.Throws<UnauthorizedAccessException>(() =>
+                ImageBuilder.SwapImage("alice-img", tmpOther, new ImageInfo { File = "alice-img.vhdx", Password = "p", Owner = alice },
+                    force: false, allowReplace: true, callerSid: alice, isAdmin: false, imagesDir: dir,
+                    loadConfig: () => sharedCfg, updateConfig: change => { change(sharedCfg); return sharedCfg; },
+                    getVmlabVms: _ => mixedVms, getStandbyVms: _ => [], removeVm: (_, _) => { }));
+            Assert.DoesNotContain("secret-bob-1", swapOther.Message);
+            Assert.DoesNotContain("secret-bob-2", swapOther.Message);
+            Assert.False(File.Exists(tmpOther));
+        }
+        finally { DeleteDirForce(dir); }
+    }
+
+    [Fact]
     public void EvalUrlValidationEnforcesHttpsAndMicrosoftHost()
     {
         Eval.ValidateMicrosoftHttpsUrl(new Uri("https://go.microsoft.com/fwlink/?linkid=123"), "test");

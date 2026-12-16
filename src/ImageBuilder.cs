@@ -292,7 +292,8 @@ static partial class ImageBuilder
         bool isAdmin,
         bool hasProvision = false,
         Architecture? osArch = null,
-        Func<string, bool>? fileExists = null)
+        Func<string, bool>? fileExists = null,
+        Func<string, VmOwnerInfo[]>? getDependentVms = null)
     {
         if (!Config.ValidName(imageName))
             throw new ArgumentException("image names are 2-40 letters, digits, '.', '_' or '-'");
@@ -319,8 +320,45 @@ static partial class ImageBuilder
                 throw new UnauthorizedAccessException($"image '{imageName}' belongs to another user; only its owner or an elevated administrator can replace it");
             bool diskFileExists = (fileExists ?? File.Exists)(existing.Path);
             if (!force && diskFileExists)
-                throw new InvalidOperationException($"image '{imageName}' already exists. Pass --force to replace it (this deletes any VMs made from it).");
+            {
+                VmOwnerInfo[]? dependentVms = null;
+                if (getDependentVms is not null)
+                {
+                    try { dependentVms = getDependentVms(existing.File); }
+                    catch { dependentVms = null; }
+                }
+                throw new InvalidOperationException(
+                    dependentVms is not null
+                        ? FormatImageAlreadyExistsError(imageName, dependentVms, callerSid, isAdmin)
+                        : $"image '{imageName}' already exists. Pass --force to replace it (this deletes any VMs made from it).");
+            }
         }
+    }
+
+    internal static string FormatImageAlreadyExistsError(string imageName, VmOwnerInfo[] dependentVms, string callerSid, bool isAdmin)
+    {
+        if (dependentVms.Length == 0)
+            return $"image '{imageName}' already exists (no VMs use it). Pass --force to replace it.";
+
+        var visible = dependentVms
+            .Where(v => isAdmin || string.IsNullOrEmpty(v.OwnerSid) || string.Equals(v.OwnerSid, callerSid, StringComparison.OrdinalIgnoreCase))
+            .Select(v => v.Name)
+            .OrderBy(n => n, StringComparer.OrdinalIgnoreCase)
+            .ToArray();
+        int otherCount = dependentVms.Length - visible.Length;
+        if (otherCount == 0)
+        {
+            return visible.Length == 1
+                ? $"image '{imageName}' already exists. Pass --force to replace it (this deletes 1 VM made from it: {visible[0]})."
+                : $"image '{imageName}' already exists. Pass --force to replace it (this deletes {visible.Length} VMs made from it: {string.Join(", ", visible)}).";
+        }
+
+        var otherLabel = otherCount == 1 ? "1 VM owned by another user" : $"{otherCount} VMs owned by other users";
+        if (visible.Length == 0)
+            return $"image '{imageName}' already exists and is used by {otherLabel}. Ask them to delete their VMs, or run as an elevated administrator with --force to replace it.";
+
+        var visibleLabel = visible.Length == 1 ? $"1 VM ({visible[0]})" : $"{visible.Length} VMs ({string.Join(", ", visible)})";
+        return $"image '{imageName}' already exists and is used by {visibleLabel} plus {otherLabel}. Ask them to delete their VMs, or run as an elevated administrator with --force to replace it.";
     }
 
     internal static bool CanModifyImage(Config cfg, ImageInfo existing, string callerSid, bool isAdmin) =>
@@ -339,10 +377,13 @@ static partial class ImageBuilder
         }
         if (!force)
         {
-            var vmList = string.Join(", ", vms.Select(v => v.Name));
-            throw new InvalidOperationException(existingFileMissing
-                ? $"image '{imageName}' is missing its disk file, but {vms.Length} VM(s) still reference it ({vmList}). Delete them first (vmlab rm), or run again with --force to delete those VMs and rebuild the image."
-                : $"replacing image '{imageName}' deletes the {vms.Length} VM(s) made from it ({vmList}). Delete them first (vmlab rm), or run again with --force.");
+            if (existingFileMissing)
+            {
+                var vmList = string.Join(", ", vms.Select(v => v.Name).OrderBy(n => n, StringComparer.OrdinalIgnoreCase));
+                throw new InvalidOperationException(
+                    $"image '{imageName}' is missing its disk file, but {vms.Length} VM(s) still reference it ({vmList}). Delete them first (vmlab rm), or run again with --force to delete those VMs and rebuild the image.");
+            }
+            throw new InvalidOperationException(FormatImageAlreadyExistsError(imageName, vms, callerSid, isAdmin));
         }
     }
 
@@ -507,7 +548,10 @@ static partial class ImageBuilder
         Setup.RepairInterruptedResets();
 
         var initialCfg = Config.Load();
-        AuthorizeImageAdd(initialCfg, eval, sourcePath is not null, imageName, force, callerSid, isAdmin, hasProvision: provision is not null);
+        AuthorizeImageAdd(
+            initialCfg, eval, sourcePath is not null, imageName, force, callerSid, isAdmin,
+            hasProvision: provision is not null,
+            getDependentVms: f => VmlabVmsWithOwners(f, displayName: imageName));
 
         var oldFile = initialCfg.Images.TryGetValue(imageName, out var existing) ? existing.File : null;
         bool hadImageBeforeBuild = oldFile is not null;
@@ -915,7 +959,7 @@ static partial class ImageBuilder
             if (!force && !beforeFileMissing)
             {
                 Setup.TryDelete(newImage);
-                throw new InvalidOperationException($"image '{name}' already exists. Pass --force to replace it (this deletes any VMs made from it).");
+                throw new InvalidOperationException(FormatImageAlreadyExistsError(name, vms, callerSid, isAdmin));
             }
 
             cancel.ThrowIfCancellationRequested();
