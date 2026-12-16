@@ -1578,7 +1578,7 @@ function New-RandomVmName([int]$MaxAttempts = 20) {
 function Invoke-Request([string]$Verb, [string]$Name, [string]$Script, [string]$Src, [string]$Dst,
                         [int]$Timeout = 600, [int]$Cpu = 4, [int]$MemGB = 4, [string]$Offline, [string]$StaticMemory, [string]$NoSecureBoot, [string]$Owner, [string]$Admin, [string]$UiArgs,
                         [int]$Fps = 15, [int]$MaxEdge, [string]$Cursor, [int]$Duration, [string]$Image, [string]$NewImage,
-                        [string]$JobId, [string]$JobKind = '', [string]$RecordingId = '', [int]$VmGen = 0, [string]$AllowStandby = 'true', [string]$BuildingOnly = 'false', [string]$ExpectMissing = 'false', [string]$Result) {
+                        [string]$JobId, [string]$JobKind = '', [string]$RecordingId = '', [int]$VmGen = 0, [string]$AllowStandby = 'true', [string]$BuildingOnly = 'false', [string]$ExpectMissing = 'false', [string]$NetState = '', [string]$Result) {
 $sw = [Diagnostics.Stopwatch]::StartNew()
 try {
   Read-Images
@@ -2307,6 +2307,70 @@ try {
       Ensure-VmRunning $Name
       Wait-Desktop -AllowRetryStart -Resuming:$wasSaved
       Done @{ resumed = $wasSaved }
+    }
+    'net' {
+      if ($NetState -and $NetState -notin 'on', 'off') {
+        throw "invalid network state '$NetState' (expected 'on' or 'off')"
+      }
+      $nics = @(Get-VMNetworkAdapter -VMName $Name -ErrorAction SilentlyContinue | Where-Object { $_ })
+      $nic = $nics | Select-Object -First 1
+      if (-not $NetState) {
+        $connected = @($nics | Where-Object { $_.SwitchName }).Count -gt 0
+        Done @{ name = $Name; state = $(if ($connected) { 'on' } else { 'off' }) }
+        return
+      }
+      if ($NetState -eq 'off') {
+        $connectedNics = @($nics | Where-Object { $_.SwitchName })
+        if ($connectedNics.Count -eq 0) {
+          Done @{ name = $Name; state = 'off' }
+          return
+        }
+        $st = if (Get-Command Wait-VmSettled -ErrorAction SilentlyContinue) { Wait-VmSettled $Name 30 } else { $vm.State.ToString() }
+        if ($st -eq 'Saved') {
+          throw "can't change network while VM '$Name' is sleeping (saved state). Start or stop $Name first (for example: vmlab start $Name)."
+        }
+        if ($st -notin 'Running', 'Off', 'Paused') {
+          throw "can't change network while VM '$Name' is in state '$st'"
+        }
+        foreach ($n in $connectedNics) {
+          Disconnect-VMNetworkAdapter -VMNetworkAdapter $n -ErrorAction Stop
+        }
+        Done @{ name = $Name; state = 'off' }
+        return
+      }
+      $st = if (Get-Command Wait-VmSettled -ErrorAction SilentlyContinue) { Wait-VmSettled $Name 30 } else { $vm.State.ToString() }
+      if (-not $nic) {
+        if ($st -ne 'Off') {
+          throw "$Name was created with --offline and has no network adapter. Stop it first with 'vmlab stop $Name', then run 'vmlab net $Name on'."
+        }
+        # VM is Off so no traffic can pass while adding the adapter; remove it if applying ACLs fails.
+        Add-VMNetworkAdapter -VMName $Name -SwitchName 'Default Switch' -ErrorAction Stop | Out-Null
+        try {
+          Set-InternetOnly $Name
+        } catch {
+          try { Remove-VMNetworkAdapter -VMName $Name -ErrorAction SilentlyContinue } catch { }
+          throw
+        }
+        Done @{ name = $Name; state = 'on' }
+        return
+      }
+      if ($st -eq 'Saved') {
+        throw "can't change network while VM '$Name' is sleeping (saved state). Start or stop $Name first (for example: vmlab start $Name)."
+      }
+      if ($st -notin 'Running', 'Off', 'Paused') {
+        throw "can't change network while VM '$Name' is in state '$st'"
+      }
+      try {
+        # Apply internet-only ACLs before connecting so a running VM never has an unprotected window.
+        Set-InternetOnly $Name
+        if ($nic.SwitchName -ne 'Default Switch') {
+          Connect-VMNetworkAdapter -VMNetworkAdapter $nic -SwitchName 'Default Switch' -ErrorAction Stop
+        }
+      } catch {
+        try { Disconnect-VMNetworkAdapter -VMNetworkAdapter $nic -ErrorAction SilentlyContinue } catch { }
+        throw
+      }
+      Done @{ name = $Name; state = 'on' }
     }
     'cancel' {
       # The caller went away (Ctrl+C): cancel ONLY this specific job's process tree, never touching recordings or other jobs.

@@ -45,6 +45,7 @@ Untrusted code in a VM could print prompt-injection text asking the agent to cop
 | `vm_screenshot` | Save a 1920x1080 PNG screenshot of the VM (confined to `--root`) |
 | `vm_record` | Start or stop MP4 screen recording (`action`: `start` or `stop`, `host_path`, `fps`, `max_edge`, `cursor`, `duration_sec`) |
 | `vm_sleep` / `vm_start` / `vm_stop` / `vm_reset` | Sleep, wake/start, shut down, or reset a VM to clean desktop |
+| `vm_net` | Check or toggle VM internet-only network access (`state`: `on` or `off`; omit to query) |
 | `vm_rm` | Delete a VM |
 | `vm_wait` | Continue waiting for a call that exceeded 45 seconds using its returned `job` ID |
 

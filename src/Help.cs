@@ -215,6 +215,26 @@ static class Help
               vmlab reset demo
             """),
 
+        new("Manage VMs", "net", "Turn VM internet access on or off, or check its state", (_, _) => """
+            Turn VM internet access on or off, or check its current state.
+
+            Usage:
+              vmlab net <vm> [on|off]
+
+            Options:
+              <vm>   Name of the VM
+              on     Connect internet-only network (blocks LAN and host)
+              off    Disconnect the VM network adapter
+
+            Omit on/off to show the current state. VMs created with --offline
+            have no adapter and must be stopped before running 'on'.
+
+            Examples:
+              vmlab net myvm
+              vmlab net myvm off
+              vmlab net myvm on
+            """),
+
         new("Manage VMs", "rm", "Delete one or more VMs (or --all)", (_, _) => """
             Delete one or more VMs and their disks.
 
@@ -398,6 +418,7 @@ static class Help
         ["info"] = "status",
         ["img"] = "image",
         ["imgs"] = "images",
+        ["network"] = "net",
     };
 
     public static IReadOnlyList<string> Commands { get; } = Entries.Select(e => e.Name).ToArray();

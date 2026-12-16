@@ -7,6 +7,10 @@ function Get-DefaultSwitchGateway {
 
 function Set-InternetOnly($vmName) {
   $gw = Get-DefaultSwitchGateway
+  if (-not $gw) { throw 'could not find the Hyper-V Default Switch gateway IP' }
+  # Clear existing extended ACLs so repeated calls stay idempotent and never duplicate rules.
+  Get-VMNetworkAdapterExtendedAcl -VMName $vmName -ErrorAction SilentlyContinue |
+    Remove-VMNetworkAdapterExtendedAcl -ErrorAction SilentlyContinue
   # The VM can't act as a DHCP server or IPv6 router for other VMs.
   Set-VMNetworkAdapter -VMName $vmName -DhcpGuard On -RouterGuard On
   # Blocked both ways: private, shared (CGNAT), link-local, loopback, 'this network', multicast, reserved and broadcast

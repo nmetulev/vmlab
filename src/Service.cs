@@ -32,7 +32,7 @@ static class ServiceHost
 
 sealed partial class PipeServer : BackgroundService
 {
-    internal static readonly HashSet<string> Verbs = ["new", "start", "sleep", "reset", "exec", "exec-admin", "ui", "record-start", "record-stop", "cp-in", "cp-out", "screenshot", "rm", "list", "ping", "images", "image-add", "image-rm", "image-default", "image-save", "stop", "console", "standby-reconcile"];
+    internal static readonly HashSet<string> Verbs = ["new", "start", "sleep", "reset", "net", "exec", "exec-admin", "ui", "record-start", "record-stop", "cp-in", "cp-out", "screenshot", "rm", "list", "ping", "images", "image-add", "image-rm", "image-default", "image-save", "stop", "console", "standby-reconcile"];
     internal const long LowRamThresholdBytes = 16L << 30;
     internal static bool IsLowRamHost(long totalMemoryBytes) => totalMemoryBytes > 0 && totalMemoryBytes <= LowRamThresholdBytes;
     internal static bool ShouldCancelStandbyForVerb(string verb, long totalMemoryBytes) =>
@@ -45,6 +45,13 @@ sealed partial class PipeServer : BackgroundService
     internal static bool ShouldScheduleStandbyReplenish(string verb) => verb is "new" or "rm" or "stop" or "sleep" or "image-rm" or "image-add";
     internal static bool ShouldAcquireVmLock(string verb, string? vmName) =>
         vmName is not null && verb is not ("rm" or "screenshot");
+    internal static string? ValidateNetState(JsonObject req)
+    {
+        if (req["state"] is null) return null;
+        if (req["state"] is not JsonValue v || !v.TryGetValue<string>(out var state) || state is not ("on" or "off"))
+            throw new ArgumentException("state must be 'on' or 'off'");
+        return state;
+    }
     internal static string? WorkerAffinityVm(string verb, string? vmName) => verb == "screenshot" ? null : vmName;
     internal static bool ShouldDropWorkerAffinity(string verb) => verb is "sleep" or "stop" or "rm";
     internal static void UpdateWorkerAffinity(HashSet<string> knownVms, string? vmName, bool dropAffinity)
@@ -341,6 +348,10 @@ sealed partial class PipeServer : BackgroundService
                 case "screenshot":
                     exportFrom = Path.Combine(stage, "screenshot.png"); exportTo = Req(req, "dst");
                     args.AddRange(["-Dst", exportFrom]);
+                    break;
+                case "net":
+                    if (ValidateNetState(req) is { } netState)
+                        args.AddRange(["-NetState", netState]);
                     break;
             }
             string? jobId = verb is "exec" or "exec-admin" or "ui" ? "job-" + Guid.NewGuid().ToString("N")[..8] : null;

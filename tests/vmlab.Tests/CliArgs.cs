@@ -278,6 +278,9 @@ public class CliArgs
     [InlineData("--badflag", "stop", "--badflag")]
     [InlineData("--badflag", "sleep", "--badflag")]
     [InlineData("--badflag", "reset", "--badflag")]
+    [InlineData("--badflag", "net", "--badflag")]
+    [InlineData("--badflag", "net", "--badflag", "on")]
+    [InlineData("--json", "net", "vm1", "--json")]
     [InlineData("--badflag", "open", "--badflag")]
     [InlineData("--badflag", "rm", "--badflag")]
     [InlineData("--badflag", "rm", "--badflag", "vm1")]
@@ -556,6 +559,7 @@ public class CliArgs
             case "screenshot": Cli.ParseScreenshotArgs(a); break;
             case "record": Cli.ParseRecordArgs(a); break;
             case "rm": Cli.ParseRmArgs(a); break;
+            case "net": Cli.ParseNetArgs(a); break;
             case "image": Cli.ParseImageArgs(a); break;
             default: Cli.ParseSingleVmArgs(a, $"usage: vmlab {a[0]} <vm>"); break;
         }
@@ -608,7 +612,7 @@ public class CliHelpAndFormatting
     [Fact]
     public void EveryCommandHasConciseHelpAccessibleViaBothFlagsAndHelpSubcommand()
     {
-        Assert.Equal(19, Help.Commands.Count);
+        Assert.Equal(20, Help.Commands.Count);
         foreach (var cmd in Help.Commands)
         {
             var viaHelp = Help.ForArgs(["help", cmd], @"C:\Program Files\vmlab\vmlab.exe", Architecture.X64);
@@ -711,6 +715,7 @@ public class CliHelpAndFormatting
     [InlineData("pause", "sleep")]
     [InlineData("suspend", "sleep")]
     [InlineData("install", "setup")]
+    [InlineData("network", "net")]
     [InlineData("LS", "list")]
     [InlineData("lst", "list")]
     [InlineData("lisst", "list")]

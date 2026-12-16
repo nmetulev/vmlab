@@ -124,6 +124,13 @@ static class Cli
                     Console.Error.WriteLine($"{vm} is reset ({r["sec"]} s)");
                     return 0;
                 }
+            case "net":
+                {
+                    var req = ParseNetArgs(a);
+                    var r = Client.Check(await Client.Call(req, progress: m => Console.Error.WriteLine(m + "...")));
+                    Console.WriteLine(FormatNetState(r["name"]?.GetValue<string>() ?? req["name"]!.GetValue<string>(), r["state"]?.GetValue<string>()));
+                    return 0;
+                }
             case "screenshot":
                 {
                     var (vm, dst) = ParseScreenshotArgs(a);
@@ -420,6 +427,31 @@ static class Cli
 
     internal static string ParseSingleVmArgs(string[] a, string usage) =>
         ParsePositional(a, 1, 1, "a VM name", usage)[0];
+
+    internal static JsonObject ParseNetArgs(string[] a)
+    {
+        const string usage = "usage: vmlab net <vm> [on|off]";
+        if (a.Length < 2) throw new ArgumentException(usage);
+        if (a[1].StartsWith('-')) throw new ArgumentException($"unknown option '{a[1]}' (expected a VM name). {usage}");
+        if (a.Length > 3) throw new ArgumentException(usage);
+        var req = new JsonObject { ["verb"] = "net", ["name"] = a[1] };
+        if (a.Length == 3)
+        {
+            if (a[2].StartsWith('-')) throw new ArgumentException($"unknown option '{a[2]}'. {usage}");
+            var state = a[2].ToLowerInvariant();
+            if (state is not ("on" or "off"))
+                throw new ArgumentException($"invalid state '{a[2]}'. {usage}");
+            req["state"] = state;
+        }
+        return req;
+    }
+
+    internal static string FormatNetState(string vm, string? state) => state switch
+    {
+        "on" => $"{vm} network is on (internet only)",
+        "off" => $"{vm} network is off",
+        _ => $"{vm} network is {state ?? "unknown"}",
+    };
 
     internal static (string Vm, string Dst) ParseScreenshotArgs(string[] a)
     {
