@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text.RegularExpressions;
 
 namespace Vmlab;
@@ -8,6 +9,9 @@ static partial class Errors
 {
     [GeneratedRegex(@"^[A-Za-z0-9._\\@\- ]+$")]
     private static partial Regex SafeUserRx();
+
+    [GeneratedRegex(@"^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$")]
+    private static partial Regex SemVerRx();
 
     public static string ServiceNotRunning(Client.ServiceState state, string? processPath = null)
     {
@@ -27,6 +31,97 @@ static partial class Errors
             _ =>
                 $"could not connect to the vmlab service. If it is not installed yet, run (as administrator):\n  {exe} setup\nIf it is already installed, start it as administrator:\n  net start vmlab",
         };
+    }
+
+    static string FormatVersion(string version) =>
+        version.Length > 0 && char.IsAsciiDigit(version[0]) ? $"v{version}" : version;
+
+    public static string ServiceVersionMismatch(string serviceVersion, string cliVersion, string? processPath = null)
+    {
+        var exe = Help.SetupExecutable(processPath);
+        var svc = FormatVersion(serviceVersion);
+        var cli = FormatVersion(cliVersion);
+        var cmp = CompareVersions(cliVersion, serviceVersion);
+        if (cmp > 0)
+            return $"the vmlab service needs to be updated (service is {svc}, CLI is {cli}). Update it once (requires admin):\n  {exe} setup";
+        if (cmp < 0)
+            return $"this vmlab CLI ({cli}) is older than the running service ({svc}). Open a new terminal or run the newer vmlab installation.";
+        return $"the vmlab service version ({svc}) does not match this CLI ({cli}). Update the service from the newer package (requires admin):\n  {exe} setup";
+    }
+
+    internal static int? CompareVersions(string? left, string? right)
+    {
+        if (!TryParseSemVer(left, out var a) || !TryParseSemVer(right, out var b))
+            return null;
+        int c = a.Major.CompareTo(b.Major);
+        if (c != 0) return c;
+        c = a.Minor.CompareTo(b.Minor);
+        if (c != 0) return c;
+        c = a.Patch.CompareTo(b.Patch);
+        if (c != 0) return c;
+        if (a.PreRelease is null && b.PreRelease is null) return 0;
+        if (a.PreRelease is null) return 1;
+        if (b.PreRelease is null) return -1;
+        return ComparePreRelease(a.PreRelease, b.PreRelease);
+    }
+
+    static bool TryParseSemVer(string? s, out (int Major, int Minor, int Patch, string? PreRelease) version)
+    {
+        version = default;
+        if (string.IsNullOrEmpty(s)) return false;
+        var m = SemVerRx().Match(s);
+        if (!m.Success) return false;
+        if (!int.TryParse(m.Groups[1].Value, NumberStyles.None, CultureInfo.InvariantCulture, out var major) ||
+            !int.TryParse(m.Groups[2].Value, NumberStyles.None, CultureInfo.InvariantCulture, out var minor) ||
+            !int.TryParse(m.Groups[3].Value, NumberStyles.None, CultureInfo.InvariantCulture, out var patch))
+            return false;
+        var pre = m.Groups[4].Success ? m.Groups[4].Value : null;
+        version = (major, minor, patch, pre);
+        return true;
+    }
+
+    static int ComparePreRelease(string left, string right)
+    {
+        var a = left.Split('.');
+        var b = right.Split('.');
+        int count = Math.Min(a.Length, b.Length);
+        for (int i = 0; i < count; i++)
+        {
+            if (string.Equals(a[i], b[i], StringComparison.Ordinal)) continue;
+            bool aNum = ulong.TryParse(a[i], NumberStyles.None, CultureInfo.InvariantCulture, out var av);
+            bool bNum = ulong.TryParse(b[i], NumberStyles.None, CultureInfo.InvariantCulture, out var bv);
+            if (aNum && bNum)
+            {
+                int numCmp = av.CompareTo(bv);
+                if (numCmp != 0) return numCmp;
+                continue;
+            }
+            if (aNum) return -1;
+            if (bNum) return 1;
+            if (TrySplitTrailingNumber(a[i], out var ap, out var an) &&
+                TrySplitTrailingNumber(b[i], out var bp, out var bn) &&
+                string.Equals(ap, bp, StringComparison.Ordinal))
+            {
+                int numCmp = an.CompareTo(bn);
+                if (numCmp != 0) return numCmp;
+            }
+            return string.CompareOrdinal(a[i], b[i]);
+        }
+        return a.Length.CompareTo(b.Length);
+    }
+
+    static bool TrySplitTrailingNumber(string part, out string prefix, out ulong number)
+    {
+        int i = part.Length;
+        while (i > 0 && char.IsAsciiDigit(part[i - 1])) i--;
+        if (i == 0 || i == part.Length)
+        {
+            prefix = "";
+            number = 0;
+            return false;
+        }
+        prefix = part[..i];
+        return ulong.TryParse(part[i..], NumberStyles.None, CultureInfo.InvariantCulture, out number);
     }
 
     public static string AccessDenied(string? currentUser)

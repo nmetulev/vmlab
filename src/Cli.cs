@@ -156,16 +156,24 @@ static class Cli
                     return 0;
                 }
             case "status":
-                {
-                    if (a.Length != 1) throw new ArgumentException("usage: vmlab status");
-                    var r = Client.Check(await Client.Call(new JsonObject { ["verb"] = "ping" }, 10));
-                    var list = Client.Check(await Client.Call(new JsonObject { ["verb"] = "list" }));
-                    Console.WriteLine(FormatStatus(r, list, Program.Version));
-                    return 0;
-                }
+                return await RunStatus(a);
             default:
                 throw new ArgumentException(Help.UnknownCommandMessage(a[0]));
         }
+    }
+
+    internal static async Task<int> RunStatus(
+        string[] a,
+        TextWriter? stdout = null,
+        Func<JsonObject, int, bool, Task<JsonObject>>? call = null,
+        string? cliVersion = null)
+    {
+        if (a.Length != 1) throw new ArgumentException("usage: vmlab status");
+        var invoke = call ?? ((req, timeoutSec, checkVersion) => Client.Call(req, timeoutSec, checkVersion: checkVersion));
+        var r = Client.Check(await invoke(new JsonObject { ["verb"] = "ping" }, 10, true));
+        var list = Client.Check(await invoke(new JsonObject { ["verb"] = "list" }, 900, false));
+        (stdout ?? Console.Out).WriteLine(FormatStatus(r, list, cliVersion ?? Program.Version));
+        return 0;
     }
 
     internal static async Task<int> RunExec(
