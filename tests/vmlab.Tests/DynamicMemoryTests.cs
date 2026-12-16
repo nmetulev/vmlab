@@ -168,7 +168,9 @@ public class DynamicMemoryTests
                 function New-VM {
                   param($Name, $Generation, $MemoryStartupBytes, $VHDPath, $SwitchName)
                   $script:events.Add("New-VM:$($Name):$MemoryStartupBytes")
-                  if ($Name -like 'vmlab-standby-*') { $script:standbyVm = [pscustomobject]@{ Id = [guid]::NewGuid(); Name = $Name; Notes = ''; State = 'Saved' } }
+                  $obj = [pscustomobject]@{ Id = [guid]::NewGuid(); Name = $Name; Notes = ''; State = $(if ($Name -like 'vmlab-standby-*') { 'Saved' } else { 'Off' }) }
+                  if ($Name -like 'vmlab-standby-*') { $script:standbyVm = $obj }
+                  return $obj
                 }
                 function Set-VM {
                   param($VM, $Name, $ProcessorCount, [switch]$StaticMemory, $CheckpointType, $AutomaticCheckpointsEnabled, $AutomaticStopAction, $AutomaticStartAction, $Notes)

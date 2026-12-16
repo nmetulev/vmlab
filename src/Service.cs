@@ -38,6 +38,10 @@ sealed partial class PipeServer : BackgroundService
     internal static bool ShouldCancelStandbyForVerb(string verb, long totalMemoryBytes) =>
         IsLowRamHost(totalMemoryBytes) && verb is "new" or "start" or "reset" or "image-add";
     internal static bool ShouldBumpVmGen(string verb) => verb is "new" or "start" or "sleep" or "reset" or "stop" or "rm";
+    internal static int RecordCreatedVmGen(ConcurrentDictionary<string, int> vmGen, string? requestedName, string? createdName) =>
+        requestedName is null && !string.IsNullOrEmpty(createdName)
+            ? vmGen.AddOrUpdate(createdName, 1, (_, v) => v + 1)
+            : 0;
     internal static bool ShouldScheduleStandbyReplenish(string verb) => verb is "new" or "rm" or "stop" or "sleep" or "image-rm" or "image-add";
     internal static bool ShouldAcquireVmLock(string verb, string? vmName) =>
         vmName is not null && verb is not ("rm" or "screenshot");
@@ -72,6 +76,9 @@ sealed partial class PipeServer : BackgroundService
 
     protected override async Task ExecuteAsync(CancellationToken stop)
     {
+        // Hold the admin-ACL Global\vmlab-standby-claim mutex open for the service lifetime so a non-admin user
+        // cannot squat the kernel object between worker calls and block 'vmlab new'.
+        using var standbyLockAnchor = TryCreateAdminMutex(@"Global\vmlab-standby-claim");
         Directory.CreateDirectory(_tmp);
         // Staging left over from a crash (setup's own folders belong to a setup that may be running).
         foreach (var d in Directory.GetDirectories(_tmp).Where(d => !Path.GetFileName(d).StartsWith("setup-"))) try { Directory.Delete(d, true); } catch { }
@@ -85,6 +92,8 @@ sealed partial class PipeServer : BackgroundService
         {
             try { var w = await Worker.StartAsync(stop); ReturnWorker(w, null); }
             catch (Exception e) { Log($"warmup worker failed: {e.Message}"); }
+            try { await RunCoreAsync(["-Verb", "standby-prune", "-BuildingOnly", "true"], 120, null, stop); }
+            catch (Exception e) { Log($"startup orphan sweep failed: {e.Message}"); }
             ScheduleStandbyReplenish(stop, startupDelayMs: 60_000, idleDelayMs: 60_000);
         }, stop);
         // The first instance fails if another program already holds the pipe name, instead of sharing it.
@@ -108,6 +117,12 @@ sealed partial class PipeServer : BackgroundService
         {
             try { await activeTcs.Task.WaitAsync(timeout); } catch { }
         }
+    }
+
+    static Mutex? TryCreateAdminMutex(string name)
+    {
+        try { return Config.CreateAdminMutex(name); }
+        catch (Exception e) { Log($"failed to reserve mutex {name}: {e.Message}"); return null; }
     }
 
     static PipeSecurity Security()
@@ -403,8 +418,8 @@ sealed partial class PipeServer : BackgroundService
             });
             if (r["ok"]?.GetValue<bool>() == true)
             {
-                if (verb == "new" && r["name"]?.GetValue<string>() is { Length: > 0 } createdName)
-                    _vmGen.TryAdd(createdName, 1);
+                if (verb == "new")
+                    RecordCreatedVmGen(_vmGen, name, r["name"]?.GetValue<string>());
                 UpdateImages(verb, req, r, image, owner);
                 if (ShouldScheduleStandbyReplenish(verb))
                     ScheduleStandbyReplenish(stop, startupDelayMs: 60_000, idleDelayMs: 60_000);
