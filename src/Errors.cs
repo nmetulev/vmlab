@@ -33,15 +33,20 @@ static partial class Errors
         };
     }
 
+    static string FormatVersion(string version) =>
+        version.Length > 0 && char.IsAsciiDigit(version[0]) ? $"v{version}" : version;
+
     public static string ServiceVersionMismatch(string serviceVersion, string cliVersion, string? processPath = null)
     {
         var exe = Help.SetupExecutable(processPath);
+        var svc = FormatVersion(serviceVersion);
+        var cli = FormatVersion(cliVersion);
         var cmp = CompareVersions(cliVersion, serviceVersion);
         if (cmp > 0)
-            return $"the vmlab service needs to be updated (service is v{serviceVersion}, CLI is v{cliVersion}). Update it once (requires admin):\n  {exe} setup";
+            return $"the vmlab service needs to be updated (service is {svc}, CLI is {cli}). Update it once (requires admin):\n  {exe} setup";
         if (cmp < 0)
-            return $"this vmlab CLI (v{cliVersion}) is older than the running service (v{serviceVersion}). Open a new terminal or run the newer vmlab installation.";
-        return $"the vmlab service version (v{serviceVersion}) does not match this CLI (v{cliVersion}). Update the service from the newer package (requires admin):\n  {exe} setup";
+            return $"this vmlab CLI ({cli}) is older than the running service ({svc}). Open a new terminal or run the newer vmlab installation.";
+        return $"the vmlab service version ({svc}) does not match this CLI ({cli}). Update the service from the newer package (requires admin):\n  {exe} setup";
     }
 
     internal static int? CompareVersions(string? left, string? right)

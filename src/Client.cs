@@ -26,9 +26,18 @@ static partial class Client
     const int ErrorServiceDoesNotExist = 1060;
 
     internal sealed record VerifiedService(uint Pid, string Version);
-    static VerifiedService? _verifiedService;
 
-    internal static void ResetVersionCache() => Volatile.Write(ref _verifiedService, null);
+    internal sealed class VersionCache
+    {
+        VerifiedService? _verified;
+        public VerifiedService? Current => Volatile.Read(ref _verified);
+        public void Set(VerifiedService? value) => Volatile.Write(ref _verified, value);
+        public void Clear() => Volatile.Write(ref _verified, null);
+    }
+
+    static readonly VersionCache DefaultVersionCache = new();
+
+    internal static void ResetVersionCache() => DefaultVersionCache.Clear();
 
     // Lines with a "progress" field arrive while the request runs; the last line is the result.
     // When resetTimeoutOnProgress is true, timeoutSec acts as an inactivity timeout rather than a fixed wall-clock limit.
@@ -59,52 +68,72 @@ static partial class Client
         bool checkVersion,
         string cliVersion,
         Func<uint> getServicePid,
-        Func<JsonObject, int, Action<string>?, bool, Task<(JsonObject Response, uint ServerPid)>> send,
-        string? processPath = null)
+        Func<JsonObject, int, Action<string>?, bool, uint?, Task<(JsonObject? Response, uint ServerPid)>> send,
+        string? processPath = null,
+        VersionCache? cache = null)
     {
-        if (ShouldCheckVersion(req, checkVersion))
-            await EnsureServiceVersionAsync(cliVersion, getServicePid, send, processPath);
+        if (!ShouldCheckVersion(req, checkVersion))
+        {
+            var (directRes, _) = await send(req, timeoutSec, progress, resetTimeoutOnProgress, null);
+            return directRes ?? throw new InvalidOperationException("the vmlab service closed the connection");
+        }
 
-        var (res, _) = await send(req, timeoutSec, progress, resetTimeoutOnProgress);
-        return res;
+        var activeCache = cache ?? DefaultVersionCache;
+        for (int attempt = 0; attempt < 2; attempt++)
+        {
+            var verifiedPid = await EnsureServiceVersionAsync(cliVersion, getServicePid, send, processPath, activeCache);
+            var (res, serverPid) = await send(req, timeoutSec, progress, resetTimeoutOnProgress, verifiedPid != 0 ? verifiedPid : null);
+            if (res is not null)
+                return res;
+
+            activeCache.Clear();
+            if (attempt == 1)
+                throw new InvalidOperationException($"the vmlab service restarted while connecting (expected process {verifiedPid}, connected to {serverPid}). Try the command again.");
+        }
+        throw new InvalidOperationException("the vmlab service restarted while connecting. Try the command again.");
     }
 
-    internal static async Task EnsureServiceVersionAsync(
+    internal static async Task<uint> EnsureServiceVersionAsync(
         string cliVersion,
         Func<uint> getServicePid,
-        Func<JsonObject, int, Action<string>?, bool, Task<(JsonObject Response, uint ServerPid)>> send,
-        string? processPath = null)
+        Func<JsonObject, int, Action<string>?, bool, uint?, Task<(JsonObject? Response, uint ServerPid)>> send,
+        string? processPath = null,
+        VersionCache? cache = null)
     {
+        var activeCache = cache ?? DefaultVersionCache;
         var currentPid = getServicePid();
-        var cached = Volatile.Read(ref _verifiedService);
+        var cached = activeCache.Current;
         if (cached is not null && currentPid != 0 && cached.Pid == currentPid && string.Equals(cached.Version, cliVersion, StringComparison.Ordinal))
-            return;
+            return cached.Pid;
 
-        var (pingRes, serverPid) = await send(new JsonObject { ["verb"] = "ping" }, 10, null, false);
-        Check(pingRes);
+        activeCache.Clear();
+
+        var (pingRes, serverPid) = await send(new JsonObject { ["verb"] = "ping" }, 10, null, false, null);
+        Check(pingRes ?? throw new InvalidOperationException("the vmlab service closed the connection"));
         var rawVersion = pingRes["version"]?.GetValue<string>();
         var serviceVersion = string.IsNullOrWhiteSpace(rawVersion) ? "unknown" : rawVersion;
         if (!string.Equals(serviceVersion, cliVersion, StringComparison.Ordinal))
-        {
-            Volatile.Write(ref _verifiedService, null);
             throw new InvalidOperationException(Errors.ServiceVersionMismatch(serviceVersion, cliVersion, processPath));
-        }
 
-        if (serverPid != 0)
-            Volatile.Write(ref _verifiedService, new VerifiedService(serverPid, serviceVersion));
+        if (serverPid != 0 && getServicePid() == serverPid)
+            activeCache.Set(new VerifiedService(serverPid, serviceVersion));
+        return serverPid;
     }
 
-    static async Task<(JsonObject Response, uint ServerPid)> SendOnceAsync(
+    static async Task<(JsonObject? Response, uint ServerPid)> SendOnceAsync(
         JsonObject req,
         int timeoutSec,
         Action<string>? progress,
-        bool resetTimeoutOnProgress)
+        bool resetTimeoutOnProgress,
+        uint? expectedServerPid)
     {
         using var pipe = new NamedPipeClientStream(".", PipeName, PipeDirection.InOut, PipeOptions.Asynchronous, TokenImpersonationLevel.Impersonation);
         try { await pipe.ConnectAsync(3000); }
         catch (TimeoutException) { throw new InvalidOperationException(Errors.ServiceNotRunning(QueryServiceState("vmlab"))); }
         catch (UnauthorizedAccessException) { throw new InvalidOperationException(Errors.AccessDenied(CurrentUserName())); }
         var serverPid = CheckAndGetServerPid(pipe, "vmlab");
+        if (expectedServerPid is { } expected && expected != 0 && serverPid != expected)
+            return (null, serverPid);
 
         await pipe.WriteAsync(Encoding.UTF8.GetBytes(req.ToJsonString() + "\n"));
         await pipe.FlushAsync();

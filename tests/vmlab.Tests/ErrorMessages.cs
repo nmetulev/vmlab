@@ -76,11 +76,22 @@ public class ErrorMessages
 
         var uncomparable = Errors.ServiceVersionMismatch("unknown", "0.7.0", @"C:\Program Files\vmlab\vmlab.exe");
         Assert.Equal(
-            "the vmlab service version (vunknown) does not match this CLI (v0.7.0). Update the service from the newer package (requires admin):\n  vmlab setup",
+            "the vmlab service version (unknown) does not match this CLI (v0.7.0). Update the service from the newer package (requires admin):\n  vmlab setup",
             uncomparable);
 
         var uncomparableDownload = Errors.ServiceVersionMismatch("dev", "0.7.0", @"C:\Downloads\vmlab-arm64.exe");
-        Assert.Contains(@"  .\vmlab-arm64.exe setup", uncomparableDownload);
+        Assert.Equal(
+            "the vmlab service version (dev) does not match this CLI (v0.7.0). Update the service from the newer package (requires admin):\n  .\\vmlab-arm64.exe setup",
+            uncomparableDownload);
+
+        var buildMetadataMismatch = Errors.ServiceVersionMismatch("0.7.0+1", "0.7.0+2", @"C:\Program Files\vmlab\vmlab.exe");
+        Assert.Equal(
+            "the vmlab service version (v0.7.0+1) does not match this CLI (v0.7.0+2). Update the service from the newer package (requires admin):\n  vmlab setup",
+            buildMetadataMismatch);
+
+        var prefixedNonSemver = Errors.ServiceVersionMismatch("v0.7.0", "0.8.0", @"C:\Program Files\vmlab\vmlab.exe");
+        Assert.Contains("(v0.7.0)", prefixedNonSemver);
+        Assert.DoesNotContain("(vv", prefixedNonSemver);
     }
 
     [Fact]
@@ -90,8 +101,12 @@ public class ErrorMessages
         [
             "0.7.0-alpha",
             "0.7.0-alpha.1",
+            "0.7.0-alpha.2",
+            "0.7.0-alpha.10",
             "0.7.0-alpha.beta",
+            "0.7.0-rc",
             "0.7.0-rc1",
+            "0.7.0-rc02",
             "0.7.0-rc2",
             "0.7.0-rc10",
             "0.7.0",
@@ -110,10 +125,21 @@ public class ErrorMessages
             }
         }
 
+        // Build metadata does not affect SemVer precedence.
+        Assert.Equal(0, Errors.CompareVersions("0.7.0+build1", "0.7.0+build2"));
+        Assert.True(Errors.CompareVersions("0.7.0-rc1+a", "0.7.0+b") < 0);
+
+        // Huge numeric prerelease identifiers must not throw.
+        Assert.NotNull(Errors.CompareVersions("0.7.0-99999999999999999999999999", "0.7.0-1"));
+
         Assert.Null(Errors.CompareVersions("unknown", "0.7.0"));
         Assert.Null(Errors.CompareVersions("0.7.0", "unknown"));
         Assert.Null(Errors.CompareVersions("0.7", "0.7.0"));
         Assert.Null(Errors.CompareVersions("0.7.0-", "0.7.0"));
+        Assert.Null(Errors.CompareVersions("0.7.0+", "0.7.0"));
+        Assert.Null(Errors.CompareVersions("9999999999999.0.0", "0.7.0"));
+        Assert.Null(Errors.CompareVersions("0.9999999999999.0", "0.7.0"));
+        Assert.Null(Errors.CompareVersions("0.7.9999999999999", "0.7.0"));
         Assert.Null(Errors.CompareVersions("", "0.7.0"));
     }
 
