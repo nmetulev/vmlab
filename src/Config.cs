@@ -1,4 +1,6 @@
+using System.Globalization;
 using System.Security.AccessControl;
+using System.Security.Cryptography;
 using System.Security.Principal;
 using System.Text;
 using System.Text.Json.Nodes;
@@ -30,7 +32,35 @@ sealed record ImageInfo
     public string? EvalExpires { get; set; }
     public string? Windows { get; set; }
     public string? Owner { get; set; }
+    public string? Id { get; set; }
+    public string? Created { get; set; }
     public string Path => System.IO.Path.Combine(Paths.Images, File);
+
+    public static string NewId() => Guid.NewGuid().ToString("D");
+    public static string UtcNowIso() => DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ", CultureInfo.InvariantCulture);
+
+    internal static (string Id, string? Created) ResolveMetadata(ImageInfo info, string? imagesDir = null)
+    {
+        var id = string.IsNullOrWhiteSpace(info.Id) ? null : info.Id.Trim();
+        var created = string.IsNullOrWhiteSpace(info.Created) ? null : info.Created.Trim();
+        if (id is not null && created is not null)
+            return (id, created);
+
+        var fi = new FileInfo(System.IO.Path.Combine(imagesDir ?? Paths.Images, info.File));
+        if (fi.Exists)
+        {
+            created ??= fi.LastWriteTimeUtc.ToString("yyyy-MM-ddTHH:mm:ssZ", CultureInfo.InvariantCulture);
+            id ??= HashFallback($"{info.File}|{fi.Length}|{fi.LastWriteTimeUtc.Ticks}");
+        }
+        else
+        {
+            id ??= HashFallback($"{info.File}|missing");
+        }
+        return (id, created);
+    }
+
+    static string HashFallback(string input) =>
+        Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(input)))[..32];
 }
 
 // C:\ProgramData\vmlab\config.json (SYSTEM and Administrators only): who may use vmlab, and the base images.
@@ -133,6 +163,8 @@ sealed partial class Config
                 EvalExpires = v["evalExpires"]?.GetValue<string>(),
                 Windows = v["windows"]?.GetValue<string>(),
                 Owner = v["owner"]?.GetValue<string>(),
+                Id = v["id"]?.GetValue<string>() is { } id && !string.IsNullOrWhiteSpace(id) ? id.Trim() : null,
+                Created = v["created"]?.GetValue<string>() is { } cr && !string.IsNullOrWhiteSpace(cr) ? cr.Trim() : null,
             };
         // vmlab 0.4 and earlier had one image, master.vhdx: it becomes 'default', keeping its file so its VMs keep working.
         if (c.Images.Count == 0 && j["password"]?.GetValue<string>() is { Length: > 0 } pw)
@@ -144,7 +176,8 @@ sealed partial class Config
     {
         var images = new JsonObject();
         foreach (var (name, i) in Images)
-            images[name] = new JsonObject
+        {
+            var img = new JsonObject
             {
                 ["file"] = i.File,
                 ["password"] = i.Password,
@@ -153,6 +186,10 @@ sealed partial class Config
                 ["windows"] = i.Windows,
                 ["owner"] = i.Owner,
             };
+            if (!string.IsNullOrWhiteSpace(i.Id)) img["id"] = i.Id.Trim();
+            if (!string.IsNullOrWhiteSpace(i.Created)) img["created"] = i.Created.Trim();
+            images[name] = img;
+        }
         var root = new JsonObject
         {
             ["allowedSids"] = new JsonArray(AllowedSids.Select(s => (JsonNode)s).ToArray()),

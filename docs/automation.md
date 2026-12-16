@@ -36,7 +36,7 @@ Untrusted code in a VM could print prompt-injection text asking the agent to cop
 | Tool | Purpose |
 |---|---|
 | `vm_new` | Create a VM (`name`, `image`, `cpu`, `memory_gb`, `static_memory`, `offline`, `no_secure_boot`) |
-| `vm_images` | List base images with Windows edition/build, size, default marker, and expiry |
+| `vm_images` | List base images with id, created timestamp, Windows edition/build, size, default marker, and expiry |
 | `vm_list` | List your VMs with state, uptime, CPUs, memory, and image |
 | `vm_exec` | Run PowerShell on the VM desktop as Standard User `vmlab` (`timeout_sec`: 10–3600) |
 | `vm_exec_admin` | Run PowerShell elevated as `vmlab-admin` with no desktop (`timeout_sec`: 10–3600) |
@@ -86,6 +86,29 @@ vmlab exec vm1 --json -- 'C:\tests\run.ps1'
 | `timeout` | `vmlab` stopped the command after `timeoutSec`. | `1` |
 | `vm_error` | Could not run or finish: no such VM, VM off, service not running, copy failed. `error` explains why. | `1` |
 | `cancelled` | Stopped with `Ctrl+C`. | `130` |
+
+`vmlab cp --json` returns `"exit": null` because file copies do not run a guest process.
+
+To inspect base images in scripts, pass `--json` to `vmlab images` or `vmlab image list` (returns `[]` when no images exist). Each entry includes an opaque `id` and UTC `created` timestamp (`null` if a legacy image file is missing). Rebuilding an image under the same name assigns a new `id` and `created` value so callers can detect changes:
+```powershell
+vmlab images --json   # same as: vmlab image list --json
+```
+```json
+[
+  {
+    "name": "default",
+    "id": "7f8c3d2e-9a41-4b5e-8c1a-2e6f0a9b3d4c",
+    "created": "2026-04-10T18:22:05Z",
+    "windows": "Windows 11 Enterprise, 26100.1742",
+    "sizeGB": 19.9,
+    "vms": 2,
+    "default": true,
+    "evalExpires": null,
+    "adminUser": "vmlab-admin",
+    "exists": true
+  }
+]
+```
 
 A VM stays alive after a failed run until you delete it, so collect logs and screenshots before cleanup:
 ```powershell

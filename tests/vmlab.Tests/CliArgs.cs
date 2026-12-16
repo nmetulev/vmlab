@@ -248,6 +248,13 @@ public class CliArgs
         var listErr = Assert.Throws<ArgumentException>(() => Cli.ParseListArgs(["list", "--badflag"]));
         Assert.Contains("--badflag", listErr.Message);
         Assert.Contains("usage:", Assert.Throws<ArgumentException>(() => Cli.ParseListArgs(["list", "vm1"])).Message);
+
+        Assert.False(Cli.ParseImagesArgs(["images"]));
+        Assert.True(Cli.ParseImagesArgs(["images", "--json"]));
+        var imagesErr = Assert.Throws<ArgumentException>(() => Cli.ParseImagesArgs(["images", "--badflag"]));
+        Assert.Contains("--badflag", imagesErr.Message);
+        Assert.Contains("usage:", imagesErr.Message);
+        Assert.Contains("usage:", Assert.Throws<ArgumentException>(() => Cli.ParseImagesArgs(["images", "extra"])).Message);
     }
 
     [Theory]
@@ -294,6 +301,8 @@ public class CliArgs
     [InlineData("--json", "image", "rm", "img1", "--json")]
     [InlineData("--badflag", "image", "default", "--badflag")]
     [InlineData("--json", "image", "default", "img1", "--json")]
+    [InlineData("--badflag", "image", "list", "--badflag")]
+    [InlineData("--badflag", "images", "--badflag")]
     [InlineData("--badflag", "image", "--badflag")]
     public void FlagLikeVmOrOptionMistakesGiveClearUsageErrors(string expectedDetail, params string[] argv)
     {
@@ -346,9 +355,81 @@ public class CliArgs
         Assert.Equal(("image-save", "vm1", "myimg"), (imgSave.Verb, imgSave.Target, imgSave.NewImage));
         var imgList = Cli.ParseImageArgs(["image", "list"]);
         Assert.Equal("images", imgList.Verb);
+        Assert.False(imgList.Json);
+        var imgListJson = Cli.ParseImageArgs(["image", "list", "--json"]);
+        Assert.Equal("images", imgListJson.Verb);
+        Assert.True(imgListJson.Json);
         Assert.Contains("usage:", Assert.Throws<ArgumentException>(() => Cli.ParseImageArgs(["image", "list", "extra"])).Message);
-        Assert.Contains("usage:", Assert.Throws<ArgumentException>(() => Cli.ParseImageArgs(["image", "list", "--json"])).Message);
+        var imgListBadFlag = Assert.Throws<ArgumentException>(() => Cli.ParseImageArgs(["image", "list", "--badflag"]));
+        Assert.Contains("--badflag", imgListBadFlag.Message);
+        Assert.Contains("usage:", imgListBadFlag.Message);
         Assert.Contains("usage:", Assert.Throws<ArgumentException>(() => Cli.ParseImageArgs(["image", "rm", "img1", "extra"])).Message);
+    }
+
+    [Fact]
+    public async Task ListImagesAsyncOutputsJsonArrayOrPlainText()
+    {
+        var emptyOut = new StringWriter();
+        int emptyCode = await Cli.ListImagesAsync(
+            json: true,
+            stdout: emptyOut,
+            call: req =>
+            {
+                Assert.Equal("images", req["verb"]?.GetValue<string>());
+                return Task.FromResult(new JsonObject { ["ok"] = true, ["images"] = new JsonArray() });
+            },
+            isArm64: false);
+        Assert.Equal(0, emptyCode);
+        Assert.Equal("[]", emptyOut.ToString().Trim());
+
+        var populatedResponse = new JsonObject
+        {
+            ["ok"] = true,
+            ["images"] = new JsonArray(
+                new JsonObject
+                {
+                    ["name"] = "default",
+                    ["id"] = "7f8c3d2e-9a41-4b5e-8c1a-2e6f0a9b3d4c",
+                    ["created"] = "2026-04-10T18:22:05Z",
+                    ["windows"] = "Windows 11 Enterprise, 26100.1742",
+                    ["sizeGB"] = 19.9,
+                    ["vms"] = 2,
+                    ["default"] = true,
+                    ["evalExpires"] = null,
+                    ["adminUser"] = "vmlab-admin",
+                    ["exists"] = true,
+                }),
+        };
+
+        var jsonOut = new StringWriter();
+        int jsonCode = await Cli.ListImagesAsync(
+            json: true,
+            stdout: jsonOut,
+            call: _ => Task.FromResult(populatedResponse.DeepClone().AsObject()),
+            isArm64: false);
+        Assert.Equal(0, jsonCode);
+        var parsed = JsonNode.Parse(jsonOut.ToString().Trim())!.AsArray();
+        var item = Assert.Single(parsed)!.AsObject();
+        Assert.Equal("default", item["name"]!.GetValue<string>());
+        Assert.Equal("7f8c3d2e-9a41-4b5e-8c1a-2e6f0a9b3d4c", item["id"]!.GetValue<string>());
+        Assert.Equal("2026-04-10T18:22:05Z", item["created"]!.GetValue<string>());
+        Assert.True(item["default"]!.GetValue<bool>());
+
+        var plainOut = new StringWriter();
+        int plainCode = await Cli.ListImagesAsync(
+            json: false,
+            stdout: plainOut,
+            call: _ => Task.FromResult(populatedResponse.DeepClone().AsObject()),
+            isArm64: false);
+        Assert.Equal(0, plainCode);
+        Assert.Contains("default", plainOut.ToString());
+        Assert.DoesNotContain("7f8c3d2e-9a41-4b5e-8c1a-2e6f0a9b3d4c", plainOut.ToString());
+
+        // MCP vm_images exposes id and created when present.
+        var (mcpPopText, mcpPopErr) = Mcp.Format("vm_images", new JsonObject(), populatedResponse.DeepClone().AsObject());
+        Assert.False(mcpPopErr);
+        Assert.Contains("id=7f8c3d2e-9a41-4b5e-8c1a-2e6f0a9b3d4c", mcpPopText);
+        Assert.Contains("created=2026-04-10T18:22:05Z", mcpPopText);
     }
 
     [Fact]
@@ -561,6 +642,7 @@ public class CliArgs
             case "record": Cli.ParseRecordArgs(a); break;
             case "rm": Cli.ParseRmArgs(a); break;
             case "net": Cli.ParseNetArgs(a); break;
+            case "images": Cli.ParseImagesArgs(a); break;
             case "image": Cli.ParseImageArgs(a); break;
             default: Cli.ParseSingleVmArgs(a, $"usage: vmlab {a[0]} <vm>"); break;
         }
@@ -656,15 +738,20 @@ public class CliHelpAndFormatting
         Assert.Contains("vmlab image add", setupPortableX64);
         Assert.DoesNotContain("--provision", setupPortableX64);
 
-        // Image per-command help documents image add, --provision, --force, and adapts to Arm64.
+        // Image per-command help documents image add, --provision, --force, --json, and adapts to Arm64.
+        var imagesHelp = Help.ForArgs(["images", "--help"], @"C:\Program Files\vmlab\vmlab.exe", Architecture.X64);
+        Assert.Contains("vmlab images [--json]", imagesHelp);
+        Assert.Contains("--json", imagesHelp);
+
         var imageX64 = Help.ForArgs(["image", "--help"], @"C:\Program Files\vmlab\vmlab.exe", Architecture.X64);
         Assert.Contains("vmlab image add --eval", imageX64);
         Assert.Contains("--provision <file>", imageX64);
-        Assert.Contains("vmlab image list", imageX64);
+        Assert.Contains("vmlab image list [--json]", imageX64);
 
         var imageArm = Help.ForArgs(["image", "--help"], @"C:\Downloads\vmlab-arm64.exe", Architecture.Arm64);
         Assert.Contains(@"vmlab image add --source .\win11-arm64.iso", imageArm);
         Assert.Contains("--provision <file>", imageArm);
+        Assert.Contains("vmlab image list [--json]", imageArm);
         Assert.DoesNotContain("vmlab image add --eval", imageArm);
         foreach (var line in imageArm.Split('\n'))
             Assert.True(line.TrimEnd('\r').Length <= 85, $"Arm64 image help line exceeds 85 columns ({line.TrimEnd('\r').Length}): {line}");

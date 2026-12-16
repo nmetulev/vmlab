@@ -19,6 +19,27 @@ vmlab image list                                                          # (sam
 - Rebuilding an existing image (`vmlab image add --source <file> --name <name> --force` or `--eval --force`) deletes only the VMs created from that image. VMs from other images are untouched. On multi-user PCs, non-admin users cannot overwrite another user's image or delete another user's VMs.
 - Base images built before the Standard User split keep working unchanged and are marked `(legacy admin desktop)` in `vmlab images`. Rebuild them with `vmlab image add --source/--eval --force` to adopt the Standard User `vmlab` desktop.
 
+Pass `--json` to `vmlab images` or `vmlab image list` for machine-readable output (returns `[]` when no images exist). Each entry includes an opaque `id` and UTC `created` timestamp that change whenever an image is rebuilt or saved:
+```powershell
+vmlab images --json   # same as: vmlab image list --json
+```
+```json
+[
+  {
+    "name": "default",
+    "id": "7f8c3d2e-9a41-4b5e-8c1a-2e6f0a9b3d4c",
+    "created": "2026-04-10T18:22:05Z",
+    "windows": "Windows 11 Enterprise, 26100.1742",
+    "sizeGB": 19.9,
+    "vms": 2,
+    "default": true,
+    "evalExpires": null,
+    "adminUser": "vmlab-admin",
+    "exists": true
+  }
+]
+```
+
 ### Save a prepared VM as an image
 
 To build a derived image in ~2 minutes without reinstalling Windows from an ISO, customize a VM, shut it down cleanly with `vmlab stop`, and save it:

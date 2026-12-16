@@ -258,13 +258,14 @@ static class Help
             List installed base images (* marks the default image).
 
             Usage:
-              vmlab images
+              vmlab images [--json]
 
             Options:
-              (none)   Takes no options
+              --json   Print a JSON array of image objects to stdout
 
             Examples:
               vmlab images
+              vmlab images --json
               vmlab image default win10
             """),
 
@@ -274,7 +275,7 @@ static class Help
 
               Usage:
                 vmlab image add (--source <iso|vhdx> | --eval) [options]
-                vmlab image list
+                vmlab image list [--json]
                 vmlab image save <vm> --name <image>
                 vmlab image default <image>
                 vmlab image rm <image>
@@ -285,10 +286,12 @@ static class Help
                 --name <image>         Name for the image (default: default)
                 --provision <file>     Run .ps1 or WinGet YAML as vmlab-admin
                 --force                Replace an existing image (deletes its VMs)
+                --json                 Print JSON output (with 'image list')
 
               Examples:
                 vmlab image add --source .\win11-arm64.iso
                 vmlab image add --source .\win11-arm64.iso --provision .\tools.ps1
+                vmlab image list --json
                 vmlab image save myvm --name dev-base
                 vmlab image default dev-base
                 vmlab image rm old-base
@@ -298,7 +301,7 @@ static class Help
 
               Usage:
                 vmlab image add (--eval | --source <iso|vhdx>) [options]
-                vmlab image list
+                vmlab image list [--json]
                 vmlab image save <vm> --name <image>
                 vmlab image default <image>
                 vmlab image rm <image>
@@ -309,10 +312,12 @@ static class Help
                 --name <image>         Name for the image (default: default)
                 --provision <file>     Run .ps1 or WinGet YAML as vmlab-admin
                 --force                Replace an existing image (deletes its VMs)
+                --json                 Print JSON output (with 'image list')
 
               Examples:
                 vmlab image add --eval
                 vmlab image add --source .\win11.iso --name win11 --provision .\tools.ps1
+                vmlab image list --json
                 vmlab image save myvm --name dev-base
                 vmlab image default dev-base
                 vmlab image rm old-base

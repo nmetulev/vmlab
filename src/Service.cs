@@ -533,16 +533,24 @@ sealed partial class PipeServer : BackgroundService
                     break;
                 }
             case "images":
-                {
-                    var c = Config.Load();
-                    foreach (var i in r["images"]!.AsArray())
-                    {
-                        var info = c.Image(i!["name"]!.GetValue<string>());
-                        i["default"] = string.Equals(i["name"]!.GetValue<string>(), c.DefaultImage, StringComparison.OrdinalIgnoreCase);
-                        i["windows"] = info.Windows; i["evalExpires"] = info.EvalExpires; i["adminUser"] = info.AdminUser;
-                    }
-                    break;
-                }
+                EnrichImagesResponse(r["images"]!.AsArray(), Config.Load());
+                break;
+        }
+    }
+
+    internal static void EnrichImagesResponse(JsonArray images, Config c, string? imagesDir = null)
+    {
+        foreach (var i in images)
+        {
+            var name = i!["name"]!.GetValue<string>();
+            var info = c.Image(name);
+            var (id, created) = ImageInfo.ResolveMetadata(info, imagesDir);
+            i["id"] = id;
+            i["created"] = created;
+            i["default"] = string.Equals(name, c.DefaultImage, StringComparison.OrdinalIgnoreCase);
+            i["windows"] = info.Windows;
+            i["evalExpires"] = info.EvalExpires;
+            i["adminUser"] = info.AdminUser;
         }
     }
 
@@ -592,6 +600,7 @@ sealed partial class PipeServer : BackgroundService
         {
             File = file, Password = src.Password, AdminUser = src.AdminUser,
             EvalExpires = src.EvalExpires, Windows = src.Windows, Owner = owner,
+            Id = ImageInfo.NewId(), Created = ImageInfo.UtcNowIso(),
         };
     }
 

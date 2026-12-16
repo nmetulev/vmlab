@@ -658,6 +658,8 @@ static partial class ImageBuilder
                 AdminUser = ImageInfo.CurrentAdminUser,
                 EvalExpires = eval ? DateTime.Today.AddDays(Eval.Days).ToString("yyyy-MM-dd") : null,
                 Owner = callerSid,
+                Id = ImageInfo.NewId(),
+                Created = ImageInfo.UtcNowIso(),
             };
 
             Config finalCfg = null!;
@@ -944,7 +946,12 @@ static partial class ImageBuilder
                         : requestedFile;
                     return (chosenFile, null, (cfg, file) =>
                     {
-                        cfg.Images[name] = info with { File = file };
+                        cfg.Images[name] = info with
+                        {
+                            File = file,
+                            Id = string.IsNullOrWhiteSpace(info.Id) ? ImageInfo.NewId() : info.Id.Trim(),
+                            Created = string.IsNullOrWhiteSpace(info.Created) ? ImageInfo.UtcNowIso() : info.Created.Trim(),
+                        };
                         if (!cfg.Images.ContainsKey(cfg.DefaultImage) && (isAdmin || IsSingleUserForCaller(cfg, callerSid))) cfg.DefaultImage = name;
                     });
                 });
@@ -1041,7 +1048,14 @@ static partial class ImageBuilder
 
                 return (chosenFile, before?.File, (cfg, file) =>
                 {
-                    cfg.Images[name] = info with { File = file };
+                    bool reusedOldId = !string.IsNullOrWhiteSpace(info.Id)
+                        && string.Equals(info.Id.Trim(), before?.Id?.Trim(), StringComparison.OrdinalIgnoreCase);
+                    cfg.Images[name] = info with
+                    {
+                        File = file,
+                        Id = string.IsNullOrWhiteSpace(info.Id) || reusedOldId ? ImageInfo.NewId() : info.Id.Trim(),
+                        Created = string.IsNullOrWhiteSpace(info.Created) || reusedOldId ? ImageInfo.UtcNowIso() : info.Created.Trim(),
+                    };
                     if (!cfg.Images.ContainsKey(cfg.DefaultImage) && (isAdmin || IsSingleUserForCaller(cfg, callerSid))) cfg.DefaultImage = name;
                 });
             });
