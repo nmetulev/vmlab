@@ -89,7 +89,7 @@ New Generation 2 VMs boot with UEFI Secure Boot enabled by default. Pass `--no-s
 vmlab new driver-test --no-secure-boot
 ```
 
-Secure Boot stays off across `vmlab stop`, `vmlab start`, `vmlab sleep`, and `vmlab reset`.
+Secure Boot stays off across `vmlab stop`, `vmlab start`, `vmlab sleep`, and `vmlab reset`. `vmlab image save` saves only the disk image, not VM firmware settings.
 
 ## Standby pool
 
