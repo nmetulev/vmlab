@@ -474,6 +474,7 @@ public class ErrorMessages
                 function Get-VMHardDiskDrive { param([string]$VMName) @([pscustomobject]@{ Path = "C:\clones\$VMName.vhdx" }) }
                 $script:imgMap = @{ 'myvm' = 'default'; 'myvm2' = 'default'; 'secret-bob-vm' = 'good' }
                 function Image-Of($n) { $script:imgMap[$n] }
+                function Get-VMNetworkAdapter { param($VMName, $ErrorAction) @() }
                 function Call-Verb([hashtable]$p) {
                   $rf = Join-Path '{{qDir}}' ("r-" + [guid]::NewGuid().ToString('N') + '.json')
                   $p['Result'] = $rf

@@ -204,7 +204,8 @@ public class NetTests
               $script:acls.Add([pscustomobject]@{
                 VMName = $VMName; Action = $Action; Direction = $Direction;
                 RemoteIPAddress = $RemoteIPAddress; LocalIPAddress = 'ANY';
-                Protocol = $protoVal; RemotePort = $portVal; LocalPort = 'ANY'; Weight = $Weight
+                Protocol = $protoVal; RemotePort = $portVal; LocalPort = 'ANY'; Weight = $Weight;
+                Stateful = $false; IsolationID = 0; IdleSessionTimeout = 0
               })
             }
 
@@ -217,15 +218,28 @@ public class NetTests
             $secondCount = $script:acls.Count
             $removedAfterSecond = $script:removedCount
 
-            # Test-InternetOnly detects gateway drift, stale extra rule, or disabled guard.
+            # Test-InternetOnly detects gateway drift, stale extra rule, disabled guard, or non-default Stateful/IsolationID/IdleSessionTimeout (M1).
             $script:gw = '172.25.0.99'
             $testGwDrift = Test-InternetOnly 'vm1' $script:nic
             $script:gw = '172.25.0.1'
 
+            $script:acls[0].IsolationID = 5000
+            $testIsoDrift = Test-InternetOnly 'vm1' $script:nic
+            $script:acls[0].IsolationID = 0
+
+            $script:acls[22].Stateful = $true
+            $testStatefulDrift = Test-InternetOnly 'vm1' $script:nic
+            $script:acls[22].Stateful = $false
+
+            $script:acls[22].IdleSessionTimeout = 300
+            $testTimeoutDrift = Test-InternetOnly 'vm1' $script:nic
+            $script:acls[22].IdleSessionTimeout = 0
+
             $script:acls.Add([pscustomobject]@{
               VMName = 'vm1'; Action = 'Allow'; Direction = 'Outbound';
               RemoteIPAddress = '10.0.0.0/8'; LocalIPAddress = 'ANY';
-              Protocol = 'ANY'; RemotePort = 'ANY'; LocalPort = 'ANY'; Weight = 500
+              Protocol = 'ANY'; RemotePort = 'ANY'; LocalPort = 'ANY'; Weight = 500;
+              Stateful = $false; IsolationID = 0; IdleSessionTimeout = 0
             })
             $testExtraRule = Test-InternetOnly 'vm1' $script:nic
             $null = $script:acls.RemoveAt($script:acls.Count - 1)
@@ -261,15 +275,54 @@ public class NetTests
 
             @(
               "first=$firstCount;second=$secondCount;removed=$removedAfterSecond"
-              "intact=$testIntact;gwDrift=$testGwDrift;extra=$testExtraRule;guardOff=$testGuardOff"
+              "intact=$testIntact;gwDrift=$testGwDrift;iso=$testIsoDrift;stateful=$testStatefulDrift;timeout=$testTimeoutDrift;extra=$testExtraRule;guardOff=$testGuardOff"
               "gwFailed=$gwFailed;afterGwFail=$countAfterFailedGw;getFailed=$getFailed;rmFailed=$rmFailed;midFailed=$midFailed;afterMidFail=$countAfterMidFail"
             ) -join "`n"
             """;
 
         var output = Ps.RunCode(code);
         Assert.Contains("first=29;second=29;removed=29", output);
-        Assert.Contains("intact=True;gwDrift=False;extra=False;guardOff=False", output);
+        Assert.Contains("intact=True;gwDrift=False;iso=False;stateful=False;timeout=False;extra=False;guardOff=False", output);
         Assert.Contains("gwFailed=True;afterGwFail=29;getFailed=True;rmFailed=True;midFailed=True;afterMidFail=4", output);
+    }
+
+    [Fact]
+    public void GetDefaultSwitchGatewayHandlesMissingAndMultipleIpv4Addresses()
+    {
+        var netPath = Path.Combine(Ps.Scripts, "network.ps1").Replace("'", "''");
+        var code = $$"""
+            $ErrorActionPreference = 'Stop'
+            . '{{netPath}}'
+
+            $script:mode = 'missing'
+            function Get-NetIPAddress {
+              [CmdletBinding()]
+              param($InterfaceAlias, $AddressFamily)
+              switch ($script:mode) {
+                'missing'   { Write-Error 'No MSFT_NetIPAddress objects found' }
+                'multi'     { @([pscustomobject]@{ IPAddress = '169.254.10.2' }, [pscustomobject]@{ IPAddress = '172.25.0.1' }, [pscustomobject]@{ IPAddress = '172.25.0.2' }) }
+                'apipaOnly' { @([pscustomobject]@{ IPAddress = '169.254.10.2' }, [pscustomobject]@{ IPAddress = '169.254.10.3' }) }
+              }
+            }
+
+            $missingGw = Get-DefaultSwitchGateway
+            $missingErr = ''
+            try { Set-InternetOnly 'vm1' } catch { $missingErr = $_.Exception.Message }
+
+            $script:mode = 'multi'
+            $multiGw = Get-DefaultSwitchGateway
+            $multiIsString = $multiGw -is [string]
+
+            $script:mode = 'apipaOnly'
+            $apipaGw = Get-DefaultSwitchGateway
+            $apipaIsString = $apipaGw -is [string]
+
+            "missingIsNull=$($null -eq $missingGw);missingErr=$missingErr;multi=$multiGw;multiStr=$multiIsString;apipa=$apipaGw;apipaStr=$apipaIsString"
+            """;
+
+        var output = Ps.RunCode(code);
+        Assert.Contains("missingIsNull=True;missingErr=could not find the Hyper-V Default Switch gateway IP;", output);
+        Assert.Contains("multi=172.25.0.1;multiStr=True;apipa=169.254.10.2;apipaStr=True", output);
     }
 
     [Fact]
@@ -290,7 +343,7 @@ public class NetTests
                 "onOfflineRun", "onOfflineOff", "offOfflineRun",
                 "pausedOff", "pausedOn", "stoppedOff", "stoppedOn",
                 "disallowedState", "settledPollOff",
-                "multiNicOn", "multiNicAclFail", "multiNicConnectFail",
+                "multiNicQuerySecOnly", "multiNicOff", "multiNicOn", "multiNicAclFail", "multiNicConnectFail",
             })
                 r[key] = Path.Combine(dir, $"{key}.json");
 
@@ -433,8 +486,8 @@ public class NetTests
                   [CmdletBinding()]
                   param($VMNetworkAdapter, [string]$SwitchName)
                   $script:events.Add("Connect:$($VMNetworkAdapter.VMName)/$($VMNetworkAdapter.Id):$SwitchName")
-                  if ($script:failConnect) { throw 'simulated Connect failure' }
                   $VMNetworkAdapter.SwitchName = $SwitchName
+                  if ($script:failConnect) { throw 'simulated Connect failure' }
                 }
 
                 # 1. Queries, invalid -NetState guard, WMI Get-VMNetworkAdapter failure (M3), and ownership checks
@@ -494,12 +547,24 @@ public class NetTests
                 Invoke-Request -Verb 'net' -Name 'badState'   -NetState 'off' -Owner 'S-1-5-21-1' -Admin 'false' -Result '{{r["disallowedState"]}}'
                 Invoke-Request -Verb 'net' -Name 'settling'   -NetState 'off' -Owner 'S-1-5-21-1' -Admin 'false' -Result '{{r["settledPollOff"]}}'
 
-                # 6. M6: Multi-NIC disconnects extra adapter + primary before ACLs, connects only primary; rollback disconnects ALL NICs
+                # 6. M6 + L1 + L2: Multi-NIC secondary-only query, multi-NIC off, multi-NIC on, and active rollback verification
+                $script:nics['multi'][0].SwitchName = $null
+                $script:nics['multi'][1].SwitchName = 'Corp Switch'
+                Invoke-Request -Verb 'net' -Name 'multi' -Owner 'S-1-5-21-1' -Admin 'false' -Result '{{r["multiNicQuerySecOnly"]}}'
+
+                $script:nics['multi'][0].SwitchName = 'Default Switch'
+                $script:nics['multi'][1].SwitchName = 'Corp Switch'
+                $script:events.Clear()
+                Invoke-Request -Verb 'net' -Name 'multi' -NetState 'off' -Owner 'S-1-5-21-1' -Admin 'false' -Result '{{r["multiNicOff"]}}'
+                $evMultiOff = "$($script:events -join '|')#n1=$($script:nics['multi'][0].SwitchName)#n2=$($script:nics['multi'][1].SwitchName)"
+
+                $script:nics['multi'][0].SwitchName = 'Default Switch'
+                $script:nics['multi'][1].SwitchName = 'Corp Switch'
                 $script:events.Clear()
                 Invoke-Request -Verb 'net' -Name 'multi' -NetState 'on' -Owner 'S-1-5-21-1' -Admin 'false' -Result '{{r["multiNicOn"]}}'
                 $evMultiOn = "$($script:events -join '|')#n1=$($script:nics['multi'][0].SwitchName)#n2=$($script:nics['multi'][1].SwitchName)"
 
-                # Mid-loop ACL failure on multi-NIC VM leaves both NICs disconnected
+                # Mid-loop ACL failure on multi-NIC VM runs catch rollback across all NICs and leaves both disconnected
                 $script:nics['multi'][0].SwitchName = 'Default Switch'
                 $script:nics['multi'][1].SwitchName = 'Corp Switch'
                 $script:addCounter = 0
@@ -509,7 +574,7 @@ public class NetTests
                 $script:failAddAt = 0
                 $evMultiAclFail = "$($script:events -join '|')#n1=$($script:nics['multi'][0].SwitchName)#n2=$($script:nics['multi'][1].SwitchName)"
 
-                # Connect failure after Set-InternetOnly leaves both NICs disconnected
+                # Connect failure after setting SwitchName forces catch rollback to actively disconnect the primary NIC and all NICs
                 $script:nics['multi'][0].SwitchName = 'Default Switch'
                 $script:nics['multi'][1].SwitchName = 'Corp Switch'
                 $script:failConnect = $true
@@ -526,6 +591,7 @@ public class NetTests
                   "onFromDisc=$evOnFromDisc"
                   "onIntact=$evOnIntact"
                   "onDrifted=$evOnDrifted"
+                  "multiOff=$evMultiOff"
                   "multiOn=$evMultiOn"
                   "multiAclFail=$evMultiAclFail"
                   "multiConnectFail=$evMultiConnectFail"
@@ -608,17 +674,186 @@ public class NetTests
             Assert.True(Read("settledPollOff")["ok"]!.GetValue<bool>());
             Assert.True(int.Parse(lines["settlingPolls"]) >= 3);
 
-            // M6: Multi-NIC disconnects extra NIC + primary before ACLs, connects only primary; failures disconnect ALL NICs
+            // M3 + M6 + L1 + L2: Multi-NIC secondary-only query, net off, single-try net on, and verified catch rollback
+            Assert.True(Read("multiNicQuerySecOnly")["ok"]!.GetValue<bool>());
+            Assert.Equal("on", Read("multiNicQuerySecOnly")["state"]?.GetValue<string>());
+
+            Assert.True(Read("multiNicOff")["ok"]!.GetValue<bool>());
+            Assert.Equal("off", Read("multiNicOff")["state"]?.GetValue<string>());
+            Assert.Equal("Disconnect:multi/n1|Disconnect:multi/n2#n1=#n2=", lines["multiOff"]);
+
             Assert.True(Read("multiNicOn")["ok"]!.GetValue<bool>());
-            Assert.Equal("Disconnect:multi/n2|Disconnect:multi/n1|Guard:multi|Connect:multi/n1:Default Switch#n1=Default Switch#n2=", lines["multiOn"]);
+            Assert.Equal("Disconnect:multi/n1|Disconnect:multi/n2|Guard:multi|Connect:multi/n1:Default Switch#n1=Default Switch#n2=", lines["multiOn"]);
 
             Assert.False(Read("multiNicAclFail")["ok"]!.GetValue<bool>());
             Assert.Contains("simulated mid-loop ACL failure", Read("multiNicAclFail")["error"]?.GetValue<string>());
-            Assert.EndsWith("#n1=#n2=", lines["multiAclFail"]);
+            Assert.Equal("Disconnect:multi/n1|Disconnect:multi/n2|Guard:multi|Disconnect:multi/n1|Disconnect:multi/n2#n1=#n2=", lines["multiAclFail"]);
 
             Assert.False(Read("multiNicConnectFail")["ok"]!.GetValue<bool>());
             Assert.Contains("simulated Connect failure", Read("multiNicConnectFail")["error"]?.GetValue<string>());
-            Assert.EndsWith("#n1=#n2=", lines["multiConnectFail"]);
+            Assert.Equal("Disconnect:multi/n1|Disconnect:multi/n2|Guard:multi|Connect:multi/n1:Default Switch|Disconnect:multi/n1|Disconnect:multi/n2#n1=#n2=", lines["multiConnectFail"]);
+        }
+        finally { try { Directory.Delete(dir, true); } catch { } }
+    }
+
+    [Fact]
+    public void ResetPreservesPreResetNetworkStateAcrossSnapshotPaths()
+    {
+        var netPath = Path.Combine(Ps.Scripts, "network.ps1").Replace("'", "''");
+        var corePath = Path.Combine(Ps.Scripts, "vmlab-core.ps1").Replace("'", "''");
+        var dir = Directory.CreateTempSubdirectory("vmlab-net-reset-").FullName;
+        try
+        {
+            var rOffSaved = Path.Combine(dir, "off-saved.json");
+            var rOffOff = Path.Combine(dir, "off-off.json");
+            var rOnFromDiscSnap = Path.Combine(dir, "on-from-disc-snap.json");
+            var rOnIntact = Path.Combine(dir, "on-intact.json");
+
+            var code = $$"""
+                $ErrorActionPreference = 'Stop'
+                . '{{netPath}}'
+                $ast = [Management.Automation.Language.Parser]::ParseFile('{{corePath}}', [ref]$null, [ref]$null)
+                foreach ($fn in 'Clear-VmCache','Sync-VmNetworkState','Test-Owner','Test-UserVmlabVm','New-AdminMutexSecurity','New-StandbyMutex','Invoke-WithStandbyLock','Wait-VmSettled','Done','Invoke-Request') {
+                  . ([scriptblock]::Create($ast.Find({ param($a) $a -is [Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq $fn }, $true).Extent.Text))
+                }
+
+                $sessions = @{}; $vmSessionMeta = @{}; $vssds = @{}; $uiDeployed = @{}; $gsiEnabled = @{}; $helperReady = @{}; $noWinRe = @{}; $vmGens = @{}
+                $data = $null
+                $script:standbyMutexName = 'Local\vmlab-test-{{Guid.NewGuid():N}}'
+                $script:cleanCheckpoint = 'vmlab-clean'
+                function Read-Images { $script:cfg = [pscustomobject]@{}; $script:defaultImage = 'default'; $script:imageInfo = @{} }
+                function Progress($m) { }
+                function Get-DefaultSwitchGateway { '172.25.0.1' }
+
+                $script:vmObj = [pscustomobject]@{ Id = [guid]::NewGuid(); Name = 'demo'; Notes = 'vmlab;S-1-5-21-1'; State = 'Running'; Uptime = [TimeSpan]::FromMinutes(2) }
+                $script:nicObj = [pscustomobject]@{ VMName = 'demo'; SwitchName = 'Default Switch'; DhcpGuard = 'On'; RouterGuard = 'On' }
+                $script:acls = New-Object System.Collections.Generic.List[object]
+                $script:events = New-Object System.Collections.Generic.List[string]
+                $script:violations = New-Object System.Collections.Generic.List[string]
+                $script:snapRestoresState = 'Saved'
+                $script:snapRestoresSwitch = 'Default Switch'
+                $script:aclMutations = 0
+
+                function Get-VM { param([string]$Name, [guid]$Id, $ErrorAction) $script:vmObj }
+                function Get-VMSnapshot { param([string]$VMName, [string]$Name, $ErrorAction) [pscustomobject]@{ Name = $Name } }
+                function Get-VMNetworkAdapter { [CmdletBinding()] param([string]$VMName) @($script:nicObj) }
+                function Get-VMNetworkAdapterExtendedAcl { [CmdletBinding()] param([string]$VMName) @($script:acls.ToArray()) }
+                function Remove-VMNetworkAdapterExtendedAcl {
+                  [CmdletBinding()]
+                  param([Parameter(ValueFromPipeline)]$InputObject)
+                  process {
+                    if ($null -ne $InputObject) {
+                      if ($script:nicObj.SwitchName) { $script:violations.Add("RemoveAcl while connected") }
+                      $script:aclMutations++
+                      $null = $script:acls.Remove($InputObject)
+                    }
+                  }
+                }
+                function Set-VMNetworkAdapter {
+                  [CmdletBinding()]
+                  param([string]$VMName, $DhcpGuard, $RouterGuard)
+                  $script:nicObj.DhcpGuard = $DhcpGuard
+                  $script:nicObj.RouterGuard = $RouterGuard
+                }
+                function Add-VMNetworkAdapterExtendedAcl {
+                  [CmdletBinding()]
+                  param([string]$VMName, $Action, $Direction, $RemoteIPAddress, $Protocol, $RemotePort, $Weight)
+                  if ($script:nicObj.SwitchName) { $script:violations.Add("AddAcl while connected") }
+                  $script:aclMutations++
+                  $script:acls.Add([pscustomobject]@{
+                    VMName = $VMName; Action = $Action; Direction = $Direction;
+                    RemoteIPAddress = $RemoteIPAddress; LocalIPAddress = 'ANY';
+                    Protocol = $(if ($Protocol) { "$Protocol" } else { 'ANY' });
+                    RemotePort = $(if ($null -ne $RemotePort) { "$RemotePort" } else { 'ANY' });
+                    LocalPort = 'ANY'; Weight = $Weight; Stateful = $false; IsolationID = 0; IdleSessionTimeout = 0
+                  })
+                }
+                function Disconnect-VMNetworkAdapter {
+                  [CmdletBinding()]
+                  param($VMNetworkAdapter)
+                  if ($script:vmObj.State -eq 'Saved') { throw 'cannot disconnect while Saved' }
+                  $script:events.Add("Disconnect:$($script:vmObj.State)")
+                  $VMNetworkAdapter.SwitchName = $null
+                }
+                function Connect-VMNetworkAdapter {
+                  [CmdletBinding()]
+                  param($VMNetworkAdapter, [string]$SwitchName)
+                  if ($script:vmObj.State -eq 'Saved') { throw 'cannot connect while Saved' }
+                  $script:events.Add("Connect:$($script:vmObj.State):$SwitchName")
+                  $VMNetworkAdapter.SwitchName = $SwitchName
+                }
+                function Restore-VMSnapshot {
+                  param($VMSnapshot, [switch]$Confirm)
+                  $script:events.Add('Restore')
+                  $script:vmObj.State = $script:snapRestoresState
+                  $script:nicObj.SwitchName = $script:snapRestoresSwitch
+                }
+                function Set-VM { param($VM, [string]$Name, [string]$Notes) if ($Notes) { $script:vmObj.Notes = $Notes } }
+                function Ensure-VmRunning([string]$vmName) {
+                  $script:events.Add("EnsureRunning(sw=$($script:nicObj.SwitchName))")
+                  $script:vmObj.State = 'Running'
+                }
+                function Wait-Desktop { param([switch]$AllowRetryStart) $script:events.Add("WaitDesktop(sw=$($script:nicObj.SwitchName),acls=$($script:acls.Count))") }
+
+                # Case A: Standby VM (snapshot restores Saved + connected) after 'net off' -> reset keeps network off before Wait-Desktop.
+                $script:nicObj.SwitchName = $null
+                $script:snapRestoresState = 'Saved'
+                $script:snapRestoresSwitch = 'Default Switch'
+                $script:events.Clear()
+                Invoke-Request -Verb 'reset' -Name 'demo' -Owner 'S-1-5-21-1' -Admin 'false' -Result '{{rOffSaved}}'
+                $evOffSaved = "$($script:events -join '|')#sw=$($script:nicObj.SwitchName)"
+
+                # Case B: Snapshot restores Off + connected after 'net off' -> disconnects BEFORE Ensure-VmRunning boots the VM.
+                $script:nicObj.SwitchName = $null
+                $script:snapRestoresState = 'Off'
+                $script:snapRestoresSwitch = 'Default Switch'
+                $script:events.Clear()
+                Invoke-Request -Verb 'reset' -Name 'demo' -Owner 'S-1-5-21-1' -Admin 'false' -Result '{{rOffOff}}'
+                $evOffOff = "$($script:events -join '|')#sw=$($script:nicObj.SwitchName)"
+
+                # Case C: VM is 'net on', snapshot was taken while disconnected -> reset applies Set-InternetOnly offline and reconnects before Wait-Desktop.
+                $script:nicObj.SwitchName = 'Default Switch'
+                $script:nicObj.DhcpGuard = 'Off'
+                $script:nicObj.RouterGuard = 'Off'
+                $script:acls.Clear()
+                $script:snapRestoresState = 'Saved'
+                $script:snapRestoresSwitch = $null
+                $script:events.Clear()
+                Invoke-Request -Verb 'reset' -Name 'demo' -Owner 'S-1-5-21-1' -Admin 'false' -Result '{{rOnFromDiscSnap}}'
+                $evOnFromDiscSnap = "$($script:events -join '|')#sw=$($script:nicObj.SwitchName)#acls=$($script:acls.Count)"
+
+                # Case D: VM is 'net on', snapshot restores connected with intact 29 ACLs -> zero ACL mutations on fast-path.
+                $script:aclMutations = 0
+                $script:snapRestoresState = 'Saved'
+                $script:snapRestoresSwitch = 'Default Switch'
+                $script:events.Clear()
+                Invoke-Request -Verb 'reset' -Name 'demo' -Owner 'S-1-5-21-1' -Admin 'false' -Result '{{rOnIntact}}'
+                $evOnIntact = "$($script:events -join '|')#mut=$($script:aclMutations)#sw=$($script:nicObj.SwitchName)"
+
+                @(
+                  "violations=$($script:violations -join ';')"
+                  "offSaved=$evOffSaved"
+                  "offOff=$evOffOff"
+                  "onFromDiscSnap=$evOnFromDiscSnap"
+                  "onIntact=$evOnIntact"
+                ) -join "`n"
+                """;
+
+            var output = Ps.RunCode(code);
+            var lines = output.Split('\n').Select(l => l.Trim()).ToDictionary(l => l.Split('=', 2)[0], l => l.Split('=', 2)[1]);
+
+            Assert.Equal("", lines["violations"]);
+            Assert.True(JsonNode.Parse(File.ReadAllText(rOffSaved))!["ok"]!.GetValue<bool>());
+            Assert.Equal("Restore|EnsureRunning(sw=Default Switch)|Disconnect:Running|WaitDesktop(sw=,acls=0)#sw=", lines["offSaved"]);
+
+            Assert.True(JsonNode.Parse(File.ReadAllText(rOffOff))!["ok"]!.GetValue<bool>());
+            Assert.Equal("Restore|Disconnect:Off|EnsureRunning(sw=)|WaitDesktop(sw=,acls=0)#sw=", lines["offOff"]);
+
+            Assert.True(JsonNode.Parse(File.ReadAllText(rOnFromDiscSnap))!["ok"]!.GetValue<bool>());
+            Assert.Equal("Restore|EnsureRunning(sw=)|Connect:Running:Default Switch|WaitDesktop(sw=Default Switch,acls=29)#sw=Default Switch#acls=29", lines["onFromDiscSnap"]);
+
+            Assert.True(JsonNode.Parse(File.ReadAllText(rOnIntact))!["ok"]!.GetValue<bool>());
+            Assert.Equal("Restore|EnsureRunning(sw=Default Switch)|WaitDesktop(sw=Default Switch,acls=29)#mut=0#sw=Default Switch", lines["onIntact"]);
         }
         finally { try { Directory.Delete(dir, true); } catch { } }
     }

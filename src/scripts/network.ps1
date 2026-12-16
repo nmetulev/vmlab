@@ -2,7 +2,14 @@
 # them. Used for every VM (vmlab-core.ps1) and for the VM that builds the base image (build-image.ps1).
 # Hyper-V applies the matching rule with the highest weight: the allow rules (100+) win over the deny rules (1-99).
 function Get-DefaultSwitchGateway {
-  (Get-NetIPAddress -InterfaceAlias 'vEthernet (Default Switch)' -AddressFamily IPv4).IPAddress
+  $addrs = @(Get-NetIPAddress -InterfaceAlias 'vEthernet (Default Switch)' -AddressFamily IPv4 -ErrorAction SilentlyContinue |
+    Where-Object { $_ -and $_.IPAddress })
+  if ($addrs.Count -eq 0) { return $null }
+  $preferred = @($addrs | Where-Object { $_.IPAddress -notlike '169.254.*' })
+  if ($preferred.Count -gt 0) {
+    return ($preferred | Select-Object -First 1 -ExpandProperty IPAddress)
+  }
+  $addrs | Select-Object -First 1 -ExpandProperty IPAddress
 }
 
 function Get-InternetOnlyRules([string]$gw) {
@@ -52,6 +59,10 @@ function Test-InternetOnly($vmName, $nic) {
   if ($existing.Count -ne $expected.Count) { return $false }
   $keys = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
   foreach ($a in $existing) {
+    $isStateful = ($null -ne $a.PSObject.Properties['Stateful']) -and [bool]$a.Stateful
+    $isoId = if ($null -ne $a.PSObject.Properties['IsolationID'] -and $null -ne $a.IsolationID) { [int]$a.IsolationID } else { 0 }
+    $idleTimeout = if ($null -ne $a.PSObject.Properties['IdleSessionTimeout'] -and $null -ne $a.IdleSessionTimeout) { [int]$a.IdleSessionTimeout } else { 0 }
+    if ($isStateful -or $isoId -ne 0 -or $idleTimeout -ne 0) { return $false }
     $null = $keys.Add((Format-ExtendedAclKey $a.Action $a.Direction $a.RemoteIPAddress $a.LocalIPAddress $a.Protocol $a.RemotePort $a.LocalPort $a.Weight))
   }
   if ($keys.Count -ne $expected.Count) { return $false }

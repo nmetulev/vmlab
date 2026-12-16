@@ -208,7 +208,7 @@ static class Help
               vmlab reset <vm>
 
             Options:
-              <vm>   Name of the VM to reset (wipes changes made since creation)
+              <vm>   Name of the VM to reset (wipes changes; keeps network state)
 
             Examples:
               vmlab reset myvm
@@ -228,6 +228,7 @@ static class Help
 
             Omit on/off to show the current state. VMs created with --offline
             have no network adapter and cannot enable networking later.
+            vmlab reset keeps the VM's current network state.
 
             Examples:
               vmlab net myvm
