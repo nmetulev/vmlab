@@ -3,6 +3,8 @@
 Throwaway Windows VMs on Hyper-V, ready in seconds from standby or under a minute cold, for scripts, tests, and AI agents.
 Think of it as Windows Sandbox, except you can run several VMs at once, script them, or hand them to an AI agent.
 
+https://github.com/user-attachments/assets/1232d5a7-86bd-4c6d-87e5-c149ed710501
+
 ## Get started
 
 Requires Windows 10 or 11 Pro, Enterprise, or Education (x64 or Arm64) with Hyper-V.
