@@ -249,7 +249,7 @@ static partial class Mcp
                 if (stdout.Length > 0) text += "\n" + stdout.TrimEnd();
                 if (stderr.Length > 0) text += "\n--- stderr ---\n" + stderr.TrimEnd();
                 return (text, exit != "0");
-            case "vm_new": return ($"Created VM {r["name"]} in {r["sec"]} s from image '{r["image"]}' ({OutputSanitizer.Sanitize(r["windows"]?.GetValue<string>() ?? "")}), {Cli.Cores(r["cpu"])}, {r["memGB"]} GB{(r["dynamicMemory"]?.GetValue<bool>() == false ? " (static)" : "")}{(r["secureBoot"]?.GetValue<bool>() == false ? ", no secure boot" : "")}.", false);
+            case "vm_new": return ($"Created VM {r["name"]} in {r["sec"]} s from image '{r["image"]}' ({OutputSanitizer.SanitizeSingleLine(r["windows"]?.GetValue<string>() ?? "")}), {Cli.Cores(r["cpu"])}, {r["memGB"]} GB{(r["dynamicMemory"]?.GetValue<bool>() == false ? " (static)" : "")}{(r["secureBoot"]?.GetValue<bool>() == false ? ", no secure boot" : "")}.", false);
             case "vm_stop": return ($"{A("vm")} is off; its disk is kept. vm_start boots it again.", false);
             case "vm_sleep": return (r["alreadySaved"]?.GetValue<bool>() == true
                 ? $"{A("vm")} is already sleeping (0 MB RAM). vm_start wakes it."
@@ -263,7 +263,7 @@ static partial class Mcp
             case "vm_copy_out": return ($"Copied {A("vm")}:{A("vm_path")} to {HostPath(_root, A("host_path"))}.", false);
             case "vm_screenshot": return ($"Saved {HostPath(_root, A("host_path"))}.", false);
             case "vm_rm": return ($"Deleted VM {A("vm")}.", false);
-            case "vm_record": return (A("action") == "start" ? $"Recording {A("vm")}'s screen. Call vm_record with action 'stop' to save it." : Cli.RecordSummary(r, HostPath(_root, A("host_path"))) + "." + (r["warning"]?.GetValue<string>() is { Length: > 0 } w ? $" Warning: {OutputSanitizer.Sanitize(w)}" : ""), false);
+            case "vm_record": return (A("action") == "start" ? $"Recording {A("vm")}'s screen. Call vm_record with action 'stop' to save it." : Cli.RecordSummary(r, HostPath(_root, A("host_path"))) + "." + (r["warning"]?.GetValue<string>() is { Length: > 0 } w ? $" Warning: {OutputSanitizer.SanitizeSingleLine(w)}" : ""), false);
             case "vm_start": return ($"{A("vm")} is running and signed in ({r["sec"]} s).", false);
             case "vm_reset": return ($"Reset VM {A("vm")} to clean desktop ({r["sec"]} s).", false);
             case "vm_net": return (Cli.FormatNetState(r["name"]?.GetValue<string>() ?? A("vm"), r["state"]?.GetValue<string>()) + ".", false);
@@ -278,7 +278,7 @@ static partial class Mcp
         (i["created"]?.GetValue<string>() is { Length: > 0 } created ? $"  created={created}" : "");
 
     internal static string FormatList(JsonArray vms) =>
-        vms.Count == 0 ? "No VMs." : string.Join("\n", vms.Select(v => $"{v!["name"]}: {v["state"]}, up {v["uptime"]} min, {Cli.Cores(v["cpu"])}, {Cli.Memory(v.AsObject())}, image '{v["image"]}'{(v["windows"]?.GetValue<string>() is { } w ? $" ({OutputSanitizer.Sanitize(w)})" : "")}"));
+        vms.Count == 0 ? "No VMs." : string.Join("\n", vms.Select(v => $"{v!["name"]}: {v["state"]}, up {v["uptime"]} min, {Cli.Cores(v["cpu"])}, {Cli.Memory(v.AsObject())}, image '{v["image"]}'{(v["windows"]?.GetValue<string>() is { } w ? $" ({OutputSanitizer.SanitizeSingleLine(w)})" : "")}"));
     // Why a JSON-RPC message can't be handled, or null if it can. Bad messages get an error reply; the server goes on.
     internal static string? Invalid(JsonObject m)
     {

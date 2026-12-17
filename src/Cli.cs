@@ -17,22 +17,22 @@ static class Cli
                 {
                     var req = ParseNewArgs(a);
                     // Progress goes to stderr so scripts can keep using the name printed on stdout.
-                    var r = Client.Check(await Client.Call(req, progress: m => OutputSanitizer.WriteLineSafe(Console.Error, m + "...", isStdErr: true)));
-                    OutputSanitizer.WriteLineSafe(Console.Error, NewReadyMessage(r), isStdErr: true);
+                    var r = Client.Check(await Client.Call(req, progress: m => OutputSanitizer.WriteLineSafe(Console.Error, m + "...")));
+                    OutputSanitizer.WriteLineSafe(Console.Error, NewReadyMessage(r));
                     Console.WriteLine(r["name"]);
                     return 0;
                 }
             case "stop":
                 {
                     var vm = ParseSingleVmArgs(a, "usage: vmlab stop <vm>");
-                    Client.Check(await Client.Call(new JsonObject { ["verb"] = "stop", ["name"] = vm }, progress: m => OutputSanitizer.WriteLineSafe(Console.Error, m + "...", isStdErr: true)));
+                    Client.Check(await Client.Call(new JsonObject { ["verb"] = "stop", ["name"] = vm }, progress: m => OutputSanitizer.WriteLineSafe(Console.Error, m + "...")));
                     Console.WriteLine($"{vm} is off; its disk is kept. Start it again with: vmlab start {vm}");
                     return 0;
                 }
             case "sleep":
                 {
                     var vm = ParseSingleVmArgs(a, "usage: vmlab sleep <vm>");
-                    var sleepRes = Client.Check(await Client.Call(new JsonObject { ["verb"] = "sleep", ["name"] = vm }, progress: m => OutputSanitizer.WriteLineSafe(Console.Error, m + "...", isStdErr: true)));
+                    var sleepRes = Client.Check(await Client.Call(new JsonObject { ["verb"] = "sleep", ["name"] = vm }, progress: m => OutputSanitizer.WriteLineSafe(Console.Error, m + "...")));
                     Console.WriteLine(SleepMessage(vm, sleepRes));
                     return 0;
                 }
@@ -46,12 +46,12 @@ static class Cli
                     if (p.Verb == "image-add")
                     {
                         var req = BuildImageAddRequest(p);
-                        var r = Client.Check(await Client.Call(req, timeoutSec: 7200, progress: m => OutputSanitizer.WriteLineSafe(Console.Error, m, isStdErr: true), resetTimeoutOnProgress: true));
+                        var r = Client.Check(await Client.Call(req, timeoutSec: 7200, progress: m => OutputSanitizer.WriteLineSafe(Console.Error, m), resetTimeoutOnProgress: true));
                         Console.WriteLine(FormatImageAddSuccess(r));
                     }
                     else if (p.Verb == "image-rm")
                     {
-                        Client.Check(await Client.Call(new JsonObject { ["verb"] = p.Verb, ["image"] = p.Target }, progress: m => OutputSanitizer.WriteLineSafe(Console.Error, m + "...", isStdErr: true)));
+                        Client.Check(await Client.Call(new JsonObject { ["verb"] = p.Verb, ["image"] = p.Target }, progress: m => OutputSanitizer.WriteLineSafe(Console.Error, m + "...")));
                         Console.WriteLine($"removed image {p.Target}");
                     }
                     else if (p.Verb == "image-default")
@@ -61,7 +61,7 @@ static class Cli
                     }
                     else
                     {
-                        var r = Client.Check(await Client.Call(new JsonObject { ["verb"] = p.Verb, ["name"] = p.Target, ["newImage"] = p.NewImage }, 3900, m => OutputSanitizer.WriteLineSafe(Console.Error, m + "...", isStdErr: true)));
+                        var r = Client.Check(await Client.Call(new JsonObject { ["verb"] = p.Verb, ["name"] = p.Target, ["newImage"] = p.NewImage }, 3900, m => OutputSanitizer.WriteLineSafe(Console.Error, m + "...")));
                         Console.WriteLine($"Saved {p.Target} as image '{p.NewImage}' ({r["sizeGB"]} GB, based on '{r["source"]}'). Use it with: vmlab new --image {p.NewImage}");
                     }
                     return 0;
@@ -97,12 +97,12 @@ static class Cli
                     if (p.StopDst is not null)
                     {
                         Console.Error.WriteLine($"Stopping the recording of {p.Vm}...");
-                        var r = Client.Check(await Client.Call(p.Req, progress: m => OutputSanitizer.WriteLineSafe(Console.Error, m + "...", isStdErr: true)));
-                        if (r["warning"]?.GetValue<string>() is { Length: > 0 } w) OutputSanitizer.WriteLineSafe(Console.Error, $"vmlab: warning: {w}", isStdErr: true);
+                        var r = Client.Check(await Client.Call(p.Req, progress: m => OutputSanitizer.WriteLineSafe(Console.Error, m + "...")));
+                        if (r["warning"]?.GetValue<string>() is { Length: > 0 } w) OutputSanitizer.WriteLineSafe(Console.Error, $"vmlab: warning: {OutputSanitizer.SanitizeSingleLine(w)}");
                         OutputSanitizer.WriteLineSafe(Console.Out, RecordSummary(r, p.StopDst));
                         return 0;
                     }
-                    Client.Check(await Client.Call(p.Req, progress: m => OutputSanitizer.WriteLineSafe(Console.Error, m + "...", isStdErr: true)));
+                    Client.Check(await Client.Call(p.Req, progress: m => OutputSanitizer.WriteLineSafe(Console.Error, m + "...")));
                     var auto = p.Req["durationSec"]?.GetValue<int>() is > 0 and var d ? $"; it stops by itself after {d} s" : "";
                     Console.WriteLine($"Recording {p.Vm}'s screen{auto}. Save it with: vmlab record {p.Vm} --stop <file.mp4>");
                     return 0;
@@ -110,21 +110,21 @@ static class Cli
             case "start":
                 {
                     var vm = ParseSingleVmArgs(a, "usage: vmlab start <vm>");
-                    Client.Check(await Client.Call(new JsonObject { ["verb"] = "start", ["name"] = vm }, progress: m => OutputSanitizer.WriteLineSafe(Console.Error, m + "...", isStdErr: true)));
+                    Client.Check(await Client.Call(new JsonObject { ["verb"] = "start", ["name"] = vm }, progress: m => OutputSanitizer.WriteLineSafe(Console.Error, m + "...")));
                     Console.Error.WriteLine($"{vm} is ready");
                     return 0;
                 }
             case "reset":
                 {
                     var vm = ParseSingleVmArgs(a, "usage: vmlab reset <vm>");
-                    var r = Client.Check(await Client.Call(new JsonObject { ["verb"] = "reset", ["name"] = vm }, progress: m => OutputSanitizer.WriteLineSafe(Console.Error, m + "...", isStdErr: true)));
+                    var r = Client.Check(await Client.Call(new JsonObject { ["verb"] = "reset", ["name"] = vm }, progress: m => OutputSanitizer.WriteLineSafe(Console.Error, m + "...")));
                     Console.Error.WriteLine($"{vm} is reset ({r["sec"]} s)");
                     return 0;
                 }
             case "net":
                 {
                     var req = ParseNetArgs(a);
-                    var r = Client.Check(await Client.Call(req, progress: m => OutputSanitizer.WriteLineSafe(Console.Error, m + "...", isStdErr: true)));
+                    var r = Client.Check(await Client.Call(req, progress: m => OutputSanitizer.WriteLineSafe(Console.Error, m + "...")));
                     Console.WriteLine(FormatNetState(r["name"]?.GetValue<string>() ?? req["name"]!.GetValue<string>(), r["state"]?.GetValue<string>()));
                     return 0;
                 }
@@ -146,7 +146,7 @@ static class Cli
                     {
                         var r = await Client.Call(new JsonObject { ["verb"] = "rm", ["name"] = vm });
                         if (r["ok"]?.GetValue<bool>() == true) Console.WriteLine($"removed {vm}");
-                        else { OutputSanitizer.WriteLineSafe(Console.Error, $"vmlab: {r["error"]?.GetValue<string>() ?? "request failed"}", isStdErr: true); failed++; }
+                        else { OutputSanitizer.WriteLineSafe(Console.Error, $"vmlab: {r["error"]?.GetValue<string>() ?? "request failed"}"); failed++; }
                     }
                     return failed == 0 ? 0 : 1;
                 }
@@ -220,7 +220,7 @@ static class Cli
         try
         {
             var req = buildReq();
-            Action<string>? progress = json ? null : m => OutputSanitizer.WriteLineSafe(errWriter, m, isStdErr: true);
+            Action<string>? progress = json ? null : m => OutputSanitizer.WriteLineSafe(errWriter, m);
             r = call is not null
                 ? await call(req, (timeoutSec ?? 720) + 180, progress)
                 : await Client.Call(req, (timeoutSec ?? 720) + 180, progress);
@@ -239,23 +239,23 @@ static class Cli
             return Outcome.ExitCode(o);
         }
         OutputSanitizer.WriteSafe(stdout, o["stdout"]?.GetValue<string>() ?? "");
-        OutputSanitizer.WriteSafe(stderr, o["stderr"]?.GetValue<string>() ?? "", isStdErr: true);
+        OutputSanitizer.WriteSafe(stderr, o["stderr"]?.GetValue<string>() ?? "");
         var outcome = o["outcome"]!.GetValue<string>();
         if (outcome is "vm_error" or "cancelled") throw new InvalidOperationException(OutputSanitizer.Sanitize(o["error"]!.GetValue<string>()));
         if (outcome == "timeout")
-            OutputSanitizer.WriteLineSafe(stderr, $"vmlab: {o["error"]?.GetValue<string>() ?? ""} (use --timeout <sec> to allow longer)", isStdErr: true);
+            OutputSanitizer.WriteLineSafe(stderr, $"vmlab: {o["error"]?.GetValue<string>() ?? ""} (use --timeout <sec> to allow longer)");
         return Outcome.ExitCode(o);
     }
 
     // "default *  Windows 11 Enterprise Evaluation, 26100.1742   18.3 GB  2 VMs  evaluation until 2027-03-05"
     internal static string ImageLine(JsonObject i) =>
-        $"{i["name"],-20} {(i["default"]?.GetValue<bool>() == true ? "*" : " ")} {(i["windows"]?.GetValue<string>() is { } w ? OutputSanitizer.Sanitize(w) : "(Windows version shows after its first VM)"),-48} {i["sizeGB"],5} GB  {i["vms"]} VM{(i["vms"]?.GetValue<int>() == 1 ? "" : "s")}" +
+        $"{i["name"],-20} {(i["default"]?.GetValue<bool>() == true ? "*" : " ")} {(i["windows"]?.GetValue<string>() is { } w ? OutputSanitizer.SanitizeSingleLine(w) : "(Windows version shows after its first VM)"),-48} {i["sizeGB"],5} GB  {i["vms"]} VM{(i["vms"]?.GetValue<int>() == 1 ? "" : "s")}" +
         (i["evalExpires"]?.GetValue<string>() is { } e ? $"  evaluation until {e}" : "") +
         (string.Equals(i["adminUser"]?.GetValue<string>(), ImageInfo.LegacyAdminUser, StringComparison.OrdinalIgnoreCase) ? "  (legacy admin desktop)" : "") +
         (i["exists"]?.GetValue<bool>() == false ? "  (file missing)" : "");
 
     internal static string NewReadyMessage(JsonObject r) =>
-        $"{r["name"]} is ready ({r["sec"]} s): image '{r["image"]}' ({OutputSanitizer.Sanitize(r["windows"]?.GetValue<string>() ?? "")}), {Cores(r["cpu"])}, {r["memGB"]} GB" +
+        $"{r["name"]} is ready ({r["sec"]} s): image '{r["image"]}' ({OutputSanitizer.SanitizeSingleLine(r["windows"]?.GetValue<string>() ?? "")}), {Cores(r["cpu"])}, {r["memGB"]} GB" +
         (r["dynamicMemory"]?.GetValue<bool>() == false ? " (static)" : "") +
         (r["secureBoot"]?.GetValue<bool>() == false ? ", no secure boot" : "");
 
@@ -680,7 +680,7 @@ static class Cli
         var rows = vms.Select(node =>
         {
             var v = node!.AsObject();
-            var image = $"{v["image"]}{(v["windows"]?.GetValue<string>() is { } w ? $" ({OutputSanitizer.Sanitize(w)})" : "")}";
+            var image = $"{v["image"]}{(v["windows"]?.GetValue<string>() is { } w ? $" ({OutputSanitizer.SanitizeSingleLine(w)})" : "")}";
             return (
                 Name: v["name"]?.GetValue<string>() ?? "",
                 State: v["state"]?.GetValue<string>() ?? "",
@@ -823,7 +823,7 @@ static class Cli
         var bytes = TryReadLong(r["bytes"], out var b) && b >= 0 ? b : 0L;
         var mb = string.Create(CultureInfo.InvariantCulture, $"{bytes / 1024.0 / 1024:F1}");
         var reason = r["stopReason"] is JsonValue sv && sv.TryGetValue<string>(out var why) && why is not ("cancelled" or "duration_elapsed")
-            ? $" (ended early: {OutputSanitizer.Sanitize(why)})"
+            ? $" (ended early: {OutputSanitizer.SanitizeSingleLine(why)})"
             : "";
         return $"Saved {file}: {FormatFiniteDouble(r["seconds"])} s, {FormatLong(r["frames"])} frames ({FormatFiniteDouble(r["fps"])} fps), {FormatLong(r["width"])}x{FormatLong(r["height"])}, {mb} MB{reason}";
     }

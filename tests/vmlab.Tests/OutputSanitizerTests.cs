@@ -416,15 +416,18 @@ public class OutputSanitizerTests
     public void WriteSafePreventsOemCodePageFromSynthesizingControlBytes(int codePage)
     {
         var oem = new Win32CodePageEncoding(codePage);
-        // Under Windows CP437/CP850, U+2190 maps to 0x1B (ESC), U+2022 maps to 0x07 (BEL), and U+2302 maps to 0x7F (DEL),
-        // while U+00E9 ('é') maps to safe 0x82.
-        const string payload = "\u2190]52;c;SGVsbG8=\u2022\u2190[31mRED\u2190[0mcafé\u2302";
+        // Under Windows CP437/CP850, U+2190 -> 0x1B (ESC), U+2022 -> 0x07 (BEL), U+2302 -> 0x7F (DEL),
+        // U+266A -> 0x0D (CR), U+25D9 -> 0x0A (LF), U+25CB -> 0x09 (TAB), while U+00E9 ('é') -> safe 0x82.
+        const string payload = "\u2190]52;c;SGVsbG8=\u2022\u2190[31mRED\u2190[0mcafé\u2302\u266a\u25d9\u25cb";
 
-        // Confirm the raw OEM encoding actually synthesizes 0x1B (ESC), 0x07 (BEL), and 0x7F (DEL).
+        // Confirm the raw OEM encoding actually synthesizes all those C0/DEL control bytes.
         var rawBytes = oem.GetBytes(payload);
         Assert.Contains((byte)0x1B, rawBytes);
         Assert.Contains((byte)0x07, rawBytes);
         Assert.Contains((byte)0x7F, rawBytes);
+        Assert.Contains((byte)0x0D, rawBytes);
+        Assert.Contains((byte)0x0A, rawBytes);
+        Assert.Contains((byte)0x09, rawBytes);
 
         using var ms = new MemoryStream();
         using (var sw = new StreamWriter(ms, oem, leaveOpen: true))
@@ -434,6 +437,9 @@ public class OutputSanitizerTests
         Assert.DoesNotContain((byte)0x1B, bytes);
         Assert.DoesNotContain((byte)0x07, bytes);
         Assert.DoesNotContain((byte)0x7F, bytes);
+        Assert.DoesNotContain((byte)0x0D, bytes);
+        Assert.DoesNotContain((byte)0x0A, bytes);
+        Assert.DoesNotContain((byte)0x09, bytes);
         Assert.Contains((byte)0x82, bytes); // 'é' in CP437 and CP850
 
         // Verify WriteJobResult text mode uses the OEM-safe path while --json remains raw.
@@ -451,6 +457,9 @@ public class OutputSanitizerTests
 
         Assert.DoesNotContain((byte)0x1B, outMs.ToArray());
         Assert.DoesNotContain((byte)0x07, outMs.ToArray());
+        Assert.DoesNotContain((byte)0x0D, outMs.ToArray());
+        Assert.DoesNotContain((byte)0x0A, outMs.ToArray());
+        Assert.DoesNotContain((byte)0x09, outMs.ToArray());
         Assert.DoesNotContain((byte)0x1B, errMs.ToArray());
         Assert.DoesNotContain((byte)0x07, errMs.ToArray());
 
@@ -459,12 +468,31 @@ public class OutputSanitizerTests
     }
 
     [Fact]
+    public void WriteLineSafeRespectsReplacedConsoleErrorWriter()
+    {
+        var originalOut = Console.Out;
+        var originalErr = Console.Error;
+        OutputSanitizer.InitConsoleWriters(originalOut, originalErr);
+        using var captured = new StringWriter();
+        try
+        {
+            Console.SetError(captured);
+            OutputSanitizer.WriteLineSafe(Console.Error, "vmlab: \u001b[31mredirected\u001b[0m\u202E");
+            Assert.Equal("vmlab: redirected" + Environment.NewLine, captured.ToString());
+        }
+        finally
+        {
+            Console.SetError(originalErr);
+        }
+    }
+
+    [Fact]
     public void PipeServerFormatLogLineStripsEscapesBidiAndCollapsesNewlines()
     {
         var ts = new DateTime(2026, 4, 15, 12, 0, 0, DateTimeKind.Utc);
         var line = PipeServer.FormatLogLine(
             ts,
-            "caller record-stop vm1 error: \u001b]52;c;QQ==\u0007\u001b[31mbad\u001b[0m\u202E\r\n2026-01-01T00:00:00Z forged\nline2");
+            "caller record-stop vm1 error: \u001b]52;c;QQ==\u0007\u001b[31mbad\u001b[0m\u202E\r\n2026-01-01T00:00:00Z forged\nline2\u2028ls\u2029ps");
 
         Assert.EndsWith("\r\n", line, StringComparison.Ordinal);
         var body = line[..^2];
@@ -472,7 +500,54 @@ public class OutputSanitizerTests
         Assert.DoesNotContain("\u202E", body, StringComparison.Ordinal);
         Assert.DoesNotContain('\n', body);
         Assert.DoesNotContain('\r', body);
-        Assert.Contains("error: bad 2026-01-01T00:00:00Z forged line2", body, StringComparison.Ordinal);
+        Assert.DoesNotContain('\u2028', body);
+        Assert.DoesNotContain('\u2029', body);
+        Assert.Contains("error: bad 2026-01-01T00:00:00Z forged line2 ls ps", body, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void SanitizeSingleLineCollapsesAllLineEndingsAcrossMetadataFormatters()
+    {
+        Assert.Equal("a b c d e", OutputSanitizer.SanitizeSingleLine("a\nb\r\nc\u2028d\u2029e\u001b[31m\u001b[0m"));
+
+        var multilineWindows = "Win 11\r\nforged-row\nline2\u2028ls\u2029ps";
+        var imgLine = Cli.ImageLine(new JsonObject
+        {
+            ["name"] = "default",
+            ["default"] = true,
+            ["windows"] = multilineWindows,
+            ["sizeGB"] = 18.0,
+            ["vms"] = 1,
+            ["exists"] = true,
+        });
+        Assert.DoesNotContain('\n', imgLine);
+        Assert.DoesNotContain('\r', imgLine);
+        Assert.DoesNotContain('\u2028', imgLine);
+        Assert.DoesNotContain('\u2029', imgLine);
+        Assert.Contains("Win 11 forged-row line2 ls ps", imgLine, StringComparison.Ordinal);
+
+        var (mcpRecText, mcpRecErr) = Mcp.Format(
+            "vm_record",
+            new JsonObject { ["vm"] = "vm1", ["action"] = "stop", ["host_path"] = "out.mp4" },
+            new JsonObject
+            {
+                ["ok"] = true,
+                ["seconds"] = 1.0,
+                ["frames"] = 15,
+                ["fps"] = 15.0,
+                ["width"] = 1920,
+                ["height"] = 1080,
+                ["bytes"] = 1024L,
+                ["stopReason"] = "early\nreason\u2028x",
+                ["warning"] = "warn\r\nforged\u2029y",
+            });
+        Assert.False(mcpRecErr);
+        Assert.DoesNotContain('\n', mcpRecText);
+        Assert.DoesNotContain('\r', mcpRecText);
+        Assert.DoesNotContain('\u2028', mcpRecText);
+        Assert.DoesNotContain('\u2029', mcpRecText);
+        Assert.Contains("(ended early: early reason x)", mcpRecText, StringComparison.Ordinal);
+        Assert.Contains("Warning: warn forged y", mcpRecText, StringComparison.Ordinal);
     }
 
     [Fact]

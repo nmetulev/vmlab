@@ -774,6 +774,8 @@ public class Recording
 
             var stageHostile = Path.Combine(dir, "stage-hostile.mp4");
             var resHostile = Path.Combine(dir, "res-hostile.json");
+            var stageValid = Path.Combine(dir, "stage-valid.mp4");
+            var resValid = Path.Combine(dir, "res-valid.json");
             var resExecHostile = Path.Combine(dir, "res-exec-hostile.json");
             var resExecEmpty = Path.Combine(dir, "res-exec-empty.json");
             var resStartHostile = Path.Combine(dir, "res-start-hostile.json");
@@ -785,6 +787,10 @@ public class Recording
                   [IO.File]::WriteAllText($hostFile, 'pulled')
                 }
                 Invoke-Request -Verb 'record-stop' -Name 'vm1' -Dst '{{stageHostile.Replace("'", "''")}}' -Owner 'S-1-5-21-1' -Admin 'false' -Result '{{resHostile.Replace("'", "''")}}'
+
+                # Happy-path coercion preserves valid positive integers, fractional doubles, and non-null stopReason.
+                [IO.File]::WriteAllText('{{guestResult.Replace("'", "''")}}', '{"ok":true,"recordingId":"rec-valid-1","frames":120,"fps":14.5,"width":1920,"height":1080,"seconds":8.5,"bytes":2048,"stopReason":"display_changed"}')
+                Invoke-Request -Verb 'record-stop' -Name 'vm1' -Dst '{{stageValid.Replace("'", "''")}}' -Owner 'S-1-5-21-1' -Admin 'false' -Result '{{resValid.Replace("'", "''")}}'
 
                 # 2) Direct Normalize-GuestExit edge cases (M1/L2).
                 $nZero    = Normalize-GuestExit '0'
@@ -831,6 +837,16 @@ public class Recording
             Assert.Equal(0.0, hostileObj["seconds"]!.GetValue<double>());
             Assert.Equal(0L, hostileObj["bytes"]!.GetValue<long>());
             Assert.Null(hostileObj["stopReason"]);
+
+            var validObj = JsonNode.Parse(File.ReadAllText(resValid).TrimStart('\uFEFF'))!.AsObject();
+            Assert.True(validObj["ok"]!.GetValue<bool>());
+            Assert.Equal(120L, validObj["frames"]!.GetValue<long>());
+            Assert.Equal(14.5, validObj["fps"]!.GetValue<double>());
+            Assert.Equal(1920L, validObj["width"]!.GetValue<long>());
+            Assert.Equal(1080L, validObj["height"]!.GetValue<long>());
+            Assert.Equal(8.5, validObj["seconds"]!.GetValue<double>());
+            Assert.Equal(2048L, validObj["bytes"]!.GetValue<long>());
+            Assert.Equal("display_changed", validObj["stopReason"]!.GetValue<string>());
 
             var execHostileObj = JsonNode.Parse(File.ReadAllText(resExecHostile).TrimStart('\uFEFF'))!.AsObject();
             Assert.Equal("unknown", execHostileObj["exit"]!.GetValue<string>());

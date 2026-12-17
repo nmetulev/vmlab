@@ -1318,14 +1318,8 @@ sealed partial class PipeServer : BackgroundService
         public void Stop() { try { P.Kill(true); } catch { } P.Dispose(); }
     }
 
-    internal static string FormatLogLine(DateTime timestamp, string m)
-    {
-        var clean = OutputSanitizer.Sanitize(m)
-            .Replace("\r\n", " ", StringComparison.Ordinal)
-            .Replace('\r', ' ')
-            .Replace('\n', ' ');
-        return $"{timestamp:O} {clean}\r\n";
-    }
+    internal static string FormatLogLine(DateTime timestamp, string m) =>
+        $"{timestamp:O} {OutputSanitizer.SanitizeSingleLine(m)}\r\n";
 
     static readonly Lock LogLock = new();
     // logs\service.log, with the previous 10 MB kept as service.log.1.

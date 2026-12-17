@@ -10,25 +10,40 @@ static partial class OutputSanitizer
     const int StdOutputHandle = -11;
     const int StdErrorHandle = -12;
 
-    public static void WriteSafe(TextWriter writer, string text, bool isStdErr = false)
+    static volatile bool _directConsoleDisabled;
+    static TextWriter? _initialConsoleOut;
+    static TextWriter? _initialConsoleError;
+
+    internal static void InitConsoleWriters(TextWriter consoleOut, TextWriter consoleError)
+    {
+        _initialConsoleOut = consoleOut;
+        _initialConsoleError = consoleError;
+    }
+
+    internal static void DisableDirectConsole() => _directConsoleDisabled = true;
+
+    public static void WriteSafe(TextWriter writer, string text)
     {
         var sanitized = Sanitize(text);
         if (sanitized.Length == 0)
             return;
-        if (TryWriteConsole(writer, sanitized, isStdErr))
+        if (TryWriteConsole(writer, sanitized))
             return;
         writer.Write(SanitizeForEncoding(sanitized, writer.Encoding));
         writer.Flush();
     }
 
-    public static void WriteLineSafe(TextWriter writer, string text, bool isStdErr = false)
+    public static void WriteLineSafe(TextWriter writer, string text)
     {
         var sanitized = Sanitize(text);
-        if (TryWriteConsole(writer, sanitized + Environment.NewLine, isStdErr))
+        if (TryWriteConsole(writer, sanitized + Environment.NewLine))
             return;
         writer.WriteLine(SanitizeForEncoding(sanitized, writer.Encoding));
         writer.Flush();
     }
+
+    internal static string SanitizeSingleLine(string text) =>
+        Sanitize(text).ReplaceLineEndings(" ");
 
     // Prevents non-Unicode Windows OEM code pages (such as CP437/CP850) from narrowing printable
     // Unicode characters (like U+2190 -> 0x1B ESC or U+2022 -> 0x07 BEL) into terminal control bytes.
@@ -85,21 +100,22 @@ static partial class OutputSanitizer
         for (int j = 0; j < written; j++)
         {
             byte b = buf[j];
-            if ((b < 0x20 && b is not (0x09 or 0x0a or 0x0d)) || b == 0x7f)
+            if (b < 0x20 || b == 0x7f)
                 return true;
         }
         return false;
     }
 
-    static bool TryWriteConsole(TextWriter writer, string text, bool isStdErr)
+    static bool TryWriteConsole(TextWriter writer, string text)
     {
+        if (_directConsoleDisabled)
+            return false;
+
         int stdHandleId;
-        if (!isStdErr && ReferenceEquals(writer, Console.Out) && !Console.IsOutputRedirected)
+        if (ReferenceEquals(writer, Console.Out) && ReferenceEquals(writer, _initialConsoleOut) && !Console.IsOutputRedirected)
             stdHandleId = StdOutputHandle;
-        else if ((isStdErr || ReferenceEquals(writer, Console.Error)) && ReferenceEquals(writer, Console.Error) && !Console.IsErrorRedirected)
+        else if (ReferenceEquals(writer, Console.Error) && ReferenceEquals(writer, _initialConsoleError) && !Console.IsErrorRedirected)
             stdHandleId = StdErrorHandle;
-        else if (ReferenceEquals(writer, Console.Out) && !Console.IsOutputRedirected)
-            stdHandleId = StdOutputHandle;
         else
             return false;
 
