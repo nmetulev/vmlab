@@ -63,6 +63,8 @@ sealed partial class PipeServer : BackgroundService
     }
     internal static readonly TimeSpan ImageBuildTimeout = TimeSpan.FromHours(2);
     internal static readonly TimeSpan PreFlightVmLookupTimeout = TimeSpan.FromSeconds(10);
+    internal const int ProvisionNewWorkerTimeoutSec = 3600;
+    internal const int ProvisionNewCleanupTimeoutSec = 120;
     internal static bool NeedsSwapGate(string verb) => verb is "new" or "reset" or "images" or "image-save" or "image-rm" or "image-default";
     internal SwapGate ImageSwapGate => _swapGate;
     readonly ConcurrentDictionary<string, SemaphoreSlim> _vmLocks = new(StringComparer.OrdinalIgnoreCase);
@@ -278,6 +280,7 @@ sealed partial class PipeServer : BackgroundService
         var stage = Path.Combine(_tmp, Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(stage);
         string? exportFrom = null, exportTo = null, exportLeaf = null;
+        string? stagedProvision = null, vmNameFile = null;
         bool tracked = verb is not ("list" or "ping" or "images");
         if (tracked)
         {
@@ -301,6 +304,12 @@ sealed partial class PipeServer : BackgroundService
                         if (req["staticMemory"]?.GetValue<bool>() == true) args.AddRange(["-StaticMemory", "true"]);
                         if (req["noSecureBoot"]?.GetValue<bool>() == true) args.AddRange(["-NoSecureBoot", "true"]);
                         if (image is not null) args.AddRange(["-Image", image]);
+                        stagedProvision = StageNewProvision(req, stage, args);
+                        if (stagedProvision is not null)
+                        {
+                            vmNameFile = Path.Combine(stage, "vm-name.txt");
+                            args.AddRange(["-VmNameFile", vmNameFile]);
+                        }
                         break;
                     }
                 case "image-save":
@@ -388,7 +397,8 @@ sealed partial class PipeServer : BackgroundService
                     }
                     // Do not kill the worker on caller disconnect during 'reset' or 'net' so snapshot restore or ACL transitions cannot be torn.
                     var runCancel = ShouldIgnoreCallerDisconnect(verb) ? stop : gone;
-                    var res = await RunCoreAsync(args, timeout + 300, progress, runCancel, WorkerAffinityVm(verb, name),
+                    int coreTimeout = verb == "new" && stagedProvision is not null ? ProvisionNewWorkerTimeoutSec : timeout + 300;
+                    var res = await RunCoreAsync(args, coreTimeout, progress, runCancel, WorkerAffinityVm(verb, name),
                         dropAffinity: ShouldDropWorkerAffinity(verb));
                     // The caller left before the command finished: stop ONLY this job in the VM so recordings keep running.
                     if (gone.IsCancellationRequested && !stop.IsCancellationRequested && verb is "exec" or "exec-admin" or "ui")
@@ -396,6 +406,18 @@ sealed partial class PipeServer : BackgroundService
                         var cancelArgs = new List<string> { "-Verb", "cancel", "-Name", name!, "-Owner", owner, "-Admin", admin ? "true" : "false", "-JobKind", verb == "exec-admin" ? "admin" : "desktop" };
                         if (jobId is not null) cancelArgs.AddRange(["-JobId", jobId]);
                         await RunCoreAsync(cancelArgs, 120, null, stop, name);
+                    }
+                    // If a provisioned 'new' failed, timed out, or the caller left, remove the exact VM GUID created/claimed for this request.
+                    if (verb == "new" && stagedProvision is not null)
+                    {
+                        res = await CleanupProvisionedNewAsync(
+                            res,
+                            vmNameFile,
+                            owner,
+                            gone.IsCancellationRequested,
+                            stop.IsCancellationRequested,
+                            (rmArgs, rmTimeout, vmKey) => RunCoreAsync(rmArgs, rmTimeout, null, stop, vmKey, dropAffinity: true),
+                            Log);
                     }
                     if (verb == "record-stop")
                     {
@@ -436,9 +458,9 @@ sealed partial class PipeServer : BackgroundService
                 if (verb == "new")
                     RecordCreatedVmGen(_vmGen, name, r["name"]?.GetValue<string>());
                 UpdateImages(verb, req, r, image, owner);
-                if (ShouldScheduleStandbyReplenish(verb))
-                    ScheduleStandbyReplenish(stop, startupDelayMs: 60_000, idleDelayMs: 60_000);
             }
+            if (ShouldReplenishStandbyAfterRequest(verb, r, stagedProvision is not null, standbyEligible, stop.IsCancellationRequested))
+                ScheduleStandbyReplenish(stop, startupDelayMs: 60_000, idleDelayMs: 60_000);
             if (!exported && r["ok"]?.GetValue<bool>() == true && exportFrom is not null)
             {
                 if (r["dir"]?.GetValue<bool>() == true) UserFiles.ExportZip(pipe, exportFrom, exportTo!, gone);
@@ -815,6 +837,82 @@ sealed partial class PipeServer : BackgroundService
         if (string.IsNullOrWhiteSpace(name) || string.IsNullOrWhiteSpace(ext) || b64 is null)
             throw new ArgumentException("incomplete --provision payload");
         return new ImageBuilder.ProvisionPayload(name, ext, b64);
+    }
+
+    internal static string? StageNewProvision(JsonObject req, string stageDir, List<string> args)
+    {
+        var provision = ParseProvisionFromRequest(req);
+        if (provision is null) return null;
+        var staged = ImageBuilder.StageProvisionPayload(provision.FileName, provision.Extension, provision.ContentBase64, stageDir);
+        args.AddRange(["-Provision", staged, "-ProvisionName", provision.FileName]);
+        return staged;
+    }
+
+    internal sealed record CreatedVmRef(string Name, Guid VmId);
+
+    internal static CreatedVmRef? TryReadCreatedVmRef(string? vmNameFile)
+    {
+        if (string.IsNullOrEmpty(vmNameFile) || !File.Exists(vmNameFile)) return null;
+        try
+        {
+            var text = File.ReadAllText(vmNameFile).Trim();
+            var parts = text.Split(';');
+            if (parts.Length != 2) return null;
+            var vmName = parts[0].Trim();
+            if (!NameRx().IsMatch(vmName) || vmName.StartsWith("vmlab-standby", StringComparison.OrdinalIgnoreCase))
+                return null;
+            if (!Guid.TryParse(parts[1].Trim(), out var vmId) || vmId == Guid.Empty)
+                return null;
+            return new CreatedVmRef(vmName, vmId);
+        }
+        catch { return null; }
+    }
+
+    internal static async Task<JsonObject> CleanupProvisionedNewAsync(
+        JsonObject res,
+        string? vmNameFile,
+        string owner,
+        bool goneRequested,
+        bool stopRequested,
+        Func<List<string>, int, string, Task<JsonObject>> runCleanupRm,
+        Action<string> log)
+    {
+        bool failed = res["ok"]?.GetValue<bool>() != true;
+        if (stopRequested || (!goneRequested && !failed))
+            return res;
+        var created = TryReadCreatedVmRef(vmNameFile);
+        if (created is null)
+            return res;
+
+        var rmArgs = new List<string>
+        {
+            "-Verb", "rm",
+            "-Name", created.Name,
+            "-VmId", created.VmId.ToString("D"),
+            "-Owner", owner,
+            "-Admin", "false",
+        };
+        try
+        {
+            var rmRes = await runCleanupRm(rmArgs, ProvisionNewCleanupTimeoutSec, created.Name);
+            if (rmRes["ok"]?.GetValue<bool>() != true)
+                log($"cleanup of provisioned VM {created.Name} ({created.VmId:D}) failed: {rmRes["error"]?.GetValue<string>() ?? "unknown error"}");
+        }
+        catch (Exception e)
+        {
+            log($"cleanup of provisioned VM {created.Name} ({created.VmId:D}) failed: {e.Message}");
+        }
+
+        if (goneRequested && !failed)
+            return new JsonObject { ["ok"] = false, ["error"] = "cancelled" };
+        return res;
+    }
+
+    internal static bool ShouldReplenishStandbyAfterRequest(string verb, JsonObject res, bool hasProvision, bool standbyEligible, bool stopRequested)
+    {
+        if (stopRequested) return false;
+        if (res["ok"]?.GetValue<bool>() == true) return ShouldScheduleStandbyReplenish(verb);
+        return verb == "new" && hasProvision && standbyEligible;
     }
 
     internal static bool HasPendingResetJournals(string? dataDir = null)

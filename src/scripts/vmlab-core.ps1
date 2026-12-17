@@ -30,6 +30,7 @@ $script:workerHash = if ($script:workerBytes) { (Get-FileHash -LiteralPath $scri
 $script:helperHash = if ($script:helperFileHash -and $script:workerHash) { "$($script:helperFileHash)-$($script:workerHash)" } else { $script:helperFileHash }
 
 . (Join-Path $PSScriptRoot 'network.ps1')
+. (Join-Path $PSScriptRoot 'provision.ps1')
 
 function Clear-VmCache([string]$vmName) {
   if ($sessions[$vmName]) { Remove-PSSession $sessions[$vmName] -ErrorAction SilentlyContinue; $sessions.Remove($vmName) }
@@ -301,10 +302,18 @@ function Remove-VmAndDisks([string]$vmName, [string]$FallbackVhd = '', [switch]$
   if ($v) {
     $vmIdVal = $v.Id
     $files = Get-VmCloneFiles $v
-    if ($v.State -ne 'Off') { Stop-VM -VM $v -TurnOff -Force -ErrorAction Stop }
-    Remove-VM -VM $v -Force -ErrorAction Stop
-    if (Get-VM -Id $vmIdVal -ErrorAction SilentlyContinue) { throw "failed to remove VM '$vmName'" }
-    foreach ($f in $files) { Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue }
+    $transitional = @('Stopping', 'Saving', 'Pausing', 'Reset', 'Starting', 'Resuming', 'FastSaving', 'ForceShutdown', 'ForceReboot')
+    $t = [Diagnostics.Stopwatch]::StartNew()
+    while ($t.Elapsed.TotalSeconds -lt 30 -and $v -and $v.State.ToString() -in $transitional) {
+      Start-Sleep -Milliseconds 200
+      $v = if ($null -ne $vmIdVal) { Get-VM -Id $vmIdVal -ErrorAction SilentlyContinue } else { Get-VM -Name $vmName -ErrorAction SilentlyContinue }
+    }
+    if ($v) {
+      if ($v.State -ne 'Off') { Stop-VM -VM $v -TurnOff -Force -ErrorAction Stop }
+      Remove-VM -VM $v -Force -ErrorAction Stop
+      if ($null -ne $vmIdVal -and (Get-VM -Id $vmIdVal -ErrorAction SilentlyContinue)) { throw "failed to remove VM '$vmName'" }
+      foreach ($f in $files) { Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue }
+    }
   } elseif (-not $IgnoreMissing) {
     throw "no VM named '$vmName'"
   }
@@ -557,21 +566,31 @@ function Assert-VmRunning([string]$vmName, $vmObj = $null) {
 
 # One PowerShell Direct session per VM, reused while it stays open. Probes idle sessions (>5 min) so WinRM IdleTimeout
 # reconnects transparently before running user commands.
-function Session {
+function Session([Nullable[guid]]$VmId = $null) {
   $s = $sessions[$Name]
   if ($s -and $s.State -eq 'Opened') {
     $meta = $vmSessionMeta[$Name]
-    $idleSec = if ($meta -and $meta.LastUsed) { ([DateTime]::UtcNow - $meta.LastUsed).TotalSeconds } else { 0 }
-    if ($idleSec -lt 300) { return $s }
-    try {
-      $null = Invoke-Command -Session $s -ScriptBlock { $true } -ErrorAction Stop
-      $meta.LastUsed = [DateTime]::UtcNow
-      return $s
-    } catch { }
+    $idMatches = ($null -eq $VmId) -or ($meta -and $meta.Id -eq $VmId -and $null -ne (Get-VM -Id $VmId -ErrorAction SilentlyContinue))
+    if ($idMatches) {
+      $idleSec = if ($meta -and $meta.LastUsed) { ([DateTime]::UtcNow - $meta.LastUsed).TotalSeconds } else { 0 }
+      if ($idleSec -lt 300) { return $s }
+      try {
+        $null = Invoke-Command -Session $s -ScriptBlock { $true } -ErrorAction Stop
+        $meta.LastUsed = [DateTime]::UtcNow
+        return $s
+      } catch { }
+    }
   }
   if ($s) { Remove-PSSession $s -ErrorAction SilentlyContinue; $sessions.Remove($Name) }
-  $v = Assert-VmRunning $Name
-  $s = New-PSSession -VMName $Name -Credential (Cred $Name)
+  if ($null -ne $VmId) {
+    $vObj = Get-VM -Id $VmId -ErrorAction SilentlyContinue
+    if (-not $vObj) { throw "VM '$Name' ($VmId) no longer exists" }
+    $v = Assert-VmRunning $Name $vObj
+    $s = New-PSSession -VMId $VmId -Credential (Cred $Name)
+  } else {
+    $v = Assert-VmRunning $Name
+    $s = New-PSSession -VMName $Name -Credential (Cred $Name)
+  }
   $sessions[$Name] = $s
   $vmSessionMeta[$Name] = @{ Id = $v.Id; Boot = (Get-Date) - $v.Uptime; LastUsed = [DateTime]::UtcNow }
   $s
@@ -579,10 +598,10 @@ function Session {
 
 # Runs a scriptblock inside the VM over PowerShell Direct.
 # Only idempotent probes/reads pass -AllowRetry; user-script verbs NEVER retry so a script that ends the session runs once.
-function Invoke-Vm([scriptblock]$ScriptBlock, [object[]]$ArgumentList, [switch]$AllowRetry) {
+function Invoke-Vm([scriptblock]$ScriptBlock, [object[]]$ArgumentList, [switch]$AllowRetry, [Nullable[guid]]$VmId = $null) {
   $max = if ($AllowRetry) { 2 } else { 1 }
   for ($attempt = 0; $attempt -lt $max; $attempt++) {
-    $s = Session
+    $s = Session -VmId $VmId
     try {
       $res = if ($null -ne $ArgumentList) { Invoke-Command -Session $s -ArgumentList $ArgumentList -ScriptBlock $ScriptBlock -ErrorAction Stop }
              else { Invoke-Command -Session $s -ScriptBlock $ScriptBlock -ErrorAction Stop }
@@ -1404,12 +1423,20 @@ function Test-VmHeartbeatOk([string]$vmName) {
 # Waits until the VM's desktop is signed in and its guest helper is running. Uses Heartbeat as a fast-path signal
 # (up to 25 s grace so disabled/localized Heartbeat falls through to PowerShell Direct), caches the opened PSSession
 # in $sessions[$Name], disables WinRE Automatic Repair on existing images, and kick-starts the guest helper if needed.
-function Wait-Desktop([switch]$AllowRetryStart, [int]$HeartbeatGraceSec = 25, [switch]$Resuming) {
+function Wait-Desktop([switch]$AllowRetryStart, [int]$HeartbeatGraceSec = 25, [switch]$Resuming, [Nullable[guid]]$VmId = $null) {
+  $getTargetVm = {
+    if ($null -ne $VmId) {
+      $vTarget = Get-VM -Id $VmId -ErrorAction SilentlyContinue
+      if (-not $vTarget) { throw "VM '$Name' ($VmId) no longer exists" }
+      return $vTarget
+    }
+    Get-VM -Name $Name
+  }
   Progress $(if ($Resuming) { 'Waking Windows' } else { 'Starting Windows' })
   $hbOk = $false; $waitedForBoot = $false; $retriedStart = $false
   $hbSw = [Diagnostics.Stopwatch]::StartNew()
   while (-not $hbOk -and $sw.Elapsed.TotalSeconds -lt 300 -and $hbSw.Elapsed.TotalSeconds -lt $HeartbeatGraceSec) {
-    $st = (Get-VM -Name $Name).State.ToString()
+    $st = (& $getTargetVm).State.ToString()
     if ($st -in 'Off', 'Saved') {
       if ($AllowRetryStart -and -not $retriedStart) {
         $retriedStart = $true
@@ -1429,7 +1456,7 @@ function Wait-Desktop([switch]$AllowRetryStart, [int]$HeartbeatGraceSec = 25, [s
   if ($waitedForBoot -and $hbOk) { Start-Sleep -Milliseconds 1500 }
   $ready = $false; $s = $null; $cred = Cred $Name; $psConnectedAt = $null; $lastKickAt = $null
   while (-not $ready -and $sw.Elapsed.TotalSeconds -lt 300) {
-    $st = (Get-VM -Name $Name).State.ToString()
+    $st = (& $getTargetVm).State.ToString()
     if ($st -in 'Off', 'Saved') {
       if ($s) { Remove-PSSession $s -ErrorAction SilentlyContinue; $s = $null }
       if ($AllowRetryStart -and -not $retriedStart) {
@@ -1438,7 +1465,7 @@ function Wait-Desktop([switch]$AllowRetryStart, [int]$HeartbeatGraceSec = 25, [s
         Start-Sleep -Milliseconds 300
         $hbSw2 = [Diagnostics.Stopwatch]::StartNew()
         while ($sw.Elapsed.TotalSeconds -lt 300 -and $hbSw2.Elapsed.TotalSeconds -lt $HeartbeatGraceSec) {
-          $st2 = (Get-VM -Name $Name).State.ToString()
+          $st2 = (& $getTargetVm).State.ToString()
           if ($st2 -in 'Off', 'Saved') { throw "VM '$Name' stopped (state: $st2) while waiting for its desktop" }
           if (Test-VmHeartbeatOk $Name) { Start-Sleep -Milliseconds 1500; break }
           Start-Sleep -Milliseconds 300
@@ -1450,7 +1477,8 @@ function Wait-Desktop([switch]$AllowRetryStart, [int]$HeartbeatGraceSec = 25, [s
     try {
       if (-not $s -or $s.State -ne 'Opened') {
         if ($s) { Remove-PSSession $s -ErrorAction SilentlyContinue }
-        $s = New-PSSession -VMName $Name -Credential $cred -ErrorAction Stop
+        $s = if ($null -ne $VmId) { New-PSSession -VMId $VmId -Credential $cred -ErrorAction Stop }
+             else { New-PSSession -VMName $Name -Credential $cred -ErrorAction Stop }
         if ($null -eq $psConnectedAt) { $psConnectedAt = $sw.Elapsed.TotalSeconds }
       }
       $hostUtc = [DateTime]::UtcNow.ToFileTimeUtc()
@@ -1487,7 +1515,7 @@ function Wait-Desktop([switch]$AllowRetryStart, [int]$HeartbeatGraceSec = 25, [s
   }
   if ($sessions[$Name] -and $sessions[$Name] -ne $s) { Remove-PSSession $sessions[$Name] -ErrorAction SilentlyContinue }
   $sessions[$Name] = $s
-  $vNow = Get-VM -Name $Name
+  $vNow = & $getTargetVm
   $vmSessionMeta[$Name] = @{ Id = $vNow.Id; Boot = (Get-Date) - $vNow.Uptime; LastUsed = [DateTime]::UtcNow }
   Ensure-NoWinRE
   if ($script:helperBytes -and -not (Ensure-FastHelper)) {
@@ -1496,6 +1524,39 @@ function Wait-Desktop([switch]$AllowRetryStart, [int]$HeartbeatGraceSec = 25, [s
 }
 # Lines starting with '@progress ' are passed on to the caller while the request runs.
 function Progress($m) { Write-Output "@progress $m" }
+
+# Stages and runs a host-validated .ps1 or WinGet Configuration file elevated as vmlab-admin inside $Name.
+# Uses Invoke-Vm without -AllowRetry so non-idempotent provisioning scripts are never replayed on disconnect.
+function Invoke-VmProvision($ProvisionInfo, [string]$DisplayName = '', [Nullable[guid]]$VmId = $null) {
+  $label = if ($DisplayName) { $DisplayName } else { Split-Path $ProvisionInfo.Path -Leaf }
+  $guestProvision = "C:\vmlab\admin\provision$($ProvisionInfo.Extension)"
+  $bytes = [IO.File]::ReadAllBytes($ProvisionInfo.Path)
+  Progress "Provisioning $Name with $label"
+  $res = Invoke-Vm -VmId $VmId -ArgumentList @($script:GuestClientInit, [string]${function:Resolve-WingetExe}, [string]${function:Invoke-GuestProvision}, $guestProvision, $ProvisionInfo.Kind, $bytes) -ScriptBlock {
+    param([string]$init, [string]$resolveWgBody, [string]$provisionBody, [string]$file, [string]$kind, [byte[]]$content)
+    $ErrorActionPreference = 'Stop'
+    . ([scriptblock]::Create($init))
+    . ([scriptblock]::Create("function Resolve-WingetExe { $resolveWgBody }"))
+    . ([scriptblock]::Create("function Invoke-GuestProvision { $provisionBody }"))
+    Protect-VmlabTree
+    try {
+      Write-FileFlushed $file $content
+      Protect-AdminFile $file
+      Invoke-GuestProvision -Path $file -Kind $kind -ReturnResult
+    } finally {
+      if (Test-Path -LiteralPath $file) {
+        $null = [VmlabAdminNet]::DeleteFileNoReparse($file)
+        if (Test-Path -LiteralPath $file) {
+          Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue
+        }
+      }
+    }
+  }
+  if ($null -ne $res -and -not $res.ok) {
+    $script:lastProvisionOutput = if ($res.output) { "$($res.output)" } else { '' }
+    throw $(if ($res.error) { "$($res.error)" } else { 'Provisioning failed.' })
+  }
+}
 
 # A VM's Notes say 'vmlab;<SID of the user who created it>'. Only that user can use it, or with -AllowAdmin also an
 # elevated administrator. VMs made by vmlab 0.2 and earlier say just 'vmlab' and are shared by all vmlab users.
@@ -1539,7 +1600,7 @@ function Test-Owner([string]$notes, [string]$owner, [string]$admin, [switch]$All
 }
 
 # Atomically claims a Saved-State standby VM under a machine-wide named mutex and re-verifies ownership by VM Id.
-function Try-ClaimStandby([string]$targetName, [string]$expectedNote, [string]$owner, [switch]$AlreadyLocked) {
+function Try-ClaimStandby([string]$targetName, [string]$expectedNote, [string]$owner, [switch]$AlreadyLocked, [string]$VmNameFile = '') {
   $body = {
     if (Get-Command Remove-AbandonedCreatingVms -ErrorAction SilentlyContinue) {
       Remove-AbandonedCreatingVms -NameFilter $targetName -AlreadyLocked
@@ -1552,12 +1613,16 @@ function Try-ClaimStandby([string]$targetName, [string]$expectedNote, [string]$o
     $sb = $allVms | Where-Object { $_.Notes -eq $expectedNote -and $_.Name -like 'vmlab-standby-*' -and $_.State -eq 'Saved' } | Select-Object -First 1
     if (-not $sb) { return $false }
     $sbId = $sb.Id
+    if ($VmNameFile -and $null -ne $sbId) {
+      [IO.File]::WriteAllText($VmNameFile, "$targetName;$(([guid]$sbId).ToString('D'))")
+    }
     try {
       Set-VM -VM $sb -Notes "vmlab;$owner" -ErrorAction Stop
       try {
         Rename-VM -VM $sb -NewName $targetName -ErrorAction Stop
       } catch {
         try { Set-VM -VM $sb -Notes $expectedNote -ErrorAction SilentlyContinue } catch { }
+        if ($VmNameFile) { try { Remove-Item -LiteralPath $VmNameFile -Force -ErrorAction SilentlyContinue } catch { } }
         return $false
       }
       $verify = Get-VM -Id $sbId -ErrorAction Stop
@@ -1565,10 +1630,12 @@ function Try-ClaimStandby([string]$targetName, [string]$expectedNote, [string]$o
         if ($verify.Name -like 'vmlab-standby-*') {
           try { Set-VM -VM $verify -Notes $expectedNote -ErrorAction SilentlyContinue } catch { }
         }
+        if ($VmNameFile) { try { Remove-Item -LiteralPath $VmNameFile -Force -ErrorAction SilentlyContinue } catch { } }
         return $false
       }
       return $true
     } catch {
+      if ($VmNameFile) { try { Remove-Item -LiteralPath $VmNameFile -Force -ErrorAction SilentlyContinue } catch { } }
       return $false
     }
   }
@@ -1623,8 +1690,9 @@ function New-RandomVmName([int]$MaxAttempts = 20) {
 function Invoke-Request([string]$Verb, [string]$Name, [string]$Script, [string]$Src, [string]$Dst,
                         [int]$Timeout = 600, [int]$Cpu = 4, [int]$MemGB = 4, [string]$Offline, [string]$StaticMemory, [string]$NoSecureBoot, [string]$Owner, [string]$Admin, [string]$UiArgs,
                         [int]$Fps = 15, [int]$MaxEdge, [string]$Cursor, [int]$Duration, [string]$Image, [string]$NewImage,
-                        [string]$JobId, [string]$JobKind = '', [string]$RecordingId = '', [int]$VmGen = 0, [string]$AllowStandby = 'true', [string]$BuildingOnly = 'false', [string]$ExpectMissing = 'false', [string]$NetState = '', [string]$Result) {
+                        [string]$JobId, [string]$JobKind = '', [string]$RecordingId = '', [int]$VmGen = 0, [string]$AllowStandby = 'true', [string]$BuildingOnly = 'false', [string]$ExpectMissing = 'false', [string]$NetState = '', [string]$Provision = '', [string]$ProvisionName = '', [string]$VmNameFile = '', [string]$VmId = '', [string]$Result) {
 $sw = [Diagnostics.Stopwatch]::StartNew()
+$script:lastProvisionOutput = ''
 try {
   Read-Images
   if ($Verb -ne 'image-rm' -and (Get-Command Repair-InterruptedReset -ErrorAction SilentlyContinue)) {
@@ -1635,8 +1703,32 @@ try {
     Clear-VmCache $Name
     $vmGens[$Name] = $VmGen
   }
+  # Strict GUID-targeted rm (used by provisioned 'new' cleanup): look up ONLY by Hyper-V GUID, verify name and owner,
+  # and treat an already-missing GUID as clean so replacement VMs sharing the same name are never touched.
+  $rmByGuid = ($Verb -eq 'rm' -and -not [string]::IsNullOrEmpty($VmId))
+  $targetVmGuid = $null
+  if ($rmByGuid) {
+    $parsedGuid = [guid]::Empty
+    if (-not [guid]::TryParse($VmId, [ref]$parsedGuid) -or $parsedGuid -eq [guid]::Empty) {
+      throw "invalid VmId '$VmId'"
+    }
+    $targetVmGuid = $parsedGuid
+    $vm = Get-VM -Id $targetVmGuid -ErrorAction SilentlyContinue
+    if (-not $vm) {
+      Done @{ alreadyRemoved = $true }
+      return
+    }
+    if ($vm.Name -ine $Name) {
+      throw "VM '$Name' ($VmId) no longer matches expected name '$($vm.Name)'"
+    }
+    $isUserVm = if (Get-Command Test-UserVmlabVm -ErrorAction SilentlyContinue) { Test-UserVmlabVm $vm } else { $vm.Name -notlike 'vmlab-standby-*' }
+    $isCreatorCreating = (Get-Command Test-CreatingVm -ErrorAction SilentlyContinue) -and (Test-CreatingVm $vm) -and (($Admin -eq 'true') -or ($Owner -and $vm.Notes -eq "vmlab-creating;$Owner"))
+    if (-not $isCreatorCreating -and (-not $isUserVm -or -not (Test-Owner $vm.Notes $Owner $Admin -AllowAdmin))) {
+      throw "VM '$Name' ($VmId) is not owned by caller"
+    }
+  }
   # Only the caller's own vmlab VMs can be touched; other VMs (and internal standby VMs) are off limits.
-  if ($Verb -notin 'new', 'list', 'images', 'image-rm', 'standby-prepare', 'standby-prune') {
+  if (-not $rmByGuid -and $Verb -notin 'new', 'list', 'images', 'image-rm', 'standby-prepare', 'standby-prune') {
     $vm = Get-VM -Name $Name -ErrorAction SilentlyContinue
     if ($vm -and $vm.Name -notlike 'vmlab-standby-*' -and $vm.Notes -like 'vmlab-standby*' -and $data -and (Get-Command Repair-InterruptedReset -ErrorAction SilentlyContinue)) {
       if (Test-Path -LiteralPath (Join-Path $data "reset-$($vm.Id.ToString('D')).notes")) {
@@ -1675,6 +1767,8 @@ try {
   switch ($Verb) {
     'new' {
       if (-not $Owner) { throw 'missing owner' }
+      $provInfo = if ($Provision) { Resolve-ProvisionFile $Provision } else { $null }
+      $provLabel = if ($provInfo) { if ($ProvisionName) { $ProvisionName } else { Split-Path $provInfo.Path -Leaf } } else { '' }
       $autoNamed = [string]::IsNullOrEmpty($Name)
       if (-not $autoNamed) {
         if ($Name -like 'vmlab-standby*') { throw "VM names starting with 'vmlab-standby' are reserved for internal standby VMs" }
@@ -1708,9 +1802,12 @@ try {
         if ($expectedNote) {
           $claimRes = Invoke-WithStandbyLock {
             $cand = if ($autoNamed) { New-RandomVmName } else { $Name }
-            if (Try-ClaimStandby $cand $expectedNote $Owner -AlreadyLocked) {
+            if (Try-ClaimStandby $cand $expectedNote $Owner -AlreadyLocked -VmNameFile $VmNameFile) {
               $claimed = @(Get-VM -Name $cand -ErrorAction SilentlyContinue) | Select-Object -First 1
               $cid = if ($claimed -and $claimed.PSObject.Properties['Id'] -and $claimed.Id) { [guid]$claimed.Id } else { $null }
+              if ($VmNameFile -and $null -ne $cid -and -not (Test-Path -LiteralPath $VmNameFile)) {
+                [IO.File]::WriteAllText($VmNameFile, "$cand;$($cid.ToString('D'))")
+              }
               @{ ok = $true; name = $cand; id = $cid }
             } else {
               @{ ok = $false }
@@ -1724,7 +1821,8 @@ try {
             try {
               Progress "Starting $Name from image '$Image' (standby)"
               Start-VM -Name $Name
-              Wait-Desktop -Resuming
+              Wait-Desktop -Resuming -VmId $claimedVmId
+              if ($provInfo) { Invoke-VmProvision $provInfo $provLabel -VmId $claimedVmId }
             } catch {
               if ($null -ne $claimedVmId) {
                 try { Remove-VmAndDisks $Name -VmId $claimedVmId -IgnoreMissing } catch { }
@@ -1779,13 +1877,15 @@ try {
             if ($Offline -eq 'true') { Remove-VMNetworkAdapter -VMName $n } else { Set-InternetOnly $n }
             Enable-VMIntegrationService -VMName $n -Name 'Guest Service Interface'
             if ($NoSecureBoot -eq 'true') { Set-VMFirmware -VMName $n -EnableSecureBoot Off }
+            if ($VmNameFile -and $null -ne $reg.vmId) { [IO.File]::WriteAllText($VmNameFile, "$n;$($reg.vmId.ToString('D'))") }
             if ($vmObj) { Set-VM -VM $vmObj -Notes "vmlab;$Owner" } else { Set-VM -Name $n -Notes "vmlab;$Owner" }
           }
           $Name = $reg.name
           if ($autoNamed) { Clear-VmCache $Name }
           Progress "Creating $Name from image '$Image' ($Cpu $(if ($Cpu -eq 1) { 'core' } else { 'cores' }), $MemGB GB$(if (-not $memCfg.Dynamic) { ' static' })$(if ($NoSecureBoot -eq 'true') { ', no secure boot' }))"
           Start-VM -Name $Name
-          Wait-Desktop
+          Wait-Desktop -VmId $reg.vmId
+          if ($provInfo) { Invoke-VmProvision $provInfo $provLabel -VmId $reg.vmId }
         } catch {
           if ($null -ne $reg.vmId) {
             try { Remove-VmAndDisks $reg.name -VmId $reg.vmId -FallbackVhd $(if ($reg.createdVhd) { $reg.vhd } else { '' }) -IgnoreMissing } catch { }
@@ -1804,7 +1904,9 @@ try {
           "$((Get-CimInstance Win32_OperatingSystem).Caption -replace '^Microsoft ', ''), $($v.CurrentBuild).$($v.UBR)"
         }
       }
-      Done @{ name = $Name; image = $Image; cpu = $Cpu; memGB = $MemGB; dynamicMemory = [bool]$memCfg.Dynamic; secureBoot = ($NoSecureBoot -ne 'true'); windows = "$os"; standby = $claimedStandby }
+      $doneObj = @{ name = $Name; image = $Image; cpu = $Cpu; memGB = $MemGB; dynamicMemory = [bool]$memCfg.Dynamic; secureBoot = ($NoSecureBoot -ne 'true'); windows = "$os"; standby = $claimedStandby }
+      if ($provLabel) { $doneObj.provision = $provLabel }
+      Done $doneObj
     }
     'standby-prepare' {
       # Internal service-only verb: keeps at most 1 Saved-State standby VM (0 GB idle RAM) for the default image.
@@ -1900,9 +2002,9 @@ try {
       $snap = Get-VMSnapshot -VMName $Name -Name $script:cleanCheckpoint -ErrorAction SilentlyContinue
       Clear-VmCache $Name
       if ($snap) {
-        $vmId = $vm.Id
+        $resetVmId = $vm.Id
         $savedNotes = $vm.Notes
-        $journal = if ($data -and (Test-Path -LiteralPath $data)) { Join-Path $data "reset-$($vmId.ToString('D')).notes" } else { $null }
+        $journal = if ($data -and (Test-Path -LiteralPath $data)) { Join-Path $data "reset-$($resetVmId.ToString('D')).notes" } else { $null }
         Progress "Resetting $Name"
         Invoke-WithStandbyLock {
           if ($journal -and $savedNotes -match '^vmlab(;|$)') {
@@ -1917,10 +2019,10 @@ try {
             Restore-VMSnapshot -VMSnapshot $snap -Confirm:$false
           } finally {
             if ($savedNotes) {
-              $vAfter = Get-VM -Id $vmId -ErrorAction SilentlyContinue
+              $vAfter = Get-VM -Id $resetVmId -ErrorAction SilentlyContinue
               if ($vAfter) {
                 Set-VM -VM $vAfter -Notes $savedNotes
-                $vCheck = Get-VM -Id $vmId -ErrorAction SilentlyContinue
+                $vCheck = Get-VM -Id $resetVmId -ErrorAction SilentlyContinue
                 if ($journal -and $vCheck -and $vCheck.Notes -eq $savedNotes) {
                   Remove-Item -LiteralPath $journal -Force -ErrorAction SilentlyContinue
                 }
@@ -2615,7 +2717,8 @@ try {
       Done @{}
     }
     'rm' {
-      if ($vm -and $vm.PSObject.Properties['Id'] -and $vm.Id) { Remove-VmAndDisks $Name -VmId $vm.Id }
+      if ($rmByGuid) { Remove-VmAndDisks $Name -VmId $targetVmGuid -IgnoreMissing }
+      elseif ($vm -and $vm.PSObject.Properties['Id'] -and $vm.Id) { Remove-VmAndDisks $Name -VmId $vm.Id }
       else { Remove-VmAndDisks $Name }
       Done @{}
     }
@@ -2661,7 +2764,9 @@ try {
     default { throw "unknown verb $Verb" }
   }
 } catch {
-  @{ ok = $false; error = $_.Exception.Message } | ConvertTo-Json | Set-Content $Result -Encoding UTF8
+  $errObj = @{ ok = $false; error = $_.Exception.Message }
+  if ($script:lastProvisionOutput) { $errObj.provisionOutput = $script:lastProvisionOutput }
+  $errObj | ConvertTo-Json | Set-Content $Result -Encoding UTF8
 }
 }
 
