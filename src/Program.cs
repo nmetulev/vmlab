@@ -10,6 +10,7 @@ static partial class Program
 
     static async Task<int> Main(string[] args)
     {
+        OutputSanitizer.InitConsoleWriters(Console.Out, Console.Error);
         if (ShouldPromptInteractiveInstall(args, Console.IsInputRedirected, Console.IsOutputRedirected, ConsoleProcessCount))
             return RunInteractiveInstall(Console.In, Console.Out, Console.Error, Setup.Install);
 
@@ -30,7 +31,7 @@ static partial class Program
         }
         catch (Exception e)
         {
-            Console.Error.WriteLine($"vmlab: {e.Message}");
+            OutputSanitizer.WriteLineSafe(Console.Error, $"vmlab: {e.Message}");
             return 1;
         }
     }
@@ -63,7 +64,7 @@ static partial class Program
             }
             catch (Exception e)
             {
-                error.WriteLine($"vmlab: {e.Message}");
+                OutputSanitizer.WriteLineSafe(error, $"vmlab: {e.Message}");
                 exitCode = 1;
             }
         }

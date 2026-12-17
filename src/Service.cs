@@ -1318,6 +1318,9 @@ sealed partial class PipeServer : BackgroundService
         public void Stop() { try { P.Kill(true); } catch { } P.Dispose(); }
     }
 
+    internal static string FormatLogLine(DateTime timestamp, string m) =>
+        $"{timestamp:O} {OutputSanitizer.SanitizeSingleLine(m)}\r\n";
+
     static readonly Lock LogLock = new();
     // logs\service.log, with the previous 10 MB kept as service.log.1.
     static void Log(string m)
@@ -1328,7 +1331,7 @@ sealed partial class PipeServer : BackgroundService
             try
             {
                 if (File.Exists(log) && new FileInfo(log).Length > 10 << 20) File.Move(log, log + ".1", true);
-                File.AppendAllText(log, $"{DateTime.Now:O} {m}\r\n");
+                File.AppendAllText(log, FormatLogLine(DateTime.Now, m));
             }
             catch { }
         }

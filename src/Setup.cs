@@ -1566,6 +1566,7 @@ static partial class Setup
         if (Client.ServerPid(c) != parent) { c.Dispose(); return; }
         var w = new StreamWriter(c, new UTF8Encoding(false)) { AutoFlush = true };
         Console.SetOut(w); Console.SetError(w);
+        OutputSanitizer.DisableDirectConsole();
     }
 
     static int Run(string exe, string args, bool check = true, bool echo = false)

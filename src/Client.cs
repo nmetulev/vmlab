@@ -160,7 +160,7 @@ static partial class Client
             if (msg["progress"]?.GetValue<string>() is { } p)
             {
                 if (resetTimeoutOnProgress) activeCts.CancelAfter(timeout);
-                progress?.Invoke(p);
+                progress?.Invoke(OutputSanitizer.Sanitize(p));
                 continue;
             }
             return msg;

@@ -58,6 +58,17 @@ function Test-IsArm64 {
   $script:isArm64Host
 }
 
+function Normalize-GuestExit([object]$raw) {
+  if ($null -eq $raw) { return 'unknown' }
+  $s = "$raw"
+  if ($s -ceq 'timeout' -or $s -ceq 'cancelled' -or $s -ceq 'no result (VM busy?)') { return $s }
+  $n = 0
+  if ($s -cmatch '\A-?[0-9]+\z' -and [int]::TryParse($s, [Globalization.NumberStyles]::AllowLeadingSign, [Globalization.CultureInfo]::InvariantCulture, [ref]$n)) {
+    return $n.ToString([Globalization.CultureInfo]::InvariantCulture)
+  }
+  return 'unknown'
+}
+
 function Format-NoImagesError([Nullable[bool]]$IsArm64 = $null) {
   $arm64 = if ($null -ne $IsArm64) { [bool]$IsArm64 } else { Test-IsArm64 }
   if ($arm64) {
@@ -2121,11 +2132,12 @@ try {
         $helperReady.Remove($Name)
         throw "$Name's desktop helper isn't running ($($r.err)). Restart the VM (vmlab stop $Name && vmlab start $Name) or reset it (vmlab reset $Name)"
       }
+      $hostExit = if ("$($r.exit)" -ceq '') { 'no result (VM busy?)' } else { Normalize-GuestExit $r.exit }
       if ($Verb -eq 'record-start') {
-        if ($r.exit -ne '0') { throw $(if ("$($r.stderr)".Trim()) { "$($r.stderr)".Trim() } else { "the recording didn't start ($($r.exit))" }) }
+        if ($hostExit -cne '0') { throw $(if ("$($r.stderr)".Trim()) { "$($r.stderr)".Trim() } else { "the recording didn't start ($hostExit)" }) }
         Done @{}
       } else {
-        Done @{ exit = $(if ($r.exit) { $r.exit } else { 'no result (VM busy?)' }); stdout = "$($r.stdout)"; stderr = "$($r.stderr)" }
+        Done @{ exit = $hostExit; stdout = "$($r.stdout)"; stderr = "$($r.stderr)" }
       }
     }
     'record-stop' {
@@ -2193,7 +2205,26 @@ try {
         }
         throw "$msg. Recording kept in VM. Retry 'vmlab record $Name --stop <other-path>'."
       }
-      Done @{ recordingId = $recordingId; frames = $rec.frames; fps = $rec.fps; width = $rec.width; height = $rec.height; seconds = $rec.seconds; bytes = $rec.bytes; stopReason = $rec.stopReason }
+      $safeLong = {
+        param($v)
+        $n = 0L
+        if ($null -ne $v -and [long]::TryParse("$v", [Globalization.NumberStyles]::Integer, [Globalization.CultureInfo]::InvariantCulture, [ref]$n) -and $n -ge 0) { $n } else { 0L }
+      }
+      $safeDouble = {
+        param($v)
+        $d = 0.0
+        if ($null -ne $v -and [double]::TryParse("$v", [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$d) -and -not [double]::IsNaN($d) -and -not [double]::IsInfinity($d) -and $d -ge 0) { $d } else { 0.0 }
+      }
+      Done @{
+        recordingId = $recordingId
+        frames      = (& $safeLong $rec.frames)
+        fps         = (& $safeDouble $rec.fps)
+        width       = (& $safeLong $rec.width)
+        height      = (& $safeLong $rec.height)
+        seconds     = (& $safeDouble $rec.seconds)
+        bytes       = (& $safeLong $rec.bytes)
+        stopReason  = $(if ($null -ne $rec.stopReason) { "$($rec.stopReason)" } else { $null })
+      }
     }
     'record-ack' {
       if (-not $RecordingId) { throw 'missing RecordingId' }
@@ -2293,7 +2324,7 @@ try {
           Remove-Item -LiteralPath $jobScript, $pidFile, $cancelFlag -Force -ErrorAction SilentlyContinue
         }
       }
-      Done @{ exit = $r.exit; stdout = "$($r.stdout)"; stderr = "$($r.stderr)" }
+      Done @{ exit = (Normalize-GuestExit $r.exit); stdout = "$($r.stdout)"; stderr = "$($r.stderr)" }
     }
     'sleep' {
       Clear-VmCache $Name
