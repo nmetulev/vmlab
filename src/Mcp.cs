@@ -62,7 +62,8 @@ static partial class Mcp
             new() { ["name"] = S("optional name (auto-generated if omitted)"), ["image"] = S("base image name (default: the default image)"), ["cpu"] = N("virtual processors, 1-16 (default 4)"), ["memory_gb"] = N("maximum memory in GB, 2-32 (default 4; Hyper-V Dynamic Memory by default)"),
                 ["static_memory"] = new JsonObject { ["type"] = "boolean", ["description"] = "pin full memory_gb up front instead of Hyper-V Dynamic Memory (default false)" },
                 ["offline"] = new JsonObject { ["type"] = "boolean", ["description"] = "no network at all (default false: internet only)" },
-                ["no_secure_boot"] = new JsonObject { ["type"] = "boolean", ["description"] = "disable UEFI Secure Boot on the VM, e.g. for test-signed drivers (default false)" } }),
+                ["no_secure_boot"] = new JsonObject { ["type"] = "boolean", ["description"] = "disable UEFI Secure Boot on the VM, e.g. for test-signed drivers (default false)" },
+                ["provision"] = S("optional local .dsc.yaml, .winget, .yaml, or .ps1 file inside the folder vmlab mcp was started in, run elevated inside the VM after boot") }),
         Tool("vm_images", "List the base images: name, id, created timestamp, Windows edition and build, size, how many VMs use each, which is the default, evaluation expiry, and '(legacy admin desktop)' for older single-account images.", new()),
         Tool("vm_stop", "Shut the VM down cleanly and keep its disk; vm_start boots it back to its signed-in desktop with everything copied into it still there.", new() { ["vm"] = S("VM name") }, "vm"),
         Tool("vm_sleep", "Save the VM's memory to disk (0 MB RAM, 0% CPU) while keeping its full desktop state; vm_start wakes it cleanly in ~8-10 s.", new() { ["vm"] = S("VM name") }, "vm"),
@@ -90,14 +91,45 @@ static partial class Mcp
         Tool("vm_wait", "Keep waiting for a call that returned a job id (up to ~45 s per call), then return its result.", new() { ["job"] = S("job id") }, "job")
     );
 
-    internal static JsonObject BuildNewRequest(JsonObject a) => new()
+    internal static JsonObject BuildNewRequest(
+        JsonObject a,
+        string? root = null,
+        Func<string, ImageBuilder.ProvisionPayload>? readProvision = null)
     {
-        ["verb"] = "new", ["name"] = a["name"]?.GetValue<string>(), ["image"] = a["image"]?.GetValue<string>(),
-        ["offline"] = a["offline"]?.GetValue<bool>() == true,
-        ["staticMemory"] = a["static_memory"]?.GetValue<bool>() == true,
-        ["noSecureBoot"] = a["no_secure_boot"]?.GetValue<bool>() == true,
-        ["cpu"] = (int)(a["cpu"]?.GetValue<double>() ?? 4), ["memGB"] = (int)(a["memory_gb"]?.GetValue<double>() ?? 4),
-    };
+        var req = new JsonObject
+        {
+            ["verb"] = "new",
+            ["name"] = a["name"]?.GetValue<string>(),
+            ["image"] = a["image"]?.GetValue<string>(),
+            ["offline"] = a["offline"]?.GetValue<bool>() == true,
+            ["staticMemory"] = a["static_memory"]?.GetValue<bool>() == true,
+            ["noSecureBoot"] = a["no_secure_boot"]?.GetValue<bool>() == true,
+            ["cpu"] = (int)(a["cpu"]?.GetValue<double>() ?? 4),
+            ["memGB"] = (int)(a["memory_gb"]?.GetValue<double>() ?? 4),
+        };
+        if (a["provision"] is JsonValue pv)
+        {
+            if (!pv.TryGetValue<string>(out var provPath) || string.IsNullOrWhiteSpace(provPath))
+                throw new ArgumentException("provision must be a file path");
+            var full = HostPath(root ?? _root, provPath);
+            var payload = (readProvision ?? (p => ImageBuilder.ReadProvisionFile(p)))(full);
+            req["provisionName"] = payload.FileName;
+            req["provisionExt"] = payload.Extension;
+            req["provisionContentBase64"] = payload.ContentBase64;
+        }
+        else if (a["provision"] is not null)
+        {
+            throw new ArgumentException("provision must be a file path");
+        }
+        return req;
+    }
+
+    static Task<JsonObject> NewCall(JsonObject a)
+    {
+        var req = BuildNewRequest(a);
+        bool hasProvision = req["provisionName"] is not null;
+        return Client.Call(req, timeoutSec: hasProvision ? 3600 : 900, resetTimeoutOnProgress: hasProvision);
+    }
 
     internal static JsonObject BuildNetRequest(JsonObject a)
     {
@@ -114,7 +146,7 @@ static partial class Mcp
         int Timeout() => (int)(a["timeout_sec"]?.GetValue<double>() ?? 600) is >= 10 and <= 3600 and var t ? t : throw new ArgumentException("timeout_sec must be 10 to 3600");
         return tool switch
         {
-            "vm_new" => Client.Call(BuildNewRequest(a)),
+            "vm_new" => NewCall(a),
             "vm_images" => Client.Call(new() { ["verb"] = "images" }),
             "vm_stop" => Client.Call(new() { ["verb"] = "stop", ["name"] = Arg("vm") }),
             "vm_sleep" => Client.Call(new() { ["verb"] = "sleep", ["name"] = Arg("vm") }),
@@ -249,7 +281,7 @@ static partial class Mcp
                 if (stdout.Length > 0) text += "\n" + stdout.TrimEnd();
                 if (stderr.Length > 0) text += "\n--- stderr ---\n" + stderr.TrimEnd();
                 return (text, exit != "0");
-            case "vm_new": return ($"Created VM {r["name"]} in {r["sec"]} s from image '{r["image"]}' ({OutputSanitizer.SanitizeSingleLine(r["windows"]?.GetValue<string>() ?? "")}), {Cli.Cores(r["cpu"])}, {r["memGB"]} GB{(r["dynamicMemory"]?.GetValue<bool>() == false ? " (static)" : "")}{(r["secureBoot"]?.GetValue<bool>() == false ? ", no secure boot" : "")}.", false);
+            case "vm_new": return ($"Created VM {r["name"]} in {r["sec"]} s from image '{r["image"]}' ({OutputSanitizer.SanitizeSingleLine(r["windows"]?.GetValue<string>() ?? "")}), {Cli.Cores(r["cpu"])}, {r["memGB"]} GB{(r["dynamicMemory"]?.GetValue<bool>() == false ? " (static)" : "")}{(r["secureBoot"]?.GetValue<bool>() == false ? ", no secure boot" : "")}{(r["provision"]?.GetValue<string>() is { Length: > 0 } prov ? $", provisioned with '{OutputSanitizer.SanitizeSingleLine(prov)}'" : "")}.", false);
             case "vm_stop": return ($"{A("vm")} is off; its disk is kept. vm_start boots it again.", false);
             case "vm_sleep": return (r["alreadySaved"]?.GetValue<bool>() == true
                 ? $"{A("vm")} is already sleeping (0 MB RAM). vm_start wakes it."

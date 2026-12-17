@@ -30,6 +30,7 @@ $script:workerHash = if ($script:workerBytes) { (Get-FileHash -LiteralPath $scri
 $script:helperHash = if ($script:helperFileHash -and $script:workerHash) { "$($script:helperFileHash)-$($script:workerHash)" } else { $script:helperFileHash }
 
 . (Join-Path $PSScriptRoot 'network.ps1')
+. (Join-Path $PSScriptRoot 'provision.ps1')
 
 function Clear-VmCache([string]$vmName) {
   if ($sessions[$vmName]) { Remove-PSSession $sessions[$vmName] -ErrorAction SilentlyContinue; $sessions.Remove($vmName) }
@@ -1497,6 +1498,36 @@ function Wait-Desktop([switch]$AllowRetryStart, [int]$HeartbeatGraceSec = 25, [s
 # Lines starting with '@progress ' are passed on to the caller while the request runs.
 function Progress($m) { Write-Output "@progress $m" }
 
+# Stages and runs a host-validated .ps1 or WinGet Configuration file elevated as vmlab-admin inside $Name.
+# Uses Invoke-Vm without -AllowRetry so non-idempotent provisioning scripts are never replayed on disconnect.
+function Invoke-VmProvision($ProvisionInfo, [string]$DisplayName = '') {
+  $label = if ($DisplayName) { $DisplayName } else { Split-Path $ProvisionInfo.Path -Leaf }
+  $guestProvision = "C:\vmlab\admin\provision$($ProvisionInfo.Extension)"
+  $bytes = [IO.File]::ReadAllBytes($ProvisionInfo.Path)
+  Progress "Provisioning $Name with $label"
+  $null = Invoke-Vm -ArgumentList @($script:GuestClientInit, [string]${function:Resolve-WingetExe}, [string]${function:Invoke-GuestProvision}, $guestProvision, $ProvisionInfo.Kind, $bytes) -ScriptBlock {
+    param([string]$init, [string]$resolveWgBody, [string]$provisionBody, [string]$file, [string]$kind, [byte[]]$content)
+    $ErrorActionPreference = 'Stop'
+    . ([scriptblock]::Create($init))
+    . ([scriptblock]::Create("function Resolve-WingetExe { $resolveWgBody }"))
+    . ([scriptblock]::Create("function Invoke-GuestProvision { $provisionBody }"))
+    Protect-VmlabTree
+    try {
+      Write-FileFlushed $file $content
+      Protect-AdminFile $file
+      Invoke-GuestProvision -Path $file -Kind $kind | Out-Null
+    } finally {
+      if (Test-Path -LiteralPath $file) {
+        $null = [VmlabAdminNet]::DeleteFileNoReparse($file)
+        if (Test-Path -LiteralPath $file) {
+          Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue
+        }
+      }
+    }
+  }
+  return $label
+}
+
 # A VM's Notes say 'vmlab;<SID of the user who created it>'. Only that user can use it, or with -AllowAdmin also an
 # elevated administrator. VMs made by vmlab 0.2 and earlier say just 'vmlab' and are shared by all vmlab users.
 # Internal standby VMs ('vmlab-standby...') never match Test-Owner and never appear in listings.
@@ -1623,7 +1654,7 @@ function New-RandomVmName([int]$MaxAttempts = 20) {
 function Invoke-Request([string]$Verb, [string]$Name, [string]$Script, [string]$Src, [string]$Dst,
                         [int]$Timeout = 600, [int]$Cpu = 4, [int]$MemGB = 4, [string]$Offline, [string]$StaticMemory, [string]$NoSecureBoot, [string]$Owner, [string]$Admin, [string]$UiArgs,
                         [int]$Fps = 15, [int]$MaxEdge, [string]$Cursor, [int]$Duration, [string]$Image, [string]$NewImage,
-                        [string]$JobId, [string]$JobKind = '', [string]$RecordingId = '', [int]$VmGen = 0, [string]$AllowStandby = 'true', [string]$BuildingOnly = 'false', [string]$ExpectMissing = 'false', [string]$NetState = '', [string]$Result) {
+                        [string]$JobId, [string]$JobKind = '', [string]$RecordingId = '', [int]$VmGen = 0, [string]$AllowStandby = 'true', [string]$BuildingOnly = 'false', [string]$ExpectMissing = 'false', [string]$NetState = '', [string]$Provision = '', [string]$ProvisionName = '', [string]$VmNameFile = '', [string]$Result) {
 $sw = [Diagnostics.Stopwatch]::StartNew()
 try {
   Read-Images
@@ -1675,6 +1706,8 @@ try {
   switch ($Verb) {
     'new' {
       if (-not $Owner) { throw 'missing owner' }
+      $provInfo = if ($Provision) { Resolve-ProvisionFile $Provision } else { $null }
+      $provLabel = ''
       $autoNamed = [string]::IsNullOrEmpty($Name)
       if (-not $autoNamed) {
         if ($Name -like 'vmlab-standby*') { throw "VM names starting with 'vmlab-standby' are reserved for internal standby VMs" }
@@ -1709,6 +1742,7 @@ try {
           $claimRes = Invoke-WithStandbyLock {
             $cand = if ($autoNamed) { New-RandomVmName } else { $Name }
             if (Try-ClaimStandby $cand $expectedNote $Owner -AlreadyLocked) {
+              if ($VmNameFile) { [IO.File]::WriteAllText($VmNameFile, $cand) }
               $claimed = @(Get-VM -Name $cand -ErrorAction SilentlyContinue) | Select-Object -First 1
               $cid = if ($claimed -and $claimed.PSObject.Properties['Id'] -and $claimed.Id) { [guid]$claimed.Id } else { $null }
               @{ ok = $true; name = $cand; id = $cid }
@@ -1725,9 +1759,12 @@ try {
               Progress "Starting $Name from image '$Image' (standby)"
               Start-VM -Name $Name
               Wait-Desktop -Resuming
+              if ($provInfo) { $provLabel = Invoke-VmProvision $provInfo $ProvisionName }
             } catch {
               if ($null -ne $claimedVmId) {
                 try { Remove-VmAndDisks $Name -VmId $claimedVmId -IgnoreMissing } catch { }
+              } else {
+                try { Remove-VmAndDisks $Name -IgnoreMissing } catch { }
               }
               throw
             }
@@ -1780,12 +1817,14 @@ try {
             Enable-VMIntegrationService -VMName $n -Name 'Guest Service Interface'
             if ($NoSecureBoot -eq 'true') { Set-VMFirmware -VMName $n -EnableSecureBoot Off }
             if ($vmObj) { Set-VM -VM $vmObj -Notes "vmlab;$Owner" } else { Set-VM -Name $n -Notes "vmlab;$Owner" }
+            if ($VmNameFile) { [IO.File]::WriteAllText($VmNameFile, $n) }
           }
           $Name = $reg.name
           if ($autoNamed) { Clear-VmCache $Name }
           Progress "Creating $Name from image '$Image' ($Cpu $(if ($Cpu -eq 1) { 'core' } else { 'cores' }), $MemGB GB$(if (-not $memCfg.Dynamic) { ' static' })$(if ($NoSecureBoot -eq 'true') { ', no secure boot' }))"
           Start-VM -Name $Name
           Wait-Desktop
+          if ($provInfo) { $provLabel = Invoke-VmProvision $provInfo $ProvisionName }
         } catch {
           if ($null -ne $reg.vmId) {
             try { Remove-VmAndDisks $reg.name -VmId $reg.vmId -FallbackVhd $(if ($reg.createdVhd) { $reg.vhd } else { '' }) -IgnoreMissing } catch { }
@@ -1804,7 +1843,9 @@ try {
           "$((Get-CimInstance Win32_OperatingSystem).Caption -replace '^Microsoft ', ''), $($v.CurrentBuild).$($v.UBR)"
         }
       }
-      Done @{ name = $Name; image = $Image; cpu = $Cpu; memGB = $MemGB; dynamicMemory = [bool]$memCfg.Dynamic; secureBoot = ($NoSecureBoot -ne 'true'); windows = "$os"; standby = $claimedStandby }
+      $doneObj = @{ name = $Name; image = $Image; cpu = $Cpu; memGB = $MemGB; dynamicMemory = [bool]$memCfg.Dynamic; secureBoot = ($NoSecureBoot -ne 'true'); windows = "$os"; standby = $claimedStandby }
+      if ($provLabel) { $doneObj.provision = $provLabel }
+      Done $doneObj
     }
     'standby-prepare' {
       # Internal service-only verb: keeps at most 1 Saved-State standby VM (0 GB idle RAM) for the default image.

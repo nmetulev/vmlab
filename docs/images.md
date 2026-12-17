@@ -55,6 +55,26 @@ New VMs from `with-tools` start with everything saved on `prep`'s disk.
 - Images saved from a Windows evaluation image keep the source image's 90-day evaluation expiry. When it expires, build a new image under another name and reapply any customizations; replacing an image deletes its VMs.
 - Use `vmlab image save` for per-user `vmlab` desktop customizations or fast derived images. For repeatable automated builds from an ISO/VHDX with machine-wide settings, use `vmlab image add --provision` (see [Setup guide](setup.md#provisioning-base-images)).
 
+### Provision a new VM (`--provision`)
+
+To apply a checked-in WinGet Configuration file (`.dsc.yaml`, `.winget`, `.yaml`) or PowerShell script (`.ps1`) to a new VM without rebuilding a base image, pass `--provision <file>` to `vmlab new`:
+```powershell
+# Boot a fresh VM (using standby when available) and apply a WinGet Configuration file
+vmlab new dev --provision .\dev-box.dsc.yaml
+
+# Optional: save the provisioned VM as a reusable base image for fast subsequent launches
+vmlab stop dev
+vmlab image save dev --name dev-box
+vmlab new --image dev-box
+```
+
+- Supported file types are `.dsc.yaml`, `.winget`, `.yaml`, and `.ps1` (local file up to 1 MB, no UNC paths or symlinks/junctions). The CLI reads the file under your account and sends it to the service.
+- Provisioning runs elevated as `vmlab-admin` right after the VM desktop is ready, then deletes the staged file inside the VM.
+- Because provisioning affects only your own throwaway VM, no administrator rights are required on the host (including on shared PCs).
+- If provisioning fails or is cancelled, `vmlab` deletes the throwaway VM and its disk so no half-built VM is left behind.
+- `vmlab reset` returns the VM to its base image, not the provisioned state. Use `vmlab stop` and `vmlab image save` to keep provisioned changes across new VMs and resets.
+- Default `vmlab new --provision` requests still claim a standby VM when available and run provisioning after wake.
+
 ### Switch default or remove an image
 
 ```powershell

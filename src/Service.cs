@@ -278,6 +278,7 @@ sealed partial class PipeServer : BackgroundService
         var stage = Path.Combine(_tmp, Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(stage);
         string? exportFrom = null, exportTo = null, exportLeaf = null;
+        string? stagedProvision = null, vmNameFile = null;
         bool tracked = verb is not ("list" or "ping" or "images");
         if (tracked)
         {
@@ -301,6 +302,13 @@ sealed partial class PipeServer : BackgroundService
                         if (req["staticMemory"]?.GetValue<bool>() == true) args.AddRange(["-StaticMemory", "true"]);
                         if (req["noSecureBoot"]?.GetValue<bool>() == true) args.AddRange(["-NoSecureBoot", "true"]);
                         if (image is not null) args.AddRange(["-Image", image]);
+                        stagedProvision = StageNewProvision(req, stage, args);
+                        if (stagedProvision is not null)
+                        {
+                            timeout = 3600;
+                            vmNameFile = Path.Combine(stage, "vm-name.txt");
+                            args.AddRange(["-VmNameFile", vmNameFile]);
+                        }
                         break;
                     }
                 case "image-save":
@@ -397,6 +405,21 @@ sealed partial class PipeServer : BackgroundService
                         if (jobId is not null) cancelArgs.AddRange(["-JobId", jobId]);
                         await RunCoreAsync(cancelArgs, 120, null, stop, name);
                     }
+                    // If a provisioned 'new' was cancelled or timed out after the worker created/claimed a VM, remove it cleanly.
+                    bool timedOut = res["ok"]?.GetValue<bool>() != true
+                        && res["error"]?.GetValue<string>()?.StartsWith("timed out", StringComparison.OrdinalIgnoreCase) == true;
+                    if (verb == "new" && stagedProvision is not null && !stop.IsCancellationRequested
+                        && (gone.IsCancellationRequested || timedOut)
+                        && TryReadCreatedVmName(vmNameFile) is { } abandonedVm)
+                    {
+                        try
+                        {
+                            await RunCoreAsync(
+                                ["-Verb", "rm", "-Name", abandonedVm, "-Owner", owner, "-Admin", admin ? "true" : "false"],
+                                120, null, stop, abandonedVm, dropAffinity: true);
+                        }
+                        catch (Exception e) { Log($"cleanup of cancelled/timed-out provisioned VM {abandonedVm} failed: {e.Message}"); }
+                    }
                     if (verb == "record-stop")
                     {
                         // Export atomically and acknowledge/clear the exact guest recording while still holding the VM lock.
@@ -438,6 +461,11 @@ sealed partial class PipeServer : BackgroundService
                 UpdateImages(verb, req, r, image, owner);
                 if (ShouldScheduleStandbyReplenish(verb))
                     ScheduleStandbyReplenish(stop, startupDelayMs: 60_000, idleDelayMs: 60_000);
+            }
+            else if (verb == "new" && stagedProvision is not null && standbyEligible && !stop.IsCancellationRequested)
+            {
+                // A failed or cancelled provisioned 'new' may have claimed and deleted a standby VM; replenish when idle.
+                ScheduleStandbyReplenish(stop, startupDelayMs: 60_000, idleDelayMs: 60_000);
             }
             if (!exported && r["ok"]?.GetValue<bool>() == true && exportFrom is not null)
             {
@@ -815,6 +843,28 @@ sealed partial class PipeServer : BackgroundService
         if (string.IsNullOrWhiteSpace(name) || string.IsNullOrWhiteSpace(ext) || b64 is null)
             throw new ArgumentException("incomplete --provision payload");
         return new ImageBuilder.ProvisionPayload(name, ext, b64);
+    }
+
+    internal static string? StageNewProvision(JsonObject req, string stageDir, List<string> args)
+    {
+        var provision = ParseProvisionFromRequest(req);
+        if (provision is null) return null;
+        var staged = ImageBuilder.StageProvisionPayload(provision.FileName, provision.Extension, provision.ContentBase64, stageDir);
+        args.AddRange(["-Provision", staged, "-ProvisionName", provision.FileName]);
+        return staged;
+    }
+
+    internal static string? TryReadCreatedVmName(string? vmNameFile)
+    {
+        if (string.IsNullOrEmpty(vmNameFile) || !File.Exists(vmNameFile)) return null;
+        try
+        {
+            var text = File.ReadAllText(vmNameFile).Trim();
+            return NameRx().IsMatch(text) && !text.StartsWith("vmlab-standby", StringComparison.OrdinalIgnoreCase)
+                ? text
+                : null;
+        }
+        catch { return null; }
     }
 
     internal static bool HasPendingResetJournals(string? dataDir = null)

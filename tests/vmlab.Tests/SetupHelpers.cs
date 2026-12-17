@@ -742,6 +742,7 @@ public class SetupHelpers
             var scriptsDir = Path.Combine(tmp, "scripts");
             Assert.False(Setup.ScriptsUpToDate(scriptsDir));
             Setup.ExtractScripts(scriptsDir);
+            Assert.True(File.Exists(Path.Combine(scriptsDir, "provision.ps1")));
             Assert.True(Setup.ScriptsUpToDate(scriptsDir));
             File.WriteAllText(Path.Combine(scriptsDir, "job-worker.ps1"), "tampered");
             Assert.False(Setup.ScriptsUpToDate(scriptsDir));

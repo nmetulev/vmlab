@@ -16,8 +16,13 @@ static class Cli
             case "new":
                 {
                     var req = ParseNewArgs(a);
+                    bool hasProvision = req["provisionName"] is not null;
                     // Progress goes to stderr so scripts can keep using the name printed on stdout.
-                    var r = Client.Check(await Client.Call(req, progress: m => OutputSanitizer.WriteLineSafe(Console.Error, m + "...")));
+                    var r = Client.Check(await Client.Call(
+                        req,
+                        timeoutSec: hasProvision ? 3600 : 900,
+                        progress: m => OutputSanitizer.WriteLineSafe(Console.Error, m + "..."),
+                        resetTimeoutOnProgress: hasProvision));
                     OutputSanitizer.WriteLineSafe(Console.Error, NewReadyMessage(r));
                     Console.WriteLine(r["name"]);
                     return 0;
@@ -257,18 +262,26 @@ static class Cli
     internal static string NewReadyMessage(JsonObject r) =>
         $"{r["name"]} is ready ({r["sec"]} s): image '{r["image"]}' ({OutputSanitizer.SanitizeSingleLine(r["windows"]?.GetValue<string>() ?? "")}), {Cores(r["cpu"])}, {r["memGB"]} GB" +
         (r["dynamicMemory"]?.GetValue<bool>() == false ? " (static)" : "") +
-        (r["secureBoot"]?.GetValue<bool>() == false ? ", no secure boot" : "");
+        (r["secureBoot"]?.GetValue<bool>() == false ? ", no secure boot" : "") +
+        (r["provision"]?.GetValue<string>() is { Length: > 0 } p ? $", provisioned with '{p}'" : "");
 
-    internal static JsonObject ParseNewArgs(string[] a)
+    internal static JsonObject ParseNewArgs(string[] a, Func<string, ImageBuilder.ProvisionPayload>? readProvision = null)
     {
-        const string usage = "usage: vmlab new [name] [--image <image>] [--cpu <n>] [--memory <GB>] [--static-memory] [--offline] [--no-secure-boot]";
+        const string usage = "usage: vmlab new [name] [--image <image>] [--cpu <n>] [--memory <GB>] [--static-memory] [--offline] [--no-secure-boot] [--provision <file>]";
         var req = new JsonObject { ["verb"] = "new" };
+        string? provision = null;
         for (int i = 1; i < a.Length; i++)
         {
             var flag = a[i];
             if (flag == "--offline") { req["offline"] = true; continue; }
             if (flag == "--static-memory") { req["staticMemory"] = true; continue; }
             if (flag == "--no-secure-boot") { req["noSecureBoot"] = true; continue; }
+            if (flag == "--provision")
+            {
+                if (i + 1 >= a.Length || a[i + 1].StartsWith('-')) throw new ArgumentException($"--provision needs a file path. {usage}");
+                provision = a[++i];
+                continue;
+            }
             if (flag is "--image" or "--cpu" or "--memory")
             {
                 if (i + 1 >= a.Length) throw new ArgumentException($"{flag} needs a value. {usage}");
@@ -279,6 +292,13 @@ static class Cli
             }
             if (flag.StartsWith('-') || req["name"] is not null) throw new ArgumentException($"unexpected '{flag}'. {usage}");
             req["name"] = flag;
+        }
+        if (provision is not null)
+        {
+            var payload = (readProvision ?? (path => ImageBuilder.ReadProvisionFile(path)))(provision);
+            req["provisionName"] = payload.FileName;
+            req["provisionExt"] = payload.Extension;
+            req["provisionContentBase64"] = payload.ContentBase64;
         }
         return req;
     }

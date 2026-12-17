@@ -416,7 +416,7 @@ public class BuildImage
             Directory.CreateDirectory(folderAsPs1);
 
             static string Q(string s) => s.Replace("'", "''");
-            var res = JsonNode.Parse(Ps.Run("build-image.ps1", "Resolve-ProvisionFile",
+            var res = JsonNode.Parse(Ps.Run("provision.ps1", "Resolve-ProvisionFile",
                 $"$rPs1 = Resolve-ProvisionFile '{Q(ps1)}'; " +
                 $"$rDsc = Resolve-ProvisionFile '{Q(dsc)}'; " +
                 $"$rWg  = Resolve-ProvisionFile '{Q(winget)}'; " +
@@ -472,7 +472,7 @@ public class BuildImage
             // Hold lockedFile open with FileShare.Read so real powershell.exe can run it while Remove-Item fails.
             using (var _ = new FileStream(lockedFile, FileMode.Open, FileAccess.Read, FileShare.Read))
             {
-                var lockRes = JsonNode.Parse(Ps.Run("build-image.ps1", "Invoke-GuestProvision",
+                var lockRes = JsonNode.Parse(Ps.Run("provision.ps1", "Invoke-GuestProvision",
                     "$err = ''; " +
                     $"try {{ $null = Invoke-GuestProvision -Path '{Q(lockedFile)}' -Kind 'ps1' }} catch {{ $err = $_.Exception.Message }}; " +
                     "@{ err = $err } | ConvertTo-Json -Compress"))!.AsObject();
@@ -480,7 +480,7 @@ public class BuildImage
             }
             Assert.Contains("Failed to remove staged provision file", lockedErr);
 
-            var res = JsonNode.Parse(Ps.Run("build-image.ps1", "Invoke-GuestProvision",
+            var res = JsonNode.Parse(Ps.Run("provision.ps1", "Invoke-GuestProvision",
                 $"$okOut = @(Invoke-GuestProvision -Path '{Q(okFile)}' -Kind 'ps1'); " +
                 $"$okDeleted = -not (Test-Path -LiteralPath '{Q(okFile)}'); " +
                 "$exitErr = ''; " +
@@ -533,7 +533,7 @@ public class BuildImage
             File.WriteAllText(manifestExe, "manifest");
 
             static string Q(string s) => s.Replace("'", "''");
-            var res = JsonNode.Parse(Ps.Run("build-image.ps1", "Resolve-WingetExe",
+            var res = JsonNode.Parse(Ps.Run("provision.ps1", "Resolve-WingetExe",
                 // 1. Get-Command returning an ApplicationInfo-like object with .Source
                 "function Get-Command { [CmdletBinding()] param([string]$Name) [pscustomobject]@{ Name = 'winget.exe'; Source = 'C:\\bin\\winget.exe' } }; " +
                 "$fromCmd = Resolve-WingetExe; " +
@@ -583,7 +583,7 @@ public class BuildImage
             File.WriteAllText(missingWgFile, "properties: {}");
 
             static string Q(string s) => s.Replace("'", "''");
-            var res = JsonNode.Parse(Ps.Run("build-image.ps1", new[] { "Resolve-WingetExe", "Invoke-GuestProvision" },
+            var res = JsonNode.Parse(Ps.Run("provision.ps1", new[] { "Resolve-WingetExe", "Invoke-GuestProvision" },
                 "$script:wgArgs = @(); " +
                 "function Resolve-WingetExe { 'winget.exe' }; " +
                 "function winget.exe { $script:wgArgs = @($args); Write-Output 'configured'; $global:LASTEXITCODE = 0 }; " +
@@ -630,7 +630,9 @@ public class BuildImage
             File.WriteAllText(orphanDisk, "orphan-disk");
 
             static string Q(string s) => s.Replace("'", "''");
-            var res = JsonNode.Parse(Ps.Run("build-image.ps1", new[] { "Say", "Resolve-WingetExe", "Invoke-GuestProvision", "Invoke-BuildVmProvision", "Remove-BuildVmAndDisk" },
+            var provScript = Q(Path.Combine(Ps.Scripts, "provision.ps1"));
+            var res = JsonNode.Parse(Ps.Run("build-image.ps1", new[] { "Say", "Invoke-BuildVmProvision", "Remove-BuildVmAndDisk" },
+                $". '{provScript}'; " +
                 // Execute the actual Invoke-Command ScriptBlock with ArgumentList to verify rehydration, byte write, real ps1 run, and deletion.
                 "function Invoke-Command { [CmdletBinding()] param([string]$VMName, [pscredential]$Credential, [object[]]$ArgumentList, [scriptblock]$ScriptBlock) & $ScriptBlock @ArgumentList }; " +
                 "$cred = New-Object PSCredential('vmlab-admin', (ConvertTo-SecureString 'pw' -AsPlainText -Force)); " +

@@ -24,7 +24,7 @@ Restart your agent app after `vmlab setup` so it sees `vmlab` on `PATH`.
 ### Restricting host file access (`--root`)
 
 Untrusted code in a VM could print prompt-injection text asking the agent to copy sensitive files (such as `~\.ssh`) into the VM. To prevent this:
-- `vmlab mcp` restricts `vm_copy_in`, `vm_copy_out`, `vm_screenshot`, and `vm_record` to one folder on your PC: the working directory where `vmlab mcp` started, or the folder passed via `--root`:
+- `vmlab mcp` restricts `vm_new` (`provision`), `vm_copy_in`, `vm_copy_out`, `vm_screenshot`, and `vm_record` to one folder on your PC: the working directory where `vmlab mcp` started, or the folder passed via `--root`:
   ```json
   "args": ["mcp", "--root", "C:\\work"]
   ```
@@ -35,7 +35,7 @@ Untrusted code in a VM could print prompt-injection text asking the agent to cop
 
 | Tool | Purpose |
 |---|---|
-| `vm_new` | Create a VM (`name`, `image`, `cpu`, `memory_gb`, `static_memory`, `offline`, `no_secure_boot`) |
+| `vm_new` | Create a VM (`name`, `image`, `cpu`, `memory_gb`, `static_memory`, `offline`, `no_secure_boot`, `provision`) |
 | `vm_images` | List base images with id, created timestamp, Windows edition/build, size, default marker, and expiry |
 | `vm_list` | List your VMs with state, uptime, CPUs, memory, and image |
 | `vm_exec` | Run PowerShell on the VM desktop as Standard User `vmlab` (`timeout_sec`: 10–3600) |
