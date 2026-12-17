@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.IO.Pipes;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
+using System.Text.Json.Nodes;
 using Microsoft.Win32.SafeHandles;
 
 namespace Vmlab;
@@ -166,6 +167,14 @@ static partial class ImageBuilder
             ms.Write(buf, 0, n);
         }
         return new ProvisionPayload(Path.GetFileName(validated.FullPath), validated.Extension, Convert.ToBase64String(ms.ToArray()));
+    }
+
+    internal static void AttachProvision(JsonObject req, string path, Func<string, ProvisionPayload>? readProvision = null)
+    {
+        var payload = (readProvision ?? (p => ReadProvisionFile(p)))(path);
+        req["provisionName"] = payload.FileName;
+        req["provisionExt"] = payload.Extension;
+        req["provisionContentBase64"] = payload.ContentBase64;
     }
 
     // Runs in the service (LocalSystem): re-validates extension, leaf name, and size cap before writing into admin-only workDir.

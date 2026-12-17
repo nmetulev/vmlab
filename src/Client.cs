@@ -12,6 +12,10 @@ namespace Vmlab;
 static partial class Client
 {
     public const string PipeName = "vmlab";
+    public const int DefaultTimeoutSec = 900;
+    // Exceeds the service's provisioned 'new' worker cap + cleanup rm ceiling with 5 min headroom so the service always
+    // finishes timeout cleanup and returns a structured error before the client pipe cancels.
+    public const int ProvisionNewTimeoutSec = PipeServer.ProvisionNewWorkerTimeoutSec + PipeServer.ProvisionNewCleanupTimeoutSec + 300;
 
     internal enum ServiceState
     {
@@ -43,7 +47,7 @@ static partial class Client
     // When resetTimeoutOnProgress is true, timeoutSec acts as an inactivity timeout rather than a fixed wall-clock limit.
     public static Task<JsonObject> Call(
         JsonObject req,
-        int timeoutSec = 900,
+        int timeoutSec = DefaultTimeoutSec,
         Action<string>? progress = null,
         bool resetTimeoutOnProgress = false,
         bool checkVersion = true) =>

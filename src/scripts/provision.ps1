@@ -82,7 +82,8 @@ function Resolve-WingetExe {
 function Invoke-GuestProvision {
   param(
     [Parameter(Mandatory)][string]$Path,
-    [Parameter(Mandatory)][ValidateSet('ps1', 'winget')][string]$Kind
+    [Parameter(Mandatory)][ValidateSet('ps1', 'winget')][string]$Kind,
+    [switch]$ReturnResult
   )
   $ErrorActionPreference = 'Stop'
   $tail = New-Object 'System.Collections.Generic.Queue[string]'
@@ -94,11 +95,12 @@ function Invoke-GuestProvision {
     $tail.Enqueue($clean)
     while ($tail.Count -gt 15) { $null = $tail.Dequeue() }
   }
+  $failMsg = $null
   try {
     if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
-      throw "Staged provision file not found in VM: $Path"
-    }
-    if ($Kind -eq 'ps1') {
+      $failMsg = "Staged provision file not found in VM: $Path"
+      if (-not $ReturnResult) { throw $failMsg }
+    } elseif ($Kind -eq 'ps1') {
       $prevEap = $ErrorActionPreference
       $ErrorActionPreference = 'Continue'
       try {
@@ -106,33 +108,35 @@ function Invoke-GuestProvision {
         & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $Path 2>&1 | ForEach-Object {
           $s = "$_"
           & $recordLine $s
-          $s
+          if (-not $ReturnResult) { $s }
         }
         $code = $global:LASTEXITCODE
       } finally { $ErrorActionPreference = $prevEap }
       if ($code -ne 0) {
-        $detail = if ($tail.Count -gt 0) { "`n" + ($tail.ToArray() -join "`n") } else { '' }
-        throw "Provisioning script failed with exit code $code.$detail"
+        $failMsg = "Provisioning script failed with exit code $code."
+        if (-not $ReturnResult) { throw $failMsg }
       }
     } else {
       $wingetExe = Resolve-WingetExe
       if (-not $wingetExe) {
-        throw 'winget.exe is not installed or not available on this Windows image (for example, Windows LTSC or an offline image without App Installer). Use a .ps1 provisioning script or an image with winget installed.'
-      }
-      $prevEap = $ErrorActionPreference
-      $ErrorActionPreference = 'Continue'
-      try {
-        $global:LASTEXITCODE = 0
-        & $wingetExe configure -f $Path --accept-configuration-agreements --disable-interactivity 2>&1 | ForEach-Object {
-          $s = "$_"
-          & $recordLine $s
-          $s
+        $failMsg = 'winget.exe is not installed or not available on this Windows image (for example, Windows LTSC or an offline image without App Installer). Use a .ps1 provisioning script or an image with winget installed.'
+        if (-not $ReturnResult) { throw $failMsg }
+      } else {
+        $prevEap = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        try {
+          $global:LASTEXITCODE = 0
+          & $wingetExe configure -f $Path --accept-configuration-agreements --disable-interactivity 2>&1 | ForEach-Object {
+            $s = "$_"
+            & $recordLine $s
+            if (-not $ReturnResult) { $s }
+          }
+          $code = $global:LASTEXITCODE
+        } finally { $ErrorActionPreference = $prevEap }
+        if ($code -ne 0) {
+          $failMsg = "winget configure failed with exit code $code."
+          if (-not $ReturnResult) { throw $failMsg }
         }
-        $code = $global:LASTEXITCODE
-      } finally { $ErrorActionPreference = $prevEap }
-      if ($code -ne 0) {
-        $detail = if ($tail.Count -gt 0) { "`n" + ($tail.ToArray() -join "`n") } else { '' }
-        throw "winget configure failed with exit code $code.$detail"
       }
     }
   } finally {
@@ -141,6 +145,16 @@ function Invoke-GuestProvision {
     }
   }
   if (Test-Path -LiteralPath $Path) {
-    throw "Failed to remove staged provision file: $Path"
+    $rmErr = "Failed to remove staged provision file: $Path"
+    if ($ReturnResult) {
+      return @{ ok = $false; error = $(if ($failMsg) { $failMsg } else { $rmErr }); output = ($tail.ToArray() -join "`n") }
+    }
+    throw $rmErr
+  }
+  if ($ReturnResult) {
+    if ($failMsg) {
+      return @{ ok = $false; error = $failMsg; output = ($tail.ToArray() -join "`n") }
+    }
+    return @{ ok = $true; error = ''; output = '' }
   }
 }

@@ -18,11 +18,12 @@ static class Cli
                     var req = ParseNewArgs(a);
                     bool hasProvision = req["provisionName"] is not null;
                     // Progress goes to stderr so scripts can keep using the name printed on stdout.
-                    var r = Client.Check(await Client.Call(
+                    var r = await Client.Call(
                         req,
-                        timeoutSec: hasProvision ? 3600 : 900,
-                        progress: m => OutputSanitizer.WriteLineSafe(Console.Error, m + "..."),
-                        resetTimeoutOnProgress: hasProvision));
+                        timeoutSec: hasProvision ? Client.ProvisionNewTimeoutSec : Client.DefaultTimeoutSec,
+                        progress: m => OutputSanitizer.WriteLineSafe(Console.Error, m + "..."));
+                    WriteProvisionFailureOutput(r, Console.Error);
+                    Client.Check(r);
                     OutputSanitizer.WriteLineSafe(Console.Error, NewReadyMessage(r));
                     Console.WriteLine(r["name"]);
                     return 0;
@@ -265,6 +266,15 @@ static class Cli
         (r["secureBoot"]?.GetValue<bool>() == false ? ", no secure boot" : "") +
         (r["provision"]?.GetValue<string>() is { Length: > 0 } p ? $", provisioned with '{p}'" : "");
 
+    internal static void WriteProvisionFailureOutput(JsonObject r, TextWriter stderr)
+    {
+        if (r["ok"]?.GetValue<bool>() != true && r["provisionOutput"]?.GetValue<string>() is { Length: > 0 } provOut)
+        {
+            stderr.WriteLine(provOut.TrimEnd());
+            stderr.Flush();
+        }
+    }
+
     internal static JsonObject ParseNewArgs(string[] a, Func<string, ImageBuilder.ProvisionPayload>? readProvision = null)
     {
         const string usage = "usage: vmlab new [name] [--image <image>] [--cpu <n>] [--memory <GB>] [--static-memory] [--offline] [--no-secure-boot] [--provision <file>]";
@@ -278,6 +288,7 @@ static class Cli
             if (flag == "--no-secure-boot") { req["noSecureBoot"] = true; continue; }
             if (flag == "--provision")
             {
+                if (provision is not null) throw new ArgumentException($"unexpected '--provision' after --provision <file>. {usage}");
                 if (i + 1 >= a.Length || a[i + 1].StartsWith('-')) throw new ArgumentException($"--provision needs a file path. {usage}");
                 provision = a[++i];
                 continue;
@@ -294,12 +305,7 @@ static class Cli
             req["name"] = flag;
         }
         if (provision is not null)
-        {
-            var payload = (readProvision ?? (path => ImageBuilder.ReadProvisionFile(path)))(provision);
-            req["provisionName"] = payload.FileName;
-            req["provisionExt"] = payload.Extension;
-            req["provisionContentBase64"] = payload.ContentBase64;
-        }
+            ImageBuilder.AttachProvision(req, provision, readProvision);
         return req;
     }
 
@@ -656,12 +662,7 @@ static class Cli
         if (p.Source is not null)
             req["source"] = (validateSource ?? ImageBuilder.ValidateLocalSourcePath)(p.Source);
         if (p.Provision is not null)
-        {
-            var payload = (readProvision ?? (path => ImageBuilder.ReadProvisionFile(path)))(p.Provision);
-            req["provisionName"] = payload.FileName;
-            req["provisionExt"] = payload.Extension;
-            req["provisionContentBase64"] = payload.ContentBase64;
-        }
+            ImageBuilder.AttachProvision(req, p.Provision, readProvision);
         return req;
     }
 
