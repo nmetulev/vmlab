@@ -2106,7 +2106,9 @@ try {
           $resp = Invoke-VerifiedPipe $payloadJson 5000 $readMs
           if ($resp.ok) {
             $d = $resp.data
-            return @{ exit = "$($d['exit'])"; stdout = "$($d['stdout'])"; stderr = "$($d['stderr'])" }
+            $exitRaw = "$($d['exit'])"
+            $exitVal = if ($exitRaw -eq 'timeout' -or $exitRaw -eq 'cancelled' -or $exitRaw -match '^-?\d+$') { $exitRaw } else { '' }
+            return @{ exit = $exitVal; stdout = "$($d['stdout'])"; stderr = "$($d['stderr'])" }
           }
           return @{ dead = $true; connectFailed = [bool]$resp.connectFailed; err = "$($resp.err)" }
         }
@@ -2121,11 +2123,13 @@ try {
         $helperReady.Remove($Name)
         throw "$Name's desktop helper isn't running ($($r.err)). Restart the VM (vmlab stop $Name && vmlab start $Name) or reset it (vmlab reset $Name)"
       }
+      $hostExit = "$($r.exit)"
+      if ($hostExit -ne 'timeout' -and $hostExit -ne 'cancelled' -and $hostExit -notmatch '^-?\d+$') { $hostExit = '' }
       if ($Verb -eq 'record-start') {
-        if ($r.exit -ne '0') { throw $(if ("$($r.stderr)".Trim()) { "$($r.stderr)".Trim() } else { "the recording didn't start ($($r.exit))" }) }
+        if ($hostExit -ne '0') { throw $(if ("$($r.stderr)".Trim()) { "$($r.stderr)".Trim() } else { "the recording didn't start ($(if ($hostExit) { $hostExit } else { 'invalid exit status' }))" }) }
         Done @{}
       } else {
-        Done @{ exit = $(if ($r.exit) { $r.exit } else { 'no result (VM busy?)' }); stdout = "$($r.stdout)"; stderr = "$($r.stderr)" }
+        Done @{ exit = $(if ($hostExit) { $hostExit } else { 'no result (VM busy?)' }); stdout = "$($r.stdout)"; stderr = "$($r.stderr)" }
       }
     }
     'record-stop' {
@@ -2193,7 +2197,26 @@ try {
         }
         throw "$msg. Recording kept in VM. Retry 'vmlab record $Name --stop <other-path>'."
       }
-      Done @{ recordingId = $recordingId; frames = $rec.frames; fps = $rec.fps; width = $rec.width; height = $rec.height; seconds = $rec.seconds; bytes = $rec.bytes; stopReason = $rec.stopReason }
+      $safeLong = {
+        param($v)
+        $n = 0L
+        if ($null -ne $v -and [long]::TryParse("$v", [Globalization.NumberStyles]::Integer, [Globalization.CultureInfo]::InvariantCulture, [ref]$n) -and $n -ge 0) { $n } else { 0L }
+      }
+      $safeDouble = {
+        param($v)
+        $d = 0.0
+        if ($null -ne $v -and [double]::TryParse("$v", [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$d) -and -not [double]::IsNaN($d) -and -not [double]::IsInfinity($d) -and $d -ge 0) { $d } else { 0.0 }
+      }
+      Done @{
+        recordingId = $recordingId
+        frames      = (& $safeLong $rec.frames)
+        fps         = (& $safeDouble $rec.fps)
+        width       = (& $safeLong $rec.width)
+        height      = (& $safeLong $rec.height)
+        seconds     = (& $safeDouble $rec.seconds)
+        bytes       = (& $safeLong $rec.bytes)
+        stopReason  = $(if ($null -ne $rec.stopReason) { "$($rec.stopReason)" } else { $null })
+      }
     }
     'record-ack' {
       if (-not $RecordingId) { throw 'missing RecordingId' }

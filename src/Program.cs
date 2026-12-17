@@ -30,7 +30,7 @@ static partial class Program
         }
         catch (Exception e)
         {
-            Console.Error.WriteLine($"vmlab: {e.Message}");
+            Console.Error.WriteLine($"vmlab: {OutputSanitizer.Sanitize(e.Message)}");
             return 1;
         }
     }
@@ -63,7 +63,7 @@ static partial class Program
             }
             catch (Exception e)
             {
-                error.WriteLine($"vmlab: {e.Message}");
+                error.WriteLine($"vmlab: {OutputSanitizer.Sanitize(e.Message)}");
                 exitCode = 1;
             }
         }

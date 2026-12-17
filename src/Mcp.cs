@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Globalization;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
@@ -233,9 +234,14 @@ static partial class Mcp
         switch (tool)
         {
             case "vm_exec" or "vm_exec_admin" or "vm_ui":
-                var exit = r["exit"]?.GetValue<string>();
+                var rawExit = r["exit"] is JsonValue ev && ev.TryGetValue<string>(out var es) ? es : null;
+                var exit = rawExit is "timeout" or "cancelled"
+                    ? rawExit
+                    : int.TryParse(rawExit, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out var exitCode)
+                        ? exitCode.ToString(CultureInfo.InvariantCulture)
+                        : "unknown";
                 int timeout = timeoutSec ?? (tool == "vm_ui" ? UiTimeout(a["args"] as JsonArray) : (int)(a["timeout_sec"]?.GetValue<double>() ?? 600));
-                var text = (exit == "timeout" ? $"timed out after {timeout} s" : $"exit {exit}") + $" ({r["sec"]} s)";
+                var text = (exit == "timeout" ? $"timed out after {timeout} s" : $"exit {exit}") + $" ({Cli.FormatFiniteDouble(r["sec"])} s)";
                 var stdout = OutputSanitizer.Sanitize(r["stdout"]?.GetValue<string>() ?? "");
                 var stderr = OutputSanitizer.Sanitize(r["stderr"]?.GetValue<string>() ?? "");
                 if (stdout.Length > 0 || stderr.Length > 0)

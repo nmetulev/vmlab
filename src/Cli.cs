@@ -46,7 +46,7 @@ static class Cli
                     if (p.Verb == "image-add")
                     {
                         var req = BuildImageAddRequest(p);
-                        var r = Client.Check(await Client.Call(req, timeoutSec: 7200, progress: m => Console.Error.WriteLine(OutputSanitizer.Sanitize(m)), resetTimeoutOnProgress: true));
+                        var r = Client.Check(await Client.Call(req, timeoutSec: 7200, progress: m => Console.Error.WriteLine(m), resetTimeoutOnProgress: true));
                         Console.WriteLine(FormatImageAddSuccess(r));
                     }
                     else if (p.Verb == "image-rm")
@@ -146,7 +146,7 @@ static class Cli
                     {
                         var r = await Client.Call(new JsonObject { ["verb"] = "rm", ["name"] = vm });
                         if (r["ok"]?.GetValue<bool>() == true) Console.WriteLine($"removed {vm}");
-                        else { Console.Error.WriteLine($"vmlab: {r["error"]}"); failed++; }
+                        else { Console.Error.WriteLine($"vmlab: {OutputSanitizer.Sanitize(r["error"]?.GetValue<string>() ?? "request failed")}"); failed++; }
                     }
                     return failed == 0 ? 0 : 1;
                 }
@@ -790,9 +790,45 @@ static class Cli
         return string.Join(Environment.NewLine, lines);
     }
 
-    internal static string RecordSummary(JsonObject r, string file) =>
-        $"Saved {file}: {r["seconds"]} s, {r["frames"]} frames ({r["fps"]} fps), {r["width"]}x{r["height"]}, {(r["bytes"]?.GetValue<long>() ?? 0) / 1024.0 / 1024:F1} MB" +
-        (r["stopReason"]?.GetValue<string>() is { } why && why is not ("cancelled" or "duration_elapsed") ? $" (ended early: {OutputSanitizer.Sanitize(why)})" : "");
+    internal static string FormatFiniteDouble(JsonNode? node) =>
+        TryReadFiniteDouble(node, out var d) ? d.ToString(CultureInfo.InvariantCulture) : "?";
+
+    internal static string FormatLong(JsonNode? node) =>
+        TryReadLong(node, out var n) ? n.ToString(CultureInfo.InvariantCulture) : "?";
+
+    static bool TryReadFiniteDouble(JsonNode? node, out double value)
+    {
+        if (node is JsonValue v)
+        {
+            if (v.TryGetValue<double>(out var d) && double.IsFinite(d)) { value = d; return true; }
+            if (v.TryGetValue<long>(out var l)) { value = l; return true; }
+            if (v.TryGetValue<int>(out var i)) { value = i; return true; }
+            if (v.TryGetValue<decimal>(out var m)) { value = (double)m; return double.IsFinite(value); }
+        }
+        value = 0;
+        return false;
+    }
+
+    static bool TryReadLong(JsonNode? node, out long value)
+    {
+        if (node is JsonValue v)
+        {
+            if (v.TryGetValue<long>(out var l)) { value = l; return true; }
+            if (v.TryGetValue<int>(out var i)) { value = i; return true; }
+        }
+        value = 0;
+        return false;
+    }
+
+    internal static string RecordSummary(JsonObject r, string file)
+    {
+        var bytes = TryReadLong(r["bytes"], out var b) && b >= 0 ? b : 0L;
+        var mb = string.Create(CultureInfo.InvariantCulture, $"{bytes / 1024.0 / 1024:F1}");
+        var reason = r["stopReason"] is JsonValue sv && sv.TryGetValue<string>(out var why) && why is not ("cancelled" or "duration_elapsed")
+            ? $" (ended early: {OutputSanitizer.Sanitize(why)})"
+            : "";
+        return $"Saved {file}: {FormatFiniteDouble(r["seconds"])} s, {FormatLong(r["frames"])} frames ({FormatFiniteDouble(r["fps"])} fps), {FormatLong(r["width"])}x{FormatLong(r["height"])}, {mb} MB{reason}";
+    }
 
     // Seconds a 'vmlab ui' job may take: a minute, plus any wait-for time (-t is in milliseconds, as in winapp).
     internal static int UiTimeout(IReadOnlyList<string> args)

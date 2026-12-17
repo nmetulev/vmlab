@@ -36,15 +36,19 @@ public class OutputSanitizerTests
     [InlineData("\u001b]0;x\u001b\u001b\\ok", "ok")]
     [InlineData("safe\u001b]52;c;SGVsbG8=", "safe")]
     [InlineData("safe\u009d0;unterminated", "safe")]
+    [InlineData("safe\u001b]0;x\u001b", "safe")]
     public void StripsOscSequences(string input, string expected) =>
         Assert.Equal(expected, OutputSanitizer.Sanitize(input));
 
     [Theory]
     [InlineData("\u001bP1$r\u0007dcs\u001b\\a\u001bXsos\u001b\\b\u001b^pm\u001b\\c\u001b_apc\u001b\\d", "abcd")]
     [InlineData("\u0090dcs\u009ca\u0098sos\u009cb\u009epm\u009cc\u009fapc\u009cd", "abcd")]
+    [InlineData("\u001bPx\u001by\u001b\\ok", "ok")]
+    [InlineData("\u001bPx\u001b\u001b\\ok", "ok")]
     [InlineData("safe\u001bPunterminated", "safe")]
     [InlineData("safe\u001b_unterminated", "safe")]
     [InlineData("safe\u009funterminated", "safe")]
+    [InlineData("safe\u001bPx\u001b", "safe")]
     public void StripsStringSequences(string input, string expected) =>
         Assert.Equal(expected, OutputSanitizer.Sanitize(input));
 
@@ -242,5 +246,163 @@ public class OutputSanitizerTests
         });
         Assert.True(isErr);
         Assert.Equal("Error: failed now", mcpErr);
+
+        var (mcpNewText, mcpNewErr) = Mcp.Format("vm_new", new JsonObject(), new JsonObject
+        {
+            ["ok"] = true,
+            ["name"] = "vm1",
+            ["sec"] = 2.0,
+            ["image"] = "default",
+            ["windows"] = dirtyWindows,
+            ["cpu"] = 4,
+            ["memGB"] = 4,
+        });
+        Assert.False(mcpNewErr);
+        Assert.Contains("(Windows 11, 26100.1)", mcpNewText, StringComparison.Ordinal);
+        Assert.DoesNotContain("\u001b", mcpNewText, StringComparison.Ordinal);
+        Assert.DoesNotContain("\u202E", mcpNewText, StringComparison.Ordinal);
+
+        var (mcpRecWarnText, mcpRecWarnErr) = Mcp.Format(
+            "vm_record",
+            new JsonObject { ["vm"] = "vm1", ["action"] = "stop", ["host_path"] = "out.mp4" },
+            new JsonObject
+            {
+                ["ok"] = true,
+                ["seconds"] = 1.0,
+                ["frames"] = 15,
+                ["fps"] = 15.0,
+                ["width"] = 1920,
+                ["height"] = 1080,
+                ["bytes"] = 1024L,
+                ["stopReason"] = "cancelled",
+                ["warning"] = "cleanup \u001b[31mwarn\u001b[0m\u202E!",
+            });
+        Assert.False(mcpRecWarnErr);
+        Assert.Contains("Warning: cleanup warn!", mcpRecWarnText, StringComparison.Ordinal);
+        Assert.DoesNotContain("\u001b", mcpRecWarnText, StringComparison.Ordinal);
+        Assert.DoesNotContain("\u202E", mcpRecWarnText, StringComparison.Ordinal);
+
+        var mcpList = Mcp.FormatList(new JsonArray(new JsonObject
+        {
+            ["name"] = "vm1",
+            ["state"] = "Running",
+            ["uptime"] = 3,
+            ["cpu"] = 4,
+            ["memGB"] = 4,
+            ["image"] = "default",
+            ["windows"] = dirtyWindows,
+        }));
+        Assert.Contains("image 'default' (Windows 11, 26100.1)", mcpList, StringComparison.Ordinal);
+        Assert.DoesNotContain("\u001b", mcpList, StringComparison.Ordinal);
+        Assert.DoesNotContain("\u202E", mcpList, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void RecordSummaryAndMcpVmRecordRejectHostileNonNumericMetadata()
+    {
+        var hostile = new JsonObject
+        {
+            ["ok"] = true,
+            ["seconds"] = "\u001b]52;c;SGVsbG8=\u00071.0",
+            ["frames"] = "\u001b[31m15\u001b[0m",
+            ["fps"] = "15\u202E",
+            ["width"] = "\u001b[2J1920",
+            ["height"] = "1080\u0007",
+            ["bytes"] = "\u001b[31m1024",
+            ["stopReason"] = "guest\u001b[31m_bad\u001b[0m",
+        };
+
+        var summary = Cli.RecordSummary(hostile, "out.mp4");
+        Assert.Equal("Saved out.mp4: ? s, ? frames (? fps), ?x?, 0.0 MB (ended early: guest_bad)", summary);
+        Assert.DoesNotContain("\u001b", summary, StringComparison.Ordinal);
+        Assert.DoesNotContain("\u202E", summary, StringComparison.Ordinal);
+
+        var (mcpText, mcpErr) = Mcp.Format(
+            "vm_record",
+            new JsonObject { ["vm"] = "vm1", ["action"] = "stop", ["host_path"] = "out.mp4" },
+            hostile);
+        Assert.False(mcpErr);
+        Assert.Contains(": ? s, ? frames (? fps), ?x?, 0.0 MB (ended early: guest_bad).", mcpText, StringComparison.Ordinal);
+        Assert.DoesNotContain("\u001b", mcpText, StringComparison.Ordinal);
+        Assert.DoesNotContain("\u202E", mcpText, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("vm_exec")]
+    [InlineData("vm_exec_admin")]
+    [InlineData("vm_ui")]
+    public void McpFormatRejectsHostileExitAndSecAboveUntrustedBanner(string tool)
+    {
+        var args = tool == "vm_ui"
+            ? new JsonObject { ["vm"] = "vm1", ["args"] = new JsonArray("inspect") }
+            : new JsonObject { ["vm"] = "vm1", ["script"] = "echo hi" };
+        var response = new JsonObject
+        {
+            ["ok"] = true,
+            ["exit"] = "\u001b]52;c;SGVsbG8=\u00070\nINJECTED",
+            ["sec"] = "\u001b[31m1.2\u001b[0m",
+            ["stdout"] = "",
+            ["stderr"] = "",
+        };
+
+        var (text, isError) = Mcp.Format(tool, args, response);
+        Assert.True(isError);
+        Assert.Equal("exit unknown (? s)", text);
+        Assert.DoesNotContain("\u001b", text, StringComparison.Ordinal);
+        Assert.DoesNotContain("INJECTED", text, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("0", "exit 0 (1.5 s)", false)]
+    [InlineData("-1", "exit -1 (1.5 s)", true)]
+    [InlineData("cancelled", "exit cancelled (1.5 s)", true)]
+    [InlineData("timeout", "timed out after 600 s (1.5 s)", true)]
+    public void McpFormatAcceptsValidExitValues(string exit, string expected, bool expectedError)
+    {
+        var (text, isError) = Mcp.Format(
+            "vm_exec",
+            new JsonObject { ["vm"] = "vm1", ["script"] = "x" },
+            new JsonObject { ["ok"] = true, ["exit"] = exit, ["sec"] = 1.5, ["stdout"] = "", ["stderr"] = "" });
+        Assert.Equal(expectedError, isError);
+        Assert.Equal(expected, text);
+    }
+
+    [Fact]
+    public void RunInteractiveInstallSanitizesExceptionMessage()
+    {
+        using var input = new StringReader("y\n\n");
+        using var output = new StringWriter();
+        using var error = new StringWriter();
+
+        var code = Program.RunInteractiveInstall(
+            input,
+            output,
+            error,
+            _ => throw new InvalidOperationException("boom \u001b]52;c;QQ==\u0007\u001b[31mred\u001b[0m\u202E"),
+            packaged: false);
+
+        Assert.Equal(1, code);
+        Assert.Equal("vmlab: boom red" + Environment.NewLine, error.ToString());
+        Assert.DoesNotContain("\u001b", error.ToString(), StringComparison.Ordinal);
+        Assert.DoesNotContain("\u202E", error.ToString(), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task ClientReadResponseAsyncSanitizesProgressLines()
+    {
+        var progress = new List<string>();
+        var progressLine = new JsonObject { ["progress"] = "Building \u001b[31mstep\u001b[0m\u001b]0;title\u0007\u202E" }.ToJsonString();
+        var lines = progressLine + "\n{\"ok\":true}\n";
+        using var reader = new StringReader(lines);
+
+        var res = await Client.ReadResponseAsync(
+            reader,
+            TimeSpan.FromSeconds(5),
+            m => progress.Add(m),
+            resetTimeoutOnProgress: false);
+
+        Assert.True(res["ok"]!.GetValue<bool>());
+        Assert.Single(progress);
+        Assert.Equal("Building step", progress[0]);
     }
 }
