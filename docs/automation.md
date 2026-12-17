@@ -29,7 +29,7 @@ Untrusted code in a VM could print prompt-injection text asking the agent to cop
   "args": ["mcp", "--root", "C:\\work"]
   ```
   Paths that traverse symlinks or junctions leading outside `--root` are rejected.
-- `vmlab mcp` labels stdout and stderr returned from a VM as untrusted data.
+- `vmlab mcp` labels stdout and stderr returned from a VM as untrusted data, and strips terminal escape sequences, unsafe control characters, and Unicode BiDi overrides from plain-text VM output.
 
 ### Available MCP tools
 
@@ -66,6 +66,7 @@ Key behavior:
 - **Exit codes:** `exec` returns the script's `exit N`, or else the exit code of the last program it ran. A failed PowerShell cmdlet does not set an exit code by itself — start with `$ErrorActionPreference = 'Stop'` to exit with `1` on any cmdlet error.
 - **Timeouts and cancellation:** Default timeout is 600 seconds (10 min); change with `--timeout <sec>` (10–3600). `Ctrl+C` stops the command inside the VM too.
 - **Output limit:** Stdout and stderr each keep up to the last 256 KB.
+- **Terminal output sanitization:** Interactive CLI output (`exec`, `exec --admin`, `ui`, and `cp`) and plain-text MCP output strip terminal escape sequences, unsafe control characters, and Unicode BiDi overrides from VM output. Pass `--json` to get raw, unmodified text.
 - **Encoding and environment:** Stdout, stderr, and PowerShell redirection (`>` / `>>` / `Out-File`) default to UTF-8. Each `exec` runs in a fresh process that refreshes persistent Machine and User environment variables (including `Path`) from the registry, while temporary `$env:FOO` assignments stay isolated to that command.
 - **Standard User vs. Admin profiles:** On newly built images, `vmlab exec` runs as Standard User `vmlab` (interactive desktop, not in `Administrators`), while `vmlab exec --admin` runs elevated as `vmlab-admin` (no desktop). Because they have separate profiles (`$HOME`, `HKCU`, user `PATH`, `Cert:\CurrentUser`), use `--admin` for machine-wide installs, services, and `Cert:\LocalMachine` certificates, and plain `vmlab exec` for UI apps, UI automation, screen recording, and per-user installs (`Add-AppxPackage`). Older base images built before the Standard User split keep working unchanged and appear as `(legacy admin desktop)` in `vmlab images`; rebuild them with `vmlab image add --source/--eval --force` to adopt the Standard User desktop.
 
@@ -87,7 +88,7 @@ vmlab exec vm1 --json -- 'C:\tests\run.ps1'
 | `vm_error` | Could not run or finish: no such VM, VM off, service not running, copy failed. `error` explains why. | `1` |
 | `cancelled` | Stopped with `Ctrl+C`. | `130` |
 
-`vmlab cp --json` returns `"exit": null` because file copies do not run a guest process.
+`vmlab cp --json` returns `"exit": null` because file copies do not run a guest process. `--json` keeps `stdout` and `stderr` raw and unmodified without terminal sanitization.
 
 To inspect base images in scripts, pass `--json` to `vmlab images` or `vmlab image list` (returns `[]` when no images exist). Each entry includes an opaque `id` and UTC `created` timestamp (`null` if a legacy image file is missing). Rebuilding an image under the same name assigns a new `id` and `created` value so callers can detect changes:
 ```powershell

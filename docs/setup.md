@@ -138,6 +138,7 @@ Standby defaults to **on** on single-user PCs and **off** on multi-user/shared h
 
 - **Internet only by default:** VMs reach the internet through Hyper-V's Default Switch, but Hyper-V ACLs block private IPv4 ranges (`10.x`, `172.16-31.x`, `192.168.x`, link-local), your PC, other VMs, multicast, and all IPv6 in both directions. Code inside the VM cannot undo these rules. **Limit:** company servers on **public** IP addresses reached over a host VPN look like normal internet addresses and are not blocked. Use `vmlab new --offline` for VMs with no network adapter at all (they cannot be connected later). On standard VMs, run `vmlab net <vm> off`, `vmlab net <vm> on`, or `vmlab net <vm>` to disconnect, reconnect internet-only access, or check the current state. `vmlab reset` keeps the VM's current network state.
 - **Your files stay yours:** `cp` and `screenshot` run impersonated as your Windows account, so `vmlab` only reads or writes files you could open yourself. File paths sent by a VM cannot escape the destination folder.
+- **Sanitized terminal output:** Interactive CLI and plain-text MCP output strip terminal escape sequences, unsafe control characters, and Unicode BiDi overrides from VM output. Pass `--json` when you need raw, unmodified text.
 - **Your VMs are yours:** Other standard users on this PC cannot see or use your VMs (elevated administrators can).
 - **Resource protection:** VMs default to 4 cores and 4 GB max Dynamic Memory (1 GB min, 2 GB startup, 20% buffer). `vmlab new` refuses to create a VM when host memory or disk space runs low.
 

@@ -46,7 +46,7 @@ static class Cli
                     if (p.Verb == "image-add")
                     {
                         var req = BuildImageAddRequest(p);
-                        var r = Client.Check(await Client.Call(req, timeoutSec: 7200, progress: m => Console.Error.WriteLine(m), resetTimeoutOnProgress: true));
+                        var r = Client.Check(await Client.Call(req, timeoutSec: 7200, progress: m => Console.Error.WriteLine(OutputSanitizer.Sanitize(m)), resetTimeoutOnProgress: true));
                         Console.WriteLine(FormatImageAddSuccess(r));
                     }
                     else if (p.Verb == "image-rm")
@@ -98,7 +98,7 @@ static class Cli
                     {
                         Console.Error.WriteLine($"Stopping the recording of {p.Vm}...");
                         var r = Client.Check(await Client.Call(p.Req, progress: m => Console.Error.WriteLine(m + "...")));
-                        if (r["warning"]?.GetValue<string>() is { Length: > 0 } w) Console.Error.WriteLine($"vmlab: warning: {w}");
+                        if (r["warning"]?.GetValue<string>() is { Length: > 0 } w) Console.Error.WriteLine($"vmlab: warning: {OutputSanitizer.Sanitize(w)}");
                         Console.WriteLine(RecordSummary(r, p.StopDst));
                         return 0;
                     }
@@ -237,15 +237,15 @@ static class Cli
             stdout.Flush();
             return Outcome.ExitCode(o);
         }
-        var outText = o["stdout"]?.GetValue<string>() ?? "";
-        var errText = o["stderr"]?.GetValue<string>() ?? "";
+        var outText = OutputSanitizer.Sanitize(o["stdout"]?.GetValue<string>() ?? "");
+        var errText = OutputSanitizer.Sanitize(o["stderr"]?.GetValue<string>() ?? "");
         if (outText.Length > 0) { stdout.Write(outText); stdout.Flush(); }
         if (errText.Length > 0) { stderr.Write(errText); stderr.Flush(); }
         var outcome = o["outcome"]!.GetValue<string>();
-        if (outcome is "vm_error" or "cancelled") throw new InvalidOperationException(o["error"]!.GetValue<string>());
+        if (outcome is "vm_error" or "cancelled") throw new InvalidOperationException(OutputSanitizer.Sanitize(o["error"]!.GetValue<string>()));
         if (outcome == "timeout")
         {
-            stderr.WriteLine($"vmlab: {o["error"]} (use --timeout <sec> to allow longer)");
+            stderr.WriteLine($"vmlab: {OutputSanitizer.Sanitize(o["error"]?.GetValue<string>() ?? "")} (use --timeout <sec> to allow longer)");
             stderr.Flush();
         }
         return Outcome.ExitCode(o);
@@ -253,13 +253,13 @@ static class Cli
 
     // "default *  Windows 11 Enterprise Evaluation, 26100.1742   18.3 GB  2 VMs  evaluation until 2027-03-05"
     internal static string ImageLine(JsonObject i) =>
-        $"{i["name"],-20} {(i["default"]?.GetValue<bool>() == true ? "*" : " ")} {i["windows"]?.GetValue<string>() ?? "(Windows version shows after its first VM)",-48} {i["sizeGB"],5} GB  {i["vms"]} VM{(i["vms"]?.GetValue<int>() == 1 ? "" : "s")}" +
+        $"{i["name"],-20} {(i["default"]?.GetValue<bool>() == true ? "*" : " ")} {(i["windows"]?.GetValue<string>() is { } w ? OutputSanitizer.Sanitize(w) : "(Windows version shows after its first VM)"),-48} {i["sizeGB"],5} GB  {i["vms"]} VM{(i["vms"]?.GetValue<int>() == 1 ? "" : "s")}" +
         (i["evalExpires"]?.GetValue<string>() is { } e ? $"  evaluation until {e}" : "") +
         (string.Equals(i["adminUser"]?.GetValue<string>(), ImageInfo.LegacyAdminUser, StringComparison.OrdinalIgnoreCase) ? "  (legacy admin desktop)" : "") +
         (i["exists"]?.GetValue<bool>() == false ? "  (file missing)" : "");
 
     internal static string NewReadyMessage(JsonObject r) =>
-        $"{r["name"]} is ready ({r["sec"]} s): image '{r["image"]}' ({r["windows"]}), {Cores(r["cpu"])}, {r["memGB"]} GB" +
+        $"{r["name"]} is ready ({r["sec"]} s): image '{r["image"]}' ({OutputSanitizer.Sanitize(r["windows"]?.GetValue<string>() ?? "")}), {Cores(r["cpu"])}, {r["memGB"]} GB" +
         (r["dynamicMemory"]?.GetValue<bool>() == false ? " (static)" : "") +
         (r["secureBoot"]?.GetValue<bool>() == false ? ", no secure boot" : "");
 
@@ -682,7 +682,7 @@ static class Cli
         var rows = vms.Select(node =>
         {
             var v = node!.AsObject();
-            var image = $"{v["image"]}{(v["windows"] is { } w ? $" ({w})" : "")}";
+            var image = $"{v["image"]}{(v["windows"]?.GetValue<string>() is { } w ? $" ({OutputSanitizer.Sanitize(w)})" : "")}";
             return (
                 Name: v["name"]?.GetValue<string>() ?? "",
                 State: v["state"]?.GetValue<string>() ?? "",
@@ -792,7 +792,7 @@ static class Cli
 
     internal static string RecordSummary(JsonObject r, string file) =>
         $"Saved {file}: {r["seconds"]} s, {r["frames"]} frames ({r["fps"]} fps), {r["width"]}x{r["height"]}, {(r["bytes"]?.GetValue<long>() ?? 0) / 1024.0 / 1024:F1} MB" +
-        (r["stopReason"]?.GetValue<string>() is { } why && why is not ("cancelled" or "duration_elapsed") ? $" (ended early: {why})" : "");
+        (r["stopReason"]?.GetValue<string>() is { } why && why is not ("cancelled" or "duration_elapsed") ? $" (ended early: {OutputSanitizer.Sanitize(why)})" : "");
 
     // Seconds a 'vmlab ui' job may take: a minute, plus any wait-for time (-t is in milliseconds, as in winapp).
     internal static int UiTimeout(IReadOnlyList<string> args)
