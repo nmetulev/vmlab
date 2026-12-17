@@ -1,11 +1,146 @@
+using System.Runtime.InteropServices;
 using System.Text;
 
 namespace Vmlab;
 
 // Strips terminal escape sequences, unsafe control characters, and Unicode BiDi overrides
 // from untrusted guest text before it is printed to a host terminal or returned as plain text.
-static class OutputSanitizer
+static partial class OutputSanitizer
 {
+    const int StdOutputHandle = -11;
+    const int StdErrorHandle = -12;
+
+    public static void WriteSafe(TextWriter writer, string text, bool isStdErr = false)
+    {
+        var sanitized = Sanitize(text);
+        if (sanitized.Length == 0)
+            return;
+        if (TryWriteConsole(writer, sanitized, isStdErr))
+            return;
+        writer.Write(SanitizeForEncoding(sanitized, writer.Encoding));
+        writer.Flush();
+    }
+
+    public static void WriteLineSafe(TextWriter writer, string text, bool isStdErr = false)
+    {
+        var sanitized = Sanitize(text);
+        if (TryWriteConsole(writer, sanitized + Environment.NewLine, isStdErr))
+            return;
+        writer.WriteLine(SanitizeForEncoding(sanitized, writer.Encoding));
+        writer.Flush();
+    }
+
+    // Prevents non-Unicode Windows OEM code pages (such as CP437/CP850) from narrowing printable
+    // Unicode characters (like U+2190 -> 0x1B ESC or U+2022 -> 0x07 BEL) into terminal control bytes.
+    public static string SanitizeForEncoding(string text, Encoding encoding)
+    {
+        if (string.IsNullOrEmpty(text) || IsUnicodeEncoding(encoding))
+            return text;
+
+        StringBuilder? sb = null;
+        int n = text.Length;
+        int i = 0;
+        while (i < n)
+        {
+            char c = text[i];
+            if (c < 0x80)
+            {
+                sb?.Append(c);
+                i++;
+                continue;
+            }
+
+            int len = char.IsHighSurrogate(c) && i + 1 < n && char.IsLowSurrogate(text[i + 1]) ? 2 : 1;
+            if (ProducesControlByte(encoding, text.AsSpan(i, len)))
+            {
+                if (sb is null)
+                {
+                    sb = new StringBuilder(n);
+                    if (i > 0) sb.Append(text, 0, i);
+                }
+                sb.Append('?');
+            }
+            else
+            {
+                sb?.Append(text, i, len);
+            }
+            i += len;
+        }
+
+        return sb is null ? text : sb.ToString();
+    }
+
+    static bool IsUnicodeEncoding(Encoding encoding) =>
+        encoding.CodePage is 65001 or 1200 or 1201 or 12000 or 12001;
+
+    static bool ProducesControlByte(Encoding encoding, ReadOnlySpan<char> chars)
+    {
+        int max = encoding.GetMaxByteCount(chars.Length);
+        Span<byte> stackBuf = stackalloc byte[32];
+        Span<byte> buf = max <= stackBuf.Length ? stackBuf : new byte[max];
+        int written;
+        try { written = encoding.GetBytes(chars, buf); }
+        catch (EncoderFallbackException) { return false; }
+
+        for (int j = 0; j < written; j++)
+        {
+            byte b = buf[j];
+            if ((b < 0x20 && b is not (0x09 or 0x0a or 0x0d)) || b == 0x7f)
+                return true;
+        }
+        return false;
+    }
+
+    static bool TryWriteConsole(TextWriter writer, string text, bool isStdErr)
+    {
+        int stdHandleId;
+        if (!isStdErr && ReferenceEquals(writer, Console.Out) && !Console.IsOutputRedirected)
+            stdHandleId = StdOutputHandle;
+        else if ((isStdErr || ReferenceEquals(writer, Console.Error)) && ReferenceEquals(writer, Console.Error) && !Console.IsErrorRedirected)
+            stdHandleId = StdErrorHandle;
+        else if (ReferenceEquals(writer, Console.Out) && !Console.IsOutputRedirected)
+            stdHandleId = StdOutputHandle;
+        else
+            return false;
+
+        var handle = GetStdHandle(stdHandleId);
+        if (handle == 0 || handle == -1 || !GetConsoleMode(handle, out _))
+            return false;
+
+        writer.Flush();
+        return WriteConsoleChunked(handle, text);
+    }
+
+    static unsafe bool WriteConsoleChunked(nint handle, string text)
+    {
+        fixed (char* ptr = text)
+        {
+            int offset = 0;
+            int total = text.Length;
+            while (offset < total)
+            {
+                int chunk = Math.Min(16384, total - offset);
+                if (offset + chunk < total && char.IsHighSurrogate(text[offset + chunk - 1]))
+                    chunk--;
+                if (!WriteConsoleW(handle, ptr + offset, (uint)chunk, out uint written, 0) || written == 0)
+                    return offset > 0;
+                offset += (int)written;
+            }
+        }
+        return true;
+    }
+
+    [LibraryImport("kernel32.dll", SetLastError = true)]
+    private static partial nint GetStdHandle(int nStdHandle);
+
+    [LibraryImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool GetConsoleMode(nint hConsoleHandle, out uint lpMode);
+
+    [LibraryImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static unsafe partial bool WriteConsoleW(nint hConsoleOutput, char* lpBuffer, uint nNumberOfCharsToWrite, out uint lpNumberOfCharsWritten, nint lpReserved);
+
     public static string Sanitize(string text)
     {
         if (string.IsNullOrEmpty(text))

@@ -235,7 +235,7 @@ static partial class Mcp
         {
             case "vm_exec" or "vm_exec_admin" or "vm_ui":
                 var rawExit = r["exit"] is JsonValue ev && ev.TryGetValue<string>(out var es) ? es : null;
-                var exit = rawExit is "timeout" or "cancelled"
+                var exit = rawExit is "timeout" or "cancelled" or "no result (VM busy?)"
                     ? rawExit
                     : int.TryParse(rawExit, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out var exitCode)
                         ? exitCode.ToString(CultureInfo.InvariantCulture)

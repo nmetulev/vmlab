@@ -58,6 +58,17 @@ function Test-IsArm64 {
   $script:isArm64Host
 }
 
+function Normalize-GuestExit([object]$raw) {
+  if ($null -eq $raw) { return 'unknown' }
+  $s = "$raw"
+  if ($s -ceq 'timeout' -or $s -ceq 'cancelled' -or $s -ceq 'no result (VM busy?)') { return $s }
+  $n = 0
+  if ($s -cmatch '\A-?[0-9]+\z' -and [int]::TryParse($s, [Globalization.NumberStyles]::AllowLeadingSign, [Globalization.CultureInfo]::InvariantCulture, [ref]$n)) {
+    return $n.ToString([Globalization.CultureInfo]::InvariantCulture)
+  }
+  return 'unknown'
+}
+
 function Format-NoImagesError([Nullable[bool]]$IsArm64 = $null) {
   $arm64 = if ($null -ne $IsArm64) { [bool]$IsArm64 } else { Test-IsArm64 }
   if ($arm64) {
@@ -2106,9 +2117,7 @@ try {
           $resp = Invoke-VerifiedPipe $payloadJson 5000 $readMs
           if ($resp.ok) {
             $d = $resp.data
-            $exitRaw = "$($d['exit'])"
-            $exitVal = if ($exitRaw -eq 'timeout' -or $exitRaw -eq 'cancelled' -or $exitRaw -match '^-?\d+$') { $exitRaw } else { '' }
-            return @{ exit = $exitVal; stdout = "$($d['stdout'])"; stderr = "$($d['stderr'])" }
+            return @{ exit = "$($d['exit'])"; stdout = "$($d['stdout'])"; stderr = "$($d['stderr'])" }
           }
           return @{ dead = $true; connectFailed = [bool]$resp.connectFailed; err = "$($resp.err)" }
         }
@@ -2123,13 +2132,12 @@ try {
         $helperReady.Remove($Name)
         throw "$Name's desktop helper isn't running ($($r.err)). Restart the VM (vmlab stop $Name && vmlab start $Name) or reset it (vmlab reset $Name)"
       }
-      $hostExit = "$($r.exit)"
-      if ($hostExit -ne 'timeout' -and $hostExit -ne 'cancelled' -and $hostExit -notmatch '^-?\d+$') { $hostExit = '' }
+      $hostExit = if ("$($r.exit)" -ceq '') { 'no result (VM busy?)' } else { Normalize-GuestExit $r.exit }
       if ($Verb -eq 'record-start') {
-        if ($hostExit -ne '0') { throw $(if ("$($r.stderr)".Trim()) { "$($r.stderr)".Trim() } else { "the recording didn't start ($(if ($hostExit) { $hostExit } else { 'invalid exit status' }))" }) }
+        if ($hostExit -cne '0') { throw $(if ("$($r.stderr)".Trim()) { "$($r.stderr)".Trim() } else { "the recording didn't start ($hostExit)" }) }
         Done @{}
       } else {
-        Done @{ exit = $(if ($hostExit) { $hostExit } else { 'no result (VM busy?)' }); stdout = "$($r.stdout)"; stderr = "$($r.stderr)" }
+        Done @{ exit = $hostExit; stdout = "$($r.stdout)"; stderr = "$($r.stderr)" }
       }
     }
     'record-stop' {
@@ -2316,7 +2324,7 @@ try {
           Remove-Item -LiteralPath $jobScript, $pidFile, $cancelFlag -Force -ErrorAction SilentlyContinue
         }
       }
-      Done @{ exit = $r.exit; stdout = "$($r.stdout)"; stderr = "$($r.stderr)" }
+      Done @{ exit = (Normalize-GuestExit $r.exit); stdout = "$($r.stdout)"; stderr = "$($r.stderr)" }
     }
     'sleep' {
       Clear-VmCache $Name

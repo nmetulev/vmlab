@@ -35,7 +35,7 @@ public class Recording
             $assign = $ast.Find({ param($a) $a -is [Management.Automation.Language.AssignmentStatementAst] -and $a.Left.Extent.Text -eq '$script:GuestClientInit' }, $true)
             $script:GuestClientInit = $assign.Right.Expression.Value + "`nfunction Protect-VmlabTree { }"
             . ([scriptblock]::Create($script:GuestClientInit))
-            foreach ($fn in 'Test-Owner', 'Done') {
+            foreach ($fn in 'Test-Owner', 'Done', 'Normalize-GuestExit') {
               . ([scriptblock]::Create($ast.Find({ param($a) $a -is [Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq $fn }, $true).Extent.Text))
             }
             $reqText = $ast.Find({ param($a) $a -is [Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq 'Invoke-Request' }, $true).Extent.Text
@@ -737,6 +737,110 @@ public class Recording
             var startObj = JsonNode.Parse(File.ReadAllText(resStart).TrimStart('\uFEFF'))!.AsObject();
             Assert.False(startObj["ok"]!.GetValue<bool>());
             Assert.Contains("hasn't been saved yet", startObj["error"]!.GetValue<string>());
+        }
+        finally { try { Directory.Delete(dir, true); } catch { } }
+    }
+
+    [Fact]
+    public void RecordStopCoercesHostileNumericFieldsAndNormalizeGuestExitRejectsInvalidValues()
+    {
+        var dir = Directory.CreateTempSubdirectory("vmlab-rec-coerce-").FullName;
+        try
+        {
+            var guestRec = Path.Combine(dir, "guest-rec");
+            var guestCancel = Path.Combine(dir, "guest-cancel");
+            Directory.CreateDirectory(guestRec);
+            Directory.CreateDirectory(guestCancel);
+
+            var guestMp4 = Path.Combine(guestRec, "recording.mp4");
+            var guestResult = Path.Combine(guestRec, "result.json");
+            var guestStop = Path.Combine(guestCancel, "record.stop");
+            File.WriteAllText(guestMp4, "stub-mp4");
+            File.WriteAllText(guestStop, "1");
+
+            // 1) Hostile string, negative, NaN, Infinity, and null fields in result.json coerce safely to 0.
+            File.WriteAllText(guestResult, new JsonObject
+            {
+                ["ok"] = true,
+                ["recordingId"] = "rec-hostile-1",
+                ["frames"] = "\u001b[31m15\u001b[0m",
+                ["fps"] = "Infinity",
+                ["width"] = -1920,
+                ["height"] = null,
+                ["seconds"] = "NaN",
+                ["bytes"] = "\u001b]52;c;QQ==\u00071024",
+                ["stopReason"] = null,
+            }.ToJsonString());
+
+            var stageHostile = Path.Combine(dir, "stage-hostile.mp4");
+            var resHostile = Path.Combine(dir, "res-hostile.json");
+            var resExecHostile = Path.Combine(dir, "res-exec-hostile.json");
+            var resExecEmpty = Path.Combine(dir, "res-exec-empty.json");
+            var resStartHostile = Path.Combine(dir, "res-start-hostile.json");
+            var dummyScript = Path.Combine(dir, "script.ps1");
+            File.WriteAllText(dummyScript, "echo hi");
+
+            var output = Ps.RunCode(RecordCoreHarness(guestRec, guestStop) + $$"""
+                function Pull-File([string]$vmPath, [string]$hostFile, [switch]$TryCompress, [switch]$NoReparsePoint) {
+                  [IO.File]::WriteAllText($hostFile, 'pulled')
+                }
+                Invoke-Request -Verb 'record-stop' -Name 'vm1' -Dst '{{stageHostile.Replace("'", "''")}}' -Owner 'S-1-5-21-1' -Admin 'false' -Result '{{resHostile.Replace("'", "''")}}'
+
+                # 2) Direct Normalize-GuestExit edge cases (M1/L2).
+                $nZero    = Normalize-GuestExit '0'
+                $nNeg     = Normalize-GuestExit '-1'
+                $nNegZero = Normalize-GuestExit '-0'
+                $nTimeout = Normalize-GuestExit 'timeout'
+                $nCancel  = Normalize-GuestExit 'cancelled'
+                $nBusy    = Normalize-GuestExit 'no result (VM busy?)'
+                $nTrailNl = Normalize-GuestExit "0`n"
+                $nUpper   = Normalize-GuestExit 'TIMEOUT'
+                $nArabic  = Normalize-GuestExit ([char]0x0660).ToString()
+                $nOver    = Normalize-GuestExit '999999999999999999999'
+                $nHostile = Normalize-GuestExit "$([char]27)]52;c;QQ==$([char]7)0`nINJECTED"
+                $nNull    = Normalize-GuestExit $null
+                $nEmpty   = Normalize-GuestExit ''
+
+                # 3) Behavioral exec and record-start paths through Invoke-Request with hostile and empty exits.
+                function Ensure-NoWinRE { }
+                function Ensure-FastHelper { param($WaitSec) $true }
+                function Ui-Exe { 'C:\vmlab\vmlab-ui.exe' }
+
+                $script:fakeExit = "0`n"
+                function Invoke-Vm {
+                  param([switch]$AllowRetry, [object[]]$ArgumentList, [scriptblock]$ScriptBlock)
+                  @{ exit = $script:fakeExit; stdout = 'out'; stderr = '' }
+                }
+                Invoke-Request -Verb 'exec' -Name 'vm1' -Script '{{dummyScript.Replace("'", "''")}}' -Timeout 60 -Owner 'S-1-5-21-1' -Admin 'false' -Result '{{resExecHostile.Replace("'", "''")}}'
+                Invoke-Request -Verb 'record-start' -Name 'vm1' -Owner 'S-1-5-21-1' -Admin 'false' -Result '{{resStartHostile.Replace("'", "''")}}'
+
+                $script:fakeExit = ''
+                Invoke-Request -Verb 'exec' -Name 'vm1' -Script '{{dummyScript.Replace("'", "''")}}' -Timeout 60 -Owner 'S-1-5-21-1' -Admin 'false' -Result '{{resExecEmpty.Replace("'", "''")}}'
+
+                "z=$nZero;neg=$nNeg;nz=$nNegZero;to=$nTimeout;c=$nCancel;b=$nBusy;nl=$nTrailNl;up=$nUpper;ar=$nArabic;ov=$nOver;h=$nHostile;nu=$nNull;em=$nEmpty"
+                """);
+
+            Assert.Equal("z=0;neg=-1;nz=0;to=timeout;c=cancelled;b=no result (VM busy?);nl=unknown;up=unknown;ar=unknown;ov=unknown;h=unknown;nu=unknown;em=unknown", output);
+
+            var hostileObj = JsonNode.Parse(File.ReadAllText(resHostile).TrimStart('\uFEFF'))!.AsObject();
+            Assert.True(hostileObj["ok"]!.GetValue<bool>());
+            Assert.Equal(0L, hostileObj["frames"]!.GetValue<long>());
+            Assert.Equal(0.0, hostileObj["fps"]!.GetValue<double>());
+            Assert.Equal(0L, hostileObj["width"]!.GetValue<long>());
+            Assert.Equal(0L, hostileObj["height"]!.GetValue<long>());
+            Assert.Equal(0.0, hostileObj["seconds"]!.GetValue<double>());
+            Assert.Equal(0L, hostileObj["bytes"]!.GetValue<long>());
+            Assert.Null(hostileObj["stopReason"]);
+
+            var execHostileObj = JsonNode.Parse(File.ReadAllText(resExecHostile).TrimStart('\uFEFF'))!.AsObject();
+            Assert.Equal("unknown", execHostileObj["exit"]!.GetValue<string>());
+
+            var execEmptyObj = JsonNode.Parse(File.ReadAllText(resExecEmpty).TrimStart('\uFEFF'))!.AsObject();
+            Assert.Equal("no result (VM busy?)", execEmptyObj["exit"]!.GetValue<string>());
+
+            var startHostileObj = JsonNode.Parse(File.ReadAllText(resStartHostile).TrimStart('\uFEFF'))!.AsObject();
+            Assert.False(startHostileObj["ok"]!.GetValue<bool>());
+            Assert.Contains("(unknown)", startHostileObj["error"]!.GetValue<string>());
         }
         finally { try { Directory.Delete(dir, true); } catch { } }
     }

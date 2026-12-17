@@ -1,3 +1,6 @@
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using System.Text;
 using System.Text.Json.Nodes;
 using Xunit;
 
@@ -357,6 +360,7 @@ public class OutputSanitizerTests
     [InlineData("-1", "exit -1 (1.5 s)", true)]
     [InlineData("cancelled", "exit cancelled (1.5 s)", true)]
     [InlineData("timeout", "timed out after 600 s (1.5 s)", true)]
+    [InlineData("no result (VM busy?)", "exit no result (VM busy?) (1.5 s)", true)]
     public void McpFormatAcceptsValidExitValues(string exit, string expected, bool expectedError)
     {
         var (text, isError) = Mcp.Format(
@@ -405,4 +409,127 @@ public class OutputSanitizerTests
         Assert.Single(progress);
         Assert.Equal("Building step", progress[0]);
     }
+
+    [Theory]
+    [InlineData(437)]
+    [InlineData(850)]
+    public void WriteSafePreventsOemCodePageFromSynthesizingControlBytes(int codePage)
+    {
+        var oem = new Win32CodePageEncoding(codePage);
+        // Under Windows CP437/CP850, U+2190 maps to 0x1B (ESC), U+2022 maps to 0x07 (BEL), and U+2302 maps to 0x7F (DEL),
+        // while U+00E9 ('é') maps to safe 0x82.
+        const string payload = "\u2190]52;c;SGVsbG8=\u2022\u2190[31mRED\u2190[0mcafé\u2302";
+
+        // Confirm the raw OEM encoding actually synthesizes 0x1B (ESC), 0x07 (BEL), and 0x7F (DEL).
+        var rawBytes = oem.GetBytes(payload);
+        Assert.Contains((byte)0x1B, rawBytes);
+        Assert.Contains((byte)0x07, rawBytes);
+        Assert.Contains((byte)0x7F, rawBytes);
+
+        using var ms = new MemoryStream();
+        using (var sw = new StreamWriter(ms, oem, leaveOpen: true))
+            OutputSanitizer.WriteSafe(sw, payload);
+
+        var bytes = ms.ToArray();
+        Assert.DoesNotContain((byte)0x1B, bytes);
+        Assert.DoesNotContain((byte)0x07, bytes);
+        Assert.DoesNotContain((byte)0x7F, bytes);
+        Assert.Contains((byte)0x82, bytes); // 'é' in CP437 and CP850
+
+        // Verify WriteJobResult text mode uses the OEM-safe path while --json remains raw.
+        var outcome = Outcome.From(
+            "vm1",
+            new JsonObject { ["ok"] = true, ["exit"] = "0", ["stdout"] = payload, ["stderr"] = payload },
+            error: null,
+            timeoutSec: 60,
+            seconds: 1.0);
+        using var outMs = new MemoryStream();
+        using var errMs = new MemoryStream();
+        using (var outSw = new StreamWriter(outMs, oem, leaveOpen: true))
+        using (var errSw = new StreamWriter(errMs, oem, leaveOpen: true))
+            Assert.Equal(0, Cli.WriteJobResult(outcome, json: false, outSw, errSw));
+
+        Assert.DoesNotContain((byte)0x1B, outMs.ToArray());
+        Assert.DoesNotContain((byte)0x07, outMs.ToArray());
+        Assert.DoesNotContain((byte)0x1B, errMs.ToArray());
+        Assert.DoesNotContain((byte)0x07, errMs.ToArray());
+
+        // Unicode encodings (UTF-8) preserve printable arrows and bullets unchanged.
+        Assert.Same(payload, OutputSanitizer.SanitizeForEncoding(payload, new UTF8Encoding(false)));
+    }
+
+    [Fact]
+    public void PipeServerFormatLogLineStripsEscapesBidiAndCollapsesNewlines()
+    {
+        var ts = new DateTime(2026, 4, 15, 12, 0, 0, DateTimeKind.Utc);
+        var line = PipeServer.FormatLogLine(
+            ts,
+            "caller record-stop vm1 error: \u001b]52;c;QQ==\u0007\u001b[31mbad\u001b[0m\u202E\r\n2026-01-01T00:00:00Z forged\nline2");
+
+        Assert.EndsWith("\r\n", line, StringComparison.Ordinal);
+        var body = line[..^2];
+        Assert.DoesNotContain("\u001b", body, StringComparison.Ordinal);
+        Assert.DoesNotContain("\u202E", body, StringComparison.Ordinal);
+        Assert.DoesNotContain('\n', body);
+        Assert.DoesNotContain('\r', body);
+        Assert.Contains("error: bad 2026-01-01T00:00:00Z forged line2", body, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void ParsedJsonObjectsAndEdgeNumericValuesAreHandledSafely()
+    {
+        // JsonNode.Parse produces JsonValueOfElement (including integer JSON tokens for seconds/fps/sec).
+        var parsedRec = JsonNode.Parse("""
+            {"ok":true,"seconds":12,"frames":180,"fps":15,"width":1920,"height":1080,"bytes":1048576,"stopReason":"cancelled"}
+            """)!.AsObject();
+        Assert.Equal("Saved out.mp4: 12 s, 180 frames (15 fps), 1920x1080, 1.0 MB", Cli.RecordSummary(parsedRec, "out.mp4"));
+
+        // Negative bytes and non-string stopReason do not throw or leak.
+        var parsedBadRec = JsonNode.Parse("""
+            {"ok":true,"seconds":"bad","frames":-1,"fps":null,"width":true,"height":{},"bytes":-500,"stopReason":42}
+            """)!.AsObject();
+        Assert.Equal("Saved out.mp4: ? s, -1 frames (? fps), ?x?, 0.0 MB", Cli.RecordSummary(parsedBadRec, "out.mp4"));
+
+        // Non-finite doubles format as '?'.
+        Assert.Equal("?", Cli.FormatFiniteDouble(JsonValue.Create(double.NaN)));
+        Assert.Equal("?", Cli.FormatFiniteDouble(JsonValue.Create(double.PositiveInfinity)));
+        Assert.Equal("?", Cli.FormatFiniteDouble(JsonValue.Create(double.NegativeInfinity)));
+
+        // JsonNode.Parse with integer sec and non-string exit does not throw and falls back to 'unknown'.
+        var parsedExec = JsonNode.Parse("""
+            {"ok":true,"exit":123,"sec":2,"stdout":"","stderr":""}
+            """)!.AsObject();
+        var (text, isErr) = Mcp.Format("vm_exec", new JsonObject { ["vm"] = "vm1", ["script"] = "x" }, parsedExec);
+        Assert.True(isErr);
+        Assert.Equal("exit unknown (2 s)", text);
+    }
+
+    // Minimal Win32 WideCharToMultiByte wrapper to exercise real Windows CP437/CP850 OEM narrowing in tests.
+    sealed class Win32CodePageEncoding(int codePage) : Encoding(codePage)
+    {
+        public override int GetByteCount(char[] chars, int index, int count) =>
+            count == 0 ? 0 : WideCharToMultiByte((uint)CodePage, 0, ref chars[index], count, ref Unsafe.NullRef<byte>(), 0, 0, 0);
+
+        public override int GetBytes(char[] chars, int charIndex, int charCount, byte[] bytes, int byteIndex) =>
+            charCount == 0 ? 0 : WideCharToMultiByte((uint)CodePage, 0, ref chars[charIndex], charCount, ref bytes[byteIndex], bytes.Length - byteIndex, 0, 0);
+
+        public override int GetBytes(ReadOnlySpan<char> chars, Span<byte> bytes) =>
+            chars.IsEmpty ? 0 : WideCharToMultiByte((uint)CodePage, 0, ref MemoryMarshal.GetReference(chars), chars.Length, ref MemoryMarshal.GetReference(bytes), bytes.Length, 0, 0);
+
+        public override int GetCharCount(byte[] bytes, int index, int count) => count;
+        public override int GetChars(byte[] bytes, int byteIndex, int byteCount, char[] chars, int charIndex) => byteCount;
+        public override int GetMaxByteCount(int charCount) => charCount * 2 + 1;
+        public override int GetMaxCharCount(int byteCount) => byteCount + 1;
+    }
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
+    static extern int WideCharToMultiByte(
+        uint codePage,
+        uint flags,
+        ref char wide,
+        int wideCount,
+        ref byte multi,
+        int multiCount,
+        nint defaultChar,
+        nint usedDefaultChar);
 }
