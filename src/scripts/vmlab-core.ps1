@@ -312,8 +312,8 @@ function Remove-VmAndDisks([string]$vmName, [string]$FallbackVhd = '', [switch]$
       if ($v.State -ne 'Off') { Stop-VM -VM $v -TurnOff -Force -ErrorAction Stop }
       Remove-VM -VM $v -Force -ErrorAction Stop
       if ($null -ne $vmIdVal -and (Get-VM -Id $vmIdVal -ErrorAction SilentlyContinue)) { throw "failed to remove VM '$vmName'" }
+      foreach ($f in $files) { Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue }
     }
-    foreach ($f in $files) { Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue }
   } elseif (-not $IgnoreMissing) {
     throw "no VM named '$vmName'"
   }

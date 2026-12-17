@@ -264,14 +264,15 @@ static class Cli
         $"{r["name"]} is ready ({r["sec"]} s): image '{r["image"]}' ({OutputSanitizer.SanitizeSingleLine(r["windows"]?.GetValue<string>() ?? "")}), {Cores(r["cpu"])}, {r["memGB"]} GB" +
         (r["dynamicMemory"]?.GetValue<bool>() == false ? " (static)" : "") +
         (r["secureBoot"]?.GetValue<bool>() == false ? ", no secure boot" : "") +
-        (r["provision"]?.GetValue<string>() is { Length: > 0 } p ? $", provisioned with '{p}'" : "");
+        (r["provision"]?.GetValue<string>() is { Length: > 0 } p ? $", provisioned with '{OutputSanitizer.SanitizeSingleLine(p)}'" : "");
 
     internal static void WriteProvisionFailureOutput(JsonObject r, TextWriter stderr)
     {
-        if (r["ok"]?.GetValue<bool>() != true && r["provisionOutput"]?.GetValue<string>() is { Length: > 0 } provOut)
+        if (r["ok"]?.GetValue<bool>() != true
+            && r["provisionOutput"]?.GetValue<string>() is { Length: > 0 } rawProvOut
+            && OutputSanitizer.Sanitize(rawProvOut).TrimEnd() is { Length: > 0 } provOut)
         {
-            stderr.WriteLine(provOut.TrimEnd());
-            stderr.Flush();
+            OutputSanitizer.WriteLineSafe(stderr, provOut);
         }
     }
 
