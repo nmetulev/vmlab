@@ -314,6 +314,7 @@ static class Help
 
               Options:
                 --eval                 Download free 90-day Windows 11 (x64, no admin)
+                                       Progress on stderr, with ETA when size is known
                 --source <iso|vhdx>    Build from local ISO/VHDX (admin terminal)
                 --name <image>         Name for the image (default: default)
                 --provision <file>     Run .ps1 or WinGet YAML as vmlab-admin

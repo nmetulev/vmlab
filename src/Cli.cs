@@ -52,7 +52,9 @@ static class Cli
                     if (p.Verb == "image-add")
                     {
                         var req = BuildImageAddRequest(p);
-                        var r = Client.Check(await Client.Call(req, timeoutSec: 7200, progress: m => OutputSanitizer.WriteLineSafe(Console.Error, m), resetTimeoutOnProgress: true));
+                        JsonObject r;
+                        using (var progress = new ImageAddProgress(Console.Error, Console.IsErrorRedirected ? null : () => Console.WindowWidth))
+                            r = Client.Check(await Client.Call(req, timeoutSec: 7200, progress: progress.Report, resetTimeoutOnProgress: true));
                         Console.WriteLine(FormatImageAddSuccess(r));
                     }
                     else if (p.Verb == "image-rm")
