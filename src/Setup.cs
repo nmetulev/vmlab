@@ -238,6 +238,72 @@ static partial class Setup
             ? ["setup", .. args, "--user-sid", userSid, "--packaged"]
             : ["setup", .. args, "--user-sid", userSid];
 
+    // Explicit --user always overrides the implicit --user-sid added when UAC elevates setup.
+    internal static string ResolveTargetSid(
+        string? user,
+        string? userSid,
+        Func<string, string> translateAccount,
+        Func<string> getCurrentSid)
+    {
+        if (user is not null)
+            return translateAccount(user);
+        if (userSid is not null)
+            return TryNormalizeSid(userSid, out var normalized)
+                ? normalized
+                : throw new ArgumentException($"invalid SID '{userSid}' passed to --user-sid");
+        return getCurrentSid();
+    }
+
+    internal static string[] MergeAllowedSids(IEnumerable<string>? existingSids, string targetSid)
+    {
+        var merged = new List<string>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (existingSids is not null)
+        {
+            foreach (var s in existingSids)
+            {
+                if (!string.IsNullOrWhiteSpace(s) && seen.Add(s.Trim()))
+                    merged.Add(s.Trim());
+            }
+        }
+        if (!string.IsNullOrWhiteSpace(targetSid) && seen.Add(targetSid.Trim()))
+            merged.Add(targetSid.Trim());
+        return merged.ToArray();
+    }
+
+    internal static string AccessEnabledMessage(string sid, string? requestedUser, Func<string, string?>? resolveSidName = null)
+    {
+        string? resolved = null;
+        try { resolved = (resolveSidName ?? TryResolveSidName)(sid); } catch { }
+        var label = !string.IsNullOrWhiteSpace(resolved)
+            ? resolved
+            : !string.IsNullOrWhiteSpace(requestedUser)
+                ? requestedUser
+                : sid;
+        return $"Non-admin access is enabled for {label}.";
+    }
+
+    static string? TryResolveSidName(string sid)
+    {
+        try { return new SecurityIdentifier(sid).Translate(typeof(NTAccount)).Value; }
+        catch { return null; }
+    }
+
+    internal static bool TryNormalizeSid(string? sid, out string normalized)
+    {
+        normalized = "";
+        if (string.IsNullOrWhiteSpace(sid)) return false;
+        try
+        {
+            normalized = new SecurityIdentifier(sid.Trim()).Value;
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
     internal static string[] BuildUninstallElevateArgs(string[] args, bool packaged) =>
         packaged && !args.Contains("--packaged")
             ? ["uninstall", .. args, "--packaged"]
@@ -809,7 +875,11 @@ static partial class Setup
         var self = CurrentProcessImagePath();
         using var selfStream = OpenPinnedExecutable(self, verifyMappedImage: true);
 
-        var sid = userSid ?? (user is not null ? new NTAccount(user).Translate(typeof(SecurityIdentifier)).Value : WindowsIdentity.GetCurrent().User!.Value);
+        var sid = ResolveTargetSid(
+            user,
+            userSid,
+            account => new NTAccount(account).Translate(typeof(SecurityIdentifier)).Value,
+            () => WindowsIdentity.GetCurrent().User!.Value);
         if (((string?)Registry.GetValue(@"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion", "EditionID", null) ?? "").StartsWith("Core", StringComparison.OrdinalIgnoreCase))
             throw new InvalidOperationException("Windows Home doesn't include Hyper-V. vmlab needs Windows 10 or 11 Pro, Enterprise or Education.");
 
@@ -825,7 +895,9 @@ static partial class Setup
         // Validate C:\ProgramData\vmlab ownership and absence of links before reading config or replaying reset journals.
         AssertDataDirTrusted();
         RepairInterruptedResets();
-        SecureData(sid);
+        IEnumerable<string>? existingSids = null;
+        try { existingSids = Config.Load().AllowedSids; } catch { }
+        SecureData(MergeAllowedSids(existingSids, sid));
         SweepOrphanSetupTemps(setupMutexName: "");
 
         // The service only stops when its exe or scripts change (setup --user / --standby don't interrupt running VMs).
@@ -907,6 +979,7 @@ static partial class Setup
             Say($"Standby VM is now {(cfg.EffectiveStandby ? "on" : "off")}.");
         if (standbySetting.HasValue && !newExe && !newUser && !removedOldPath)
             return 0;
+        Say(AccessEnabledMessage(sid, user));
         Say(NextStepMessage(cfg.Images.Count, Help.IsArm64(), sharedPc: sharedPc, packaged: packaged, removedOldPath: removedOldPath, aliasReady: aliasReady));
         return 0;
     }
@@ -1181,7 +1254,32 @@ static partial class Setup
     // C:\ProgramData\vmlab holds the config (allowed users, VM password) and the scripts' inputs, so only SYSTEM and
     // Administrators may change it. Any user can create folders in ProgramData, so a folder someone else made first, or
     // one with links in it, is refused rather than adopted.
-    static void SecureData(string sid)
+    internal static DirectorySecurity BuildLogsDirectorySecurity(IEnumerable<string> allowedSids)
+    {
+        var acl = new DirectorySecurity();
+        acl.SetOwner(new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null));
+        acl.SetAccessRuleProtection(true, false);
+        foreach (var who in new[] { WellKnownSidType.LocalSystemSid, WellKnownSidType.BuiltinAdministratorsSid })
+            acl.AddAccessRule(new FileSystemAccessRule(
+                new SecurityIdentifier(who, null),
+                FileSystemRights.FullControl,
+                InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
+                PropagationFlags.None,
+                AccessControlType.Allow));
+        foreach (var s in allowedSids)
+        {
+            if (!TryNormalizeSid(s, out var normalized)) continue;
+            acl.AddAccessRule(new FileSystemAccessRule(
+                new SecurityIdentifier(normalized),
+                FileSystemRights.ReadAndExecute,
+                InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
+                PropagationFlags.None,
+                AccessControlType.Allow));
+        }
+        return acl;
+    }
+
+    static void SecureData(IEnumerable<string> allowedSids)
     {
         AssertDataDirTrusted();
         Directory.CreateDirectory(Paths.Data);
@@ -1193,7 +1291,7 @@ static partial class Setup
             acl.AddAccessRule(new FileSystemAccessRule(new SecurityIdentifier(who, null), FileSystemRights.FullControl, InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit, PropagationFlags.None, AccessControlType.Allow));
         new DirectoryInfo(Paths.Data).SetAccessControl(acl);
         foreach (var d in new[] { "tmp", "clones", "images", "logs" }) Directory.CreateDirectory(Path.Combine(Paths.Data, d));
-        Run(SysExe("icacls.exe"), $"\"{Path.Combine(Paths.Data, "logs")}\" /grant *{sid}:(OI)(CI)RX");
+        new DirectoryInfo(Path.Combine(Paths.Data, "logs")).SetAccessControl(BuildLogsDirectorySecurity(allowedSids));
     }
 
     static string? FindLink(string dir)

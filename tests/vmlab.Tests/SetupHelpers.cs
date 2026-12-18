@@ -1,5 +1,7 @@
 using System.Diagnostics;
 using System.Runtime.InteropServices;
+using System.Security.AccessControl;
+using System.Security.Principal;
 using Xunit;
 
 namespace Vmlab.Tests;
@@ -785,5 +787,131 @@ public class SetupHelpers
             Directory.Delete(rootJunction, false);
         }
         finally { try { Directory.Delete(tmp, true); } catch { } }
+    }
+
+    [Fact]
+    public void ResolveTargetSidPrefersExplicitUserOverImplicitUserSidAndCurrentUser()
+    {
+        const string callerSid = "S-1-5-21-100-200-300-1001";
+        const string currentSid = "S-1-5-21-100-200-300-500";
+        const string targetSid = "S-1-5-21-100-200-300-1002";
+
+        // Explicit --user always wins even when UAC elevation also supplied --user-sid.
+        string? translated = null;
+        var resolvedBoth = Setup.ResolveTargetSid(
+            @"CONTOSO\bob",
+            callerSid,
+            account => { translated = account; return targetSid; },
+            () => currentSid);
+        Assert.Equal(targetSid, resolvedBoth);
+        Assert.Equal(@"CONTOSO\bob", translated);
+
+        // Explicit --user without --user-sid translates the account.
+        var resolvedUserOnly = Setup.ResolveTargetSid(
+            @"CONTOSO\bob",
+            null,
+            _ => targetSid,
+            () => currentSid);
+        Assert.Equal(targetSid, resolvedUserOnly);
+
+        // Implicit --user-sid (no --user) keeps and canonicalizes the original non-admin caller SID.
+        var resolvedUserSidOnly = Setup.ResolveTargetSid(
+            null,
+            $" {callerSid.ToLowerInvariant()} ",
+            _ => throw new InvalidOperationException("should not translate"),
+            () => currentSid);
+        Assert.Equal(callerSid, resolvedUserSidOnly);
+
+        // Invalid --user-sid throws ArgumentException instead of entering config.json.
+        foreach (var badSid in new[] { "not-a-sid", "", "   ", "S-1-5-evil" })
+        {
+            var ex = Assert.Throws<ArgumentException>(() => Setup.ResolveTargetSid(
+                null,
+                badSid,
+                _ => throw new InvalidOperationException("should not translate"),
+                () => currentSid));
+            Assert.Contains("--user-sid", ex.Message);
+        }
+
+        // Neither --user nor --user-sid falls back to the current elevated user.
+        var resolvedCurrent = Setup.ResolveTargetSid(
+            null,
+            null,
+            _ => throw new InvalidOperationException("should not translate"),
+            () => currentSid);
+        Assert.Equal(currentSid, resolvedCurrent);
+    }
+
+    [Fact]
+    public void BuildLogsDirectorySecurityGrantsSystemAdminsFullControlAndAllowedSidsReadExecute()
+    {
+        const string alice = "S-1-5-21-100-200-300-1001";
+        const string bob = "S-1-5-21-100-200-300-1002";
+
+        var acl = Setup.BuildLogsDirectorySecurity([alice, "not-a-sid", $" {bob.ToLowerInvariant()} "]);
+        Assert.True(acl.AreAccessRulesProtected);
+        Assert.Equal(
+            new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null),
+            acl.GetOwner(typeof(SecurityIdentifier)));
+
+        var rules = acl.GetAccessRules(includeExplicit: true, includeInherited: false, typeof(SecurityIdentifier))
+            .Cast<FileSystemAccessRule>()
+            .ToArray();
+
+        Assert.Equal(4, rules.Length);
+        const InheritanceFlags oiCi = InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit;
+
+        Assert.Contains(rules, r =>
+            r.IdentityReference.Value == "S-1-5-18"
+            && r.FileSystemRights == FileSystemRights.FullControl
+            && r.InheritanceFlags == oiCi
+            && r.AccessControlType == AccessControlType.Allow);
+        Assert.Contains(rules, r =>
+            r.IdentityReference.Value == "S-1-5-32-544"
+            && r.FileSystemRights == FileSystemRights.FullControl
+            && r.InheritanceFlags == oiCi
+            && r.AccessControlType == AccessControlType.Allow);
+        Assert.Contains(rules, r =>
+            r.IdentityReference.Value == alice
+            && r.FileSystemRights == (FileSystemRights.ReadAndExecute | FileSystemRights.Synchronize)
+            && r.InheritanceFlags == oiCi
+            && r.AccessControlType == AccessControlType.Allow);
+        Assert.Contains(rules, r =>
+            r.IdentityReference.Value == bob
+            && r.FileSystemRights == (FileSystemRights.ReadAndExecute | FileSystemRights.Synchronize)
+            && r.InheritanceFlags == oiCi
+            && r.AccessControlType == AccessControlType.Allow);
+    }
+
+    [Fact]
+    public void MergeAllowedSidsPreservesEarlierUsersAndDeduplicates()
+    {
+        const string alice = "S-1-5-21-100-200-300-1001";
+        const string bob = "S-1-5-21-100-200-300-1002";
+
+        Assert.Equal([alice], Setup.MergeAllowedSids(null, alice));
+        Assert.Equal([alice, bob], Setup.MergeAllowedSids([alice], bob));
+        Assert.Equal([alice, bob], Setup.MergeAllowedSids([alice, bob, "  "], alice.ToLowerInvariant()));
+
+        Assert.True(Setup.TryNormalizeSid($" {alice} ", out var normalized));
+        Assert.Equal(alice, normalized);
+        Assert.False(Setup.TryNormalizeSid("not-a-sid", out _));
+        Assert.False(Setup.TryNormalizeSid("", out _));
+    }
+
+    [Fact]
+    public void AccessEnabledMessagePrefersResolvedNameThenRequestedUserThenSid()
+    {
+        const string sid = "S-1-5-21-100-200-300-1001";
+
+        Assert.Equal(
+            @"Non-admin access is enabled for MYPC\alice.",
+            Setup.AccessEnabledMessage(sid, "alice", _ => @"MYPC\alice"));
+        Assert.Equal(
+            @"Non-admin access is enabled for CONTOSO\bob.",
+            Setup.AccessEnabledMessage(sid, @"CONTOSO\bob", _ => null));
+        Assert.Equal(
+            $"Non-admin access is enabled for {sid}.",
+            Setup.AccessEnabledMessage(sid, null, _ => throw new InvalidOperationException("offline")));
     }
 }

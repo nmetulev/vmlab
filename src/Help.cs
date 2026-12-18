@@ -343,6 +343,20 @@ static class Help
               vmlab list
             """),
 
+        new("Images & setup", "doctor", "Check CLI, account, Hyper-V, service, pipe, and recent logs", (_, _) => """
+            Check CLI, account, Hyper-V, service, pipe access, and recent logs.
+
+            Usage:
+              vmlab doctor
+
+            Options:
+              (none)   Takes no options (read-only, no admin required)
+
+            Examples:
+              vmlab doctor
+              vmlab status
+            """),
+
         new("Images & setup", "setup", "Install or update vmlab, configure standby or users (as admin)", (setupExe, isArm64) => $"""
             Install or update vmlab, start the service, or configure standby/users.
 
@@ -498,11 +512,13 @@ static class Help
         if (args.Length == 0 || Program.IsHelpFlag(args[0])) return Root(processPath, osArch);
         var first = args[0].ToLowerInvariant();
         if (first is "version" or "--version") return Root(processPath, osArch);
+        if (first == "--doctor") return ForCommand("doctor", processPath, osArch)!;
         if (first == "help")
         {
             if (args.Length < 2 || Program.IsHelpFlag(args[1]) || args[1].ToLowerInvariant() is "help" or "version" or "--version")
                 return Root(processPath, osArch);
-            return ForCommand(args[1], processPath, osArch)
+            var target = args[1].Equals("--doctor", StringComparison.OrdinalIgnoreCase) ? "doctor" : args[1];
+            return ForCommand(target, processPath, osArch)
                 ?? throw new ArgumentException(UnknownCommandMessage(args[1]));
         }
         return ForCommand(first, processPath, osArch)

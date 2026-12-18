@@ -162,14 +162,31 @@ public class ErrorMessages
     public void AccessDeniedIncludesCallerIdentityQuotesSpacesAndRejectsShellMetacharacters()
     {
         var simple = Errors.AccessDenied(@"CONTOSO\alice");
-        Assert.Contains("you are not allowed to use vmlab on this PC", simple);
-        Assert.Contains(@"  vmlab setup --user CONTOSO\alice", simple);
+        Assert.Equal(
+            "your account (CONTOSO\\alice) does not have non-admin access to the vmlab service yet.\n"
+            + "Run setup once to grant access (asks for admin permission):\n"
+            + "  vmlab setup\n"
+            + "If a different administrator account sets up this PC, run:\n"
+            + @"  vmlab setup --user CONTOSO\alice",
+            simple);
+        Assert.DoesNotContain("not allowed", simple);
 
         var spaced = Errors.AccessDenied(@"CONTOSO\Ada Lovelace");
+        Assert.Contains("your account (\"CONTOSO\\Ada Lovelace\") does not have non-admin access to the vmlab service yet.", spaced);
+        Assert.Contains("  vmlab setup", spaced);
         Assert.Contains("  vmlab setup --user \"CONTOSO\\Ada Lovelace\"", spaced);
 
-        var fallback = Errors.AccessDenied(null);
-        Assert.Contains(@"  vmlab setup --user <DOMAIN\name>", fallback);
+        foreach (var missing in new string?[] { null, "", "   " })
+        {
+            var fallback = Errors.AccessDenied(missing);
+            Assert.Equal(
+                "your Windows account does not have non-admin access to the vmlab service yet.\n"
+                + "Run setup once to grant access (asks for admin permission):\n"
+                + "  vmlab setup\n"
+                + "If a different administrator account sets up this PC, run:\n"
+                + @"  vmlab setup --user <DOMAIN\name>",
+                fallback);
+        }
 
         foreach (var unsafeName in new[]
         {
@@ -182,6 +199,7 @@ public class ErrorMessages
         })
         {
             var msg = Errors.AccessDenied(unsafeName);
+            Assert.Contains("your Windows account does not have non-admin access to the vmlab service yet.", msg);
             Assert.Contains(@"  vmlab setup --user <DOMAIN\name>", msg);
             Assert.DoesNotContain(unsafeName, msg);
         }

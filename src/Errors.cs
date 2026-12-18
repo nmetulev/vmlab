@@ -124,12 +124,29 @@ static partial class Errors
         return ulong.TryParse(part[i..], NumberStyles.None, CultureInfo.InvariantCulture, out number);
     }
 
+    internal static string? FormatSafeUser(string? currentUser)
+    {
+        if (string.IsNullOrWhiteSpace(currentUser) || !SafeUserRx().IsMatch(currentUser))
+            return null;
+        return currentUser.Contains(' ') ? $"\"{currentUser}\"" : currentUser;
+    }
+
     public static string AccessDenied(string? currentUser)
     {
-        var userArg = string.IsNullOrWhiteSpace(currentUser) || !SafeUserRx().IsMatch(currentUser)
-            ? @"<DOMAIN\name>"
-            : currentUser.Contains(' ') ? $"\"{currentUser}\"" : currentUser;
-        return $"you are not allowed to use vmlab on this PC. Ask an administrator to run:\n  vmlab setup --user {userArg}";
+        var userArg = FormatSafeUser(currentUser);
+        if (userArg is not null)
+        {
+            return $"your account ({userArg}) does not have non-admin access to the vmlab service yet.\n"
+                + "Run setup once to grant access (asks for admin permission):\n"
+                + "  vmlab setup\n"
+                + "If a different administrator account sets up this PC, run:\n"
+                + $"  vmlab setup --user {userArg}";
+        }
+        return "your Windows account does not have non-admin access to the vmlab service yet.\n"
+            + "Run setup once to grant access (asks for admin permission):\n"
+            + "  vmlab setup\n"
+            + "If a different administrator account sets up this PC, run:\n"
+            + @"  vmlab setup --user <DOMAIN\name>";
     }
 
     public static string NoBaseImages(bool isArm64) =>

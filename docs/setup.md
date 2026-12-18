@@ -115,6 +115,7 @@ Each user sees and controls only their own VMs. Elevated administrators can mana
 On shared multi-user PCs:
 - Creating or replacing the machine-wide default image, changing the default (`vmlab image default`), and using `--provision` or `--source` require an elevated administrator terminal.
 - Non-admin users can still build their own named `--eval` images, and cannot overwrite another user's base image or use `--force` to delete another user's VMs.
+- All allowed users on a shared PC have read access to `C:\ProgramData\vmlab\logs\service.log` (which records service requests and outcomes, without VM output or secrets), and `vmlab doctor` prints its recent entries.
 - The MSIX package installs **per user** when installed via App Installer. On a shared PC, each added user should install `vmlab-x64.msix` (or `vmlab-arm64.msix`), run `C:\Program Files\vmlab\vmlab.exe`, or have an administrator provision the package machine-wide with `Add-AppxProvisionedPackage`.
 
 ## Standby pool (`--standby`)
@@ -144,6 +145,16 @@ Standby defaults to **on** on single-user PCs and **off** on multi-user/shared h
 - **Resource protection:** VMs default to 4 cores and 4 GB max Dynamic Memory (1 GB min, 2 GB startup, 20% buffer). `vmlab new` refuses to create a VM when host memory or disk space runs low.
 
 For architectural details, see [docs/architecture.md](architecture.md).
+
+## Troubleshooting (`vmlab doctor`)
+
+Run `vmlab doctor` (or `vmlab --doctor`) to inspect your installation without administrator rights:
+
+```powershell
+vmlab doctor
+```
+
+It prints a read-only summary of the active CLI binary and `PATH` resolution, your Windows account and `Hyper-V Administrators` membership, the `vmms` and `vmlab` service states, a named-pipe `ping` check, the last 10 lines of `C:\ProgramData\vmlab\logs\service.log` (if readable), and a suggested next step when something needs attention. On shared PCs, all allowed users can read `C:\ProgramData\vmlab\logs\service.log`, so `vmlab doctor` includes those recent service log lines.
 
 ## Uninstall
 
