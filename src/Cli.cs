@@ -1,13 +1,16 @@
 using System.Diagnostics;
 using System.Globalization;
 using System.Runtime.InteropServices;
+using System.Security.AccessControl;
 using System.Security.Principal;
+using System.Text;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
+using Microsoft.Win32.SafeHandles;
 
 namespace Vmlab;
 
-static class Cli
+static partial class Cli
 {
     public static async Task<int> Run(string[] a)
     {
@@ -301,21 +304,57 @@ static class Cli
             RecentLogLines: logLines);
     }
 
-    static async Task<PipeProbeResult> ProbePipeAsync(string cliVersion, int connectTimeoutMs)
+    internal static async Task<PipeProbeResult> ProbePipeAsync(string cliVersion, int connectTimeoutMs)
     {
         var (kind, res, err) = await Client.TryPingAsync(connectTimeoutMs);
-        if (kind == Client.PipePingKind.Ok && res is not null)
+        return ParsePingProbe(kind, res, err, cliVersion);
+    }
+
+    internal static PipeProbeResult ParsePingProbe(Client.PipePingKind kind, JsonObject? res, string? err, string cliVersion)
+    {
+        if (kind == Client.PipePingKind.Ok)
         {
-            var rawVersion = res["version"]?.GetValue<string>();
-            var svcVersion = string.IsNullOrWhiteSpace(rawVersion) ? "unknown" : rawVersion;
-            var defaultImage = res["defaultImage"]?.GetValue<string>();
-            int imageCount = res["images"]?.AsArray().Count ?? 0;
-            bool? standby = res["standbyEnabled"]?.GetValue<bool>();
+            if (res is null)
+                return new PipeProbeResult(PipeProbeStatus.Error, Detail: "empty ping response");
+
+            string svcVersion = "unknown";
+            if (res.TryGetPropertyValue("version", out var verNode) && verNode is not null)
+            {
+                if (verNode is not JsonValue vv || !vv.TryGetValue<string>(out var rawVer))
+                    return new PipeProbeResult(PipeProbeStatus.Error, Detail: "unexpected ping payload: 'version' is not a string");
+                if (!string.IsNullOrWhiteSpace(rawVer))
+                    svcVersion = rawVer;
+            }
+
+            string? defaultImage = null;
+            if (res.TryGetPropertyValue("defaultImage", out var defNode) && defNode is not null)
+            {
+                if (defNode is not JsonValue dv || !dv.TryGetValue<string>(out defaultImage))
+                    return new PipeProbeResult(PipeProbeStatus.Error, Detail: "unexpected ping payload: 'defaultImage' is not a string");
+            }
+
+            int imageCount = 0;
+            if (res.TryGetPropertyValue("images", out var imgNode) && imgNode is not null)
+            {
+                if (imgNode is not JsonArray arr)
+                    return new PipeProbeResult(PipeProbeStatus.Error, Detail: "unexpected ping payload: 'images' is not an array");
+                imageCount = arr.Count;
+            }
+
+            bool? standby = null;
+            if (res.TryGetPropertyValue("standbyEnabled", out var sbNode) && sbNode is not null)
+            {
+                if (sbNode is not JsonValue sv || !sv.TryGetValue<bool>(out var sbVal))
+                    return new PipeProbeResult(PipeProbeStatus.Error, Detail: "unexpected ping payload: 'standbyEnabled' is not a boolean");
+                standby = sbVal;
+            }
+
             var status = string.Equals(svcVersion, cliVersion, StringComparison.Ordinal)
                 ? PipeProbeStatus.Ok
                 : PipeProbeStatus.VersionMismatch;
             return new PipeProbeResult(status, svcVersion, defaultImage, imageCount, standby);
         }
+
         return kind switch
         {
             Client.PipePingKind.AccessDenied => new PipeProbeResult(PipeProbeStatus.AccessDenied),
@@ -359,29 +398,181 @@ static class Cli
         }
     }
 
-    internal static (LogReadStatus Status, string[] Lines) ReadRecentLogLines(string logPath, int maxLines = 10)
+    const uint LogGenericRead = 0x80000000;
+    const uint LogFileShareAll = 0x00000007;
+    const uint LogOpenExisting = 3;
+    const uint LogFileFlagOpenReparsePoint = 0x00200000;
+    const uint LogFileAttributeDirectory = 0x00000010;
+    const uint LogFileAttributeReparsePoint = 0x00000400;
+    const uint LogInvalidFileAttributes = 0xFFFFFFFF;
+    const uint LogFileTypeDisk = 1;
+    const uint LogVolumeNameDos = 0;
+    const int LogSeFileObject = 1;
+    const uint LogOwnerSecurityInformation = 0x00000001;
+
+    [StructLayout(LayoutKind.Sequential, Pack = 4)]
+    struct LogHandleFileInfo
+    {
+        public uint FileAttributes;
+        public ulong CreationTime, LastAccessTime, LastWriteTime;
+        public uint VolumeSerialNumber, FileSizeHigh, FileSizeLow, NumberOfLinks, FileIndexHigh, FileIndexLow;
+    }
+
+    static bool IsTrustedLogOwner(string? ownerSid) =>
+        ownerSid is "S-1-5-18" or "S-1-5-32-544" or "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464";
+
+    static string? GetHandleOwnerSid(SafeFileHandle handle)
+    {
+        if (GetSecurityInfo(handle, LogSeFileObject, LogOwnerSecurityInformation, out var ownerSidPtr, out _, out _, out _, out var sdPtr) != 0)
+            return null;
+        try
+        {
+            return ownerSidPtr != 0 ? new SecurityIdentifier(ownerSidPtr).Value : null;
+        }
+        catch
+        {
+            return null;
+        }
+        finally
+        {
+            if (sdPtr != 0) LocalFree(sdPtr);
+        }
+    }
+
+    static string? GetLogFinalPath(SafeFileHandle handle)
+    {
+        var buf = new char[512];
+        uint n = GetFinalPathNameByHandleW(handle, buf, (uint)buf.Length, LogVolumeNameDos);
+        if (n >= buf.Length)
+        {
+            buf = new char[n + 1];
+            n = GetFinalPathNameByHandleW(handle, buf, (uint)buf.Length, LogVolumeNameDos);
+        }
+        if (n == 0 || n >= buf.Length) return null;
+        var s = new string(buf, 0, (int)n);
+        return s.StartsWith(@"\\?\", StringComparison.Ordinal) ? s[4..] : s;
+    }
+
+    static string GetLogLongPath(string path)
+    {
+        var buf = new char[512];
+        uint n = GetLongPathNameW(path, buf, (uint)buf.Length);
+        if (n >= buf.Length)
+        {
+            buf = new char[n + 1];
+            n = GetLongPathNameW(path, buf, (uint)buf.Length);
+        }
+        return n > 0 && n < buf.Length ? new string(buf, 0, (int)n) : path;
+    }
+
+    internal static (LogReadStatus Status, string[] Lines) ReadRecentLogLines(
+        string logPath,
+        int maxLines = 10,
+        bool requireTrustedOwner = true)
     {
         try
         {
-            using var fs = new FileStream(logPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-            const int tailBytes = 65536;
-            bool skippedPartial = false;
-            if (fs.Length > tailBytes)
+            var fullLogPath = Path.GetFullPath(logPath);
+            var logsDir = Path.GetDirectoryName(fullLogPath);
+            if (string.IsNullOrWhiteSpace(logsDir))
+                return (LogReadStatus.NotReadable, []);
+
+            // Check parent data directory for reparse points when its attributes are readable (non-admin callers
+            // lack READ_CONTROL on C:\ProgramData\vmlab, so skip only if attributes cannot be read).
+            var dataDir = Path.GetDirectoryName(logsDir);
+            if (!string.IsNullOrWhiteSpace(dataDir))
             {
-                fs.Seek(-tailBytes, SeekOrigin.End);
-                skippedPartial = true;
+                var dataAttrs = GetFileAttributesW(dataDir);
+                if (dataAttrs == LogInvalidFileAttributes)
+                {
+                    int dataErr = Marshal.GetLastWin32Error();
+                    if (dataErr is 2 or 3)
+                        return (LogReadStatus.NotFound, []);
+                }
+                else if ((dataAttrs & LogFileAttributeReparsePoint) != 0)
+                {
+                    return (LogReadStatus.NotReadable, []);
+                }
             }
-            using var sr = new StreamReader(fs, System.Text.Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
-            if (skippedPartial)
-                _ = sr.ReadLine();
-            var queue = new Queue<string>(maxLines + 1);
-            while (sr.ReadLine() is { } line)
+
+            var logsAttrs = GetFileAttributesW(logsDir);
+            if (logsAttrs == LogInvalidFileAttributes)
             {
-                if (string.IsNullOrWhiteSpace(line)) continue;
-                if (queue.Count == maxLines) queue.Dequeue();
-                queue.Enqueue(OutputSanitizer.SanitizeSingleLine(line));
+                int logsErr = Marshal.GetLastWin32Error();
+                return (logsErr is 2 or 3 ? LogReadStatus.NotFound : LogReadStatus.NotReadable, []);
             }
-            return (LogReadStatus.Ok, queue.ToArray());
+            if ((logsAttrs & LogFileAttributeReparsePoint) != 0 || (logsAttrs & LogFileAttributeDirectory) == 0)
+                return (LogReadStatus.NotReadable, []);
+
+            if (requireTrustedOwner)
+            {
+                var dirOwner = new DirectoryInfo(logsDir)
+                    .GetAccessControl(AccessControlSections.Owner)
+                    .GetOwner(typeof(SecurityIdentifier))?.Value;
+                if (!IsTrustedLogOwner(dirOwner))
+                    return (LogReadStatus.NotReadable, []);
+            }
+
+            var handle = CreateFileW(
+                fullLogPath,
+                LogGenericRead,
+                LogFileShareAll,
+                0,
+                LogOpenExisting,
+                LogFileFlagOpenReparsePoint,
+                0);
+            if (handle.IsInvalid)
+            {
+                int err = Marshal.GetLastWin32Error();
+                handle.Dispose();
+                return (err is 2 or 3 ? LogReadStatus.NotFound : LogReadStatus.NotReadable, []);
+            }
+
+            FileStream? fs = null;
+            try
+            {
+                if (GetFileType(handle) != LogFileTypeDisk)
+                    return (LogReadStatus.NotReadable, []);
+                if (!GetFileInformationByHandle(handle, out var info)
+                    || (info.FileAttributes & (LogFileAttributeDirectory | LogFileAttributeReparsePoint)) != 0)
+                    return (LogReadStatus.NotReadable, []);
+
+                var finalPath = GetLogFinalPath(handle);
+                var expectedDir = GetLogLongPath(logsDir).TrimEnd('\\');
+                var finalDir = finalPath is not null ? Path.GetDirectoryName(finalPath)?.TrimEnd('\\') : null;
+                if (finalPath is null
+                    || !string.Equals(finalDir, expectedDir, StringComparison.OrdinalIgnoreCase)
+                    || !string.Equals(Path.GetFileName(finalPath), Path.GetFileName(fullLogPath), StringComparison.OrdinalIgnoreCase))
+                    return (LogReadStatus.NotReadable, []);
+
+                if (requireTrustedOwner && !IsTrustedLogOwner(GetHandleOwnerSid(handle)))
+                    return (LogReadStatus.NotReadable, []);
+
+                fs = new FileStream(handle, FileAccess.Read);
+                const int tailBytes = 65536;
+                bool skippedPartial = false;
+                if (fs.Length > tailBytes)
+                {
+                    fs.Seek(-tailBytes, SeekOrigin.End);
+                    skippedPartial = true;
+                }
+                using var sr = new StreamReader(fs, Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
+                if (skippedPartial)
+                    _ = sr.ReadLine();
+                var queue = new Queue<string>(maxLines + 1);
+                while (sr.ReadLine() is { } line)
+                {
+                    if (string.IsNullOrWhiteSpace(line)) continue;
+                    if (queue.Count == maxLines) queue.Dequeue();
+                    queue.Enqueue(OutputSanitizer.SanitizeSingleLine(line));
+                }
+                return (LogReadStatus.Ok, queue.ToArray());
+            }
+            finally
+            {
+                if (fs is not null) fs.Dispose();
+                else handle.Dispose();
+            }
         }
         catch (UnauthorizedAccessException)
         {
@@ -396,6 +587,35 @@ static class Cli
             return (LogReadStatus.NotReadable, []);
         }
     }
+
+    [LibraryImport("kernel32.dll", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
+    private static partial uint GetFileAttributesW(string lpFileName);
+
+    [LibraryImport("kernel32.dll", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
+    private static partial SafeFileHandle CreateFileW(
+        string lpFileName, uint dwDesiredAccess, uint dwShareMode, nint lpSecurityAttributes,
+        uint dwCreationDisposition, uint dwFlagsAndAttributes, nint hTemplateFile);
+
+    [LibraryImport("kernel32.dll", SetLastError = true)]
+    private static partial uint GetFileType(SafeFileHandle hFile);
+
+    [LibraryImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool GetFileInformationByHandle(SafeFileHandle hFile, out LogHandleFileInfo lpFileInformation);
+
+    [LibraryImport("kernel32.dll", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
+    private static partial uint GetFinalPathNameByHandleW(SafeFileHandle hFile, [Out] char[] lpszFilePath, uint cchFilePath, uint dwFlags);
+
+    [LibraryImport("kernel32.dll", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
+    private static partial uint GetLongPathNameW(string lpszShortPath, [Out] char[] lpszLongPath, uint cchBuffer);
+
+    [LibraryImport("advapi32.dll")]
+    private static partial uint GetSecurityInfo(
+        SafeFileHandle handle, int objectType, uint securityInfo,
+        out nint ppsidOwner, out nint ppsidGroup, out nint ppDacl, out nint ppSacl, out nint ppSecurityDescriptor);
+
+    [LibraryImport("kernel32.dll")]
+    private static partial nint LocalFree(nint hMem);
 
     internal static string FormatDoctor(DoctorReport report, Architecture? osArch = null)
     {
@@ -455,6 +675,8 @@ static class Cli
         };
         if (pathShadowed)
             lines.Add($"  Warning: 'vmlab' on PATH points to {OutputSanitizer.SanitizeSingleLine(report.PathResolvedExe!)}");
+        else if (string.IsNullOrWhiteSpace(report.PathResolvedExe) && report.Pipe.Status == PipeProbeStatus.Ok)
+            lines.Add("  Note: 'vmlab' was not found on PATH in this terminal. Open a new terminal or add its folder to PATH.");
         lines.Add($"Account:  {user} ({sid}), {role}, Hyper-V Administrators: {hvAdmin}");
         lines.Add($"Hyper-V:  {FormatState(report.VmmsState)}");
         lines.Add($"Service:  {svcState}, binary: {installedExe} ({binState})");
@@ -488,13 +710,26 @@ static class Cli
         return string.Join(Environment.NewLine, lines);
     }
 
+    static string DoctorSetupExe(DoctorReport report, bool pathShadowed)
+    {
+        if (!pathShadowed)
+            return Help.SetupExecutable(report.ProcessPath);
+        if (report.IsPackaged)
+            return @"& ""$env:LOCALAPPDATA\Microsoft\WindowsApps\vmlab.exe""";
+        if (!string.IsNullOrWhiteSpace(report.ProcessPath))
+            return $"& \"{OutputSanitizer.SanitizeSingleLine(report.ProcessPath)}\"";
+        return Help.SetupExecutable(report.ProcessPath);
+    }
+
     static string? DoctorNextStep(DoctorReport report, bool pathShadowed, Architecture? osArch)
     {
-        var exe = Help.SetupExecutable(report.ProcessPath);
+        var exe = DoctorSetupExe(report, pathShadowed);
         if (report.VmmsState == Client.ServiceState.NotInstalled)
             return $"Hyper-V is not installed. Run '{exe} setup' (asks for admin permission) to enable Hyper-V and install vmlab.";
-        if (report.VmmsState != Client.ServiceState.Running)
-            return $"Hyper-V (vmms) is not running. Start it as administrator ('net start vmms') or run '{exe} setup'.";
+        if (report.VmmsState == Client.ServiceState.Stopped)
+            return $"Hyper-V (vmms) is stopped. Start it as administrator ('net start vmms') or run '{exe} setup'.";
+        if (report.VmmsState is Client.ServiceState.StartPending or Client.ServiceState.StopPending)
+            return "Wait a few seconds for Hyper-V (vmms) to finish changing state, then run 'vmlab doctor' again.";
         if (report.ServiceState == Client.ServiceState.NotInstalled)
             return $"Install the vmlab service once (asks for admin permission): {exe} setup";
         if (report.ServiceState == Client.ServiceState.Stopped)
@@ -521,7 +756,15 @@ static class Cli
                 return $"Restart the vmlab service as administrator ('net stop vmlab' then 'net start vmlab') or run '{exe} setup'.";
             case PipeProbeStatus.Ok:
                 if (pathShadowed)
-                    return $"'vmlab' on PATH points to {OutputSanitizer.SanitizeSingleLine(report.PathResolvedExe!)}. Open a new terminal or update PATH so 'vmlab' points to {OutputSanitizer.SanitizeSingleLine(report.ProcessPath!)}.";
+                {
+                    var shadowExe = OutputSanitizer.SanitizeSingleLine(report.PathResolvedExe!);
+                    if (report.IsPackaged)
+                    {
+                        var shadowDir = OutputSanitizer.SanitizeSingleLine(Path.GetDirectoryName(report.PathResolvedExe) ?? report.PathResolvedExe!);
+                        return $"'vmlab' on PATH points to {shadowExe}. Open a new terminal or remove '{shadowDir}' from PATH so the WindowsApps alias takes precedence.";
+                    }
+                    return $"'vmlab' on PATH points to {shadowExe}. Run '{exe} setup' to update the installed binary or open a new terminal.";
+                }
                 if (report.Pipe.ImageCount == 0)
                     return Help.IsArm64(report.ProcessPath, osArch)
                         ? "Create your first base image in an Administrator terminal: vmlab image add --source <windows-arm64.iso>"

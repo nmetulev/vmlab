@@ -26,7 +26,6 @@ static partial class Program
                 "mcp" => await Mcp.Run(args[1..]),
                 "help" or "-h" or "--help" or "/?" => Print(Help.ForArgs(args)),
                 "--version" or "version" => Print($"vmlab {Version}"),
-                "--doctor" => await Cli.RunDoctor(args),
                 _ => await Cli.Run(args),
             };
         }

@@ -1,5 +1,7 @@
 using System.Diagnostics;
 using System.Runtime.InteropServices;
+using System.Security.AccessControl;
+using System.Security.Principal;
 using Xunit;
 
 namespace Vmlab.Tests;
@@ -812,13 +814,24 @@ public class SetupHelpers
             () => currentSid);
         Assert.Equal(targetSid, resolvedUserOnly);
 
-        // Implicit --user-sid (no --user) keeps the original non-admin caller SID.
+        // Implicit --user-sid (no --user) keeps and canonicalizes the original non-admin caller SID.
         var resolvedUserSidOnly = Setup.ResolveTargetSid(
             null,
-            callerSid,
+            $" {callerSid.ToLowerInvariant()} ",
             _ => throw new InvalidOperationException("should not translate"),
             () => currentSid);
         Assert.Equal(callerSid, resolvedUserSidOnly);
+
+        // Invalid --user-sid throws ArgumentException instead of entering config.json.
+        foreach (var badSid in new[] { "not-a-sid", "", "   ", "S-1-5-evil" })
+        {
+            var ex = Assert.Throws<ArgumentException>(() => Setup.ResolveTargetSid(
+                null,
+                badSid,
+                _ => throw new InvalidOperationException("should not translate"),
+                () => currentSid));
+            Assert.Contains("--user-sid", ex.Message);
+        }
 
         // Neither --user nor --user-sid falls back to the current elevated user.
         var resolvedCurrent = Setup.ResolveTargetSid(
@@ -827,6 +840,47 @@ public class SetupHelpers
             _ => throw new InvalidOperationException("should not translate"),
             () => currentSid);
         Assert.Equal(currentSid, resolvedCurrent);
+    }
+
+    [Fact]
+    public void BuildLogsDirectorySecurityGrantsSystemAdminsFullControlAndAllowedSidsReadExecute()
+    {
+        const string alice = "S-1-5-21-100-200-300-1001";
+        const string bob = "S-1-5-21-100-200-300-1002";
+
+        var acl = Setup.BuildLogsDirectorySecurity([alice, "not-a-sid", $" {bob.ToLowerInvariant()} "]);
+        Assert.True(acl.AreAccessRulesProtected);
+        Assert.Equal(
+            new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null),
+            acl.GetOwner(typeof(SecurityIdentifier)));
+
+        var rules = acl.GetAccessRules(includeExplicit: true, includeInherited: false, typeof(SecurityIdentifier))
+            .Cast<FileSystemAccessRule>()
+            .ToArray();
+
+        Assert.Equal(4, rules.Length);
+        const InheritanceFlags oiCi = InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit;
+
+        Assert.Contains(rules, r =>
+            r.IdentityReference.Value == "S-1-5-18"
+            && r.FileSystemRights == FileSystemRights.FullControl
+            && r.InheritanceFlags == oiCi
+            && r.AccessControlType == AccessControlType.Allow);
+        Assert.Contains(rules, r =>
+            r.IdentityReference.Value == "S-1-5-32-544"
+            && r.FileSystemRights == FileSystemRights.FullControl
+            && r.InheritanceFlags == oiCi
+            && r.AccessControlType == AccessControlType.Allow);
+        Assert.Contains(rules, r =>
+            r.IdentityReference.Value == alice
+            && r.FileSystemRights == (FileSystemRights.ReadAndExecute | FileSystemRights.Synchronize)
+            && r.InheritanceFlags == oiCi
+            && r.AccessControlType == AccessControlType.Allow);
+        Assert.Contains(rules, r =>
+            r.IdentityReference.Value == bob
+            && r.FileSystemRights == (FileSystemRights.ReadAndExecute | FileSystemRights.Synchronize)
+            && r.InheritanceFlags == oiCi
+            && r.AccessControlType == AccessControlType.Allow);
     }
 
     [Fact]

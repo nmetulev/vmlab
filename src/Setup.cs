@@ -243,10 +243,16 @@ static partial class Setup
         string? user,
         string? userSid,
         Func<string, string> translateAccount,
-        Func<string> getCurrentSid) =>
-        user is not null
-            ? translateAccount(user)
-            : userSid ?? getCurrentSid();
+        Func<string> getCurrentSid)
+    {
+        if (user is not null)
+            return translateAccount(user);
+        if (userSid is not null)
+            return TryNormalizeSid(userSid, out var normalized)
+                ? normalized
+                : throw new ArgumentException($"invalid SID '{userSid}' passed to --user-sid");
+        return getCurrentSid();
+    }
 
     internal static string[] MergeAllowedSids(IEnumerable<string>? existingSids, string targetSid)
     {
@@ -1248,6 +1254,31 @@ static partial class Setup
     // C:\ProgramData\vmlab holds the config (allowed users, VM password) and the scripts' inputs, so only SYSTEM and
     // Administrators may change it. Any user can create folders in ProgramData, so a folder someone else made first, or
     // one with links in it, is refused rather than adopted.
+    internal static DirectorySecurity BuildLogsDirectorySecurity(IEnumerable<string> allowedSids)
+    {
+        var acl = new DirectorySecurity();
+        acl.SetOwner(new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null));
+        acl.SetAccessRuleProtection(true, false);
+        foreach (var who in new[] { WellKnownSidType.LocalSystemSid, WellKnownSidType.BuiltinAdministratorsSid })
+            acl.AddAccessRule(new FileSystemAccessRule(
+                new SecurityIdentifier(who, null),
+                FileSystemRights.FullControl,
+                InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
+                PropagationFlags.None,
+                AccessControlType.Allow));
+        foreach (var s in allowedSids)
+        {
+            if (!TryNormalizeSid(s, out var normalized)) continue;
+            acl.AddAccessRule(new FileSystemAccessRule(
+                new SecurityIdentifier(normalized),
+                FileSystemRights.ReadAndExecute,
+                InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
+                PropagationFlags.None,
+                AccessControlType.Allow));
+        }
+        return acl;
+    }
+
     static void SecureData(IEnumerable<string> allowedSids)
     {
         AssertDataDirTrusted();
@@ -1260,12 +1291,7 @@ static partial class Setup
             acl.AddAccessRule(new FileSystemAccessRule(new SecurityIdentifier(who, null), FileSystemRights.FullControl, InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit, PropagationFlags.None, AccessControlType.Allow));
         new DirectoryInfo(Paths.Data).SetAccessControl(acl);
         foreach (var d in new[] { "tmp", "clones", "images", "logs" }) Directory.CreateDirectory(Path.Combine(Paths.Data, d));
-        var logsDir = Path.Combine(Paths.Data, "logs");
-        foreach (var s in allowedSids)
-        {
-            if (!TryNormalizeSid(s, out var normalized)) continue;
-            Run(SysExe("icacls.exe"), $"\"{logsDir}\" /grant *{normalized}:(OI)(CI)RX");
-        }
+        new DirectoryInfo(Path.Combine(Paths.Data, "logs")).SetAccessControl(BuildLogsDirectorySecurity(allowedSids));
     }
 
     static string? FindLink(string dir)

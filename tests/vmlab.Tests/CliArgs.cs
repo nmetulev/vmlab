@@ -1133,16 +1133,153 @@ public class CliHelpAndFormatting
         Assert.Contains("Next step: Open a new terminal or run the newer vmlab installation", olderCliOut);
 
         // 5. Shadowed PATH (running MSIX binary while old Program Files binary is first on PATH).
-        var shadowed = BaseReport() with
+        var shadowedMsixOk = BaseReport() with
         {
             ProcessPath = @"C:\Program Files\WindowsApps\nmetulev.vmlab_0.8.0.0_x64__abc\vmlab.exe",
             IsPackaged = true,
             PathResolvedExe = @"C:\Program Files\vmlab\vmlab.exe",
             PathResolvedTarget = null,
         };
-        var shadowedOut = Cli.FormatDoctor(shadowed);
-        Assert.Contains(@"Warning: 'vmlab' on PATH points to C:\Program Files\vmlab\vmlab.exe", shadowedOut);
-        Assert.Contains(@"Next step: 'vmlab' on PATH points to C:\Program Files\vmlab\vmlab.exe.", shadowedOut);
+        var shadowedMsixOut = Cli.FormatDoctor(shadowedMsixOk);
+        Assert.Contains(@"Warning: 'vmlab' on PATH points to C:\Program Files\vmlab\vmlab.exe", shadowedMsixOut);
+        Assert.Contains(@"remove 'C:\Program Files\vmlab' from PATH so the WindowsApps alias takes precedence", shadowedMsixOut);
+        Assert.DoesNotContain(@"WindowsApps\nmetulev.vmlab_0.8.0.0_x64__abc", shadowedMsixOut.Split("Next step:")[1]);
+
+        var shadowedStandaloneOk = BaseReport() with
+        {
+            ProcessPath = @"C:\Downloads\vmlab-x64.exe",
+            IsPackaged = false,
+            PathResolvedExe = @"C:\Program Files\vmlab\vmlab.exe",
+            PathResolvedTarget = null,
+        };
+        var shadowedStandaloneOut = Cli.FormatDoctor(shadowedStandaloneOk);
+        Assert.Contains(@"Run '& ""C:\Downloads\vmlab-x64.exe"" setup' to update the installed binary or open a new terminal.", shadowedStandaloneOut);
+
+        // 6. VersionMismatch + shadowed PATH uses explicit setup command (never bare 'vmlab setup').
+        var mismatchShadowedMsix = shadowedMsixOk with
+        {
+            CliVersion = "0.8.0",
+            Pipe = new Cli.PipeProbeResult(Cli.PipeProbeStatus.VersionMismatch, "0.7.0", "default", 1, false),
+        };
+        var mismatchMsixOut = Cli.FormatDoctor(mismatchShadowedMsix);
+        Assert.Contains(@"Next step: Update the vmlab service to match this CLI (asks for admin permission): & ""$env:LOCALAPPDATA\Microsoft\WindowsApps\vmlab.exe"" setup", mismatchMsixOut);
+        Assert.DoesNotContain(": vmlab setup", mismatchMsixOut);
+
+        var mismatchShadowedStandalone = shadowedStandaloneOk with
+        {
+            CliVersion = "0.8.0",
+            Pipe = new Cli.PipeProbeResult(Cli.PipeProbeStatus.VersionMismatch, "0.7.0", "default", 1, false),
+        };
+        var mismatchStandaloneOut = Cli.FormatDoctor(mismatchShadowedStandalone);
+        Assert.Contains(@"Next step: Update the vmlab service to match this CLI (asks for admin permission): & ""C:\Downloads\vmlab-x64.exe"" setup", mismatchStandaloneOut);
+        Assert.DoesNotContain(": vmlab setup", mismatchStandaloneOut);
+
+        // 7. Healthy install with vmlab missing from PATH prints a helpful Note under CLI.
+        var noPathHealthy = BaseReport() with { PathResolvedExe = null };
+        var noPathOut = Cli.FormatDoctor(noPathHealthy);
+        Assert.Contains("Note: 'vmlab' was not found on PATH in this terminal.", noPathOut);
+        Assert.DoesNotContain("Warning: 'vmlab' on PATH", noPathOut);
+
+        // 8. Additional Next step & log branches: unsafe/null username, VmmsState, ServiceState, 0 images x64/Arm64, Pipe error, empty log.
+        var unsafeDenied = BaseReport() with
+        {
+            UserName = @"CONTOSO\a&calc",
+            Pipe = new Cli.PipeProbeResult(Cli.PipeProbeStatus.AccessDenied),
+            LogStatus = Cli.LogReadStatus.Ok,
+            RecentLogLines = [],
+        };
+        var unsafeDeniedOut = Cli.FormatDoctor(unsafeDenied);
+        Assert.Contains("Recent log: (empty)", unsafeDeniedOut);
+        Assert.Contains(@"vmlab setup --user <DOMAIN\name>", unsafeDeniedOut);
+        Assert.DoesNotContain("a&calc", unsafeDeniedOut.Split("Next step:")[1]);
+
+        Assert.Contains("Hyper-V is not installed", Cli.FormatDoctor(BaseReport() with { VmmsState = Client.ServiceState.NotInstalled }));
+        Assert.Contains("net start vmms", Cli.FormatDoctor(BaseReport() with { VmmsState = Client.ServiceState.Stopped }));
+        Assert.Contains("Hyper-V (vmms) to finish changing state", Cli.FormatDoctor(BaseReport() with { VmmsState = Client.ServiceState.StartPending }));
+
+        // VmmsState.Unknown falls through to Service / Pipe checks rather than claiming Hyper-V is down.
+        var vmmsUnknown = Cli.FormatDoctor(BaseReport() with
+        {
+            VmmsState = Client.ServiceState.Unknown,
+            ServiceState = Client.ServiceState.Stopped,
+        });
+        Assert.Contains("Start the vmlab service as administrator ('net start vmlab')", vmmsUnknown);
+        Assert.DoesNotContain("net start vmms", vmmsUnknown);
+
+        Assert.Contains("vmlab service to finish changing state", Cli.FormatDoctor(BaseReport() with { ServiceState = Client.ServiceState.StartPending }));
+
+        var pipeErrOut = Cli.FormatDoctor(BaseReport() with
+        {
+            Pipe = new Cli.PipeProbeResult(Cli.PipeProbeStatus.Error, Detail: "unexpected pipe failure"),
+        });
+        Assert.Contains("Pipe:     error (unexpected pipe failure)", pipeErrOut);
+        Assert.Contains("Restart the vmlab service as administrator", pipeErrOut);
+
+        var zeroImages = BaseReport() with
+        {
+            Pipe = new Cli.PipeProbeResult(Cli.PipeProbeStatus.Ok, "0.8.0", "default", 0, true),
+        };
+        Assert.Contains("default image: none", Cli.FormatDoctor(zeroImages, Architecture.X64));
+        Assert.Contains("Next step: Create your first base image: vmlab image add --eval", Cli.FormatDoctor(zeroImages, Architecture.X64));
+        Assert.Contains("vmlab image add --source <windows-arm64.iso>", Cli.FormatDoctor(zeroImages, Architecture.Arm64));
+    }
+
+    [Fact]
+    public void ParsePingProbeHandlesValidMismatchMissingVersionMalformedFieldsAndErrors()
+    {
+        var ok = Cli.ParsePingProbe(
+            Client.PipePingKind.Ok,
+            new JsonObject
+            {
+                ["version"] = "0.8.0",
+                ["defaultImage"] = "default",
+                ["standbyEnabled"] = true,
+                ["images"] = new JsonArray(new JsonObject { ["name"] = "default" }),
+            },
+            null,
+            "0.8.0");
+        Assert.Equal(Cli.PipeProbeStatus.Ok, ok.Status);
+        Assert.Equal("0.8.0", ok.ServiceVersion);
+        Assert.Equal("default", ok.DefaultImage);
+        Assert.Equal(1, ok.ImageCount);
+        Assert.True(ok.StandbyEnabled);
+
+        var mismatch = Cli.ParsePingProbe(
+            Client.PipePingKind.Ok,
+            new JsonObject { ["version"] = "0.7.0", ["images"] = new JsonArray() },
+            null,
+            "0.8.0");
+        Assert.Equal(Cli.PipeProbeStatus.VersionMismatch, mismatch.Status);
+        Assert.Equal("0.7.0", mismatch.ServiceVersion);
+
+        // Missing or blank version defaults to "unknown" and triggers VersionMismatch.
+        foreach (var missingVer in new[] { new JsonObject(), new JsonObject { ["version"] = "   " } })
+        {
+            var r = Cli.ParsePingProbe(Client.PipePingKind.Ok, missingVer, null, "0.8.0");
+            Assert.Equal(Cli.PipeProbeStatus.VersionMismatch, r.Status);
+            Assert.Equal("unknown", r.ServiceVersion);
+        }
+
+        // Malformed JSON field types never throw and return PipeProbeStatus.Error.
+        foreach (var bad in new JsonObject?[]
+        {
+            null,
+            new JsonObject { ["version"] = 123 },
+            new JsonObject { ["version"] = "0.8.0", ["defaultImage"] = new JsonArray() },
+            new JsonObject { ["version"] = "0.8.0", ["images"] = new JsonObject() },
+            new JsonObject { ["version"] = "0.8.0", ["standbyEnabled"] = "yes" },
+        })
+        {
+            var r = Cli.ParsePingProbe(Client.PipePingKind.Ok, bad, null, "0.8.0");
+            Assert.Equal(Cli.PipeProbeStatus.Error, r.Status);
+            Assert.False(string.IsNullOrWhiteSpace(r.Detail));
+        }
+
+        Assert.Equal(Cli.PipeProbeStatus.AccessDenied, Cli.ParsePingProbe(Client.PipePingKind.AccessDenied, null, null, "0.8.0").Status);
+        Assert.Equal(Cli.PipeProbeStatus.NotReachable, Cli.ParsePingProbe(Client.PipePingKind.NotReachable, null, "timeout", "0.8.0").Status);
+        var err = Cli.ParsePingProbe(Client.PipePingKind.Error, null, "bad pipe", "0.8.0");
+        Assert.Equal(Cli.PipeProbeStatus.Error, err.Status);
+        Assert.Equal("bad pipe", err.Detail);
     }
 
     [Fact]
@@ -1164,21 +1301,75 @@ public class CliHelpAndFormatting
         Assert.Equal(@"C:\second\vmlab.exe", found);
         Assert.Null(Cli.FindExecutableOnPath(@"C:\missing", "vmlab.exe", _ => false));
 
-        // ReadRecentLogLines returns last 10 sanitized lines and reports NotFound for missing files.
+        // ReadRecentLogLines: missing file, blank-only file, sanitization, concurrent writer, >64 KB UTF-8 tail seek, and junction rejection.
         var tmp = Directory.CreateTempSubdirectory("vmlab-doc-log-").FullName;
         try
         {
-            var missing = Path.Combine(tmp, "missing.log");
-            Assert.Equal((Cli.LogReadStatus.NotFound, Array.Empty<string>()), Cli.ReadRecentLogLines(missing));
+            var dataDir = Path.Combine(tmp, "data");
+            var logsDir = Path.Combine(dataDir, "logs");
+            Directory.CreateDirectory(logsDir);
 
-            var logFile = Path.Combine(tmp, "service.log");
+            var missing = Path.Combine(logsDir, "missing.log");
+            Assert.Equal((Cli.LogReadStatus.NotFound, Array.Empty<string>()), Cli.ReadRecentLogLines(missing, requireTrustedOwner: false));
+
+            var blankFile = Path.Combine(logsDir, "blank.log");
+            File.WriteAllText(blankFile, "\r\n   \r\n\t\r\n");
+            Assert.Equal((Cli.LogReadStatus.Ok, Array.Empty<string>()), Cli.ReadRecentLogLines(blankFile, requireTrustedOwner: false));
+
+            var logFile = Path.Combine(logsDir, "service.log");
             var sampleLines = Enumerable.Range(1, 15).Select(i => $"line-{i}\x1b[31m-clean").ToArray();
             File.WriteAllLines(logFile, sampleLines);
-            var (status, lines) = Cli.ReadRecentLogLines(logFile, maxLines: 10);
-            Assert.Equal(Cli.LogReadStatus.Ok, status);
-            Assert.Equal(10, lines.Length);
-            Assert.Equal("line-6-clean", lines[0]);
-            Assert.Equal("line-15-clean", lines[^1]);
+            // Concurrent writer holding FileShare.ReadWrite must not block ReadRecentLogLines.
+            using (var writerLock = new FileStream(logFile, FileMode.Open, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete))
+            {
+                var (status, lines) = Cli.ReadRecentLogLines(logFile, maxLines: 10, requireTrustedOwner: false);
+                Assert.Equal(Cli.LogReadStatus.Ok, status);
+                Assert.Equal(10, lines.Length);
+                Assert.Equal("line-6-clean", lines[0]);
+                Assert.Equal("line-15-clean", lines[^1]);
+            }
+
+            // >64 KB file with multi-byte UTF-8 characters cleanly skips partial first line after tail seek.
+            var largeLog = Path.Combine(logsDir, "large.log");
+            var utf8Pad = new string('\u00E9', 200); // 2-byte UTF-8 chars
+            var largeLines = Enumerable.Range(1, 300).Select(i => $"entry-{i:D4}-{utf8Pad}").ToArray();
+            File.WriteAllLines(largeLog, largeLines, new System.Text.UTF8Encoding(false));
+            Assert.True(new FileInfo(largeLog).Length > 65536);
+            var (largeStatus, tailLines) = Cli.ReadRecentLogLines(largeLog, maxLines: 10, requireTrustedOwner: false);
+            Assert.Equal(Cli.LogReadStatus.Ok, largeStatus);
+            Assert.Equal(10, tailLines.Length);
+            Assert.Equal($"entry-0291-{utf8Pad}", tailLines[0]);
+            Assert.Equal($"entry-0300-{utf8Pad}", tailLines[^1]);
+
+            // NTFS junction on logs dir or parent data dir must be rejected as NotReadable without reading target.
+            var victimDir = Path.Combine(tmp, "victim");
+            Directory.CreateDirectory(victimDir);
+            File.WriteAllText(Path.Combine(victimDir, "service.log"), "secret-target-line");
+
+            var junctionLogs = Path.Combine(dataDir, "logs-link");
+            using (var mk = Process.Start(new ProcessStartInfo("cmd.exe", $"/c mklink /J \"{junctionLogs}\" \"{victimDir}\"") { UseShellExecute = false, CreateNoWindow = true })!)
+            {
+                mk.WaitForExit(10_000);
+                Assert.Equal(0, mk.ExitCode);
+            }
+            var (jStatus, jLines) = Cli.ReadRecentLogLines(Path.Combine(junctionLogs, "service.log"), requireTrustedOwner: false);
+            Assert.Equal(Cli.LogReadStatus.NotReadable, jStatus);
+            Assert.Empty(jLines);
+            Directory.Delete(junctionLogs, false);
+
+            var junctionData = Path.Combine(tmp, "data-link");
+            var victimNestedLogs = Path.Combine(victimDir, "logs");
+            Directory.CreateDirectory(victimNestedLogs);
+            File.WriteAllText(Path.Combine(victimNestedLogs, "service.log"), "secret-nested-line");
+            using (var mk = Process.Start(new ProcessStartInfo("cmd.exe", $"/c mklink /J \"{junctionData}\" \"{victimDir}\"") { UseShellExecute = false, CreateNoWindow = true })!)
+            {
+                mk.WaitForExit(10_000);
+                Assert.Equal(0, mk.ExitCode);
+            }
+            var (jdStatus, jdLines) = Cli.ReadRecentLogLines(Path.Combine(junctionData, "logs", "service.log"), requireTrustedOwner: false);
+            Assert.Equal(Cli.LogReadStatus.NotReadable, jdStatus);
+            Assert.Empty(jdLines);
+            Directory.Delete(junctionData, false);
         }
         finally { Directory.Delete(tmp, true); }
 

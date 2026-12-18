@@ -124,6 +124,21 @@ static partial class Client
         return serverPid;
     }
 
+    static async Task<JsonObject> SendAndReadAsync(
+        PipeStream pipe,
+        string jsonLine,
+        int timeoutSec,
+        Action<string>? progress,
+        bool resetTimeoutOnProgress)
+    {
+        await pipe.WriteAsync(Encoding.UTF8.GetBytes(jsonLine + "\n"));
+        await pipe.FlushAsync();
+        var timeout = TimeSpan.FromSeconds(timeoutSec);
+        using var cts = new CancellationTokenSource(timeout);
+        using var reader = new StreamReader(pipe, Encoding.UTF8);
+        return await ReadResponseAsync(reader, timeout, progress, resetTimeoutOnProgress, cts);
+    }
+
     static async Task<(JsonObject? Response, uint ServerPid)> SendOnceAsync(
         JsonObject req,
         int timeoutSec,
@@ -139,12 +154,7 @@ static partial class Client
         if (expectedServerPid is { } expected && expected != 0 && serverPid != expected)
             return (null, serverPid);
 
-        await pipe.WriteAsync(Encoding.UTF8.GetBytes(req.ToJsonString() + "\n"));
-        await pipe.FlushAsync();
-        var timeout = TimeSpan.FromSeconds(timeoutSec);
-        using var cts = new CancellationTokenSource(timeout);
-        using var reader = new StreamReader(pipe, Encoding.UTF8);
-        var res = await ReadResponseAsync(reader, timeout, progress, resetTimeoutOnProgress, cts);
+        var res = await SendAndReadAsync(pipe, req.ToJsonString(), timeoutSec, progress, resetTimeoutOnProgress);
         return (res, serverPid);
     }
 
@@ -160,7 +170,7 @@ static partial class Client
         while (true)
         {
             var line = await reader.ReadLineAsync(activeCts.Token) ?? throw new InvalidOperationException("the vmlab service closed the connection");
-            var msg = JsonNode.Parse(line)!.AsObject();
+            var msg = JsonNode.Parse(line)?.AsObject() ?? throw new InvalidOperationException("invalid response from vmlab service");
             if (msg["progress"]?.GetValue<string>() is { } p)
             {
                 if (resetTimeoutOnProgress) activeCts.CancelAfter(timeout);
@@ -242,11 +252,18 @@ static partial class Client
         Error,
     }
 
+    internal static Task<(PipePingKind Kind, JsonObject? Response, string? Error)> TryPingAsync(
+        int connectTimeoutMs = 2000,
+        int readTimeoutSec = 5) =>
+        TryPingAsync(PipeName, pipe => CheckAndGetServerPid(pipe, "vmlab"), connectTimeoutMs, readTimeoutSec);
+
     internal static async Task<(PipePingKind Kind, JsonObject? Response, string? Error)> TryPingAsync(
+        string pipeName,
+        Action<PipeStream> verifyServer,
         int connectTimeoutMs = 2000,
         int readTimeoutSec = 5)
     {
-        using var pipe = new NamedPipeClientStream(".", PipeName, PipeDirection.InOut, PipeOptions.Asynchronous, TokenImpersonationLevel.Impersonation);
+        using var pipe = new NamedPipeClientStream(".", pipeName, PipeDirection.InOut, PipeOptions.Asynchronous, TokenImpersonationLevel.Identification);
         try { await pipe.ConnectAsync(connectTimeoutMs); }
         catch (UnauthorizedAccessException) { return (PipePingKind.AccessDenied, null, null); }
         catch (TimeoutException) { return (PipePingKind.NotReachable, null, null); }
@@ -255,15 +272,13 @@ static partial class Client
 
         try
         {
-            _ = CheckAndGetServerPid(pipe, "vmlab");
-            await pipe.WriteAsync(Encoding.UTF8.GetBytes("{\"verb\":\"ping\"}\n"));
-            await pipe.FlushAsync();
-            var timeout = TimeSpan.FromSeconds(readTimeoutSec);
-            using var cts = new CancellationTokenSource(timeout);
-            using var reader = new StreamReader(pipe, Encoding.UTF8);
-            var res = await ReadResponseAsync(reader, timeout, null, false, cts);
-            if (res["ok"]?.GetValue<bool>() != true)
-                return (PipePingKind.Error, res, res["error"]?.GetValue<string>() ?? "ping failed");
+            verifyServer(pipe);
+            var res = await SendAndReadAsync(pipe, "{\"verb\":\"ping\"}", readTimeoutSec, null, false);
+            if (res["ok"] is not JsonValue okVal || !okVal.TryGetValue<bool>(out var ok) || !ok)
+            {
+                var err = res["error"] is JsonValue ev && ev.TryGetValue<string>(out var em) ? em : "ping failed";
+                return (PipePingKind.Error, res, err);
+            }
             return (PipePingKind.Ok, res, null);
         }
         catch (OperationCanceledException)
