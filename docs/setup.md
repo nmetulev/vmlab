@@ -145,6 +145,16 @@ Standby defaults to **on** on single-user PCs and **off** on multi-user/shared h
 
 For architectural details, see [docs/architecture.md](architecture.md).
 
+## Troubleshooting (`vmlab doctor`)
+
+Run `vmlab doctor` (or `vmlab --doctor`) to inspect your installation without administrator rights:
+
+```powershell
+vmlab doctor
+```
+
+It prints a read-only summary of the active CLI binary and `PATH` resolution, your Windows account and `Hyper-V Administrators` membership, the `vmms` and `vmlab` service states, a named-pipe `ping` check, the last 10 lines of `C:\ProgramData\vmlab\logs\service.log` (if readable), and a suggested next step when something needs attention.
+
 ## Uninstall
 
 ```powershell

@@ -167,6 +167,9 @@ static class Cli
                 }
             case "status":
                 return await RunStatus(a);
+            case "doctor":
+            case "--doctor":
+                return await RunDoctor(a);
             default:
                 throw new ArgumentException(Help.UnknownCommandMessage(a[0]));
         }
@@ -184,6 +187,349 @@ static class Cli
         var list = Client.Check(await invoke(new JsonObject { ["verb"] = "list" }, 900, false));
         (stdout ?? Console.Out).WriteLine(FormatStatus(r, list, cliVersion ?? Program.Version));
         return 0;
+    }
+
+    internal enum PipeProbeStatus
+    {
+        Ok,
+        VersionMismatch,
+        AccessDenied,
+        NotReachable,
+        Error,
+    }
+
+    internal sealed record PipeProbeResult(
+        PipeProbeStatus Status,
+        string? ServiceVersion = null,
+        string? DefaultImage = null,
+        int ImageCount = 0,
+        bool? StandbyEnabled = null,
+        string? Detail = null);
+
+    internal enum LogReadStatus
+    {
+        Ok,
+        NotFound,
+        NotReadable,
+    }
+
+    internal sealed record DoctorReport(
+        string CliVersion,
+        string? ProcessPath,
+        bool IsPackaged,
+        string? PathResolvedExe,
+        string? PathResolvedTarget,
+        string? UserName,
+        string? UserSid,
+        bool IsAdmin,
+        bool IsHyperVAdmin,
+        Client.ServiceState VmmsState,
+        Client.ServiceState ServiceState,
+        uint ServicePid,
+        string InstalledExePath,
+        bool InstalledExeExists,
+        PipeProbeResult Pipe,
+        string LogPath,
+        LogReadStatus LogStatus,
+        IReadOnlyList<string> RecentLogLines);
+
+    internal static async Task<int> RunDoctor(
+        string[] a,
+        TextWriter? stdout = null,
+        Func<Task<DoctorReport>>? collect = null,
+        Architecture? osArch = null)
+    {
+        if (a.Length != 1) throw new ArgumentException("usage: vmlab doctor");
+        var report = await (collect ?? CollectDoctorReportAsync)();
+        OutputSanitizer.WriteLineSafe(stdout ?? Console.Out, FormatDoctor(report, osArch));
+        return 0;
+    }
+
+    static async Task<DoctorReport> CollectDoctorReportAsync()
+    {
+        var processPath = Environment.ProcessPath;
+        bool packaged = false;
+        try { packaged = Setup.IsPackaged(); } catch { }
+
+        var pathExe = FindExecutableOnPath(Environment.GetEnvironmentVariable("PATH"));
+        string? pathTarget = null;
+        if (pathExe is not null)
+        {
+            try { pathTarget = Setup.ReadAppExecLink(pathExe)?.TargetPath; } catch { }
+        }
+
+        string? userName = null, userSid = null;
+        bool isAdmin = false, isHyperVAdmin = false;
+        try
+        {
+            using var id = WindowsIdentity.GetCurrent();
+            userName = id.Name;
+            userSid = id.User?.Value;
+            var principal = new WindowsPrincipal(id);
+            isAdmin = principal.IsInRole(WindowsBuiltInRole.Administrator);
+            isHyperVAdmin = principal.IsInRole(new SecurityIdentifier("S-1-5-32-578"));
+        }
+        catch { }
+
+        var vmmsState = Client.QueryServiceState("vmms");
+        var (svcState, svcPid) = Client.QueryServiceStatus("vmlab");
+        bool exeExists = false;
+        try { exeExists = File.Exists(Paths.Exe); } catch { }
+
+        var pipe = await ProbePipeAsync(Program.Version, svcState == Client.ServiceState.Running ? 2000 : 250);
+        var logPath = Path.Combine(Paths.Data, "logs", "service.log");
+        var (logStatus, logLines) = ReadRecentLogLines(logPath);
+
+        return new DoctorReport(
+            CliVersion: Program.Version,
+            ProcessPath: processPath,
+            IsPackaged: packaged,
+            PathResolvedExe: pathExe,
+            PathResolvedTarget: pathTarget,
+            UserName: userName,
+            UserSid: userSid,
+            IsAdmin: isAdmin,
+            IsHyperVAdmin: isHyperVAdmin,
+            VmmsState: vmmsState,
+            ServiceState: svcState,
+            ServicePid: svcPid,
+            InstalledExePath: Paths.Exe,
+            InstalledExeExists: exeExists,
+            Pipe: pipe,
+            LogPath: logPath,
+            LogStatus: logStatus,
+            RecentLogLines: logLines);
+    }
+
+    static async Task<PipeProbeResult> ProbePipeAsync(string cliVersion, int connectTimeoutMs)
+    {
+        var (kind, res, err) = await Client.TryPingAsync(connectTimeoutMs);
+        if (kind == Client.PipePingKind.Ok && res is not null)
+        {
+            var rawVersion = res["version"]?.GetValue<string>();
+            var svcVersion = string.IsNullOrWhiteSpace(rawVersion) ? "unknown" : rawVersion;
+            var defaultImage = res["defaultImage"]?.GetValue<string>();
+            int imageCount = res["images"]?.AsArray().Count ?? 0;
+            bool? standby = res["standbyEnabled"]?.GetValue<bool>();
+            var status = string.Equals(svcVersion, cliVersion, StringComparison.Ordinal)
+                ? PipeProbeStatus.Ok
+                : PipeProbeStatus.VersionMismatch;
+            return new PipeProbeResult(status, svcVersion, defaultImage, imageCount, standby);
+        }
+        return kind switch
+        {
+            Client.PipePingKind.AccessDenied => new PipeProbeResult(PipeProbeStatus.AccessDenied),
+            Client.PipePingKind.NotReachable => new PipeProbeResult(PipeProbeStatus.NotReachable, Detail: err),
+            _ => new PipeProbeResult(PipeProbeStatus.Error, Detail: err),
+        };
+    }
+
+    internal static string? FindExecutableOnPath(string? pathEnv, string exeName = "vmlab.exe", Func<string, bool>? fileExists = null)
+    {
+        if (string.IsNullOrWhiteSpace(pathEnv)) return null;
+        var exists = fileExists ?? File.Exists;
+        foreach (var raw in pathEnv.Split(';', StringSplitOptions.RemoveEmptyEntries))
+        {
+            var dir = raw.Trim().Trim('"');
+            if (string.IsNullOrWhiteSpace(dir)) continue;
+            try
+            {
+                var candidate = Path.Combine(Environment.ExpandEnvironmentVariables(dir), exeName);
+                if (exists(candidate))
+                    return Path.GetFullPath(candidate);
+            }
+            catch { }
+        }
+        return null;
+    }
+
+    internal static bool IsDifferentPathBinary(string? processPath, string? pathResolvedExe, string? pathResolvedTarget = null)
+    {
+        if (string.IsNullOrWhiteSpace(processPath) || string.IsNullOrWhiteSpace(pathResolvedExe))
+            return false;
+        try
+        {
+            var current = Path.GetFullPath(processPath);
+            var resolved = Path.GetFullPath(string.IsNullOrWhiteSpace(pathResolvedTarget) ? pathResolvedExe : pathResolvedTarget);
+            return !string.Equals(current, resolved, StringComparison.OrdinalIgnoreCase);
+        }
+        catch
+        {
+            return !string.Equals(processPath, pathResolvedTarget ?? pathResolvedExe, StringComparison.OrdinalIgnoreCase);
+        }
+    }
+
+    internal static (LogReadStatus Status, string[] Lines) ReadRecentLogLines(string logPath, int maxLines = 10)
+    {
+        try
+        {
+            using var fs = new FileStream(logPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            const int tailBytes = 65536;
+            bool skippedPartial = false;
+            if (fs.Length > tailBytes)
+            {
+                fs.Seek(-tailBytes, SeekOrigin.End);
+                skippedPartial = true;
+            }
+            using var sr = new StreamReader(fs, System.Text.Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
+            if (skippedPartial)
+                _ = sr.ReadLine();
+            var queue = new Queue<string>(maxLines + 1);
+            while (sr.ReadLine() is { } line)
+            {
+                if (string.IsNullOrWhiteSpace(line)) continue;
+                if (queue.Count == maxLines) queue.Dequeue();
+                queue.Enqueue(OutputSanitizer.SanitizeSingleLine(line));
+            }
+            return (LogReadStatus.Ok, queue.ToArray());
+        }
+        catch (UnauthorizedAccessException)
+        {
+            return (LogReadStatus.NotReadable, []);
+        }
+        catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException)
+        {
+            return (LogReadStatus.NotFound, []);
+        }
+        catch
+        {
+            return (LogReadStatus.NotReadable, []);
+        }
+    }
+
+    internal static string FormatDoctor(DoctorReport report, Architecture? osArch = null)
+    {
+        static string FormatVer(string? v)
+        {
+            if (string.IsNullOrWhiteSpace(v)) return "unknown";
+            return char.IsAsciiDigit(v[0]) ? $"v{v}" : v;
+        }
+
+        static string FormatState(Client.ServiceState state) => state switch
+        {
+            Client.ServiceState.Running => "running",
+            Client.ServiceState.Stopped => "stopped",
+            Client.ServiceState.StartPending => "starting",
+            Client.ServiceState.StopPending => "stopping",
+            Client.ServiceState.NotInstalled => "not installed",
+            _ => "unknown",
+        };
+
+        var mode = report.IsPackaged ? "MSIX" : "standalone";
+        var cliPath = string.IsNullOrWhiteSpace(report.ProcessPath)
+            ? "(unknown)"
+            : OutputSanitizer.SanitizeSingleLine(report.ProcessPath);
+        bool pathShadowed = IsDifferentPathBinary(report.ProcessPath, report.PathResolvedExe, report.PathResolvedTarget);
+
+        var user = string.IsNullOrWhiteSpace(report.UserName)
+            ? "(unknown)"
+            : OutputSanitizer.SanitizeSingleLine(report.UserName);
+        var sid = string.IsNullOrWhiteSpace(report.UserSid)
+            ? "(unknown)"
+            : OutputSanitizer.SanitizeSingleLine(report.UserSid);
+        var role = report.IsAdmin ? "Administrator" : "standard user";
+        var hvAdmin = report.IsHyperVAdmin
+            ? "yes"
+            : report.IsAdmin ? "no" : "no (needed for 'vmlab open')";
+
+        var svcState = report.ServiceState == Client.ServiceState.Running && report.ServicePid > 0
+            ? $"running (PID {report.ServicePid})"
+            : FormatState(report.ServiceState);
+        var binState = report.InstalledExeExists ? "present" : "missing";
+        var installedExe = OutputSanitizer.SanitizeSingleLine(report.InstalledExePath);
+
+        string pipeSummary = report.Pipe.Status switch
+        {
+            PipeProbeStatus.Ok =>
+                $"ok ({FormatVer(report.Pipe.ServiceVersion)}, default image: {(report.Pipe.ImageCount > 0 && !string.IsNullOrWhiteSpace(report.Pipe.DefaultImage) ? OutputSanitizer.SanitizeSingleLine(report.Pipe.DefaultImage) : "none")}, standby: {(report.Pipe.StandbyEnabled == true ? "on" : "off")})",
+            PipeProbeStatus.VersionMismatch =>
+                $"version mismatch (service {FormatVer(report.Pipe.ServiceVersion)}, CLI {FormatVer(report.CliVersion)})",
+            PipeProbeStatus.AccessDenied => "access denied",
+            PipeProbeStatus.NotReachable => "not reachable",
+            _ => $"error ({OutputSanitizer.SanitizeSingleLine(report.Pipe.Detail ?? "unknown error")})",
+        };
+
+        var lines = new List<string>
+        {
+            $"CLI:      {FormatVer(report.CliVersion)} ({cliPath}, {mode})",
+        };
+        if (pathShadowed)
+            lines.Add($"  Warning: 'vmlab' on PATH points to {OutputSanitizer.SanitizeSingleLine(report.PathResolvedExe!)}");
+        lines.Add($"Account:  {user} ({sid}), {role}, Hyper-V Administrators: {hvAdmin}");
+        lines.Add($"Hyper-V:  {FormatState(report.VmmsState)}");
+        lines.Add($"Service:  {svcState}, binary: {installedExe} ({binState})");
+        lines.Add($"Pipe:     {pipeSummary}");
+
+        lines.Add("");
+        switch (report.LogStatus)
+        {
+            case LogReadStatus.NotFound:
+                lines.Add("Recent log: (no log file yet)");
+                break;
+            case LogReadStatus.NotReadable:
+                lines.Add("Recent log: (not readable)");
+                break;
+            case LogReadStatus.Ok when report.RecentLogLines.Count == 0:
+                lines.Add("Recent log: (empty)");
+                break;
+            default:
+                lines.Add($"Recent log: {OutputSanitizer.SanitizeSingleLine(report.LogPath)} (last {report.RecentLogLines.Count} {(report.RecentLogLines.Count == 1 ? "line" : "lines")})");
+                foreach (var l in report.RecentLogLines)
+                    lines.Add($"  {OutputSanitizer.SanitizeSingleLine(l)}");
+                break;
+        }
+
+        if (DoctorNextStep(report, pathShadowed, osArch) is { } nextStep)
+        {
+            lines.Add("");
+            lines.Add($"Next step: {nextStep}");
+        }
+
+        return string.Join(Environment.NewLine, lines);
+    }
+
+    static string? DoctorNextStep(DoctorReport report, bool pathShadowed, Architecture? osArch)
+    {
+        var exe = Help.SetupExecutable(report.ProcessPath);
+        if (report.VmmsState == Client.ServiceState.NotInstalled)
+            return $"Hyper-V is not installed. Run '{exe} setup' (asks for admin permission) to enable Hyper-V and install vmlab.";
+        if (report.VmmsState != Client.ServiceState.Running)
+            return $"Hyper-V (vmms) is not running. Start it as administrator ('net start vmms') or run '{exe} setup'.";
+        if (report.ServiceState == Client.ServiceState.NotInstalled)
+            return $"Install the vmlab service once (asks for admin permission): {exe} setup";
+        if (report.ServiceState == Client.ServiceState.Stopped)
+            return $"Start the vmlab service as administrator ('net start vmlab') or run '{exe} setup'.";
+        if (report.ServiceState is Client.ServiceState.StartPending or Client.ServiceState.StopPending)
+            return "Wait a few seconds for the vmlab service to finish changing state, then run 'vmlab doctor' again.";
+
+        switch (report.Pipe.Status)
+        {
+            case PipeProbeStatus.AccessDenied:
+                var userArg = Errors.FormatSafeUser(report.UserName);
+                return userArg is not null
+                    ? $"Run '{exe} setup' to grant non-admin access for {userArg} (or '{exe} setup --user {userArg}' from another administrator account)."
+                    : $"Run '{exe} setup' to grant non-admin access (or '{exe} setup --user <DOMAIN\\name>' from another administrator account).";
+            case PipeProbeStatus.VersionMismatch:
+                var cmp = Errors.CompareVersions(report.CliVersion, report.Pipe.ServiceVersion);
+                if (cmp > 0)
+                    return $"Update the vmlab service to match this CLI (asks for admin permission): {exe} setup";
+                if (cmp < 0)
+                    return "Open a new terminal or run the newer vmlab installation (the running service is newer than this CLI).";
+                return $"Run '{exe} setup' from the newer vmlab package to align CLI and service versions.";
+            case PipeProbeStatus.NotReachable:
+            case PipeProbeStatus.Error:
+                return $"Restart the vmlab service as administrator ('net stop vmlab' then 'net start vmlab') or run '{exe} setup'.";
+            case PipeProbeStatus.Ok:
+                if (pathShadowed)
+                    return $"'vmlab' on PATH points to {OutputSanitizer.SanitizeSingleLine(report.PathResolvedExe!)}. Open a new terminal or update PATH so 'vmlab' points to {OutputSanitizer.SanitizeSingleLine(report.ProcessPath!)}.";
+                if (report.Pipe.ImageCount == 0)
+                    return Help.IsArm64(report.ProcessPath, osArch)
+                        ? "Create your first base image in an Administrator terminal: vmlab image add --source <windows-arm64.iso>"
+                        : "Create your first base image: vmlab image add --eval";
+                return null;
+            default:
+                return null;
+        }
     }
 
     internal static async Task<int> RunExec(

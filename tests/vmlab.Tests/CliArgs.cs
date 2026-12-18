@@ -695,7 +695,7 @@ public class CliHelpAndFormatting
     [Fact]
     public void EveryCommandHasConciseHelpAccessibleViaBothFlagsAndHelpSubcommand()
     {
-        Assert.Equal(20, Help.Commands.Count);
+        Assert.Equal(21, Help.Commands.Count);
         foreach (var cmd in Help.Commands)
         {
             var viaHelp = Help.ForArgs(["help", cmd], @"C:\Program Files\vmlab\vmlab.exe", Architecture.X64);
@@ -1035,5 +1035,195 @@ public class CliHelpAndFormatting
         Assert.DoesNotContain("Update with:", output);
         Assert.DoesNotContain(@"vmlab-x64.exe setup", output);
         Assert.DoesNotContain("vmlab setup", output);
+    }
+
+    [Fact]
+    public void FormatDoctorCoversHealthyAccessDeniedMissingServiceVersionMismatchShadowedPathAndLogs()
+    {
+        static Cli.DoctorReport BaseReport() => new(
+            CliVersion: "0.8.0",
+            ProcessPath: @"C:\Program Files\vmlab\vmlab.exe",
+            IsPackaged: false,
+            PathResolvedExe: @"C:\Program Files\vmlab\vmlab.exe",
+            PathResolvedTarget: null,
+            UserName: @"MYPC\alice",
+            UserSid: "S-1-5-21-1-2-3-1001",
+            IsAdmin: false,
+            IsHyperVAdmin: true,
+            VmmsState: Client.ServiceState.Running,
+            ServiceState: Client.ServiceState.Running,
+            ServicePid: 4242,
+            InstalledExePath: @"C:\Program Files\vmlab\vmlab.exe",
+            InstalledExeExists: true,
+            Pipe: new Cli.PipeProbeResult(Cli.PipeProbeStatus.Ok, "0.8.0", "default", 1, true),
+            LogPath: @"C:\ProgramData\vmlab\logs\service.log",
+            LogStatus: Cli.LogReadStatus.Ok,
+            RecentLogLines: ["2026-12-18 service started", "2026-12-18 ready"]);
+
+        // 1. Healthy MSIX install with matching WindowsApps AppExecLink target: no PATH warning, no Next step.
+        var healthyMsix = BaseReport() with
+        {
+            ProcessPath = @"C:\Program Files\WindowsApps\nmetulev.vmlab_0.8.0.0_x64__abc\vmlab.exe",
+            IsPackaged = true,
+            PathResolvedExe = @"C:\Users\alice\AppData\Local\Microsoft\WindowsApps\vmlab.exe",
+            PathResolvedTarget = @"C:\Program Files\WindowsApps\nmetulev.vmlab_0.8.0.0_x64__abc\vmlab.exe",
+        };
+        var healthyOut = Cli.FormatDoctor(healthyMsix);
+        Assert.Contains("CLI:      v0.8.0 (C:\\Program Files\\WindowsApps\\nmetulev.vmlab_0.8.0.0_x64__abc\\vmlab.exe, MSIX)", healthyOut);
+        Assert.DoesNotContain("Warning: 'vmlab' on PATH", healthyOut);
+        Assert.Contains(@"Account:  MYPC\alice (S-1-5-21-1-2-3-1001), standard user, Hyper-V Administrators: yes", healthyOut);
+        Assert.Contains("Hyper-V:  running", healthyOut);
+        Assert.Contains(@"Service:  running (PID 4242), binary: C:\Program Files\vmlab\vmlab.exe (present)", healthyOut);
+        Assert.Contains("Pipe:     ok (v0.8.0, default image: default, standby: on)", healthyOut);
+        Assert.Contains(@"Recent log: C:\ProgramData\vmlab\logs\service.log (last 2 lines)", healthyOut);
+        Assert.Contains("  2026-12-18 service started", healthyOut);
+        Assert.DoesNotContain("Next step:", healthyOut);
+
+        // 2. Access-denied pipe with spaced username and unreadable log.
+        var accessDenied = BaseReport() with
+        {
+            UserName = @"MYPC\Ada L",
+            IsHyperVAdmin = false,
+            Pipe = new Cli.PipeProbeResult(Cli.PipeProbeStatus.AccessDenied),
+            LogStatus = Cli.LogReadStatus.NotReadable,
+            RecentLogLines = [],
+        };
+        var deniedOut = Cli.FormatDoctor(accessDenied);
+        Assert.Contains("Hyper-V Administrators: no (needed for 'vmlab open')", deniedOut);
+        Assert.Contains("Pipe:     access denied", deniedOut);
+        Assert.Contains("Recent log: (not readable)", deniedOut);
+        Assert.Contains("Next step: Run 'vmlab setup' to grant non-admin access for \"MYPC\\Ada L\"", deniedOut);
+        Assert.Contains("vmlab setup --user \"MYPC\\Ada L\"", deniedOut);
+
+        // 3. Missing service and missing log file.
+        var missingSvc = BaseReport() with
+        {
+            ProcessPath = @"C:\Users\alice\Downloads\vmlab-x64.exe",
+            PathResolvedExe = null,
+            ServiceState = Client.ServiceState.NotInstalled,
+            ServicePid = 0,
+            InstalledExeExists = false,
+            Pipe = new Cli.PipeProbeResult(Cli.PipeProbeStatus.NotReachable),
+            LogStatus = Cli.LogReadStatus.NotFound,
+            RecentLogLines = [],
+        };
+        var missingOut = Cli.FormatDoctor(missingSvc);
+        Assert.Contains(@"Service:  not installed, binary: C:\Program Files\vmlab\vmlab.exe (missing)", missingOut);
+        Assert.Contains("Pipe:     not reachable", missingOut);
+        Assert.Contains("Recent log: (no log file yet)", missingOut);
+        Assert.Contains(@"Next step: Install the vmlab service once (asks for admin permission): .\vmlab-x64.exe setup", missingOut);
+
+        // 4. Version mismatch (CLI newer vs CLI older).
+        var newerCli = BaseReport() with
+        {
+            CliVersion = "0.8.0",
+            Pipe = new Cli.PipeProbeResult(Cli.PipeProbeStatus.VersionMismatch, "0.7.0", "default", 1, false),
+        };
+        var newerCliOut = Cli.FormatDoctor(newerCli);
+        Assert.Contains("Pipe:     version mismatch (service v0.7.0, CLI v0.8.0)", newerCliOut);
+        Assert.Contains("Next step: Update the vmlab service to match this CLI (asks for admin permission): vmlab setup", newerCliOut);
+
+        var olderCli = BaseReport() with
+        {
+            CliVersion = "0.7.0",
+            Pipe = new Cli.PipeProbeResult(Cli.PipeProbeStatus.VersionMismatch, "0.8.0", "default", 1, false),
+        };
+        var olderCliOut = Cli.FormatDoctor(olderCli);
+        Assert.Contains("Pipe:     version mismatch (service v0.8.0, CLI v0.7.0)", olderCliOut);
+        Assert.Contains("Next step: Open a new terminal or run the newer vmlab installation", olderCliOut);
+
+        // 5. Shadowed PATH (running MSIX binary while old Program Files binary is first on PATH).
+        var shadowed = BaseReport() with
+        {
+            ProcessPath = @"C:\Program Files\WindowsApps\nmetulev.vmlab_0.8.0.0_x64__abc\vmlab.exe",
+            IsPackaged = true,
+            PathResolvedExe = @"C:\Program Files\vmlab\vmlab.exe",
+            PathResolvedTarget = null,
+        };
+        var shadowedOut = Cli.FormatDoctor(shadowed);
+        Assert.Contains(@"Warning: 'vmlab' on PATH points to C:\Program Files\vmlab\vmlab.exe", shadowedOut);
+        Assert.Contains(@"Next step: 'vmlab' on PATH points to C:\Program Files\vmlab\vmlab.exe.", shadowedOut);
+    }
+
+    [Fact]
+    public async Task DoctorHelpPathLookupLogTailAndDashDashDoctorDispatchWork()
+    {
+        // Help.ForCommand("doctor") and --doctor help forms.
+        var docHelp = Help.ForCommand("doctor");
+        Assert.NotNull(docHelp);
+        Assert.Contains("vmlab doctor", docHelp);
+        Assert.Equal(docHelp, Help.ForArgs(["doctor", "--help"]));
+        Assert.Equal(docHelp, Help.ForArgs(["--doctor", "--help"]));
+        Assert.Equal(docHelp, Help.ForArgs(["help", "--doctor"]));
+
+        // FindExecutableOnPath picks the first existing binary.
+        var found = Cli.FindExecutableOnPath(
+            @"C:\first; ""C:\second"" ;C:\third",
+            "vmlab.exe",
+            p => p.Equals(@"C:\second\vmlab.exe", StringComparison.OrdinalIgnoreCase));
+        Assert.Equal(@"C:\second\vmlab.exe", found);
+        Assert.Null(Cli.FindExecutableOnPath(@"C:\missing", "vmlab.exe", _ => false));
+
+        // ReadRecentLogLines returns last 10 sanitized lines and reports NotFound for missing files.
+        var tmp = Directory.CreateTempSubdirectory("vmlab-doc-log-").FullName;
+        try
+        {
+            var missing = Path.Combine(tmp, "missing.log");
+            Assert.Equal((Cli.LogReadStatus.NotFound, Array.Empty<string>()), Cli.ReadRecentLogLines(missing));
+
+            var logFile = Path.Combine(tmp, "service.log");
+            var sampleLines = Enumerable.Range(1, 15).Select(i => $"line-{i}\x1b[31m-clean").ToArray();
+            File.WriteAllLines(logFile, sampleLines);
+            var (status, lines) = Cli.ReadRecentLogLines(logFile, maxLines: 10);
+            Assert.Equal(Cli.LogReadStatus.Ok, status);
+            Assert.Equal(10, lines.Length);
+            Assert.Equal("line-6-clean", lines[0]);
+            Assert.Equal("line-15-clean", lines[^1]);
+        }
+        finally { Directory.Delete(tmp, true); }
+
+        // RunDoctor rejects extra args and accepts both "doctor" and "--doctor".
+        await Assert.ThrowsAsync<ArgumentException>(() => Cli.RunDoctor(["doctor", "extra"]));
+        var fakeReport = new Cli.DoctorReport(
+            "0.8.0", @"C:\Program Files\vmlab\vmlab.exe", false, @"C:\Program Files\vmlab\vmlab.exe", null,
+            @"MYPC\alice", "S-1-5-21-1-1001", false, false,
+            Client.ServiceState.Running, Client.ServiceState.NotInstalled, 0,
+            @"C:\Program Files\vmlab\vmlab.exe", false,
+            new Cli.PipeProbeResult(Cli.PipeProbeStatus.NotReachable),
+            @"C:\ProgramData\vmlab\logs\service.log", Cli.LogReadStatus.NotFound, []);
+        using (var sw = new StringWriter())
+        {
+            Assert.Equal(0, await Cli.RunDoctor(["--doctor"], sw, () => Task.FromResult(fakeReport)));
+            Assert.Contains("CLI:      v0.8.0", sw.ToString());
+        }
+
+        // End-to-end dispatch via built vmlab.exe for both 'doctor' and '--doctor'.
+        var exe = Path.Combine(AppContext.BaseDirectory, "vmlab.exe");
+        Assert.True(File.Exists(exe), $"Expected test output executable at {exe}");
+        foreach (var flag in new[] { "doctor", "--doctor" })
+        {
+            var psi = new ProcessStartInfo(exe)
+            {
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+            };
+            psi.ArgumentList.Add(flag);
+            using var p = Process.Start(psi)!;
+            var outTask = p.StandardOutput.ReadToEndAsync();
+            var errTask = p.StandardError.ReadToEndAsync();
+            Assert.True(p.WaitForExit(15_000));
+            var stdout = await outTask;
+            var stderr = await errTask;
+            Assert.Equal(0, p.ExitCode);
+            Assert.Equal("", stderr);
+            Assert.Contains("CLI:", stdout);
+            Assert.Contains("Account:", stdout);
+            Assert.Contains("Hyper-V:", stdout);
+            Assert.Contains("Service:", stdout);
+            Assert.Contains("Pipe:", stdout);
+            Assert.Contains("Recent log:", stdout);
+        }
     }
 }

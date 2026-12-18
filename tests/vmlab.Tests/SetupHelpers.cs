@@ -786,4 +786,78 @@ public class SetupHelpers
         }
         finally { try { Directory.Delete(tmp, true); } catch { } }
     }
+
+    [Fact]
+    public void ResolveTargetSidPrefersExplicitUserOverImplicitUserSidAndCurrentUser()
+    {
+        const string callerSid = "S-1-5-21-100-200-300-1001";
+        const string currentSid = "S-1-5-21-100-200-300-500";
+        const string targetSid = "S-1-5-21-100-200-300-1002";
+
+        // Explicit --user always wins even when UAC elevation also supplied --user-sid.
+        string? translated = null;
+        var resolvedBoth = Setup.ResolveTargetSid(
+            @"CONTOSO\bob",
+            callerSid,
+            account => { translated = account; return targetSid; },
+            () => currentSid);
+        Assert.Equal(targetSid, resolvedBoth);
+        Assert.Equal(@"CONTOSO\bob", translated);
+
+        // Explicit --user without --user-sid translates the account.
+        var resolvedUserOnly = Setup.ResolveTargetSid(
+            @"CONTOSO\bob",
+            null,
+            _ => targetSid,
+            () => currentSid);
+        Assert.Equal(targetSid, resolvedUserOnly);
+
+        // Implicit --user-sid (no --user) keeps the original non-admin caller SID.
+        var resolvedUserSidOnly = Setup.ResolveTargetSid(
+            null,
+            callerSid,
+            _ => throw new InvalidOperationException("should not translate"),
+            () => currentSid);
+        Assert.Equal(callerSid, resolvedUserSidOnly);
+
+        // Neither --user nor --user-sid falls back to the current elevated user.
+        var resolvedCurrent = Setup.ResolveTargetSid(
+            null,
+            null,
+            _ => throw new InvalidOperationException("should not translate"),
+            () => currentSid);
+        Assert.Equal(currentSid, resolvedCurrent);
+    }
+
+    [Fact]
+    public void MergeAllowedSidsPreservesEarlierUsersAndDeduplicates()
+    {
+        const string alice = "S-1-5-21-100-200-300-1001";
+        const string bob = "S-1-5-21-100-200-300-1002";
+
+        Assert.Equal([alice], Setup.MergeAllowedSids(null, alice));
+        Assert.Equal([alice, bob], Setup.MergeAllowedSids([alice], bob));
+        Assert.Equal([alice, bob], Setup.MergeAllowedSids([alice, bob, "  "], alice.ToLowerInvariant()));
+
+        Assert.True(Setup.TryNormalizeSid($" {alice} ", out var normalized));
+        Assert.Equal(alice, normalized);
+        Assert.False(Setup.TryNormalizeSid("not-a-sid", out _));
+        Assert.False(Setup.TryNormalizeSid("", out _));
+    }
+
+    [Fact]
+    public void AccessEnabledMessagePrefersResolvedNameThenRequestedUserThenSid()
+    {
+        const string sid = "S-1-5-21-100-200-300-1001";
+
+        Assert.Equal(
+            @"Non-admin access is enabled for MYPC\alice.",
+            Setup.AccessEnabledMessage(sid, "alice", _ => @"MYPC\alice"));
+        Assert.Equal(
+            @"Non-admin access is enabled for CONTOSO\bob.",
+            Setup.AccessEnabledMessage(sid, @"CONTOSO\bob", _ => null));
+        Assert.Equal(
+            $"Non-admin access is enabled for {sid}.",
+            Setup.AccessEnabledMessage(sid, null, _ => throw new InvalidOperationException("offline")));
+    }
 }

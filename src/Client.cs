@@ -230,7 +230,51 @@ static partial class Client
 
     internal static ServiceState QueryServiceState(string name) => QueryService(name).State;
 
+    internal static (ServiceState State, uint Pid) QueryServiceStatus(string name) => QueryService(name);
+
     internal static uint ServicePid(string name) => QueryService(name).Pid;
+
+    internal enum PipePingKind
+    {
+        Ok,
+        AccessDenied,
+        NotReachable,
+        Error,
+    }
+
+    internal static async Task<(PipePingKind Kind, JsonObject? Response, string? Error)> TryPingAsync(
+        int connectTimeoutMs = 2000,
+        int readTimeoutSec = 5)
+    {
+        using var pipe = new NamedPipeClientStream(".", PipeName, PipeDirection.InOut, PipeOptions.Asynchronous, TokenImpersonationLevel.Impersonation);
+        try { await pipe.ConnectAsync(connectTimeoutMs); }
+        catch (UnauthorizedAccessException) { return (PipePingKind.AccessDenied, null, null); }
+        catch (TimeoutException) { return (PipePingKind.NotReachable, null, null); }
+        catch (IOException e) { return (PipePingKind.NotReachable, null, e.Message); }
+        catch (Exception e) { return (PipePingKind.Error, null, e.Message); }
+
+        try
+        {
+            _ = CheckAndGetServerPid(pipe, "vmlab");
+            await pipe.WriteAsync(Encoding.UTF8.GetBytes("{\"verb\":\"ping\"}\n"));
+            await pipe.FlushAsync();
+            var timeout = TimeSpan.FromSeconds(readTimeoutSec);
+            using var cts = new CancellationTokenSource(timeout);
+            using var reader = new StreamReader(pipe, Encoding.UTF8);
+            var res = await ReadResponseAsync(reader, timeout, null, false, cts);
+            if (res["ok"]?.GetValue<bool>() != true)
+                return (PipePingKind.Error, res, res["error"]?.GetValue<string>() ?? "ping failed");
+            return (PipePingKind.Ok, res, null);
+        }
+        catch (OperationCanceledException)
+        {
+            return (PipePingKind.NotReachable, null, "timed out waiting for ping response");
+        }
+        catch (Exception e)
+        {
+            return (PipePingKind.Error, null, e.Message);
+        }
+    }
 
     [StructLayout(LayoutKind.Sequential)]
     struct ServiceStatusProcess { public uint ServiceType, CurrentState, ControlsAccepted, Win32ExitCode, ServiceSpecificExitCode, CheckPoint, WaitHint, ProcessId, ServiceFlags; }
