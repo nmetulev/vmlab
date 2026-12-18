@@ -224,6 +224,43 @@ public class EvalCenter
         finally { Directory.Delete(root, true); }
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void DownloadProgressReportsTransferredMiBWithOrWithoutKnownLength(bool hasContentLength)
+    {
+        var dir = Directory.CreateTempSubdirectory("vmlab-eval-progress-").FullName;
+        try
+        {
+            var payload = new byte[1 << 20];
+            var messages = new List<string>();
+            using var http = new HttpClient(new FakeHandler(_ =>
+            {
+                var content = new ByteArrayContent(payload);
+                if (!hasContentLength) content.Headers.ContentLength = null;
+                return new HttpResponseMessage(HttpStatusCode.OK) { Content = content };
+            }));
+
+            Eval.Download(dir, http, _ => ("https://software-static.download.prss.microsoft.com/eval.iso", Sha256Hex(payload)), extraFreeBytes: 0, log: messages.Add);
+
+            var final = messages.Last(message => message.StartsWith("ISO download ", StringComparison.Ordinal));
+            Assert.Contains("MiB/s", final, StringComparison.Ordinal);
+            if (hasContentLength)
+            {
+                Assert.Contains("100%", final, StringComparison.Ordinal);
+                Assert.Contains("1.0/1.0 MiB", final, StringComparison.Ordinal);
+            }
+            else
+            {
+                Assert.Contains("Downloading eval.iso from software-static.download.prss.microsoft.com", messages);
+                Assert.Contains("1.0 MiB", final, StringComparison.Ordinal);
+                Assert.DoesNotContain("%", final, StringComparison.Ordinal);
+                Assert.DoesNotContain("ETA", final, StringComparison.OrdinalIgnoreCase);
+            }
+        }
+        finally { Directory.Delete(dir, true); }
+    }
+
     [Fact]
     public void DeletesPartFileWhenDownloadedIsoFailsHashVerificationOrStreamThrows()
     {

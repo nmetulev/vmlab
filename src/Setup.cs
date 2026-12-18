@@ -942,9 +942,11 @@ static partial class Setup
             if (!c.AllowedSids.Contains(sid)) { c.AllowedSids.Add(sid); newUser = true; }
             if (standbySetting.HasValue) c.Standby = standbySetting.Value;
         });
-        // The service builds each pipe instance's access list when it creates it; one request makes it create a new one
-        // that lets the new user in, without a restart.
-        if (newUser) try { Client.Call(new System.Text.Json.Nodes.JsonObject { ["verb"] = "ping" }, 10).Wait(); } catch { }
+        // Retry even for an existing entry: a previous setup may have saved it without updating the live pipe.
+        Client.Check(Client.Call(new System.Text.Json.Nodes.JsonObject
+        {
+            ["verb"] = "refresh-access", ["expectedSid"] = sid,
+        }, 10).GetAwaiter().GetResult());
         if (standbySetting.HasValue || !cfg.EffectiveStandby)
         {
             try { Client.Check(Client.Call(new System.Text.Json.Nodes.JsonObject { ["verb"] = "standby-reconcile" }, 15).GetAwaiter().GetResult()); }

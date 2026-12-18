@@ -32,7 +32,7 @@ static class ServiceHost
 
 sealed partial class PipeServer : BackgroundService
 {
-    internal static readonly HashSet<string> Verbs = ["new", "start", "sleep", "reset", "net", "exec", "exec-admin", "ui", "record-start", "record-stop", "cp-in", "cp-out", "screenshot", "rm", "list", "ping", "images", "image-add", "image-rm", "image-default", "image-save", "stop", "console", "standby-reconcile"];
+    internal static readonly HashSet<string> Verbs = ["new", "start", "sleep", "reset", "net", "exec", "exec-admin", "ui", "record-start", "record-stop", "cp-in", "cp-out", "screenshot", "rm", "list", "ping", "images", "image-add", "image-rm", "image-default", "image-save", "stop", "console", "standby-reconcile", "refresh-access"];
     internal const long LowRamThresholdBytes = 16L << 30;
     internal static bool IsLowRamHost(long totalMemoryBytes) => totalMemoryBytes > 0 && totalMemoryBytes <= LowRamThresholdBytes;
     internal static bool ShouldCancelStandbyForVerb(string verb, long totalMemoryBytes) =>
@@ -112,8 +112,7 @@ sealed partial class PipeServer : BackgroundService
         var first = PipeOptions.FirstPipeInstance;
         while (!stop.IsCancellationRequested)
         {
-            var pipe = NamedPipeServerStreamAcl.Create(Client.PipeName, PipeDirection.InOut, NamedPipeServerStream.MaxAllowedServerInstances,
-                PipeTransmissionMode.Byte, PipeOptions.Asynchronous | first, 0, 0, Security());
+            var pipe = CreateListener(Client.PipeName, first, Security(Config.Load().AllowedSids));
             first = 0;
             try { await pipe.WaitForConnectionAsync(stop); }
             catch (OperationCanceledException) { pipe.Dispose(); break; }
@@ -137,14 +136,37 @@ sealed partial class PipeServer : BackgroundService
         catch (Exception e) { Log($"failed to reserve mutex {name}: {e.Message}"); return null; }
     }
 
-    static PipeSecurity Security()
+    // Only the service handle needs permission to update the live pipe's access list.
+    internal static NamedPipeServerStream CreateListener(string name, PipeOptions first, PipeSecurity security) =>
+        NamedPipeServerStreamAcl.Create(name, PipeDirection.InOut, NamedPipeServerStream.MaxAllowedServerInstances,
+            PipeTransmissionMode.Byte, PipeOptions.Asynchronous | first, 0, 0, security,
+            HandleInheritability.None, PipeAccessRights.ChangePermissions);
+
+    static PipeSecurity Security(IEnumerable<string> allowedSids)
     {
         var ps = new PipeSecurity();
         ps.AddAccessRule(new PipeAccessRule(new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null), PipeAccessRights.FullControl, AccessControlType.Allow));
         ps.AddAccessRule(new PipeAccessRule(new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null), PipeAccessRights.FullControl, AccessControlType.Allow));
-        foreach (var sid in Config.Load().AllowedSids)
+        foreach (var sid in allowedSids)
             ps.AddAccessRule(new PipeAccessRule(new SecurityIdentifier(sid), PipeAccessRights.ReadWrite, AccessControlType.Allow));
         return ps;
+    }
+
+    internal static void RefreshAccess(NamedPipeServerStream pipe, bool admin, string? expectedSid, string configFile)
+    {
+        if (!admin) throw new UnauthorizedAccessException("only an administrator can refresh service access");
+        // The request identifies the entry to confirm. Only the protected configuration grants access.
+        var allowed = Config.Load(configFile).AllowedSids;
+        if (expectedSid is null || !allowed.Contains(expectedSid, StringComparer.OrdinalIgnoreCase))
+            throw new InvalidOperationException("the service could not confirm the configured user; run setup again");
+
+        // Overlapping listeners share the first instance's security descriptor. Creating another
+        // listener with the updated rules does not replace it while any handle is still open.
+        var desired = Security(allowed);
+        pipe.SetAccessControl(desired);
+        if (pipe.GetAccessControl().GetSecurityDescriptorSddlForm(AccessControlSections.Access) !=
+            desired.GetSecurityDescriptorSddlForm(AccessControlSections.Access))
+            throw new InvalidOperationException("the service could not verify the updated pipe permissions; run setup again");
     }
 
     async Task HandleAsync(NamedPipeServerStream pipe, CancellationToken stop)
@@ -219,7 +241,7 @@ sealed partial class PipeServer : BackgroundService
         if (name is not null && !NameRx().IsMatch(name)) throw new ArgumentException("VM names are 2-40 letters, digits, '.', '_' or '-'");
         if (name is not null && name.StartsWith("vmlab-standby", StringComparison.OrdinalIgnoreCase))
             throw new ArgumentException("VM names starting with 'vmlab-standby' are reserved for internal standby VMs");
-        if (name is null && verb is not ("new" or "list" or "images" or "image-add" or "image-rm" or "image-default" or "standby-reconcile")) throw new ArgumentException("missing VM name");
+        if (name is null && verb is not ("new" or "list" or "images" or "image-add" or "image-rm" or "image-default" or "standby-reconcile" or "refresh-access")) throw new ArgumentException("missing VM name");
         var image = req["image"]?.GetValue<string>();
         if (image is not null && !Config.ValidName(image)) throw new ArgumentException("image names are 2-40 letters, digits, '.', '_' or '-'");
 
@@ -228,6 +250,11 @@ sealed partial class PipeServer : BackgroundService
         // Who is asking: VMs belong to the user who created them (elevated administrators can use any).
         string owner = ""; bool admin = false;
         pipe.RunAsClient(() => { using var id = WindowsIdentity.GetCurrent(); owner = id.User!.Value; admin = new WindowsPrincipal(id).IsInRole(WindowsBuiltInRole.Administrator); });
+        if (verb == "refresh-access")
+        {
+            RefreshAccess(pipe, admin, req["expectedSid"]?.GetValue<string>(), Paths.ConfigFile);
+            return new JsonObject { ["ok"] = true };
+        }
         args.AddRange(["-Owner", owner, "-Admin", admin ? "true" : "false"]);
         if (verb == "image-add")
             return await HandleImageAddAsync(pipe, req, image ?? Config.DefaultName, owner, admin, progress, gone, stop);
