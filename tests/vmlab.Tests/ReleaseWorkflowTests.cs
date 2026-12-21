@@ -10,6 +10,7 @@ public class ReleaseWorkflowTests
     static readonly string RepoRoot = Path.GetFullPath(Path.Combine(Ps.Scripts, "..", ".."));
     static readonly string ReleaseWorkflowPath = Path.Combine(RepoRoot, ".github", "workflows", "release.yml");
     static readonly string CsprojPath = Path.Combine(RepoRoot, "src", "vmlab.csproj");
+    static readonly string UiCsprojPath = Path.Combine(RepoRoot, "ui", "vmlab-ui.csproj");
 
     static readonly string[] AllSigningVars =
     [
@@ -177,27 +178,31 @@ public class ReleaseWorkflowTests
     [Fact]
     public void CsprojVersionMatchesProgramVersion()
     {
-        var doc = XDocument.Load(CsprojPath);
-        var csprojVersion = doc.Root?
-            .Elements("PropertyGroup")
-            .Elements("Version")
-            .Select(e => e.Value.Trim())
-            .FirstOrDefault(v => !string.IsNullOrEmpty(v));
+        foreach (var path in new[] { CsprojPath, UiCsprojPath })
+        {
+            var doc = XDocument.Load(path);
+            var csprojVersion = doc.Root?
+                .Elements("PropertyGroup")
+                .Elements("Version")
+                .Select(e => e.Value.Trim())
+                .FirstOrDefault(v => !string.IsNullOrEmpty(v));
 
-        Assert.Equal(Program.Version, csprojVersion);
+            Assert.Equal(Program.Version, csprojVersion);
+        }
     }
 
     [Theory]
-    [InlineData("0.7.0", "0.7.0", "v0.7.0", true)]
-    [InlineData("0.7.0-rc1", "0.7.0-rc1", "v0.7.0-rc1", true)]
-    [InlineData("0.7.0", "0.7.0", "v0.7.0-rc1", false)]
-    [InlineData("0.7.0-rc1", "0.7.0-rc1", "v0.7.0", false)]
-    [InlineData("0.7.0", "0.7.0", "V0.7.0", false)]
-    [InlineData("0.7.0-rc1", "0.5.0", "v0.7.0-rc1", false)]
-    [InlineData("0.7.0-rc1", "0.7.0", "v0.7.0-rc1", false)]
+    [InlineData("0.7.0", "0.7.0", "0.7.0", "v0.7.0", true)]
+    [InlineData("0.7.0-rc1", "0.7.0-rc1", "0.7.0-rc1", "v0.7.0-rc1", true)]
+    [InlineData("0.7.0", "0.7.0", "0.7.0", "v0.7.0-rc1", false)]
+    [InlineData("0.7.0-rc1", "0.7.0-rc1", "0.7.0-rc1", "v0.7.0", false)]
+    [InlineData("0.7.0", "0.7.0", "0.7.0", "V0.7.0", false)]
+    [InlineData("0.7.0-rc1", "0.5.0", "0.7.0-rc1", "v0.7.0-rc1", false)]
+    [InlineData("0.7.0-rc1", "0.7.0-rc1", "0.7.0", "v0.7.0-rc1", false)]
     public void TagVersionCheckRequiresExactAgreementWithProgramAndCsproj(
         string programVersion,
         string csprojVersion,
+        string uiCsprojVersion,
         string tag,
         bool shouldPass)
     {
@@ -205,9 +210,12 @@ public class ReleaseWorkflowTests
         try
         {
             var src = Path.Combine(dir, "src");
+            var ui = Path.Combine(dir, "ui");
             Directory.CreateDirectory(src);
+            Directory.CreateDirectory(ui);
             File.WriteAllText(Path.Combine(src, "Program.cs"), $"namespace Vmlab; static class Program {{ public const string Version = \"{programVersion}\"; }}");
             File.WriteAllText(Path.Combine(src, "vmlab.csproj"), $"<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><Version>{csprojVersion}</Version></PropertyGroup></Project>");
+            File.WriteAllText(Path.Combine(ui, "vmlab-ui.csproj"), $"<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><Version>{uiCsprojVersion}</Version></PropertyGroup></Project>");
 
             var script = ExtractStepRunScript("Check the tag matches the version");
             var (exitCode, _, stderr) = RunPowerShellScript(script, dir, new() { ["TAG"] = tag });

@@ -13,14 +13,14 @@ jobs:
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: 10.0.x
+      - name: Restore WiX tool
+        run: dotnet tool restore
       - name: Test
         run: dotnet test tests/vmlab.Tests -c Release
       - name: Build (Native AOT, x64)
         run: |
           dotnet publish ui/vmlab-ui.csproj -c Release -r win-x64 -o out/ui
-          dotnet publish src/vmlab.csproj -c Release -r win-x64 -p:VmlabUi=${{ github.workspace }}/out/ui/vmlab-ui.exe -o out/vmlab
-      - name: Restore WiX tool
-        run: dotnet tool restore
+          dotnet publish src/vmlab.csproj -c Release -r win-x64 -o out/vmlab
       - name: Package MSI (x64, unsigned)
         shell: pwsh
         run: ./packaging/msi/Build-Msi.ps1 -X64Exe out/vmlab/vmlab.exe -X64UiExe out/ui/vmlab-ui.exe -OutDir out/msi -SkipToolRestore

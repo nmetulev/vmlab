@@ -914,4 +914,43 @@ public class SetupHelpers
             $"Non-admin access is enabled for {sid}.",
             Setup.AccessEnabledMessage(sid, null, _ => throw new InvalidOperationException("offline")));
     }
+
+    [Theory]
+    [InlineData(0x80000017u, true)]   // IO_REPARSE_TAG_WOF (CompactOS)
+    [InlineData(0x9000001Au, true)]   // IO_REPARSE_TAG_CLOUD
+    [InlineData(0x9000101Au, true)]   // IO_REPARSE_TAG_CLOUD_1
+    [InlineData(0x9000F01Au, true)]   // IO_REPARSE_TAG_CLOUD_F
+    [InlineData(0x8000001Bu, false)]  // IO_REPARSE_TAG_APPEXECLINK
+    [InlineData(0xA000000Cu, false)]  // IO_REPARSE_TAG_SYMLINK
+    [InlineData(0xA0000003u, false)]  // IO_REPARSE_TAG_MOUNT_POINT (junction)
+    [InlineData(0x00000000u, false)]
+    [InlineData(0x80000000u, false)]
+    public void IsBenignFileReparseTagAllowsOnlyWofAndCloudTags(uint tag, bool expected)
+    {
+        Assert.Equal(expected, Setup.IsBenignFileReparseTag(tag));
+    }
+
+    [Fact]
+    public void StripLegacyNonSlashProgramPathIsWindowsHomeAndProbeHyperVHostWorkCleanly()
+    {
+        const string prog = @"C:\Program Files\vmlab";
+        Assert.Equal(
+            @"C:\Windows\System32;C:\Program Files\vmlab\",
+            Setup.StripLegacyNonSlashProgramPath(@"C:\Windows\System32;C:\Program Files\vmlab;C:\Program Files\vmlab\", prog));
+        // When the trailing-backslash MSI entry is absent, leave existing non-slash entry untouched.
+        Assert.Equal(
+            @"C:\Windows\System32;C:\Program Files\vmlab",
+            Setup.StripLegacyNonSlashProgramPath(@"C:\Windows\System32;C:\Program Files\vmlab", prog));
+
+        Assert.True(Setup.IsWindowsHome(() => "Core"));
+        Assert.True(Setup.IsWindowsHome(() => "CoreSingleLanguage"));
+        Assert.False(Setup.IsWindowsHome(() => "Professional"));
+        Assert.False(Setup.IsWindowsHome(() => "Enterprise"));
+        Assert.False(Setup.IsWindowsHome(() => null));
+
+        Assert.Equal((true, true), Setup.ProbeHyperVHost(() => "True True"));
+        Assert.Equal((true, false), Setup.ProbeHyperVHost(() => "True False"));
+        Assert.Equal((false, false), Setup.ProbeHyperVHost(() => "False False"));
+        Assert.Equal((false, false), Setup.ProbeHyperVHost(() => ""));
+    }
 }

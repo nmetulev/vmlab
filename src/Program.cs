@@ -37,8 +37,9 @@ static partial class Program
         if (ShouldPromptInteractiveInstall(args, Console.IsInputRedirected, Console.IsOutputRedirected, ConsoleProcessCount))
             return await RunInteractiveInstallAsync(Console.In, Console.Out, Console.Error, Setup.Install);
 
-        var cmd = ShouldShowHelp(args) ? "help" : args[0].ToLowerInvariant();
-        if (cmd is "setup" or "uninstall") Setup.RedirectIfLogging(args);
+        bool isMsiAction = IsMsiSetupAction(args);
+        var cmd = !isMsiAction && ShouldShowHelp(args) ? "help" : args[0].ToLowerInvariant();
+        if (!isMsiAction && cmd is "setup" or "uninstall") Setup.RedirectIfLogging(args);
         try
         {
             return cmd switch
@@ -512,6 +513,12 @@ static partial class Program
 
     [LibraryImport("kernel32.dll")]
     private static unsafe partial uint GetConsoleProcessList(uint* lpdwProcessList, uint dwProcessCount);
+
+    internal static bool IsMsiSetupAction(string[] args) =>
+        args.Length >= 2 &&
+        args[0].Equals("setup", StringComparison.OrdinalIgnoreCase) &&
+        (args[1].Equals("--msi-postinstall", StringComparison.Ordinal) ||
+         args[1].Equals("--msi-uninstall", StringComparison.Ordinal));
 
     // '--help' anywhere before '--' shows help and runs nothing (after '--' it belongs to the command run in the VM).
     // exec and ui check for help inside their own parsers so help flags after <vm> or '--' still pass through.

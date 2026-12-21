@@ -14,14 +14,50 @@
     <Property Id="ARPHELPLINK" Value="https://github.com/nmetulev/vmlab/blob/main/docs/setup.md" />
     <Property Id="ARPNOMODIFY" Value="yes" />
 
+    <Property Id="WIN_EDITION_ID">
+      <RegistrySearch Id="WinEditionIdSearch"
+                      Root="HKLM"
+                      Key="SOFTWARE\Microsoft\Windows NT\CurrentVersion"
+                      Name="EditionID"
+                      Type="raw"
+                      Bitness="always64" />
+    </Property>
+    <Launch Condition='Installed OR NOT (WIN_EDITION_ID ~&lt;&lt; "Core")'
+            Message="Windows Home does not include Hyper-V. vmlab requires Windows 10 or 11 Pro, Enterprise, or Education." />
+
+    <Property Id="VMMS_IMAGE_PATH">
+      <RegistrySearch Id="VmmsServiceSearch"
+                      Root="HKLM"
+                      Key="SYSTEM\CurrentControlSet\Services\vmms"
+                      Name="ImagePath"
+                      Type="raw"
+                      Bitness="always64" />
+    </Property>
+
     <Property Id="VMLAB_USER_SID" Secure="yes" />
     <Property Id="VMLAB_USER" Secure="yes" />
     <Property Id="VMLAB_STANDBY" Secure="yes" />
+    <Property Id="VMLAB_INSTALLER_SID" Secure="yes" />
+    <Property Id="VMLAB_IS_UPGRADE" Secure="yes" />
+
+    <SetProperty Id="VMLAB_INSTALLER_SID"
+                 Value="[UserSID]"
+                 Before="MsiPostInstall"
+                 Sequence="execute"
+                 Condition='NOT VMLAB_USER_SID AND NOT VMLAB_USER AND NOT WIX_UPGRADE_DETECTED AND NOT REINSTALL AND NOT REMOVE="ALL"' />
+    <SetProperty Id="VMLAB_IS_UPGRADE"
+                 Value="1"
+                 Before="MsiPostInstall"
+                 Sequence="execute"
+                 Condition='WIX_UPGRADE_DETECTED OR REINSTALL' />
 
     <StandardDirectory Id="ProgramFiles64Folder">
       <Directory Id="INSTALLFOLDER" Name="vmlab">
         <Component Id="VmlabExeComponent" Guid="E4C2A815-6B9F-4D3A-8E1C-2F7B9A4D6E01">
           <File Id="VmlabExe" Source="$(var.ExePath)" KeyPath="yes" />
+          <!-- Failure recovery actions are configured in MsiPostInstall via sc.exe failure because Windows
+               Installer's built-in MsiConfigureServices opens the service without SERVICE_START, causing
+               Error 1939 (Win32 error 5) when setting restartService actions. -->
           <ServiceInstall Id="VmlabServiceInstall"
                           Name="vmlab"
                           DisplayName="vmlab"
@@ -46,6 +82,8 @@
                        Part="last"
                        Action="set"
                        System="yes" />
+          <RemoveFolder Id="RemoveScriptsFolder" Directory="SCRIPTSFOLDER" On="uninstall" />
+          <RemoveFolder Id="RemoveInstallFolder" Directory="INSTALLFOLDER" On="uninstall" />
           <RegistryValue Root="HKLM"
                          Key="Software\vmlab"
                          Name="PathInstalled"
@@ -76,9 +114,18 @@
       </Component>
     </StandardDirectory>
 
+    <!-- Move any existing pre-MSI or in-use vmlab.exe / vmlab-ui.exe aside before InstallFiles so same-version
+         pre-MSI binaries and running non-service copies (e.g. vmlab mcp) never block or defer file replacement. -->
+    <CustomAction Id="MoveAsideExistingBinaries"
+                  Directory="System64Folder"
+                  ExeCommand='cmd.exe /d /v:on /c "set &quot;T=!RANDOM!_!RANDOM!&quot; &amp; if exist "[INSTALLFOLDER]vmlab.exe" move /y "[INSTALLFOLDER]vmlab.exe" "[INSTALLFOLDER]vmlab.exe.!T!.old" &amp; if exist "[INSTALLFOLDER]scripts\vmlab-ui.exe" move /y "[INSTALLFOLDER]scripts\vmlab-ui.exe" "[INSTALLFOLDER]scripts\vmlab-ui.exe.!T!.old""'
+                  Execute="deferred"
+                  Impersonate="no"
+                  Return="ignore" />
+
     <CustomAction Id="MsiPostInstall"
                   FileRef="VmlabExe"
-                  ExeCommand='setup --msi-postinstall "--user-sid=[VMLAB_USER_SID]" "--user=[VMLAB_USER]" "--standby=[VMLAB_STANDBY]"'
+                  ExeCommand='setup --msi-postinstall "--user-sid=[VMLAB_USER_SID]" "--user=[VMLAB_USER]" "--standby=[VMLAB_STANDBY]" "--installer-sid=[VMLAB_INSTALLER_SID]" "--is-upgrade=[VMLAB_IS_UPGRADE]" "--ui-level=[UILevel]"'
                   Execute="deferred"
                   Impersonate="no"
                   Return="check" />
@@ -92,7 +139,9 @@
 
     <InstallExecuteSequence>
       <Custom Action="MsiUninstallCleanup" After="StopServices" Condition='REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE' />
+      <Custom Action="MoveAsideExistingBinaries" Before="InstallFiles" Condition='NOT REMOVE="ALL"' />
       <Custom Action="MsiPostInstall" After="InstallServices" Condition='NOT REMOVE="ALL"' />
+      <ScheduleReboot After="MsiPostInstall" Condition='NOT REMOVE="ALL" AND NOT VMMS_IMAGE_PATH' />
     </InstallExecuteSequence>
   </Package>
 </Wix>

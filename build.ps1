@@ -17,7 +17,7 @@ foreach ($arch in 'x64', 'arm64') {
     if ($LASTEXITCODE) { throw "Building vmlab-ui for $arch failed. Native AOT needs Visual Studio's C++ build tools for ${arch}: https://aka.ms/nativeaot-prerequisites" }
   }
   if ($Step -in 'All', 'App') {
-    dotnet publish "$PSScriptRoot\src\vmlab.csproj" -c Release -r "win-$arch" -p:DebugType=none -p:VmlabUi="$PSScriptRoot\out\ui-$arch\vmlab-ui.exe" -o "$PSScriptRoot\out\$arch" -nologo -v q
+    dotnet publish "$PSScriptRoot\src\vmlab.csproj" -c Release -r "win-$arch" -p:DebugType=none -o "$PSScriptRoot\out\$arch" -nologo -v q
     if ($LASTEXITCODE) { throw "Building $arch failed. Native AOT needs Visual Studio's C++ build tools for ${arch}: https://aka.ms/nativeaot-prerequisites" }
   }
 }

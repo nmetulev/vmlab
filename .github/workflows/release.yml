@@ -44,12 +44,16 @@ jobs:
           if ($env:TAG -cne "v$version") {
             throw "Tag $env:TAG doesn't match the version in src/Program.cs ($version). Update the version, or tag v$version."
           }
-          $csproj = [xml](Get-Content src/vmlab.csproj -Raw)
-          $versionNode = $csproj.SelectSingleNode('/Project/PropertyGroup/Version')
-          $csprojVersion = if ($null -ne $versionNode) { $versionNode.InnerText.Trim() } else { '' }
-          if ($csprojVersion -cne $version) {
-            throw "src/vmlab.csproj <Version> ('$csprojVersion') doesn't match src/Program.cs Version ('$version')."
+          foreach ($proj in 'src/vmlab.csproj', 'ui/vmlab-ui.csproj') {
+            $csproj = [xml](Get-Content $proj -Raw)
+            $versionNode = $csproj.SelectSingleNode('/Project/PropertyGroup/Version')
+            $csprojVersion = if ($null -ne $versionNode) { $versionNode.InnerText.Trim() } else { '' }
+            if ($csprojVersion -cne $version) {
+              throw "$proj <Version> ('$csprojVersion') doesn't match src/Program.cs Version ('$version')."
+            }
           }
+      - name: Restore WiX tool
+        run: dotnet tool restore
       - name: Test
         run: dotnet test tests/vmlab.Tests -c Release
       - name: Build (unsigned)
@@ -104,16 +108,18 @@ jobs:
           }
           if ($env:GITHUB_OUTPUT) { 'enabled=true' >> $env:GITHUB_OUTPUT }
 
-      - name: Build vmlab-ui
+      - name: Build vmlab-ui and vmlab
         shell: pwsh
-        run: ./build.ps1 -Step Ui
+        run: |
+          ./build.ps1 -Step Ui
+          ./build.ps1 -Step App
       - name: Sign in to Azure
         uses: azure/login@v3
         with:
           client-id: ${{ secrets.AZURE_CLIENT_ID }}
           tenant-id: ${{ secrets.AZURE_TENANT_ID }}
           subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
-      - name: Sign vmlab-ui (before it's embedded in vmlab.exe)
+      - name: Sign executables
         uses: azure/artifact-signing-action@v2
         with:
           endpoint: ${{ vars.ARTIFACT_SIGNING_ENDPOINT }}
@@ -122,24 +128,6 @@ jobs:
           files: |
             ${{ github.workspace }}\out\ui-x64\vmlab-ui.exe
             ${{ github.workspace }}\out\ui-arm64\vmlab-ui.exe
-          file-digest: SHA256
-          timestamp-rfc3161: http://timestamp.acs.microsoft.com
-          timestamp-digest: SHA256
-          description: vmlab
-          description-url: https://github.com/${{ github.repository }}
-          exclude-environment-credential: true
-          exclude-azure-cli-credential: false
-
-      - name: Build vmlab
-        shell: pwsh
-        run: ./build.ps1 -Step App
-      - name: Sign vmlab
-        uses: azure/artifact-signing-action@v2
-        with:
-          endpoint: ${{ vars.ARTIFACT_SIGNING_ENDPOINT }}
-          signing-account-name: ${{ vars.ARTIFACT_SIGNING_ACCOUNT }}
-          certificate-profile-name: ${{ vars.ARTIFACT_SIGNING_PROFILE }}
-          files: |
             ${{ github.workspace }}\out\x64\vmlab.exe
             ${{ github.workspace }}\out\arm64\vmlab.exe
           file-digest: SHA256

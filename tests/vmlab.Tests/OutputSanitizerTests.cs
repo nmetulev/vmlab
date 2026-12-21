@@ -407,14 +407,12 @@ public class OutputSanitizerTests
             readyOut,
             readyErr,
             _ => 0,
-            packaged: false,
             probe: _ => Task.FromResult(new Program.InteractiveServiceStatus(
                 Client.ServiceState.Running,
                 new Cli.PipeProbeResult(Cli.PipeProbeStatus.Ok, ServiceVersion: hostileVer, ImageCount: 1))),
-            runShell: _ => throw new InvalidOperationException("bad\u001b[31mshell\u001b[0m\u202E"),
+            runShell: () => throw new InvalidOperationException("bad\u001b[31mshell\u001b[0m\u202E"),
             isArm64: false,
-            cliVersion: hostileVer,
-            getPackagedPathNote: _ => null);
+            cliVersion: hostileVer);
         Assert.Equal(1, rcReady);
         Assert.DoesNotContain("\u001b", readyOut.ToString(), StringComparison.Ordinal);
         Assert.DoesNotContain("\u202E", readyOut.ToString(), StringComparison.Ordinal);
@@ -429,13 +427,11 @@ public class OutputSanitizerTests
             updOut,
             new StringWriter(),
             _ => 0,
-            packaged: true,
             probe: _ => Task.FromResult(new Program.InteractiveServiceStatus(
                 Client.ServiceState.Running,
                 new Cli.PipeProbeResult(Cli.PipeProbeStatus.VersionMismatch, ServiceVersion: hostileVer, ImageCount: 0))),
-            runShell: _ => { },
-            cliVersion: "0.8.0",
-            getPackagedPathNote: _ => null);
+            runShell: () => { },
+            cliVersion: "0.8.0");
         Assert.Equal(0, rcUpd);
         Assert.Contains("Update the vmlab background service (v0.7.0 FORGED to v0.8.0)? [Y/n] ", updOut.ToString(), StringComparison.Ordinal);
         Assert.DoesNotContain("\u001b", updOut.ToString(), StringComparison.Ordinal);
@@ -448,7 +444,6 @@ public class OutputSanitizerTests
             repairOut,
             new StringWriter(),
             _ => 0,
-            packaged: true,
             probe: _ =>
             {
                 reprobeCount++;
@@ -458,9 +453,8 @@ public class OutputSanitizerTests
                         new Cli.PipeProbeResult(Cli.PipeProbeStatus.NotReachable, Detail: "detail\u001b[31m\r\nline2\u202E")));
                 throw new InvalidOperationException("reprobe\u001b]0;title\u0007\r\nboom\u202E");
             },
-            runShell: _ => { },
-            cliVersion: "0.8.0",
-            getPackagedPathNote: _ => null);
+            runShell: () => { },
+            cliVersion: "0.8.0");
         Assert.Equal(0, rcRepair);
         Assert.Contains("Details: detail line2", repairOut.ToString(), StringComparison.Ordinal);
         Assert.Contains("Note: could not verify the vmlab service after setup (reprobe boom).", repairOut.ToString(), StringComparison.Ordinal);
@@ -474,13 +468,11 @@ public class OutputSanitizerTests
             unreachOut,
             new StringWriter(),
             _ => 0,
-            packaged: true,
             probe: _ => Task.FromResult(new Program.InteractiveServiceStatus(
                 Client.ServiceState.Running,
                 new Cli.PipeProbeResult(Cli.PipeProbeStatus.Error, Detail: "pipe\u001b]52;c;QQ==\u0007\r\nerr\u202E"))),
-            runShell: _ => { },
-            cliVersion: "0.8.0",
-            getPackagedPathNote: _ => null);
+            runShell: () => { },
+            cliVersion: "0.8.0");
         Assert.Equal(1, rcUnreach);
         Assert.Contains("Details: pipe err", unreachOut.ToString(), StringComparison.Ordinal);
         Assert.DoesNotContain("\u001b", unreachOut.ToString(), StringComparison.Ordinal);

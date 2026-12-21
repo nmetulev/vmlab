@@ -932,7 +932,7 @@ $tagUnparseable = Test-VmlabReparsePointIsLink -Path '{escaped}' -Attributes $rp
     [Fact]
     public void SetupArgumentsForwardSupportedFlagsAndRejectNameOrUserInjection()
     {
-        var res = JsonNode.Parse(RunInstallFunctions(new[] { "Test-VmlabUserSid", "Get-VmlabSetupArguments" },
+        var res = JsonNode.Parse(RunInstallFunctions(new[] { "Test-VmlabUserSid", "Get-VmlabValidatedSetupOptions", "Get-VmlabSetupArguments" },
             "$bare = @(Get-VmlabSetupArguments); " +
             "$evalArgs = @(Get-VmlabSetupArguments -Eval -Name 'win11-eval' -User 'CORP\\alice' -Standby ON -Force); " +
             "$sidArgs = @(Get-VmlabSetupArguments -Eval -UserSid 'S-1-12-1-123-456-789-1001'); " +
@@ -981,17 +981,23 @@ $tagUnparseable = Test-VmlabReparsePointIsLink -Path '{escaped}' -Attributes $rp
     public void InstallerAssetResolutionAndMsiArgumentsPreferMsiAndFallbackToLegacyExe()
     {
         var msiHash = new string('a', 64);
+        var msiHash2 = new string('c', 64);
         var exeHash = new string('b', 64);
         var res = JsonNode.Parse(RunInstallFunctions(
-            new[] { "Test-VmlabUserSid", "Resolve-VmlabInstallerAsset", "Get-VmlabMsiArguments" },
+            new[] { "Test-VmlabUserSid", "Get-VmlabExpectedHash", "Get-VmlabValidatedSetupOptions", "Resolve-VmlabInstallerAsset", "Get-VmlabMsiArguments", "Format-VmlabMsiArguments", "Assert-VmlabSupportedWindowsEdition", "Get-VmlabNextStepMessage" },
             $"$both = Resolve-VmlabInstallerAsset -SumsContent \"{msiHash}  vmlab-x64.msi`n{exeHash}  vmlab-x64.exe\" -Arch 'x64'; " +
             $"$msiOnly = Resolve-VmlabInstallerAsset -SumsContent \"{msiHash}  vmlab-arm64.msi\" -Arch 'arm64'; " +
             $"$exeOnly = Resolve-VmlabInstallerAsset -SumsContent \"{exeHash}  vmlab-x64.exe\" -Arch 'x64'; " +
+            $"$conflictErr = try {{ $null = Resolve-VmlabInstallerAsset -SumsContent \"{msiHash}  vmlab-x64.msi`n{msiHash2}  vmlab-x64.msi\" -Arch 'x64'; 'OK' }} catch {{ $_.Exception.Message }}; " +
             "$missErr = try { $null = Resolve-VmlabInstallerAsset -SumsContent 'deadbeef' -Arch 'x64'; 'OK' } catch { $_.Exception.Message }; " +
-            "$argsSid = @(Get-VmlabMsiArguments -MsiPath 'C:\\Temp\\vmlab-x64.msi' -UserSid 'S-1-5-21-1-2-3-1001' -Standby off); " +
-            "$argsUser = @(Get-VmlabMsiArguments -MsiPath 'C:\\Temp\\vmlab-x64.msi' -User 'CORP\\alice' -UserSid 'S-1-5-21-1-2-3-1001' -Standby on); " +
+            "$argsSid = @(Get-VmlabMsiArguments -MsiPath 'C:\\Temp\\vmlab-x64.msi' -UserSid 'S-1-5-21-1-2-3-1001' -Standby off -LogPath 'C:\\Temp\\msi.log'); " +
+            "$argsUser = @(Get-VmlabMsiArguments -MsiPath 'C:\\My Temp\\vmlab-x64.msi' -User 'CORP\\Jane Doe' -UserSid 'S-1-5-21-1-2-3-1001' -Standby on); " +
+            "$quoted = @(Format-VmlabMsiArguments -Arguments $argsUser); " +
             "$badSidErr = try { $null = Get-VmlabMsiArguments -MsiPath 'C:\\Temp\\vmlab-x64.msi' -UserSid 'S-1-1-0'; 'OK' } catch { $_.Exception.Message }; " +
-            "@{ both = $both; msiOnly = $msiOnly; exeOnly = $exeOnly; missErr = $missErr; argsSid = $argsSid; argsUser = $argsUser; badSidErr = $badSidErr } | ConvertTo-Json -Depth 4 -Compress"))!.AsObject();
+            "$homeErr = try { Assert-VmlabSupportedWindowsEdition -EditionId 'CoreSingleLanguage'; 'OK' } catch { $_.Exception.Message }; " +
+            "$proOk = try { Assert-VmlabSupportedWindowsEdition -EditionId 'Professional'; 'OK' } catch { $_.Exception.Message }; " +
+            "$fileInUseMsg = Get-VmlabNextStepMessage -Installed $false -RebootRequired -FileInUseReboot; " +
+            "@{ both = $both; msiOnly = $msiOnly; exeOnly = $exeOnly; conflictErr = $conflictErr; missErr = $missErr; argsSid = $argsSid; quoted = $quoted; badSidErr = $badSidErr; homeErr = $homeErr; proOk = $proOk; fileInUseMsg = $fileInUseMsg } | ConvertTo-Json -Depth 4 -Compress"))!.AsObject();
 
         Assert.Equal("vmlab-x64.msi", res["both"]!["AssetName"]!.GetValue<string>());
         Assert.Equal("msi", res["both"]!["Kind"]!.GetValue<string>());
@@ -1003,14 +1009,153 @@ $tagUnparseable = Test-VmlabReparsePointIsLink -Path '{escaped}' -Attributes $rp
         Assert.Equal("vmlab-x64.exe", res["exeOnly"]!["AssetName"]!.GetValue<string>());
         Assert.Equal("exe", res["exeOnly"]!["Kind"]!.GetValue<string>());
 
+        Assert.Contains("conflicting hashes", res["conflictErr"]!.GetValue<string>());
         Assert.Contains("does not contain a valid SHA-256 entry", res["missErr"]!.GetValue<string>());
         Assert.Equal(
-            new[] { "/i", @"C:\Temp\vmlab-x64.msi", "/qn", "/norestart", "VMLAB_USER_SID=S-1-5-21-1-2-3-1001", "VMLAB_STANDBY=off" },
+            new[] { "/i", @"C:\Temp\vmlab-x64.msi", "/qn", "/norestart", "/l*v", @"C:\Temp\msi.log", "VMLAB_USER_SID=S-1-5-21-1-2-3-1001", "VMLAB_STANDBY=off" },
             res["argsSid"]!.AsArray().Select(n => n!.GetValue<string>()));
         Assert.Equal(
-            new[] { "/i", @"C:\Temp\vmlab-x64.msi", "/qn", "/norestart", @"VMLAB_USER=CORP\alice", "VMLAB_STANDBY=on" },
-            res["argsUser"]!.AsArray().Select(n => n!.GetValue<string>()));
+            new[] { "/i", "\"C:\\My Temp\\vmlab-x64.msi\"", "/qn", "/norestart", "VMLAB_USER=\"CORP\\Jane Doe\"", "VMLAB_STANDBY=on" },
+            res["quoted"]!.AsArray().Select(n => n!.GetValue<string>()));
         Assert.Contains("Invalid user SID", res["badSidErr"]!.GetValue<string>());
+        Assert.Contains("Windows Home does not include Hyper-V", res["homeErr"]!.GetValue<string>());
+        Assert.Equal("OK", res["proOk"]!.GetValue<string>());
+        Assert.Contains("in-use file", res["fileInUseMsg"]!.GetValue<string>());
+        Assert.DoesNotContain("Hyper-V enabled", res["fileInUseMsg"]!.GetValue<string>());
+    }
+
+    [Fact]
+    public void OfflineEndToEndMsiFlowHandlesExit0Exit3010Exit1603LocalSystemAndSpacedUser()
+    {
+        var workRoot = Path.Combine(Path.GetTempPath(), $"vmlab-msi-e2e-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(workRoot);
+        try
+        {
+            var scriptText = File.ReadAllText(ScriptPath);
+            var msiBytes = Encoding.UTF8.GetBytes("fake-msi-payload-0.9.0");
+            var msiHash = Convert.ToHexString(SHA256.HashData(msiBytes)).ToLowerInvariant();
+            var installDir = Path.Combine(workRoot, "ProgramFiles", "vmlab");
+            var dataDir = Path.Combine(workRoot, "ProgramData", "vmlab");
+            var stagingBase = Path.Combine(workRoot, "Temp");
+            Directory.CreateDirectory(stagingBase);
+
+            var runner = Path.Combine(workRoot, "msi-e2e.ps1");
+            var escScript = ScriptPath.Replace("'", "''");
+            var escInstall = installDir.Replace("'", "''");
+            var escData = dataDir.Replace("'", "''");
+            var escStage = stagingBase.Replace("'", "''");
+            File.WriteAllText(runner, $@"
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+
+$raw = [IO.File]::ReadAllText('{escScript}')
+$mockScript = $raw
+$mockScript = $mockScript.Replace('function Test-VmlabIsAdmin {{', 'function Test-VmlabIsAdmin {{ return $true }}; function __UnusedIsAdmin {{')
+$mockScript = $mockScript.Replace('function Assert-VmlabSupportedWindowsEdition {{', 'function Assert-VmlabSupportedWindowsEdition {{ return }}; function __UnusedEdition {{')
+$mockScript = $mockScript.Replace('function Get-VmlabInstallDir {{', ""function Get-VmlabInstallDir {{ return '{escInstall}' }}; function __UnusedInstallDir {{"")
+$mockScript = $mockScript.Replace('function Get-VmlabDataDir {{', ""function Get-VmlabDataDir {{ return '{escData}' }}; function __UnusedDataDir {{"")
+$mockScript = $mockScript.Replace('function New-VmlabStagingDir {{', ""function New-VmlabStagingDir {{ `$d = Join-Path '{escStage}' ([guid]::NewGuid().ToString('N')); New-Item -ItemType Directory -Force `$d | Out-Null; return `$d }}; function __UnusedStage {{"")
+$mockScript = $mockScript.Replace('function Assert-VmlabSignature {{', 'function Assert-VmlabSignature {{ param([string]$FilePath, [switch]$AllowUnsigned) }}; function __UnusedSig {{')
+$mockScript = $mockScript.Replace('function Resolve-VmlabLatestTag {{', ""function Resolve-VmlabLatestTag {{ return 'v0.9.0' }}; function __UnusedLatest {{"")
+$mockScript = $mockScript.Replace('function Test-VmlabHyperVServicePresent {{', 'function Test-VmlabHyperVServicePresent {{ return [bool]$global:__mockVmms }}; function __UnusedVmms {{')
+$mockScript = $mockScript.Replace('function Get-VmlabCurrentUserSid {{', 'function Get-VmlabCurrentUserSid {{ return [string]$global:__mockSid }}; function __UnusedSid {{')
+$mockScript = $mockScript.Replace('function Invoke-VmlabDownload {{', @'
+function Invoke-VmlabDownload {{
+    param([string]$Url, [string]$OutFile = '', [switch]$AsString, [string]$Repo = '', [string]$Tag = '', [string]$AssetName = '')
+    if ($AsString) {{ return '{msiHash}  vmlab-x64.msi' }}
+    [IO.File]::WriteAllBytes($OutFile, [Text.Encoding]::UTF8.GetBytes('fake-msi-payload-0.9.0'))
+}}; function __UnusedDl {{
+'@)
+
+function Run-Scenario([int]$MockExit, [bool]$MockVmms, [string]$MockSid, [hashtable]$Params, [bool]$WriteInstalledExe, [string]$MockLogLine = '') {{
+    $global:__mockVmms = $MockVmms
+    $global:__mockSid = $MockSid
+    $global:__capturedArgs = @()
+    $global:__capturedOut = [System.Collections.Generic.List[string]]::new()
+    if (Test-Path '{escInstall}') {{ Remove-Item '{escInstall}' -Recurse -Force }}
+    $origPath = $env:PATH
+    $env:PATH = 'C:\Windows\System32'
+    function Write-Host {{
+        param([Parameter(Position=0, ValueFromRemainingArguments=$true)]$Object)
+        $global:__capturedOut.Add(((@($Object) | % {{ [string]$_ }}) -join ' '))
+    }}
+    function Start-Process {{
+        param([string]$FilePath, [string[]]$ArgumentList, [string]$WorkingDirectory, [switch]$NoNewWindow, [switch]$Wait, [switch]$PassThru)
+        $global:__capturedArgs = @($ArgumentList)
+        for ($i = 0; $i -lt $ArgumentList.Count - 1; $i++) {{
+            if ($ArgumentList[$i] -eq '/l*v' -and $MockLogLine) {{
+                $lp = $ArgumentList[$i + 1].Trim('""')
+                [IO.File]::WriteAllText($lp, $MockLogLine)
+            }}
+        }}
+        if ($WriteInstalledExe) {{
+            New-Item -ItemType Directory -Force '{escInstall}' | Out-Null
+            [IO.File]::WriteAllText((Join-Path '{escInstall}' 'vmlab.exe'), 'installed')
+        }}
+        return [pscustomobject]@{{ ExitCode = $MockExit }}
+    }}
+    $errMsg = ''
+    try {{
+        & ([scriptblock]::Create($mockScript)) @Params
+    }} catch {{
+        $errMsg = $_.Exception.Message
+    }}
+    $pathAfter = $env:PATH
+    $env:PATH = $origPath
+    return @{{
+        args = $global:__capturedArgs
+        out = ($global:__capturedOut -join ""`n"")
+        err = $errMsg
+        pathAfter = $pathAfter
+        lastExit = $global:LASTEXITCODE
+    }}
+}}
+
+$scOk = Run-Scenario -MockExit 0 -MockVmms $true -MockSid 'S-1-5-21-1-2-3-1001' -Params @{{ User = 'CONTOSO\Jane Doe'; Standby = 'off' }} -WriteInstalledExe $true
+$scSys = Run-Scenario -MockExit 0 -MockVmms $true -MockSid 'S-1-5-18' -Params @{{}} -WriteInstalledExe $true
+$sc3010Hv = Run-Scenario -MockExit 3010 -MockVmms $false -MockSid 'S-1-5-21-1-2-3-1001' -Params @{{}} -WriteInstalledExe $true
+$sc3010Lock = Run-Scenario -MockExit 3010 -MockVmms $true -MockSid 'S-1-5-21-1-2-3-1001' -Params @{{}} -WriteInstalledExe $true
+$sc1603 = Run-Scenario -MockExit 1603 -MockVmms $true -MockSid 'S-1-5-21-1-2-3-1001' -Params @{{}} -WriteInstalledExe $false -MockLogLine 'Error 1722. There is a problem with this Windows Installer package. MsiPostInstall failed.'
+
+@{{ ok = $scOk; sys = $scSys; hv3010 = $sc3010Hv; lock3010 = $sc3010Lock; err1603 = $sc1603 }} | ConvertTo-Json -Depth 5 -Compress
+", new UTF8Encoding(encoderShouldEmitUTF8Identifier: true));
+
+            var res = JsonNode.Parse(RunPsFile("powershell.exe", runner))!.AsObject();
+
+            // 1. Spaced user + exit 0 refreshes PATH cleanly.
+            var ok = res["ok"]!.AsObject();
+            Assert.Equal("", ok["err"]!.GetValue<string>());
+            Assert.Contains("VMLAB_USER=\"CONTOSO\\Jane Doe\"", ok["args"]!.AsArray().Select(n => n!.GetValue<string>()));
+            Assert.Contains("VMLAB_STANDBY=off", ok["args"]!.AsArray().Select(n => n!.GetValue<string>()));
+            Assert.Contains("/l*v", ok["args"]!.AsArray().Select(n => n!.GetValue<string>()));
+            Assert.Contains(installDir, ok["pathAfter"]!.GetValue<string>(), StringComparison.OrdinalIgnoreCase);
+
+            // 2. LocalSystem (S-1-5-18) omits VMLAB_USER_SID without crashing (H6).
+            var sys = res["sys"]!.AsObject();
+            Assert.Equal("", sys["err"]!.GetValue<string>());
+            Assert.DoesNotContain(sys["args"]!.AsArray().Select(n => n!.GetValue<string>()), a => a.StartsWith("VMLAB_USER_SID=", StringComparison.Ordinal));
+
+            // 3. Exit 3010 without vmms -> Hyper-V enabled message; exit 3010 with vmms -> in-use file message (H5).
+            var hv3010 = res["hv3010"]!.AsObject();
+            Assert.Equal("", hv3010["err"]!.GetValue<string>());
+            Assert.Contains("Hyper-V enabled", hv3010["out"]!.GetValue<string>());
+            Assert.Equal(3010, hv3010["lastExit"]!.GetValue<int>());
+
+            var lock3010 = res["lock3010"]!.AsObject();
+            Assert.Equal("", lock3010["err"]!.GetValue<string>());
+            Assert.Contains("in-use file", lock3010["out"]!.GetValue<string>());
+            Assert.DoesNotContain("Hyper-V enabled", lock3010["out"]!.GetValue<string>());
+            Assert.Equal(3010, lock3010["lastExit"]!.GetValue<int>());
+
+            // 4. Exit 1603 surfaces failing custom-action line from /l*v log (H5).
+            var err1603 = res["err1603"]!.AsObject();
+            Assert.Contains("exit code 1603", err1603["err"]!.GetValue<string>());
+            Assert.Contains("Error 1722", err1603["err"]!.GetValue<string>());
+        }
+        finally
+        {
+            if (Directory.Exists(workRoot)) Directory.Delete(workRoot, true);
+        }
     }
 
     [Fact]
@@ -2385,8 +2530,10 @@ try {{
     $pipeConnectFailExplicitUserErr = try {{ & ([scriptblock]::Create($testScript)) -Eval -User 'CORP\bob'; 'OK' }} catch {{ $_.Exception.Message }}
 
     $script:hostLog.Clear()
+    $script:mockHasVmms = $false
     $script:elevAction = {{ param($fp, $al, $wd) return 3010 }}
     & ([scriptblock]::Create($testScript)) -Eval
+    $script:mockHasVmms = $true
     $hvRebootPath = $env:PATH
     $hvRebootMsg = ($script:hostLog -join ""`n"")
 

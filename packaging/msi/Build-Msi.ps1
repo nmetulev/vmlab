@@ -24,11 +24,12 @@ $ErrorActionPreference = 'Stop'
 
 # Maps SemVer (e.g. 0.8.0, 0.9.0-rc1, 1.0.0-beta2) to a valid MSI ProductVersion (max 255.255.65535).
 # Windows Installer MajorUpgrade compares only the first 3 fields (major.minor.build):
-# - GA M.m.P -> M.m.P (with P in 0..49999)
+# - GA M.m.P -> M.m.P (with P in 0..49999; 0.0.0 is rejected)
 # - Prerelease on M.m.0 -> M.(m-1).<band> (or (M-1).255.<band> when m == 0 and M > 0) so every
 #   prerelease compares strictly below its GA release and strictly above previous releases.
 #   Bands in 50001..53999: preview 50001..50999, alpha 51000..51999, beta 52000..52999, rc 53000..53999.
-# - Prerelease on M.m.P where P > 0 -> M.m.P (upgrades cleanly via AllowSameVersionUpgrades="yes").
+# - Prereleases on M.m.P where P > 0 (or 0.0.0-*) are rejected because Windows Installer ignores the 4th
+#   version field during MajorUpgrade and cannot strictly order them below M.m.P.
 function ConvertTo-MsiVersion {
     param([Parameter(Mandatory)][string]$RawVersion)
     $trimmed = $RawVersion.Trim() -replace '^[vV]', ''
@@ -64,6 +65,11 @@ function ConvertTo-MsiVersion {
         throw "Version '$RawVersion' revision part '$($nums[3])' is outside the MSI range 0..65535."
     }
 
+    $patchOrZero = if ($nums.Count -ge 3) { $nums[2] } else { 0 }
+    if ($nums[0] -eq 0 -and $nums[1] -eq 0 -and $patchOrZero -eq 0) {
+        throw "Version '$RawVersion' cannot be 0.0.0."
+    }
+
     if ($null -ne $pre) {
         if ($parts.Count -eq 4) {
             throw "Version '$RawVersion' cannot combine a 4-part version with prerelease label '-$pre'."
@@ -89,25 +95,22 @@ function ConvertTo-MsiVersion {
             throw "Unsupported prerelease label '-$pre' in '$RawVersion'. Supported prerelease formats are preview[.<N>], alpha[.<N>], beta[.<N>], and rc[.<N>]."
         }
 
-        if ($nums[2] -eq 0 -and $nums[1] -gt 0) {
+        if ($nums[2] -ne 0) {
+            throw "Prerelease version '$RawVersion' is not supported on non-zero patch versions because Windows Installer MajorUpgrade compares only major.minor.build. Use a x.y.0 prerelease (e.g. 0.9.0-rc1)."
+        }
+        if ($nums[1] -gt 0) {
             return "$($nums[0]).$($nums[1] - 1).$band"
         }
-        if ($nums[2] -eq 0 -and $nums[1] -eq 0 -and $nums[0] -gt 0) {
-            return "$($nums[0] - 1).255.$band"
-        }
-        if ($nums[2] -gt 49999) {
-            throw "Version '$RawVersion' patch part '$($nums[2])' must be <= 49999."
-        }
-        return "$($nums[0]).$($nums[1]).$($nums[2])"
+        return "$($nums[0] - 1).255.$band"
     }
 
     if ($nums.Count -eq 2) {
         return "$($nums[0]).$($nums[1]).0"
     }
+    if ($nums[2] -gt 49999) {
+        throw "Version '$RawVersion' build/patch part '$($nums[2])' must be <= 49999."
+    }
     if ($nums.Count -eq 3) {
-        if ($nums[2] -gt 49999) {
-            throw "Version '$RawVersion' patch part '$($nums[2])' must be <= 49999 for 3-part GA versions."
-        }
         return "$($nums[0]).$($nums[1]).$($nums[2])"
     }
     return ($nums -join '.')
