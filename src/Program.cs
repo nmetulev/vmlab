@@ -3,8 +3,6 @@
 using System.ComponentModel;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
-using System.Security.Principal;
-using System.Text;
 
 namespace Vmlab;
 
@@ -236,7 +234,9 @@ static partial class Program
         bool arm64 = isArm64 ?? Help.IsArm64(processPath);
         var probeService = probe ?? ProbeInteractiveServiceAsync;
         var launchShell = runShell ?? RunInteractiveShell;
-        var pathNoteCheck = getPackagedPathNote ?? (pkg => InteractivePackagedPathNote(pkg, BuildInteractiveShellConfig(pkg, processPath: processPath).EffectivePath));
+        var pathNoteCheck = getPackagedPathNote ?? (pkg => pkg
+            ? InteractivePackagedPathNote(true, BuildInteractiveShellConfig(true, processPath: processPath).EffectivePath)
+            : null);
 
         InteractiveServiceStatus status;
         try
@@ -345,82 +345,13 @@ static partial class Program
         return exitCode;
     }
 
-    // Execution-safe PATH splitting: respects outer quotes, rejects entries containing ';' inside quotes or unbalanced
-    // quotes so quoted fragments cannot degrade into relative directories such as '.'.
-    internal static IEnumerable<string> SplitSafePathEntries(string? pathEnv)
-    {
-        if (string.IsNullOrEmpty(pathEnv)) yield break;
-        var sb = new StringBuilder();
-        bool inQuotes = false;
-        bool invalid = false;
-        bool sawQuote = false;
-        bool quoteClosed = false;
-
-        for (int i = 0; i <= pathEnv.Length; i++)
-        {
-            bool atEnd = i == pathEnv.Length;
-            char c = atEnd ? ';' : pathEnv[i];
-
-            if (!atEnd && c == '"')
-            {
-                if (!inQuotes)
-                {
-                    if (sawQuote || sb.ToString().Trim().Length > 0)
-                        invalid = true;
-                    inQuotes = true;
-                    sawQuote = true;
-                }
-                else
-                {
-                    inQuotes = false;
-                    quoteClosed = true;
-                }
-                continue;
-            }
-
-            if (c == ';')
-            {
-                if (!atEnd && inQuotes)
-                {
-                    invalid = true;
-                    continue;
-                }
-
-                if (!invalid && !inQuotes)
-                {
-                    var entry = sb.ToString().Trim();
-                    if (entry.Length > 0)
-                        yield return entry;
-                }
-                sb.Clear();
-                invalid = false;
-                sawQuote = false;
-                quoteClosed = false;
-                continue;
-            }
-
-            if (quoteClosed && !char.IsWhiteSpace(c))
-                invalid = true;
-            sb.Append(c);
-        }
-    }
-
-    // Execution-safe shell lookup: prefer standard PowerShell 7 in ProgramFiles, then scan PATH strictly (no relative,
-    // UNC/device, or malformed quoted entries; admin-protected roots only when elevated), falling back to Windows PowerShell.
+    // Prefer standard PowerShell 7 in ProgramFiles, falling back to Windows PowerShell (avoids arbitrary PATH lookup).
     internal static string ResolveInteractiveShell(
-        string? pathEnv = null,
         Func<string, bool>? fileExists = null,
-        bool? isElevated = null,
-        string? programFilesDir = null,
-        string? programFilesX86Dir = null,
-        string? systemRootDir = null)
+        string? programFilesDir = null)
     {
         var exists = fileExists ?? File.Exists;
-        var elevated = isElevated ?? IsCurrentProcessElevated();
         var pf = programFilesDir ?? Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
-        var pf86 = programFilesX86Dir ?? Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86);
-        var sysRoot = systemRootDir ?? Environment.GetFolderPath(Environment.SpecialFolder.Windows);
-
         if (!string.IsNullOrWhiteSpace(pf))
         {
             try
@@ -431,31 +362,6 @@ static partial class Program
             }
             catch { }
         }
-
-        var effectivePath = pathEnv ?? Environment.GetEnvironmentVariable("PATH");
-        foreach (var raw in SplitSafePathEntries(effectivePath))
-        {
-            try
-            {
-                var expanded = Environment.ExpandEnvironmentVariables(raw).Trim();
-                if (string.IsNullOrWhiteSpace(expanded)) continue;
-                if (expanded.StartsWith(@"\\", StringComparison.Ordinal) || expanded.StartsWith("//", StringComparison.Ordinal))
-                    continue;
-                if (!Path.IsPathFullyQualified(expanded))
-                    continue;
-                if (elevated &&
-                    !IsPathUnder(expanded, pf) &&
-                    !IsPathUnder(expanded, pf86) &&
-                    !IsPathUnder(expanded, sysRoot))
-                    continue;
-
-                var candidate = Path.Combine(expanded, "pwsh.exe");
-                if (exists(candidate))
-                    return Path.GetFullPath(candidate);
-            }
-            catch { }
-        }
-
         return Setup.PowerShellExe;
     }
 
@@ -518,30 +424,8 @@ static partial class Program
         return $"{programDir};{pathEnv}";
     }
 
-    internal static string RemoveProgramDirFromPath(string? pathEnv, string programDir)
-    {
-        if (string.IsNullOrWhiteSpace(pathEnv) || string.IsNullOrWhiteSpace(programDir))
-            return pathEnv ?? "";
-        var expected = Setup.NormalizePathDir(programDir);
-        var kept = new List<string>();
-        foreach (var raw in pathEnv.Split(';', StringSplitOptions.RemoveEmptyEntries))
-        {
-            var trimmed = raw.Trim().Trim('"').Trim();
-            if (string.IsNullOrWhiteSpace(trimmed)) continue;
-            bool match = false;
-            try
-            {
-                var expanded = Environment.ExpandEnvironmentVariables(trimmed).Trim();
-                if (Path.IsPathFullyQualified(expanded) &&
-                    Setup.NormalizePathDir(expanded).Equals(expected, StringComparison.OrdinalIgnoreCase))
-                    match = true;
-            }
-            catch { }
-            if (!match)
-                kept.Add(raw);
-        }
-        return string.Join(";", kept);
-    }
+    internal static string RemoveProgramDirFromPath(string? pathEnv, string programDir) =>
+        Setup.WithoutDir(pathEnv, programDir, expandEnv: true, requireFullyQualified: true);
 
     internal static InteractiveShellConfig BuildInteractiveShellConfig(
         bool isPackaged,
@@ -551,14 +435,13 @@ static partial class Program
         string? programDir = null,
         Func<string, bool>? fileExists = null,
         Func<string, bool>? dirExists = null,
-        bool? isElevated = null,
         bool? userAliasReady = null,
         bool? machinePathHasProgramDir = null,
         string? processPath = null)
     {
         var effectivePath = pathEnv ?? Environment.GetEnvironmentVariable("PATH") ?? "";
         var effectiveProgramDir = programDir ?? Paths.Program;
-        var shell = ResolveInteractiveShell(effectivePath, fileExists, isElevated: isElevated);
+        var shell = ResolveInteractiveShell(fileExists);
         var psi = new ProcessStartInfo(shell)
         {
             UseShellExecute = false,
@@ -609,31 +492,6 @@ static partial class Program
         return new InteractiveShellConfig(psi, modifiedEnv, childPath);
     }
 
-    internal static ProcessStartInfo BuildInteractiveShellStartInfo(
-        bool isPackaged,
-        string? pathEnv = null,
-        string? currentDir = null,
-        string? userProfile = null,
-        string? programDir = null,
-        Func<string, bool>? fileExists = null,
-        Func<string, bool>? dirExists = null,
-        bool? isElevated = null,
-        bool? userAliasReady = null,
-        bool? machinePathHasProgramDir = null,
-        string? processPath = null) =>
-        BuildInteractiveShellConfig(
-            isPackaged,
-            pathEnv,
-            currentDir,
-            userProfile,
-            programDir,
-            fileExists,
-            dirExists,
-            isElevated,
-            userAliasReady,
-            machinePathHasProgramDir,
-            processPath).StartInfo;
-
     internal static void LaunchShellWithFallback(ProcessStartInfo psi, Action<ProcessStartInfo> startAndWait)
     {
         try
@@ -666,19 +524,6 @@ static partial class Program
         finally
         {
             Console.CancelKeyPress -= ignoreCancel;
-        }
-    }
-
-    static bool IsCurrentProcessElevated()
-    {
-        try
-        {
-            using var id = WindowsIdentity.GetCurrent();
-            return new WindowsPrincipal(id).IsInRole(WindowsBuiltInRole.Administrator);
-        }
-        catch
-        {
-            return false;
         }
     }
 

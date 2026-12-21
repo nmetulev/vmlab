@@ -870,15 +870,62 @@ public class CliArgs
         Assert.DoesNotContain("[Y/n]", olderOut.ToString());
         Assert.Contains("Press Enter to close...", olderOut.ToString());
 
-        // H3: Setup.AssertNotDowngradingService refuses downgrades and allows equal/upgrade/unknown versions.
+        // H3 & H2: Setup.AssertNotDowngradingService refuses downgrades (including +gitsha ProductVersion) and
+        // ResolveInstalledServiceVersion falls back to on-disk exe version when stopped or ping fails.
         var downgradeEx = Assert.Throws<InvalidOperationException>(() => Setup.AssertNotDowngradingService("0.9.0", "0.8.0"));
         Assert.Contains(Errors.ServiceVersionMismatch("0.9.0", "0.8.0"), downgradeEx.Message);
         Assert.Contains("vmlab setup", downgradeEx.Message);
+        Assert.Throws<InvalidOperationException>(() => Setup.AssertNotDowngradingService("0.9.0+abc123", "0.8.0"));
         Assert.Throws<InvalidOperationException>(() => Setup.AssertNotDowngradingService("0.8.0", "0.8.0-rc1"));
         Setup.AssertNotDowngradingService("0.8.0", "0.8.0");
+        Setup.AssertNotDowngradingService("0.8.0+abc123", "0.8.0");
         Setup.AssertNotDowngradingService("0.7.0", "0.8.0");
         Setup.AssertNotDowngradingService(null, "0.8.0");
         Setup.AssertNotDowngradingService("unknown", "0.8.0");
+
+        // Stopped service falls back to on-disk ProductVersion without pinging.
+        bool pingCalledWhenStopped = false;
+        var stoppedVer = Setup.ResolveInstalledServiceVersion(
+            isServiceRunning: () => false,
+            tryPingVersion: () => { pingCalledWhenStopped = true; return "0.7.0"; },
+            installedExeExists: () => true,
+            readInstalledExeVersion: () => "0.9.0+abc123");
+        Assert.False(pingCalledWhenStopped);
+        Assert.Equal("0.9.0+abc123", stoppedVer);
+        Assert.Throws<InvalidOperationException>(() => Setup.AssertNotDowngradingService(stoppedVer, "0.8.0"));
+
+        // Running service whose ping fails or returns null falls back to on-disk ProductVersion.
+        var pingFailVer = Setup.ResolveInstalledServiceVersion(
+            isServiceRunning: () => true,
+            tryPingVersion: () => throw new TimeoutException("ping timed out"),
+            installedExeExists: () => true,
+            readInstalledExeVersion: () => "0.9.0+deadbeef");
+        Assert.Equal("0.9.0+deadbeef", pingFailVer);
+        Assert.Throws<InvalidOperationException>(() => Setup.AssertNotDowngradingService(pingFailVer, "0.8.0"));
+
+        var pingNullVer = Setup.ResolveInstalledServiceVersion(
+            isServiceRunning: () => true,
+            tryPingVersion: () => null,
+            installedExeExists: () => true,
+            readInstalledExeVersion: () => "0.9.0+1234");
+        Assert.Equal("0.9.0+1234", pingNullVer);
+
+        // Live ping wins when available; unreadable/missing exe returns null safely.
+        Assert.Equal("0.8.0", Setup.ResolveInstalledServiceVersion(
+            isServiceRunning: () => true,
+            tryPingVersion: () => "0.8.0",
+            installedExeExists: () => true,
+            readInstalledExeVersion: () => "0.9.0+abc123"));
+        Assert.Null(Setup.ResolveInstalledServiceVersion(
+            isServiceRunning: () => false,
+            tryPingVersion: () => null,
+            installedExeExists: () => true,
+            readInstalledExeVersion: () => throw new InvalidOperationException("reparse point")));
+        Assert.Null(Setup.ResolveInstalledServiceVersion(
+            isServiceRunning: () => false,
+            tryPingVersion: () => null,
+            installedExeExists: () => false,
+            readInstalledExeVersion: () => "0.9.0"));
 
         // H3: AccessDenied on an older CLI -> elevated setup refuses downgrade, skips shell, waits for Enter.
         shellCalls = 0;
@@ -926,7 +973,7 @@ public class CliArgs
         Assert.Contains("Enable non-admin access for your account on the vmlab service? [Y/n] ", accessOut.ToString());
         Assert.DoesNotContain("Press Enter to close...", accessOut.ToString());
 
-        // M1: Service stopped -> says "stopped", surfaces Detail, runs setup, opens shell.
+        // M1 & M4: Service stopped -> says "stopped", surfaces Detail, runs setup, reports non-Ok re-probe note, opens shell.
         setupCalls = 0;
         shellCalls = 0;
         var stoppedOut = new StringWriter();
@@ -948,6 +995,7 @@ public class CliArgs
         Assert.Equal(1, shellCalls);
         Assert.Contains("Details: pipe closed", stoppedOut.ToString());
         Assert.Contains("The vmlab service is stopped. Run setup to start or repair it? [Y/n] ", stoppedOut.ToString());
+        Assert.Contains("Note: could not verify the vmlab service after setup (NotReachable)", stoppedOut.ToString());
 
         // M1: Running + unresponsive pipe -> does NOT say "not running" or invoke setup; surfaces Detail and waits for Enter.
         setupCalls = 0;
@@ -1049,7 +1097,6 @@ public class CliArgs
         const string sysDir = @"C:\Windows\System32";
         const string winDir = @"C:\Windows";
         const string pfDir = @"C:\Program Files";
-        const string pf86Dir = @"C:\Program Files (x86)";
         const string localApp = @"C:\Users\alice\AppData\Local";
         const string progDir = @"C:\Program Files\vmlab";
 
@@ -1082,54 +1129,18 @@ public class CliArgs
         Assert.Equal(@"C:\Windows2\work", ResolveDir(@"C:\Windows2\work"));
         Assert.Equal(@"C:\Windows\System32", ResolveDir(@"C:\Windows\System32", _ => false));
 
-        // H1: Execution-safe shell resolution prefers %ProgramFiles%\PowerShell\7\pwsh.exe first.
+        // H1/M1/M3: ResolveInteractiveShell checks %ProgramFiles%\PowerShell\7\pwsh.exe and otherwise falls back to Windows PowerShell (no PATH scan).
         Assert.Equal(
             @"C:\Program Files\PowerShell\7\pwsh.exe",
             Program.ResolveInteractiveShell(
-                @"C:\Users\alice\bin;C:\Windows\System32",
-                p => p.EndsWith(@"\pwsh.exe", StringComparison.OrdinalIgnoreCase),
-                isElevated: false,
-                programFilesDir: pfDir,
-                programFilesX86Dir: pf86Dir,
-                systemRootDir: winDir));
-
-        // H1: Rejects relative (., .\bin), quoted-semicolon ("C:\Tools;."), unbalanced quotes, UNC (\\evil\share), and device paths.
-        var adversarialPath = @".;.\bin;""C:\Tools;."";\\evil\share;\\?\C:\evil;""C:\Unbalanced;C:\Windows\System32";
+                p => string.Equals(p, @"C:\Program Files\PowerShell\7\pwsh.exe", StringComparison.OrdinalIgnoreCase),
+                programFilesDir: pfDir));
         Assert.Equal(
             Setup.PowerShellExe,
-            Program.ResolveInteractiveShell(
-                adversarialPath,
-                p => !string.Equals(p, @"C:\Program Files\PowerShell\7\pwsh.exe", StringComparison.OrdinalIgnoreCase)
-                     && !string.Equals(p, @"C:\Windows\System32\pwsh.exe", StringComparison.OrdinalIgnoreCase),
-                isElevated: false,
-                programFilesDir: pfDir,
-                programFilesX86Dir: pf86Dir,
-                systemRootDir: winDir));
-
-        // H1: Empty/null PATH falls back cleanly to Windows PowerShell.
+            Program.ResolveInteractiveShell(_ => false, programFilesDir: pfDir));
         Assert.Equal(
             Setup.PowerShellExe,
-            Program.ResolveInteractiveShell("", _ => false, isElevated: false, programFilesDir: pfDir, programFilesX86Dir: pf86Dir, systemRootDir: winDir));
-
-        // H1: When elevated, user-writable PATH dirs are rejected; ProgramFiles dirs are accepted.
-        Assert.Equal(
-            Setup.PowerShellExe,
-            Program.ResolveInteractiveShell(
-                @"C:\Users\alice\bin;C:\Users\alice\AppData\Local\Microsoft\WindowsApps",
-                p => p.StartsWith(@"C:\Users\alice", StringComparison.OrdinalIgnoreCase),
-                isElevated: true,
-                programFilesDir: pfDir,
-                programFilesX86Dir: pf86Dir,
-                systemRootDir: winDir));
-        Assert.Equal(
-            @"C:\Program Files\PowerShell\7-preview\pwsh.exe",
-            Program.ResolveInteractiveShell(
-                @"C:\Users\alice\bin;""C:\Program Files\PowerShell\7-preview""",
-                p => string.Equals(p, @"C:\Program Files\PowerShell\7-preview\pwsh.exe", StringComparison.OrdinalIgnoreCase),
-                isElevated: true,
-                programFilesDir: pfDir,
-                programFilesX86Dir: pf86Dir,
-                systemRootDir: winDir));
+            Program.ResolveInteractiveShell(_ => true, programFilesDir: ""));
 
         // M5: LaunchShellWithFallback retries once with Setup.PowerShellExe on Win32Exception or IOException.
         var tried = new List<string>();
@@ -1158,12 +1169,35 @@ public class CliArgs
             }));
         Assert.Equal(1, psAttempts);
 
-        // M4 & M6: EnsureProgramDirOnPath ignores relative '.', expands %ProgramFiles%, trims inner whitespace, handles empty PATH.
+        // M2/M4/M6: Setup.PathContainsDir, Setup.WithoutDir, EnsureProgramDirOnPath, and RemoveProgramDirFromPath
+        // handle quoted, padded, forward-slash, multi-trailing-slash, drive-root, %ProgramFiles%, relative '.', and empty PATH.
+        Assert.Equal(@"C:\", Setup.TrimTrailingSeparators(@"C:\"));
+        Assert.Equal(@"C:\", Setup.TrimTrailingSeparators(@"C:\\\"));
+        Assert.Equal(@"C:\Program Files\vmlab", Setup.TrimTrailingSeparators(@"C:\Program Files\vmlab\\"));
+
+        const string quotedPath = @"""C:\Program Files\vmlab"";C:\Windows\System32";
+        const string paddedPath = @"""  C:\Program Files\vmlab  "";C:\Windows\System32";
+        const string multiSlashPath = @"C:\Program Files\vmlab\\;C:\Windows\System32";
+        const string forwardSlashPath = @"C:/Program Files/vmlab//;C:\Windows\System32";
+        Assert.True(Setup.PathContainsDir(quotedPath, progDir));
+        Assert.True(Setup.PathContainsDir(paddedPath, progDir));
+        Assert.True(Setup.PathContainsDir(multiSlashPath, progDir));
+        Assert.True(Setup.PathContainsDir(forwardSlashPath, progDir));
+        Assert.Equal(@"C:\Windows\System32", Setup.WithoutDir(quotedPath, progDir));
+        Assert.Equal(@"C:\Windows\System32", Setup.WithoutDir(paddedPath, progDir));
+        Assert.Equal(@"C:\Windows\System32", Setup.WithoutDir(multiSlashPath, progDir));
+        Assert.Equal(@"C:\Windows\System32", Setup.WithoutDir(forwardSlashPath, progDir));
+
         var cwd = Environment.CurrentDirectory;
         Assert.Equal($"{cwd};.;C:\\Windows\\System32", Program.EnsureProgramDirOnPath(@".;C:\Windows\System32", cwd));
         Assert.Equal(progDir, Program.EnsureProgramDirOnPath("", progDir));
         Assert.Equal(@"C:\Windows\System32;""  C:\Program Files\vmlab  """, Program.EnsureProgramDirOnPath(@"C:\Windows\System32;""  C:\Program Files\vmlab  """, progDir));
         Assert.Equal(@"%ProgramFiles%\vmlab;C:\Windows\System32", Program.EnsureProgramDirOnPath(@"%ProgramFiles%\vmlab;C:\Windows\System32", Paths.Program));
+        Assert.Equal(@"C:\Windows\System32", Program.RemoveProgramDirFromPath(@"""  C:\Program Files\vmlab\\  "";C:\Windows\System32", progDir));
+        Assert.Equal(@"C:\Windows\System32", Program.RemoveProgramDirFromPath(@"%ProgramFiles%\vmlab;C:\Windows\System32", Paths.Program));
+        Assert.Equal(@".;C:\Windows\System32", Program.RemoveProgramDirFromPath(@".;C:\Windows\System32", cwd));
+        Assert.Equal("", Program.RemoveProgramDirFromPath("", progDir));
+        Assert.Equal("", Program.RemoveProgramDirFromPath(null, progDir));
 
         // Unpackaged standalone shell prepends Paths.Program to PATH when missing, keeping a single PATH key.
         var standaloneCfg = Program.BuildInteractiveShellConfig(
@@ -1173,8 +1207,7 @@ public class CliArgs
             userProfile: profile,
             programDir: progDir,
             fileExists: _ => false,
-            dirExists: _ => true,
-            isElevated: false);
+            dirExists: _ => true);
         var standalonePsi = standaloneCfg.StartInfo;
         Assert.True(standaloneCfg.ModifiedEnvironment);
         Assert.False(standalonePsi.UseShellExecute);
@@ -1187,17 +1220,17 @@ public class CliArgs
         Assert.Equal($@"{progDir};C:\Windows\System32", standalonePath);
         Assert.Single(standalonePsi.Environment.Keys, k => k.Equals("PATH", StringComparison.OrdinalIgnoreCase));
 
-        // M3: Packaged shell strips stale programDir from PATH when alias is ready and Machine PATH no longer has it.
+        // M3 & M4: Packaged shell strips stale programDir ONLY when alias is ready and Machine PATH no longer has it.
         const string uniqueProgDir = @"C:\vmlab-test-packaged-dir";
+        var stalePath = $@"{uniqueProgDir};C:\Users\alice\AppData\Local\Microsoft\WindowsApps;C:\Windows\System32";
         var migratedCfg = Program.BuildInteractiveShellConfig(
             isPackaged: true,
-            pathEnv: $@"{uniqueProgDir};C:\Users\alice\AppData\Local\Microsoft\WindowsApps;C:\Windows\System32",
+            pathEnv: stalePath,
             currentDir: @"C:\Program Files\WindowsApps\nmetulev.vmlab_0.8.0.10000_x64__abc123",
             userProfile: profile,
             programDir: uniqueProgDir,
             fileExists: _ => false,
             dirExists: _ => true,
-            isElevated: false,
             userAliasReady: true,
             machinePathHasProgramDir: false);
         Assert.True(migratedCfg.ModifiedEnvironment);
@@ -1205,7 +1238,35 @@ public class CliArgs
         Assert.True(migratedCfg.StartInfo.Environment.TryGetValue("PATH", out var migratedPath));
         Assert.Equal(@"C:\Users\alice\AppData\Local\Microsoft\WindowsApps;C:\Windows\System32", migratedPath);
 
-        // M3: Packaged shell leaves PATH unmodified when programDir is not stale.
+        // Preserve-PATH guard: alias not ready -> do not strip programDir.
+        var aliasDisabledCfg = Program.BuildInteractiveShellConfig(
+            isPackaged: true,
+            pathEnv: stalePath,
+            currentDir: @"C:\Users\alice\source",
+            userProfile: profile,
+            programDir: uniqueProgDir,
+            fileExists: _ => false,
+            dirExists: _ => true,
+            userAliasReady: false,
+            machinePathHasProgramDir: false);
+        Assert.False(aliasDisabledCfg.ModifiedEnvironment);
+        Assert.Equal(stalePath, aliasDisabledCfg.EffectivePath);
+
+        // Preserve-PATH guard: Machine PATH still has programDir (e.g. shared PC) -> do not strip programDir.
+        var machineKeptCfg = Program.BuildInteractiveShellConfig(
+            isPackaged: true,
+            pathEnv: stalePath,
+            currentDir: @"C:\Users\alice\source",
+            userProfile: profile,
+            programDir: uniqueProgDir,
+            fileExists: _ => false,
+            dirExists: _ => true,
+            userAliasReady: true,
+            machinePathHasProgramDir: true);
+        Assert.False(machineKeptCfg.ModifiedEnvironment);
+        Assert.Equal(stalePath, machineKeptCfg.EffectivePath);
+
+        // Packaged shell leaves PATH unmodified when programDir is not stale.
         var cleanPkgCfg = Program.BuildInteractiveShellConfig(
             isPackaged: true,
             pathEnv: @"C:\Windows\System32",
@@ -1214,7 +1275,6 @@ public class CliArgs
             programDir: uniqueProgDir,
             fileExists: _ => false,
             dirExists: _ => true,
-            isElevated: false,
             userAliasReady: true,
             machinePathHasProgramDir: false);
         Assert.False(cleanPkgCfg.ModifiedEnvironment);
