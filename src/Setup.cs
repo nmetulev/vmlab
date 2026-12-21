@@ -15,7 +15,7 @@ namespace Vmlab;
 // vmlab uninstall [--purge] [--force]
 static partial class Setup
 {
-    internal sealed record SetupOptions(string? User, string? UserSid, bool? Standby, bool Packaged = false);
+    internal sealed record SetupOptions(string? User, string? UserSid, bool? Standby, bool Packaged = false, bool SuppressNextStep = false);
 
     internal sealed record AppExecLinkInfo(string PackageFamilyName, string AppUserModelId, string TargetPath);
 
@@ -346,7 +346,7 @@ static partial class Setup
     {
         const string usage = "usage: vmlab setup [--user DOMAIN\\name] [--standby on|off]";
         string? user = null, userSid = null, standbyOpt = null;
-        bool packaged = false;
+        bool packaged = false, suppressNextStep = false;
         for (int i = 0; i < a.Length; i++)
         {
             switch (a[i])
@@ -368,6 +368,8 @@ static partial class Setup
                     userSid = a[++i]; break;
                 case "--packaged":
                     packaged = true; break;
+                case "--no-next-step":
+                    suppressNextStep = true; break;
                 case "--log-pipe":
                 case "--log-pid":
                     if (i + 1 >= a.Length || a[i + 1].StartsWith('-')) throw new ArgumentException($"{a[i]} needs a value");
@@ -386,7 +388,7 @@ static partial class Setup
             "off" or "false" => false,
             _ => throw new ArgumentException("--standby must be 'on' or 'off'"),
         };
-        return new SetupOptions(user, userSid, standbySetting, packaged);
+        return new SetupOptions(user, userSid, standbySetting, packaged, suppressNextStep);
     }
 
     internal static string NextStepMessage(int imageCount, bool isArm64, bool sharedPc = false, bool packaged = false, bool removedOldPath = false, bool aliasReady = true)
@@ -859,6 +861,52 @@ static partial class Setup
         src.CopyTo(fs);
     }
 
+    // Refuse to replace a newer machine-wide service when an older CLI runs setup (for example from a shared-PC
+    // access-denied prompt, a stopped-service repair prompt, or an older binary still on disk).
+    internal static void AssertNotDowngradingService(string? runningVersion, string cliVersion, string? processPath = null)
+    {
+        if (string.IsNullOrWhiteSpace(runningVersion))
+            return;
+        if (Errors.CompareVersions(cliVersion, runningVersion) < 0)
+            throw new InvalidOperationException(
+                $"refusing to downgrade the vmlab service: {Errors.ServiceVersionMismatch(runningVersion, cliVersion, processPath)} Run 'vmlab setup' from the newer installation.");
+    }
+
+    internal static string? ResolveInstalledServiceVersion(
+        Func<bool> isServiceRunning,
+        Func<string?> tryPingVersion,
+        Func<bool> installedExeExists,
+        Func<string?> readInstalledExeVersion)
+    {
+        if (isServiceRunning())
+        {
+            try
+            {
+                var liveVer = tryPingVersion();
+                if (!string.IsNullOrWhiteSpace(liveVer))
+                    return liveVer;
+            }
+            catch { }
+        }
+        if (installedExeExists())
+        {
+            try
+            {
+                var fileVer = readInstalledExeVersion();
+                if (!string.IsNullOrWhiteSpace(fileVer))
+                    return fileVer;
+            }
+            catch { }
+        }
+        return null;
+    }
+
+    static string? TryReadInstalledExeVersion(string exePath)
+    {
+        AssertRealExecutable(exePath);
+        return FileVersionInfo.GetVersionInfo(exePath).ProductVersion;
+    }
+
     public static int Install(string[] a)
     {
         var opts = ParseArgs(a);
@@ -874,6 +922,23 @@ static partial class Setup
         // verified against the live mapped image) so standalone runs from user-writable folders cannot be swapped.
         var self = CurrentProcessImagePath();
         using var selfStream = OpenPinnedExecutable(self, verifyMappedImage: true);
+
+        // Check both the live service ping and on-disk installed binary version so an older CLI can never downgrade a
+        // newer machine-wide installation, even when the service is stopped or temporarily unresponsive.
+        var existingVersion = ResolveInstalledServiceVersion(
+            isServiceRunning: () => ServiceExists("vmlab") && IsServiceRunning("vmlab"),
+            tryPingVersion: () =>
+            {
+                var (pingKind, pingRes, _) = Client.TryPingAsync(connectTimeoutMs: 2000, readTimeoutSec: 5).GetAwaiter().GetResult();
+                return pingKind == Client.PipePingKind.Ok &&
+                    pingRes?["version"] is System.Text.Json.Nodes.JsonValue verVal &&
+                    verVal.TryGetValue<string>(out var v)
+                    ? v
+                    : null;
+            },
+            installedExeExists: () => File.Exists(Paths.Exe),
+            readInstalledExeVersion: () => TryReadInstalledExeVersion(Paths.Exe));
+        AssertNotDowngradingService(existingVersion, Program.Version, self);
 
         var sid = ResolveTargetSid(
             user,
@@ -982,7 +1047,8 @@ static partial class Setup
         if (standbySetting.HasValue && !newExe && !newUser && !removedOldPath)
             return 0;
         Say(AccessEnabledMessage(sid, user));
-        Say(NextStepMessage(cfg.Images.Count, Help.IsArm64(), sharedPc: sharedPc, packaged: packaged, removedOldPath: removedOldPath, aliasReady: aliasReady));
+        if (!opts.SuppressNextStep)
+            Say(NextStepMessage(cfg.Images.Count, Help.IsArm64(), sharedPc: sharedPc, packaged: packaged, removedOldPath: removedOldPath, aliasReady: aliasReady));
         return 0;
     }
 
@@ -1691,7 +1757,7 @@ static partial class Setup
     static void AddToPath() => EditPath(p => WithDir(p, Paths.Program));
     static void RemoveFromPath() => EditPath(p => WithoutDir(p, Paths.Program));
 
-    static bool MachinePathContains(string dir)
+    internal static bool MachinePathContains(string dir)
     {
         using var k = Registry.LocalMachine.OpenSubKey(EnvKey, false);
         var path = (string?)k?.GetValue("Path", "", RegistryValueOptions.DoNotExpandEnvironmentNames) ?? "";
@@ -1714,18 +1780,70 @@ static partial class Setup
         SendMessageTimeoutW(0xFFFF, 0x1A, 0, "Environment", 2, 5000, out _);  // WM_SETTINGCHANGE to all windows
     }
 
-    internal static bool PathContainsDir(string path, string dir, bool expandEnv = false)
+    internal static string TrimTrailingSeparators(string path)
     {
-        var expected = dir.Trim().TrimEnd('\\');
-        return path.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
-            .Any(x => (expandEnv ? Environment.ExpandEnvironmentVariables(x) : x).TrimEnd('\\').Equals(expected, StringComparison.OrdinalIgnoreCase));
+        var result = path;
+        while (result.Length > 0)
+        {
+            var trimmed = Path.TrimEndingDirectorySeparator(result);
+            if (trimmed.Length == result.Length)
+                break;
+            result = trimmed;
+        }
+        return result;
+    }
+
+    internal static string NormalizePathDir(string path) =>
+        TrimTrailingSeparators(Path.GetFullPath(path));
+
+    static bool PathEntryMatchesDir(string rawEntry, string expectedNormalizedDir, bool expandEnv, bool requireFullyQualified)
+    {
+        var trimmed = rawEntry.Trim().Trim('"').Trim();
+        if (string.IsNullOrWhiteSpace(trimmed)) return false;
+        var candidate = expandEnv ? Environment.ExpandEnvironmentVariables(trimmed).Trim() : trimmed;
+        if (requireFullyQualified)
+        {
+            if (!Path.IsPathFullyQualified(candidate)) return false;
+            try
+            {
+                return NormalizePathDir(candidate).Equals(expectedNormalizedDir, StringComparison.OrdinalIgnoreCase);
+            }
+            catch
+            {
+                return false;
+            }
+        }
+        return TrimTrailingSeparators(candidate).Replace('/', '\\').Equals(expectedNormalizedDir, StringComparison.OrdinalIgnoreCase);
+    }
+
+    static string NormalizeExpectedDir(string dir, bool requireFullyQualified) =>
+        requireFullyQualified
+            ? NormalizePathDir(dir)
+            : TrimTrailingSeparators(dir.Trim().Trim('"').Trim()).Replace('/', '\\');
+
+    internal static bool PathContainsDir(string? path, string dir, bool expandEnv = false, bool requireFullyQualified = false)
+    {
+        if (string.IsNullOrWhiteSpace(path) || string.IsNullOrWhiteSpace(dir))
+            return false;
+        var expected = NormalizeExpectedDir(dir, requireFullyQualified);
+        foreach (var raw in path.Split(';', StringSplitOptions.RemoveEmptyEntries))
+        {
+            if (PathEntryMatchesDir(raw, expected, expandEnv, requireFullyQualified))
+                return true;
+        }
+        return false;
     }
 
     internal static string WithDir(string path, string dir) =>
         PathContainsDir(path, dir) ? path : path.TrimEnd(';') + ";" + dir;
 
-    internal static string WithoutDir(string path, string dir) =>
-        string.Join(";", path.Split(';').Where(x => !x.TrimEnd('\\').Equals(dir, StringComparison.OrdinalIgnoreCase)));
+    internal static string WithoutDir(string? path, string dir, bool expandEnv = false, bool requireFullyQualified = false)
+    {
+        if (string.IsNullOrWhiteSpace(path) || string.IsNullOrWhiteSpace(dir))
+            return path ?? "";
+        var expected = NormalizeExpectedDir(dir, requireFullyQualified);
+        return string.Join(";", path.Split(';').Where(raw => !PathEntryMatchesDir(raw, expected, expandEnv, requireFullyQualified)));
+    }
 
     [LibraryImport("kernel32.dll")]
     private static partial nint GetCurrentProcess();

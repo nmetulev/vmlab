@@ -19,6 +19,7 @@ Only `vmlab setup`, `vmlab uninstall`, and building from a local `--source` ISO/
    - `vmlab` appears in Windows **Installed Apps** and registers a `WindowsApps` execution alias, so `vmlab` works immediately in **already-open terminals** without restarting them.
 3. Run `vmlab setup` in any terminal (or open **vmlab** from the Start Menu and press Enter) and approve the admin prompt.
    - Setup installs and starts the `vmlab` background service at `C:\Program Files\vmlab\vmlab.exe` (~3 seconds) without adding a duplicate entry to Machine `PATH`.
+   - Opening **vmlab** from the Start Menu sets up or updates the background service when needed, then keeps the terminal open in an interactive PowerShell session with helpful commands.
    - **Migrating from standalone `.exe` or `install.ps1`:** On single-user PCs, packaged `vmlab setup` automatically removes the old `C:\Program Files\vmlab` entry from Machine `PATH` so the `WindowsApps` alias takes precedence; open a new terminal after setup finishes so the updated `PATH` takes effect. (If `vmlab` in your current terminal still points to the old binary, open **vmlab** from the Start Menu or run `& "$env:LOCALAPPDATA\Microsoft\WindowsApps\vmlab.exe" setup`.)
 4. Create your first base image (5–15 min):
    ```powershell
@@ -57,10 +58,10 @@ vmlab image add --source C:\path\to\windows.iso  # x64 or Arm64: your own Window
    Confirm `Status` is `Valid`, `TimeStamperCertificate` is present, and `SignerCertificate.Subject` matches the publisher listed in the release notes.
    Older unsigned releases may trigger Windows SmartScreen ("Windows protected your PC"). If the SHA-256 hash matches `SHA256SUMS.txt`, choose **More info → Run anyway**.
 4. **Install `vmlab`:**
-   - For `.msix` (`vmlab-x64.msix` or `vmlab-arm64.msix`): double-click it to install with App Installer, then run `vmlab setup` (or open **vmlab** from the Start Menu).
+   - For `.msix` (`vmlab-x64.msix` or `vmlab-arm64.msix`): double-click it to install with App Installer, then run `vmlab setup` (or open **vmlab** from the Start Menu to set up the service and open a ready terminal).
    - For standalone `.exe`: double-click `vmlab-x64.exe` (or `vmlab-arm64.exe`) and press Enter at the prompt, or run `.\vmlab-x64.exe setup`.
    Approve the admin prompt. Setup enables Hyper-V if needed (asking you to restart if it just turned Hyper-V on), installs the service at `C:\Program Files\vmlab\vmlab.exe` (and adds `C:\Program Files\vmlab` to Machine `PATH` for standalone `.exe` installs), and starts the `vmlab` service (~3 seconds). You can delete the downloaded file afterwards.
-5. Create your first base image (5–15 min; open a new terminal first if you used a standalone `.exe`):
+5. Create your first base image (5-15 min; if you ran standalone setup from an already-open terminal, open a new terminal first so the updated `PATH` takes effect):
    ```powershell
    vmlab image add --eval                           # x64: free 90-day Windows 11 Enterprise eval (no admin)
    vmlab image add --source C:\path\to\windows.iso  # x64 or Arm64: local Windows 10/11 ISO or VHDX (admin terminal)

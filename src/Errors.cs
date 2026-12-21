@@ -33,8 +33,12 @@ static partial class Errors
         };
     }
 
-    static string FormatVersion(string version) =>
-        version.Length > 0 && char.IsAsciiDigit(version[0]) ? $"v{version}" : version;
+    internal static string FormatVersion(string? version)
+    {
+        var clean = OutputSanitizer.SanitizeSingleLine(version ?? "").Trim();
+        if (clean.Length == 0) return "unknown";
+        return char.IsAsciiDigit(clean[0]) ? $"v{clean}" : clean;
+    }
 
     public static string ServiceVersionMismatch(string serviceVersion, string cliVersion, string? processPath = null)
     {

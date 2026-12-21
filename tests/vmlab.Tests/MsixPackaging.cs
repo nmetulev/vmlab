@@ -329,7 +329,7 @@ public class MsixPackaging
     }
 
     [Fact]
-    public void PackagedModeHandlesElevationPathMigrationSharedPcAndUninstallCleanly()
+    public async Task PackagedModeHandlesElevationPathMigrationSharedPcAndUninstallCleanly()
     {
         // Unpackaged test runner returns false cleanly via GetCurrentPackageFullName.
         Assert.False(Setup.IsPackaged());
@@ -483,10 +483,21 @@ public class MsixPackaging
         Assert.Contains("add 'vmlab' to PATH", unpackagedPrompt);
 
         var stdout = new StringWriter();
-        int setupCalls = 0;
-        int rc = Program.RunInteractiveInstall(new StringReader("y\n\n"), stdout, new StringWriter(), _ => { setupCalls++; return 0; }, packaged: true);
+        int setupCalls = 0, shellCalls = 0;
+        int rc = await Program.RunInteractiveInstallAsync(
+            new StringReader("y\n"),
+            stdout,
+            new StringWriter(),
+            a => { setupCalls++; Assert.Equal(["--no-next-step"], a); return 0; },
+            packaged: true,
+            probe: _ => Task.FromResult(new Program.InteractiveServiceStatus(
+                Client.ServiceState.NotInstalled,
+                new Cli.PipeProbeResult(Cli.PipeProbeStatus.NotReachable))),
+            runShell: p => { Assert.True(p); shellCalls++; },
+            getPackagedPathNote: _ => null);
         Assert.Equal(0, rc);
         Assert.Equal(1, setupCalls);
+        Assert.Equal(1, shellCalls);
         Assert.Contains("background service", stdout.ToString());
         Assert.DoesNotContain("add 'vmlab' to PATH", stdout.ToString());
 

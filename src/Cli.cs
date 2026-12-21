@@ -621,12 +621,6 @@ static partial class Cli
 
     internal static string FormatDoctor(DoctorReport report, Architecture? osArch = null)
     {
-        static string FormatVer(string? v)
-        {
-            if (string.IsNullOrWhiteSpace(v)) return "unknown";
-            return char.IsAsciiDigit(v[0]) ? $"v{v}" : v;
-        }
-
         static string FormatState(Client.ServiceState state) => state switch
         {
             Client.ServiceState.Running => "running",
@@ -663,9 +657,9 @@ static partial class Cli
         string pipeSummary = report.Pipe.Status switch
         {
             PipeProbeStatus.Ok =>
-                $"ok ({FormatVer(report.Pipe.ServiceVersion)}, default image: {(report.Pipe.ImageCount > 0 && !string.IsNullOrWhiteSpace(report.Pipe.DefaultImage) ? OutputSanitizer.SanitizeSingleLine(report.Pipe.DefaultImage) : "none")}, standby: {(report.Pipe.StandbyEnabled == true ? "on" : "off")})",
+                $"ok ({Errors.FormatVersion(report.Pipe.ServiceVersion)}, default image: {(report.Pipe.ImageCount > 0 && !string.IsNullOrWhiteSpace(report.Pipe.DefaultImage) ? OutputSanitizer.SanitizeSingleLine(report.Pipe.DefaultImage) : "none")}, standby: {(report.Pipe.StandbyEnabled == true ? "on" : "off")})",
             PipeProbeStatus.VersionMismatch =>
-                $"version mismatch (service {FormatVer(report.Pipe.ServiceVersion)}, CLI {FormatVer(report.CliVersion)})",
+                $"version mismatch (service {Errors.FormatVersion(report.Pipe.ServiceVersion)}, CLI {Errors.FormatVersion(report.CliVersion)})",
             PipeProbeStatus.AccessDenied => "access denied",
             PipeProbeStatus.NotReachable => "not reachable",
             _ => $"error ({OutputSanitizer.SanitizeSingleLine(report.Pipe.Detail ?? "unknown error")})",
@@ -673,7 +667,7 @@ static partial class Cli
 
         var lines = new List<string>
         {
-            $"CLI:      {FormatVer(report.CliVersion)} ({cliPath}, {mode})",
+            $"CLI:      {Errors.FormatVersion(report.CliVersion)} ({cliPath}, {mode})",
         };
         if (pathShadowed)
             lines.Add($"  Warning: 'vmlab' on PATH points to {OutputSanitizer.SanitizeSingleLine(report.PathResolvedExe!)}");
