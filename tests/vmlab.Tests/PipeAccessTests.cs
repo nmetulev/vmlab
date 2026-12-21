@@ -10,7 +10,7 @@ public sealed class PipeAccessTests : IDisposable
     readonly string _name = "vmlab-test-" + Guid.NewGuid().ToString("N");
     readonly string _config = Path.Combine(Path.GetTempPath(), $"vmlab-test-{Guid.NewGuid():N}.json");
     readonly SecurityIdentifier _user = CurrentUser();
-    readonly SecurityIdentifier _other = new("S-1-5-21-1420011243-230009421-57002340-45202");
+    readonly SecurityIdentifier _other = new("S-1-5-21-1-2-3-1002");
 
     static SecurityIdentifier CurrentUser()
     {
