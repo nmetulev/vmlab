@@ -518,7 +518,7 @@ public class CliArgs
     }
 
     [Fact]
-    public void DoubleClickConsoleDetectionAndInteractiveInstallPromptWorkCleanly()
+    public async Task DoubleClickConsoleDetectionAndInteractiveInstallPromptWorkCleanly()
     {
         // Only no-args + non-redirected + single console process triggers interactive install.
         Assert.True(Program.ShouldPromptInteractiveInstall([], isInputRedirected: false, isOutputRedirected: false, () => 1));
@@ -532,43 +532,410 @@ public class CliArgs
         Assert.False(Program.ShouldPromptInteractiveInstall(["list"], false, false, () => { queriedConsole = true; return 1; }));
         Assert.False(queriedConsole);
 
-        // Enter (default Y) runs setup([]) and pauses before closing.
-        int setupCalls = 0;
+        static Task<Program.InteractiveServiceStatus> NotInstalledProbe(string _) =>
+            Task.FromResult(new Program.InteractiveServiceStatus(
+                Client.ServiceState.NotInstalled,
+                new Cli.PipeProbeResult(Cli.PipeProbeStatus.NotReachable)));
+
+        // Enter (default Y) runs setup([]), prints quick-start commands, and keeps the terminal open via runShell.
+        int setupCalls = 0, shellCalls = 0;
         var stdout = new StringWriter();
         var stderr = new StringWriter();
-        int codeEnter = Program.RunInteractiveInstall(new StringReader("\n\n"), stdout, stderr, a => { setupCalls++; Assert.Empty(a); return 0; });
+        int codeEnter = await Program.RunInteractiveInstallAsync(
+            new StringReader("\n"),
+            stdout,
+            stderr,
+            a => { setupCalls++; Assert.Empty(a); return 0; },
+            packaged: false,
+            probe: NotInstalledProbe,
+            runShell: _ => shellCalls++,
+            isArm64: false);
         Assert.Equal(0, codeEnter);
         Assert.Equal(1, setupCalls);
+        Assert.Equal(1, shellCalls);
         Assert.Contains($"vmlab {Program.Version}", stdout.ToString());
         Assert.Contains("Install vmlab to", stdout.ToString());
-        Assert.Contains("Press Enter to close...", stdout.ToString());
+        Assert.Contains("Try these commands:", stdout.ToString());
+        Assert.Contains("vmlab image add --eval", stdout.ToString());
+        Assert.Contains("Type 'exit' or close this window when done.", stdout.ToString());
+        Assert.DoesNotContain("Press Enter to close...", stdout.ToString());
         Assert.Equal("", stderr.ToString());
 
-        // 'y' and 'YES' run setup; 'n' and EOF cancel without calling setup.
+        // 'YES' runs setup and launches the interactive shell.
         setupCalls = 0;
-        Assert.Equal(0, Program.RunInteractiveInstall(new StringReader("YES\n\n"), new StringWriter(), new StringWriter(), _ => { setupCalls++; return 0; }));
+        shellCalls = 0;
+        Assert.Equal(0, await Program.RunInteractiveInstallAsync(
+            new StringReader("YES\n"),
+            new StringWriter(),
+            new StringWriter(),
+            _ => { setupCalls++; return 0; },
+            packaged: false,
+            probe: NotInstalledProbe,
+            runShell: _ => shellCalls++,
+            isArm64: false));
         Assert.Equal(1, setupCalls);
+        Assert.Equal(1, shellCalls);
 
+        // 'n' and EOF cancel without calling setup or launching the shell.
         setupCalls = 0;
+        shellCalls = 0;
         var cancelOut = new StringWriter();
-        Assert.Equal(0, Program.RunInteractiveInstall(new StringReader("n\n\n"), cancelOut, new StringWriter(), _ => { setupCalls++; return 0; }));
+        Assert.Equal(0, await Program.RunInteractiveInstallAsync(
+            new StringReader("n\n\n"),
+            cancelOut,
+            new StringWriter(),
+            _ => { setupCalls++; return 0; },
+            packaged: false,
+            probe: NotInstalledProbe,
+            runShell: _ => shellCalls++));
         Assert.Equal(0, setupCalls);
+        Assert.Equal(0, shellCalls);
         Assert.Contains("Canceled. Nothing was changed.", cancelOut.ToString());
         Assert.Contains("Press Enter to close...", cancelOut.ToString());
 
         setupCalls = 0;
+        shellCalls = 0;
         var eofOut = new StringWriter();
-        Assert.Equal(0, Program.RunInteractiveInstall(new StringReader(""), eofOut, new StringWriter(), _ => { setupCalls++; return 0; }));
+        Assert.Equal(0, await Program.RunInteractiveInstallAsync(
+            new StringReader(""),
+            eofOut,
+            new StringWriter(),
+            _ => { setupCalls++; return 0; },
+            packaged: false,
+            probe: NotInstalledProbe,
+            runShell: _ => shellCalls++));
         Assert.Equal(0, setupCalls);
+        Assert.Equal(0, shellCalls);
         Assert.Contains("Canceled. Nothing was changed.", eofOut.ToString());
 
-        // Setup failure prints error to stderr and still waits at 'Press Enter to close...'.
+        // Reboot-required (3010) and non-zero setup exit codes do not launch the shell and wait for Enter.
+        shellCalls = 0;
+        var rebootOut = new StringWriter();
+        int rebootCode = await Program.RunInteractiveInstallAsync(
+            new StringReader("y\n\n"),
+            rebootOut,
+            new StringWriter(),
+            _ => Setup.ExitRebootRequired,
+            packaged: true,
+            probe: NotInstalledProbe,
+            runShell: _ => shellCalls++);
+        Assert.Equal(Setup.ExitRebootRequired, rebootCode);
+        Assert.Equal(0, shellCalls);
+        Assert.Contains("Press Enter to close...", rebootOut.ToString());
+
+        shellCalls = 0;
+        var failOut = new StringWriter();
+        int failExitCode = await Program.RunInteractiveInstallAsync(
+            new StringReader("y\n\n"),
+            failOut,
+            new StringWriter(),
+            _ => 1,
+            packaged: true,
+            probe: NotInstalledProbe,
+            runShell: _ => shellCalls++);
+        Assert.Equal(1, failExitCode);
+        Assert.Equal(0, shellCalls);
+        Assert.Contains("Press Enter to close...", failOut.ToString());
+
+        // Setup exception prints error to stderr, skips shell, and waits at 'Press Enter to close...'.
+        shellCalls = 0;
         var errOut = new StringWriter();
         var errErr = new StringWriter();
-        int failCode = Program.RunInteractiveInstall(new StringReader("y\n\n"), errOut, errErr, _ => throw new InvalidOperationException("administrator permission is needed for setup"));
+        int failCode = await Program.RunInteractiveInstallAsync(
+            new StringReader("y\n\n"),
+            errOut,
+            errErr,
+            _ => throw new InvalidOperationException("administrator permission is needed for setup"),
+            packaged: false,
+            probe: NotInstalledProbe,
+            runShell: _ => shellCalls++);
         Assert.Equal(1, failCode);
+        Assert.Equal(0, shellCalls);
         Assert.Contains("administrator permission is needed for setup", errErr.ToString());
         Assert.Contains("Press Enter to close...", errOut.ToString());
+    }
+
+    [Fact]
+    public async Task InteractiveLaunchWhenServiceIsReadySkipsSetupAndOpensShell()
+    {
+        // 0 base images on x64
+        int setupCalls = 0, shellCalls = 0;
+        var x64ZeroOut = new StringWriter();
+        var x64ZeroErr = new StringWriter();
+        int rc0 = await Program.RunInteractiveInstallAsync(
+            new StringReader(""),
+            x64ZeroOut,
+            x64ZeroErr,
+            _ => { setupCalls++; return 0; },
+            packaged: true,
+            probe: v => Task.FromResult(new Program.InteractiveServiceStatus(
+                Client.ServiceState.Running,
+                new Cli.PipeProbeResult(Cli.PipeProbeStatus.Ok, ServiceVersion: v, ImageCount: 0))),
+            runShell: packaged => { Assert.True(packaged); shellCalls++; },
+            isArm64: false,
+            cliVersion: "0.8.0");
+        Assert.Equal(0, rc0);
+        Assert.Equal(0, setupCalls);
+        Assert.Equal(1, shellCalls);
+        Assert.Equal("", x64ZeroErr.ToString());
+        var x64ZeroText = x64ZeroOut.ToString();
+        Assert.Contains("vmlab 0.8.0 - throwaway Windows VMs on Hyper-V", x64ZeroText);
+        Assert.Contains("Service: running (v0.8.0), 0 base images", x64ZeroText);
+        Assert.Contains("vmlab image add --eval", x64ZeroText);
+        Assert.Contains("vmlab image add --source <windows.iso>", x64ZeroText);
+        Assert.Contains("vmlab status", x64ZeroText);
+        Assert.Contains("vmlab doctor", x64ZeroText);
+        Assert.Contains("vmlab --help", x64ZeroText);
+        Assert.Contains("Type 'exit' or close this window when done.", x64ZeroText);
+        Assert.DoesNotContain("[Y/n]", x64ZeroText);
+        Assert.DoesNotContain("Press Enter to close...", x64ZeroText);
+
+        // 0 base images on Arm64 omits --eval and points to Arm64 ISO in Administrator terminal.
+        shellCalls = 0;
+        var armZeroOut = new StringWriter();
+        int rcArm = await Program.RunInteractiveInstallAsync(
+            new StringReader(""),
+            armZeroOut,
+            new StringWriter(),
+            _ => { setupCalls++; return 0; },
+            packaged: true,
+            probe: v => Task.FromResult(new Program.InteractiveServiceStatus(
+                Client.ServiceState.Running,
+                new Cli.PipeProbeResult(Cli.PipeProbeStatus.Ok, ServiceVersion: v, ImageCount: 0))),
+            runShell: _ => shellCalls++,
+            isArm64: true,
+            cliVersion: "0.8.0");
+        Assert.Equal(0, rcArm);
+        Assert.Equal(0, setupCalls);
+        Assert.Equal(1, shellCalls);
+        var armZeroText = armZeroOut.ToString();
+        Assert.Contains("vmlab image add --source <windows-arm64.iso>", armZeroText);
+        Assert.Contains("Administrator terminal", armZeroText);
+        Assert.DoesNotContain("--eval", armZeroText);
+
+        // >= 1 base image shows day-to-day VM commands.
+        shellCalls = 0;
+        var readyOut = new StringWriter();
+        int rcReady = await Program.RunInteractiveInstallAsync(
+            new StringReader(""),
+            readyOut,
+            new StringWriter(),
+            _ => { setupCalls++; return 0; },
+            packaged: true,
+            probe: v => Task.FromResult(new Program.InteractiveServiceStatus(
+                Client.ServiceState.Running,
+                new Cli.PipeProbeResult(Cli.PipeProbeStatus.Ok, ServiceVersion: v, ImageCount: 2))),
+            runShell: _ => shellCalls++,
+            isArm64: false,
+            cliVersion: "0.8.0");
+        Assert.Equal(0, rcReady);
+        Assert.Equal(0, setupCalls);
+        Assert.Equal(1, shellCalls);
+        var readyText = readyOut.ToString();
+        Assert.Contains("Service: running (v0.8.0), 2 base images", readyText);
+        Assert.Contains("vmlab new", readyText);
+        Assert.Contains("vmlab list", readyText);
+        Assert.Contains("vmlab open <vm>", readyText);
+        Assert.Contains("vmlab exec <vm> -- <cmd>", readyText);
+        Assert.DoesNotContain("vmlab image add --eval", readyText);
+        Assert.DoesNotContain("Press Enter to close...", readyText);
+
+        // Shell launch failure falls back cleanly to 'Press Enter to close...'.
+        var fallbackOut = new StringWriter();
+        var fallbackErr = new StringWriter();
+        int rcFallback = await Program.RunInteractiveInstallAsync(
+            new StringReader("\n"),
+            fallbackOut,
+            fallbackErr,
+            _ => 0,
+            packaged: true,
+            probe: v => Task.FromResult(new Program.InteractiveServiceStatus(
+                Client.ServiceState.Running,
+                new Cli.PipeProbeResult(Cli.PipeProbeStatus.Ok, ServiceVersion: v, ImageCount: 1))),
+            runShell: _ => throw new InvalidOperationException("shell missing"),
+            isArm64: false,
+            cliVersion: "0.8.0");
+        Assert.Equal(1, rcFallback);
+        Assert.Contains("shell missing", fallbackErr.ToString());
+        Assert.Contains("Press Enter to close...", fallbackOut.ToString());
+    }
+
+    [Fact]
+    public async Task InteractiveLaunchHandlesVersionMismatchAccessDeniedAndStoppedService()
+    {
+        // Service older than CLI -> prompts update, runs setup, re-probes, and opens shell.
+        int setupCalls = 0, shellCalls = 0, probeCalls = 0;
+        var updateOut = new StringWriter();
+        int rcUpdate = await Program.RunInteractiveInstallAsync(
+            new StringReader("y\n"),
+            updateOut,
+            new StringWriter(),
+            _ => { setupCalls++; return 0; },
+            packaged: true,
+            probe: v =>
+            {
+                probeCalls++;
+                return Task.FromResult(probeCalls == 1
+                    ? new Program.InteractiveServiceStatus(
+                        Client.ServiceState.Running,
+                        new Cli.PipeProbeResult(Cli.PipeProbeStatus.VersionMismatch, ServiceVersion: "0.7.0", ImageCount: 1))
+                    : new Program.InteractiveServiceStatus(
+                        Client.ServiceState.Running,
+                        new Cli.PipeProbeResult(Cli.PipeProbeStatus.Ok, ServiceVersion: v, ImageCount: 1)));
+            },
+            runShell: _ => shellCalls++,
+            isArm64: false,
+            cliVersion: "0.8.0");
+        Assert.Equal(0, rcUpdate);
+        Assert.Equal(1, setupCalls);
+        Assert.Equal(1, shellCalls);
+        Assert.Contains("Update the vmlab background service (v0.7.0 to v0.8.0)? [Y/n] ", updateOut.ToString());
+        Assert.Contains("vmlab new", updateOut.ToString());
+        Assert.DoesNotContain("Press Enter to close...", updateOut.ToString());
+
+        // Service newer than CLI -> does NOT prompt downgrade, prints mismatch message, waits for Enter.
+        setupCalls = 0;
+        shellCalls = 0;
+        var olderOut = new StringWriter();
+        var olderErr = new StringWriter();
+        int rcOlder = await Program.RunInteractiveInstallAsync(
+            new StringReader("\n"),
+            olderOut,
+            olderErr,
+            _ => { setupCalls++; return 0; },
+            packaged: true,
+            probe: _ => Task.FromResult(new Program.InteractiveServiceStatus(
+                Client.ServiceState.Running,
+                new Cli.PipeProbeResult(Cli.PipeProbeStatus.VersionMismatch, ServiceVersion: "0.9.0", ImageCount: 1))),
+            runShell: _ => shellCalls++,
+            isArm64: false,
+            cliVersion: "0.8.0");
+        Assert.Equal(1, rcOlder);
+        Assert.Equal(0, setupCalls);
+        Assert.Equal(0, shellCalls);
+        Assert.Contains(Errors.ServiceVersionMismatch("0.9.0", "0.8.0"), olderErr.ToString());
+        Assert.DoesNotContain("[Y/n]", olderOut.ToString());
+        Assert.Contains("Press Enter to close...", olderOut.ToString());
+
+        // Pipe access denied -> prompts to enable non-admin access, runs setup, opens shell.
+        setupCalls = 0;
+        shellCalls = 0;
+        var accessOut = new StringWriter();
+        int rcAccess = await Program.RunInteractiveInstallAsync(
+            new StringReader("\n"),
+            accessOut,
+            new StringWriter(),
+            _ => { setupCalls++; return 0; },
+            packaged: true,
+            probe: _ => Task.FromResult(new Program.InteractiveServiceStatus(
+                Client.ServiceState.Running,
+                new Cli.PipeProbeResult(Cli.PipeProbeStatus.AccessDenied))),
+            runShell: _ => shellCalls++,
+            isArm64: false,
+            cliVersion: "0.8.0");
+        Assert.Equal(0, rcAccess);
+        Assert.Equal(1, setupCalls);
+        Assert.Equal(1, shellCalls);
+        Assert.Contains("Enable non-admin access for your account on the vmlab service? [Y/n] ", accessOut.ToString());
+        Assert.DoesNotContain("Press Enter to close...", accessOut.ToString());
+
+        // Service stopped -> prompts to start or repair, runs setup, opens shell.
+        setupCalls = 0;
+        shellCalls = 0;
+        var stoppedOut = new StringWriter();
+        int rcStopped = await Program.RunInteractiveInstallAsync(
+            new StringReader("y\n"),
+            stoppedOut,
+            new StringWriter(),
+            _ => { setupCalls++; return 0; },
+            packaged: true,
+            probe: _ => Task.FromResult(new Program.InteractiveServiceStatus(
+                Client.ServiceState.Stopped,
+                new Cli.PipeProbeResult(Cli.PipeProbeStatus.NotReachable))),
+            runShell: _ => shellCalls++,
+            isArm64: false,
+            cliVersion: "0.8.0");
+        Assert.Equal(0, rcStopped);
+        Assert.Equal(1, setupCalls);
+        Assert.Equal(1, shellCalls);
+        Assert.Contains("The vmlab service is not running. Run setup to start or repair it? [Y/n] ", stoppedOut.ToString());
+        Assert.DoesNotContain("Press Enter to close...", stoppedOut.ToString());
+    }
+
+    [Fact]
+    public void InteractiveShellResolutionWorkingDirectoryAndPathRefreshWorkCleanly()
+    {
+        const string profile = @"C:\Users\alice";
+        const string sysDir = @"C:\Windows\System32";
+        const string winDir = @"C:\Windows";
+        const string pfDir = @"C:\Program Files";
+        const string localApp = @"C:\Users\alice\AppData\Local";
+        const string progDir = @"C:\Program Files\vmlab";
+
+        static string ResolveDir(string dir, Func<string, bool>? exists = null) =>
+            Program.ResolveInteractiveWorkingDirectory(
+                dir,
+                userProfile: profile,
+                systemDir: sysDir,
+                windowsDir: winDir,
+                programFilesDir: pfDir,
+                localAppDataDir: localApp,
+                programDir: progDir,
+                dirExists: exists ?? (_ => true));
+
+        Assert.Equal(profile, ResolveDir(@"C:\Windows\System32"));
+        Assert.Equal(profile, ResolveDir(@"C:\Windows"));
+        Assert.Equal(profile, ResolveDir(@"C:\Program Files\WindowsApps\nmetulev.vmlab_0.8.0.10000_x64__abc123"));
+        Assert.Equal(profile, ResolveDir(@"C:\Users\alice\AppData\Local\Microsoft\WindowsApps"));
+        Assert.Equal(profile, ResolveDir(@"C:\Program Files\vmlab"));
+        Assert.Equal(@"C:\Users\alice\source", ResolveDir(@"C:\Users\alice\source"));
+        Assert.Equal(@"C:\Windows2\work", ResolveDir(@"C:\Windows2\work"));
+        Assert.Equal(@"C:\Windows\System32", ResolveDir(@"C:\Windows\System32", _ => false));
+
+        // Shell resolution prefers pwsh.exe on PATH and falls back to Windows PowerShell.
+        Assert.Equal(
+            @"C:\Program Files\PowerShell\7\pwsh.exe",
+            Program.ResolveInteractiveShell(
+                @"C:\Windows\System32;C:\Program Files\PowerShell\7",
+                p => string.Equals(p, @"C:\Program Files\PowerShell\7\pwsh.exe", StringComparison.OrdinalIgnoreCase)));
+        Assert.Equal(
+            Setup.PowerShellExe,
+            Program.ResolveInteractiveShell(@"C:\Windows\System32", _ => false));
+
+        // Unpackaged standalone shell prepends Paths.Program to PATH when missing; packaged leaves PATH alone.
+        var standalonePsi = Program.BuildInteractiveShellStartInfo(
+            isPackaged: false,
+            pathEnv: @"C:\Windows\System32",
+            currentDir: @"C:\Windows\System32",
+            userProfile: profile,
+            programDir: progDir,
+            fileExists: _ => false,
+            dirExists: _ => true);
+        Assert.False(standalonePsi.UseShellExecute);
+        Assert.False(standalonePsi.RedirectStandardInput);
+        Assert.False(standalonePsi.RedirectStandardOutput);
+        Assert.False(standalonePsi.RedirectStandardError);
+        Assert.Equal(["-NoLogo"], standalonePsi.ArgumentList);
+        Assert.Equal(profile, standalonePsi.WorkingDirectory);
+        Assert.Equal($@"{progDir};C:\Windows\System32", standalonePsi.Environment["PATH"]);
+
+        // Already on PATH (with trailing backslash) is not duplicated.
+        Assert.Equal(
+            @"C:\Windows\System32;C:\Program Files\vmlab\",
+            Program.EnsureProgramDirOnPath(@"C:\Windows\System32;C:\Program Files\vmlab\", progDir));
+
+        // Packaged shell does not prepend programDir to PATH.
+        const string uniqueProgDir = @"C:\vmlab-test-packaged-dir";
+        var packagedPsi = Program.BuildInteractiveShellStartInfo(
+            isPackaged: true,
+            pathEnv: @"C:\Windows\System32",
+            currentDir: @"C:\Program Files\WindowsApps\nmetulev.vmlab_0.8.0.10000_x64__abc123",
+            userProfile: profile,
+            programDir: uniqueProgDir,
+            fileExists: _ => false,
+            dirExists: _ => true);
+        Assert.Equal(profile, packagedPsi.WorkingDirectory);
+        Assert.DoesNotContain(uniqueProgDir, packagedPsi.Environment["PATH"] ?? "", StringComparison.OrdinalIgnoreCase);
     }
 
     [Fact]

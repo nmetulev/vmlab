@@ -372,18 +372,22 @@ public class OutputSanitizerTests
     }
 
     [Fact]
-    public void RunInteractiveInstallSanitizesExceptionMessage()
+    public async Task RunInteractiveInstallSanitizesExceptionMessage()
     {
         using var input = new StringReader("y\n\n");
         using var output = new StringWriter();
         using var error = new StringWriter();
 
-        var code = Program.RunInteractiveInstall(
+        var code = await Program.RunInteractiveInstallAsync(
             input,
             output,
             error,
             _ => throw new InvalidOperationException("boom \u001b]52;c;QQ==\u0007\u001b[31mred\u001b[0m\u202E"),
-            packaged: false);
+            packaged: false,
+            probe: _ => Task.FromResult(new Program.InteractiveServiceStatus(
+                Client.ServiceState.NotInstalled,
+                new Cli.PipeProbeResult(Cli.PipeProbeStatus.NotReachable))),
+            runShell: _ => { });
 
         Assert.Equal(1, code);
         Assert.Equal("vmlab: boom red" + Environment.NewLine, error.ToString());
