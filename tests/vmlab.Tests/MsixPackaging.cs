@@ -488,12 +488,13 @@ public class MsixPackaging
             new StringReader("y\n"),
             stdout,
             new StringWriter(),
-            _ => { setupCalls++; return 0; },
+            a => { setupCalls++; Assert.Equal(["--no-next-step"], a); return 0; },
             packaged: true,
             probe: _ => Task.FromResult(new Program.InteractiveServiceStatus(
                 Client.ServiceState.NotInstalled,
                 new Cli.PipeProbeResult(Cli.PipeProbeStatus.NotReachable))),
-            runShell: p => { Assert.True(p); shellCalls++; });
+            runShell: p => { Assert.True(p); shellCalls++; },
+            getPackagedPathNote: _ => null);
         Assert.Equal(0, rc);
         Assert.Equal(1, setupCalls);
         Assert.Equal(1, shellCalls);

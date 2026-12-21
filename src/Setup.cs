@@ -15,7 +15,7 @@ namespace Vmlab;
 // vmlab uninstall [--purge] [--force]
 static partial class Setup
 {
-    internal sealed record SetupOptions(string? User, string? UserSid, bool? Standby, bool Packaged = false);
+    internal sealed record SetupOptions(string? User, string? UserSid, bool? Standby, bool Packaged = false, bool SuppressNextStep = false);
 
     internal sealed record AppExecLinkInfo(string PackageFamilyName, string AppUserModelId, string TargetPath);
 
@@ -346,7 +346,7 @@ static partial class Setup
     {
         const string usage = "usage: vmlab setup [--user DOMAIN\\name] [--standby on|off]";
         string? user = null, userSid = null, standbyOpt = null;
-        bool packaged = false;
+        bool packaged = false, suppressNextStep = false;
         for (int i = 0; i < a.Length; i++)
         {
             switch (a[i])
@@ -368,6 +368,8 @@ static partial class Setup
                     userSid = a[++i]; break;
                 case "--packaged":
                     packaged = true; break;
+                case "--no-next-step":
+                    suppressNextStep = true; break;
                 case "--log-pipe":
                 case "--log-pid":
                     if (i + 1 >= a.Length || a[i + 1].StartsWith('-')) throw new ArgumentException($"{a[i]} needs a value");
@@ -386,7 +388,7 @@ static partial class Setup
             "off" or "false" => false,
             _ => throw new ArgumentException("--standby must be 'on' or 'off'"),
         };
-        return new SetupOptions(user, userSid, standbySetting, packaged);
+        return new SetupOptions(user, userSid, standbySetting, packaged, suppressNextStep);
     }
 
     internal static string NextStepMessage(int imageCount, bool isArm64, bool sharedPc = false, bool packaged = false, bool removedOldPath = false, bool aliasReady = true)
@@ -859,6 +861,17 @@ static partial class Setup
         src.CopyTo(fs);
     }
 
+    // Refuse to replace a newer machine-wide service when an older CLI runs setup (for example from a shared-PC
+    // access-denied prompt or an older binary still on disk).
+    internal static void AssertNotDowngradingService(string? runningVersion, string cliVersion, string? processPath = null)
+    {
+        if (string.IsNullOrWhiteSpace(runningVersion))
+            return;
+        if (Errors.CompareVersions(cliVersion, runningVersion) < 0)
+            throw new InvalidOperationException(
+                $"refusing to downgrade the vmlab service: {Errors.ServiceVersionMismatch(runningVersion, cliVersion, processPath)} Run 'vmlab setup' from the newer installation.");
+    }
+
     public static int Install(string[] a)
     {
         var opts = ParseArgs(a);
@@ -874,6 +887,16 @@ static partial class Setup
         // verified against the live mapped image) so standalone runs from user-writable folders cannot be swapped.
         var self = CurrentProcessImagePath();
         using var selfStream = OpenPinnedExecutable(self, verifyMappedImage: true);
+
+        // Elevated admin can always ping the running service: never downgrade a newer machine-wide installation.
+        if (ServiceExists("vmlab") && IsServiceRunning("vmlab"))
+        {
+            var (pingKind, pingRes, _) = Client.TryPingAsync(connectTimeoutMs: 2000, readTimeoutSec: 5).GetAwaiter().GetResult();
+            if (pingKind == Client.PipePingKind.Ok &&
+                pingRes?["version"] is System.Text.Json.Nodes.JsonValue verVal &&
+                verVal.TryGetValue<string>(out var runningVer))
+                AssertNotDowngradingService(runningVer, Program.Version, self);
+        }
 
         var sid = ResolveTargetSid(
             user,
@@ -982,7 +1005,8 @@ static partial class Setup
         if (standbySetting.HasValue && !newExe && !newUser && !removedOldPath)
             return 0;
         Say(AccessEnabledMessage(sid, user));
-        Say(NextStepMessage(cfg.Images.Count, Help.IsArm64(), sharedPc: sharedPc, packaged: packaged, removedOldPath: removedOldPath, aliasReady: aliasReady));
+        if (!opts.SuppressNextStep)
+            Say(NextStepMessage(cfg.Images.Count, Help.IsArm64(), sharedPc: sharedPc, packaged: packaged, removedOldPath: removedOldPath, aliasReady: aliasReady));
         return 0;
     }
 
@@ -1691,7 +1715,7 @@ static partial class Setup
     static void AddToPath() => EditPath(p => WithDir(p, Paths.Program));
     static void RemoveFromPath() => EditPath(p => WithoutDir(p, Paths.Program));
 
-    static bool MachinePathContains(string dir)
+    internal static bool MachinePathContains(string dir)
     {
         using var k = Registry.LocalMachine.OpenSubKey(EnvKey, false);
         var path = (string?)k?.GetValue("Path", "", RegistryValueOptions.DoNotExpandEnvironmentNames) ?? "";
@@ -1714,11 +1738,35 @@ static partial class Setup
         SendMessageTimeoutW(0xFFFF, 0x1A, 0, "Environment", 2, 5000, out _);  // WM_SETTINGCHANGE to all windows
     }
 
-    internal static bool PathContainsDir(string path, string dir, bool expandEnv = false)
+    internal static string NormalizePathDir(string path) =>
+        Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
+
+    internal static bool PathContainsDir(string? path, string dir, bool expandEnv = false, bool requireFullyQualified = false)
     {
-        var expected = dir.Trim().TrimEnd('\\');
-        return path.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
-            .Any(x => (expandEnv ? Environment.ExpandEnvironmentVariables(x) : x).TrimEnd('\\').Equals(expected, StringComparison.OrdinalIgnoreCase));
+        if (string.IsNullOrWhiteSpace(path) || string.IsNullOrWhiteSpace(dir))
+            return false;
+        var expected = requireFullyQualified ? NormalizePathDir(dir) : Path.TrimEndingDirectorySeparator(dir.Trim());
+        foreach (var raw in path.Split(';', StringSplitOptions.RemoveEmptyEntries))
+        {
+            var trimmed = raw.Trim().Trim('"').Trim();
+            if (string.IsNullOrWhiteSpace(trimmed)) continue;
+            var candidate = expandEnv ? Environment.ExpandEnvironmentVariables(trimmed).Trim() : trimmed;
+            if (requireFullyQualified)
+            {
+                if (!Path.IsPathFullyQualified(candidate)) continue;
+                try
+                {
+                    if (NormalizePathDir(candidate).Equals(expected, StringComparison.OrdinalIgnoreCase))
+                        return true;
+                }
+                catch { }
+            }
+            else if (Path.TrimEndingDirectorySeparator(candidate).Equals(expected, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+        return false;
     }
 
     internal static string WithDir(string path, string dir) =>
