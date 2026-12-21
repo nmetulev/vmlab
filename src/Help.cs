@@ -294,6 +294,8 @@ static class Help
                 --force                Replace an existing image (deletes its VMs)
                 --json                 Print JSON output (with 'image list')
 
+              'image add' writes progress to stderr, with ETA when download size is known.
+
               Examples:
                 vmlab image add --source .\win11-arm64.iso
                 vmlab image add --source .\win11-arm64.iso --provision .\tools.ps1
@@ -314,12 +316,13 @@ static class Help
 
               Options:
                 --eval                 Download free 90-day Windows 11 (x64, no admin)
-                                       Progress on stderr, with ETA when size is known
                 --source <iso|vhdx>    Build from local ISO/VHDX (admin terminal)
                 --name <image>         Name for the image (default: default)
                 --provision <file>     Run .ps1 or WinGet YAML as vmlab-admin
                 --force                Replace an existing image (deletes its VMs)
                 --json                 Print JSON output (with 'image list')
+
+              'image add' writes progress to stderr, with ETA when download size is known.
 
               Examples:
                 vmlab image add --eval

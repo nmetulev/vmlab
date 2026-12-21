@@ -747,11 +747,13 @@ public class CliHelpAndFormatting
         Assert.Contains("vmlab image add --eval", imageX64);
         Assert.Contains("--provision <file>", imageX64);
         Assert.Contains("vmlab image list [--json]", imageX64);
+        Assert.Contains("writes progress to stderr", imageX64);
 
         var imageArm = Help.ForArgs(["image", "--help"], @"C:\Downloads\vmlab-arm64.exe", Architecture.Arm64);
         Assert.Contains(@"vmlab image add --source .\win11-arm64.iso", imageArm);
         Assert.Contains("--provision <file>", imageArm);
         Assert.Contains("vmlab image list [--json]", imageArm);
+        Assert.Contains("writes progress to stderr", imageArm);
         Assert.DoesNotContain("vmlab image add --eval", imageArm);
         foreach (var line in imageArm.Split('\n'))
             Assert.True(line.TrimEnd('\r').Length <= 85, $"Arm64 image help line exceeds 85 columns ({line.TrimEnd('\r').Length}): {line}");

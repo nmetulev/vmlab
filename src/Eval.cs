@@ -67,7 +67,7 @@ static partial class Eval
         Directory.CreateDirectory(dir);
         if (new DriveInfo(dir).AvailableFreeSpace < total + extra)
             throw new IOException($"the ISO ({total >> 30} GB) and the image built from it need about {(total >> 30) + (extra >> 30)} GB free on {Path.GetPathRoot(dir)}");
-        var size = total > 0 ? $" ({total / (double)(1L << 30):N1} GiB)" : "";
+        var size = total > 0 ? FormattableString.Invariant($" ({total / (double)(1L << 30):0.0} GiB)") : "";
         log($"Downloading {Path.GetFileName(from.LocalPath)}{size} from {from.Host}");
         using var sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
         try
@@ -132,6 +132,12 @@ static partial class Eval
         var line = FormattableString.Invariant($"{DownloadPrefix}{percent}%  {done / mib:0.0}/{total / mib:0.0} MiB  {speed}");
         if (rate <= 0 || done >= total) return line;
         double seconds = Math.Ceiling((total - done) / rate);
+        if (seconds >= 3600)
+        {
+            double hours = Math.Floor(seconds / 3600);
+            double minutes = Math.Floor(seconds % 3600 / 60);
+            return FormattableString.Invariant($"{line}  ETA {hours:00}:{minutes:00}:{seconds % 60:00}");
+        }
         return FormattableString.Invariant($"{line}  ETA {Math.Floor(seconds / 60):00}:{seconds % 60:00}");
     }
 
