@@ -978,6 +978,42 @@ $tagUnparseable = Test-VmlabReparsePointIsLink -Path '{escaped}' -Attributes $rp
     }
 
     [Fact]
+    public void InstallerAssetResolutionAndMsiArgumentsPreferMsiAndFallbackToLegacyExe()
+    {
+        var msiHash = new string('a', 64);
+        var exeHash = new string('b', 64);
+        var res = JsonNode.Parse(RunInstallFunctions(
+            new[] { "Test-VmlabUserSid", "Resolve-VmlabInstallerAsset", "Get-VmlabMsiArguments" },
+            $"$both = Resolve-VmlabInstallerAsset -SumsContent \"{msiHash}  vmlab-x64.msi`n{exeHash}  vmlab-x64.exe\" -Arch 'x64'; " +
+            $"$msiOnly = Resolve-VmlabInstallerAsset -SumsContent \"{msiHash}  vmlab-arm64.msi\" -Arch 'arm64'; " +
+            $"$exeOnly = Resolve-VmlabInstallerAsset -SumsContent \"{exeHash}  vmlab-x64.exe\" -Arch 'x64'; " +
+            "$missErr = try { $null = Resolve-VmlabInstallerAsset -SumsContent 'deadbeef' -Arch 'x64'; 'OK' } catch { $_.Exception.Message }; " +
+            "$argsSid = @(Get-VmlabMsiArguments -MsiPath 'C:\\Temp\\vmlab-x64.msi' -UserSid 'S-1-5-21-1-2-3-1001' -Standby off); " +
+            "$argsUser = @(Get-VmlabMsiArguments -MsiPath 'C:\\Temp\\vmlab-x64.msi' -User 'CORP\\alice' -UserSid 'S-1-5-21-1-2-3-1001' -Standby on); " +
+            "$badSidErr = try { $null = Get-VmlabMsiArguments -MsiPath 'C:\\Temp\\vmlab-x64.msi' -UserSid 'S-1-1-0'; 'OK' } catch { $_.Exception.Message }; " +
+            "@{ both = $both; msiOnly = $msiOnly; exeOnly = $exeOnly; missErr = $missErr; argsSid = $argsSid; argsUser = $argsUser; badSidErr = $badSidErr } | ConvertTo-Json -Depth 4 -Compress"))!.AsObject();
+
+        Assert.Equal("vmlab-x64.msi", res["both"]!["AssetName"]!.GetValue<string>());
+        Assert.Equal("msi", res["both"]!["Kind"]!.GetValue<string>());
+        Assert.Equal(msiHash, res["both"]!["ExpectedHash"]!.GetValue<string>());
+
+        Assert.Equal("vmlab-arm64.msi", res["msiOnly"]!["AssetName"]!.GetValue<string>());
+        Assert.Equal("msi", res["msiOnly"]!["Kind"]!.GetValue<string>());
+
+        Assert.Equal("vmlab-x64.exe", res["exeOnly"]!["AssetName"]!.GetValue<string>());
+        Assert.Equal("exe", res["exeOnly"]!["Kind"]!.GetValue<string>());
+
+        Assert.Contains("does not contain a valid SHA-256 entry", res["missErr"]!.GetValue<string>());
+        Assert.Equal(
+            new[] { "/i", @"C:\Temp\vmlab-x64.msi", "/qn", "/norestart", "VMLAB_USER_SID=S-1-5-21-1-2-3-1001", "VMLAB_STANDBY=off" },
+            res["argsSid"]!.AsArray().Select(n => n!.GetValue<string>()));
+        Assert.Equal(
+            new[] { "/i", @"C:\Temp\vmlab-x64.msi", "/qn", "/norestart", @"VMLAB_USER=CORP\alice", "VMLAB_STANDBY=on" },
+            res["argsUser"]!.AsArray().Select(n => n!.GetValue<string>()));
+        Assert.Contains("Invalid user SID", res["badSidErr"]!.GetValue<string>());
+    }
+
+    [Fact]
     public void PathRefreshInstallDirRerunCommandEscapingAndNextStepHandleEdgeCases()
     {
         var res = JsonNode.Parse(RunInstallFunctions(new[] { "Format-VmlabPowerShellString", "Get-VmlabInstallDir", "Add-VmlabPathEntry", "Get-VmlabRerunCommand", "Get-VmlabNextStepMessage" },

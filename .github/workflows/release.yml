@@ -1,16 +1,16 @@
 # Builds, signs and publishes a release when a v* tag is pushed, so releases don't depend on any one PC.
-#   git tag v0.5.0 && git push origin v0.5.0     (a tag with a '-', like v0.5.0-rc1, becomes a prerelease)
-# 1. build: tests and an unsigned build of both exes and both .msix packages, so a broken tag fails before anyone is asked to approve.
-# 2. release: waits for approval on the 'release' environment, then rebuilds, signs both exes and both .msix packages
-#    (vmlab-x64.msix and vmlab-arm64.msix) with Azure Artifact Signing, and creates the GitHub release with the .msix
-#    installers, exes, and SHA256SUMS.txt.
+#   git tag v0.9.0 && git push origin v0.9.0     (a tag with a '-', like v0.9.0-rc1, becomes a prerelease)
+# 1. build: tests and an unsigned build of both .msi installers, so a broken tag fails before anyone is asked to approve.
+# 2. release: waits for approval on the 'release' environment, then rebuilds, signs vmlab-ui.exe (before embedding),
+#    vmlab.exe (before packing), and both .msi installers (vmlab-x64.msi and vmlab-arm64.msi) with Azure Artifact
+#    Signing, and creates the GitHub release with the .msi installers and SHA256SUMS.txt.
 # Release notes come from docs/releases/<tag>.md if it exists, else the annotated tag's message, else GitHub's generated
 # notes; the hashes and how to check them are added at the end.
 # Signing uses OIDC, so there are no passwords or keys. The release environment holds the Azure client, tenant and
 # subscription ids as secrets (not sensitive, but secrets are masked in the public logs) and ARTIFACT_SIGNING_ENDPOINT,
-# _ACCOUNT and _PROFILE as variables. Tagged releases require all signing settings and valid signatures on both exes and
-# both .msix packages; the release job fails instead of publishing unsigned or incomplete assets. Running this workflow by
-# hand (not on a tag) just tests and builds unsigned artifacts; nothing is published.
+# _ACCOUNT and _PROFILE as variables. Tagged releases require all signing settings and valid signatures on all binaries
+# and both .msi installers; the release job fails instead of publishing unsigned or incomplete assets. Running this
+# workflow by hand (not on a tag) just tests and builds unsigned artifacts; nothing is published.
 name: release
 on:
   push:
@@ -140,8 +140,8 @@ jobs:
           signing-account-name: ${{ vars.ARTIFACT_SIGNING_ACCOUNT }}
           certificate-profile-name: ${{ vars.ARTIFACT_SIGNING_PROFILE }}
           files: |
-            ${{ github.workspace }}\dist\vmlab-x64.exe
-            ${{ github.workspace }}\dist\vmlab-arm64.exe
+            ${{ github.workspace }}\out\x64\vmlab.exe
+            ${{ github.workspace }}\out\arm64\vmlab.exe
           file-digest: SHA256
           timestamp-rfc3161: http://timestamp.acs.microsoft.com
           timestamp-digest: SHA256
@@ -153,45 +153,36 @@ jobs:
         id: exe_sig
         shell: pwsh
         run: |
-          $files = 'out\ui-x64\vmlab-ui.exe', 'out\ui-arm64\vmlab-ui.exe', 'dist\vmlab-x64.exe', 'dist\vmlab-arm64.exe'
+          $files = 'out\ui-x64\vmlab-ui.exe', 'out\ui-arm64\vmlab-ui.exe', 'out\x64\vmlab.exe', 'out\arm64\vmlab.exe'
           foreach ($f in $files) {
             $s = Get-AuthenticodeSignature -FilePath $f
             "{0}: {1}, {2}, timestamped: {3}" -f $f, $s.Status, $s.SignerCertificate.Subject, [bool]$s.TimeStamperCertificate
             if ($s.Status -ne 'Valid' -or -not $s.TimeStamperCertificate) { throw "$f isn't validly signed and timestamped." }
           }
-          $subjectX64 = (Get-AuthenticodeSignature -FilePath dist\vmlab-x64.exe).SignerCertificate.Subject
-          $subjectArm64 = (Get-AuthenticodeSignature -FilePath dist\vmlab-arm64.exe).SignerCertificate.Subject
-          if ([string]::IsNullOrWhiteSpace($subjectX64) -or $subjectX64 -ne $subjectArm64) {
-            throw "Signed exe publisher subjects do not match: '$subjectX64' vs '$subjectArm64'."
-          }
-          if ($subjectX64 -match '[\r\n]') {
-            throw "Signed exe publisher subject contains unexpected newline characters."
-          }
-          "publisher=$subjectX64" >> $env:GITHUB_OUTPUT
 
-      - name: Build MSIX packages
+      - name: Build MSI installers
         shell: pwsh
-        env:
-          MSIX_PUBLISHER: ${{ steps.exe_sig.outputs.publisher }}
-        run: ./build.ps1 -Step Msix -Publisher $env:MSIX_PUBLISHER -Version $env:TAG
-      - name: Sign MSIX packages
+        run: ./build.ps1 -Step Msi -Version $env:TAG
+      - name: Sign MSI installers
         uses: azure/artifact-signing-action@v2
         with:
           endpoint: ${{ vars.ARTIFACT_SIGNING_ENDPOINT }}
           signing-account-name: ${{ vars.ARTIFACT_SIGNING_ACCOUNT }}
           certificate-profile-name: ${{ vars.ARTIFACT_SIGNING_PROFILE }}
           files: |
-            ${{ github.workspace }}\dist\vmlab-x64.msix
-            ${{ github.workspace }}\dist\vmlab-arm64.msix
+            ${{ github.workspace }}\dist\vmlab-x64.msi
+            ${{ github.workspace }}\dist\vmlab-arm64.msi
           file-digest: SHA256
           timestamp-rfc3161: http://timestamp.acs.microsoft.com
           timestamp-digest: SHA256
+          description: vmlab
+          description-url: https://github.com/${{ github.repository }}
           exclude-environment-credential: true
           exclude-azure-cli-credential: false
-      - name: Check MSIX signatures
+      - name: Check MSI signatures
         shell: pwsh
         run: |
-          foreach ($f in 'dist\vmlab-x64.msix', 'dist\vmlab-arm64.msix') {
+          foreach ($f in 'dist\vmlab-x64.msi', 'dist\vmlab-arm64.msi') {
             $s = Get-AuthenticodeSignature -FilePath $f
             "{0}: {1}, {2}, timestamped: {3}" -f $f, $s.Status, $s.SignerCertificate.Subject, [bool]$s.TimeStamperCertificate
             if ($s.Status -ne 'Valid' -or -not $s.TimeStamperCertificate) { throw "$f isn't validly signed and timestamped." }
@@ -208,7 +199,7 @@ jobs:
           if ($env:SIGNED -ne 'true') {
             throw "Refusing to publish release: signing is not enabled (steps.signing.outputs.enabled='$env:SIGNED')."
           }
-          $requiredAssets = @('dist\vmlab-x64.exe', 'dist\vmlab-arm64.exe', 'dist\vmlab-x64.msix', 'dist\vmlab-arm64.msix', 'dist\SHA256SUMS.txt')
+          $requiredAssets = @('dist\vmlab-x64.msi', 'dist\vmlab-arm64.msi', 'dist\SHA256SUMS.txt')
           foreach ($path in $requiredAssets) {
             if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
               throw "Refusing to publish release: required artifact '$path' is missing."
@@ -217,7 +208,7 @@ jobs:
               throw "Refusing to publish release: required artifact '$path' is empty."
             }
           }
-          $signedAssets = @('dist\vmlab-x64.exe', 'dist\vmlab-arm64.exe', 'dist\vmlab-x64.msix', 'dist\vmlab-arm64.msix')
+          $signedAssets = @('dist\vmlab-x64.msi', 'dist\vmlab-arm64.msi')
           foreach ($path in $signedAssets) {
             $sig = Get-AuthenticodeSignature -FilePath $path
             if ($sig.Status -ne 'Valid' -or -not $sig.TimeStamperCertificate) {
@@ -246,9 +237,9 @@ jobs:
           } else {
             $notes = gh api "repos/${{ github.repository }}/releases/generate-notes" -f tag_name="$env:TAG" --jq .body
           }
-          $subject = (Get-AuthenticodeSignature -FilePath dist\vmlab-x64.exe).SignerCertificate.Subject
-          $verifyCmd = 'Get-FileHash .\vmlab-x64.msix   # or .\vmlab-arm64.msix / .\vmlab-x64.exe - must match SHA256SUMS.txt'
-          $signing = "The MSIX installers and exes are code-signed (``$subject``). ``Get-AuthenticodeSignature .\vmlab-x64.msix`` (or ``.\vmlab-arm64.msix``) and ``Get-AuthenticodeSignature .\vmlab-x64.exe`` should show **Valid**."
+          $subject = (Get-AuthenticodeSignature -FilePath dist\vmlab-x64.msi).SignerCertificate.Subject
+          $verifyCmd = 'Get-FileHash .\vmlab-x64.msi   # or .\vmlab-arm64.msi - must match SHA256SUMS.txt'
+          $signing = "The MSI installers are code-signed (``$subject``). ``Get-AuthenticodeSignature .\vmlab-x64.msi`` (or ``.\vmlab-arm64.msi``) should show **Valid**."
           $sums = (Get-Content dist\SHA256SUMS.txt) -join "`n"
           $run = "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
           @"
@@ -277,6 +268,6 @@ jobs:
             throw "Refusing to create release without verified signing."
           }
           $kind = @(if ($env:TAG.Contains('-')) { '--prerelease', '--latest=false' } else { '--latest' })
-          $assets = @('dist\vmlab-x64.msix', 'dist\vmlab-arm64.msix', 'dist\vmlab-x64.exe', 'dist\vmlab-arm64.exe', 'dist\SHA256SUMS.txt')
+          $assets = @('dist\vmlab-x64.msi', 'dist\vmlab-arm64.msi', 'dist\SHA256SUMS.txt')
           gh release create $env:TAG @assets `
             --verify-tag --title "vmlab $($env:TAG -replace '^v')" --notes-file release-notes.md @kind

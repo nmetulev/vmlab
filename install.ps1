@@ -9,10 +9,12 @@ and prerequisites first, prompts once via UAC to run elevated (never staging
 files in user-writable TEMP), and refreshes PATH in the calling terminal when
 installation finishes. Inside the elevated process, resolves the latest or
 requested GitHub Release tag, downloads SHA256SUMS.txt into memory and
-vmlab-<arch>.exe into an administrator-only staging folder under
-%SystemRoot%\Temp, holds a FileShare.Read lock across SHA-256 verification,
-Authenticode publisher/timestamp verification, and 'vmlab setup', cleans up
-the staging folder, and refreshes PATH in the current PowerShell session when
+vmlab-<arch>.msi (falling back to vmlab-<arch>.exe on older releases) into an
+administrator-only staging folder under %SystemRoot%\Temp, holds a
+FileShare.Read lock across SHA-256 verification, Authenticode
+publisher/timestamp verification, and installer execution (msiexec.exe /i /qn
+for MSI releases or 'vmlab setup' for legacy .exe releases), cleans up the
+staging folder, and refreshes PATH in the current PowerShell session when
 installation completes.
 
 .PARAMETER Version
@@ -446,6 +448,105 @@ param(
                 if ($null -ne $response) { $response.Dispose() }
             }
         }
+    }
+
+    function Resolve-VmlabInstallerAsset {
+        param(
+            [Parameter(Mandatory)]
+            [AllowEmptyString()]
+            [string]$SumsContent,
+            [Parameter(Mandatory)]
+            [string]$Arch
+        )
+
+        $msiName = "vmlab-$Arch.msi"
+        $exeName = "vmlab-$Arch.exe"
+        $msiHash = $null
+        $exeHash = $null
+        foreach ($line in ($SumsContent -split "`r?`n")) {
+            $trimmed = $line.Trim()
+            if (-not $trimmed) { continue }
+            if ($trimmed -match '^([0-9a-fA-F]{64})\s+\*?(.+)$') {
+                $hash = $Matches[1].ToLowerInvariant()
+                $name = $Matches[2].Trim()
+                if ($name.Equals($msiName, [StringComparison]::OrdinalIgnoreCase)) {
+                    if ($null -ne $msiHash -and $msiHash -ne $hash) {
+                        throw "SHA256SUMS.txt contains conflicting hashes for '$msiName'."
+                    }
+                    $msiHash = $hash
+                } elseif ($name.Equals($exeName, [StringComparison]::OrdinalIgnoreCase)) {
+                    if ($null -ne $exeHash -and $exeHash -ne $hash) {
+                        throw "SHA256SUMS.txt contains conflicting hashes for '$exeName'."
+                    }
+                    $exeHash = $hash
+                }
+            }
+        }
+
+        if ($msiHash) {
+            return @{ AssetName = $msiName; Kind = 'msi'; ExpectedHash = $msiHash }
+        }
+        if ($exeHash) {
+            return @{ AssetName = $exeName; Kind = 'exe'; ExpectedHash = $exeHash }
+        }
+        throw "SHA256SUMS.txt does not contain a valid SHA-256 entry for '$msiName' or '$exeName'."
+    }
+
+    function Get-VmlabMsiArguments {
+        param(
+            [Parameter(Mandatory)]
+            [string]$MsiPath,
+            [AllowEmptyString()]
+            [string]$User = '',
+            [AllowEmptyString()]
+            [string]$UserSid = '',
+            [AllowEmptyString()]
+            [string]$Standby = '',
+            [AllowEmptyString()]
+            [string]$LogPath = ''
+        )
+
+        $cleanUser = $User.Trim()
+        if ($cleanUser) {
+            if ($cleanUser.StartsWith('-') -or $cleanUser.EndsWith('\') -or $cleanUser -match '[\r\n\t"\x00]') {
+                throw "Invalid user name '$User'."
+            }
+        }
+
+        $cleanUserSid = $UserSid.Trim()
+        if (-not $cleanUser -and $cleanUserSid) {
+            if (-not (Test-VmlabUserSid -Sid $cleanUserSid)) {
+                throw "Invalid user SID '$UserSid'."
+            }
+        }
+
+        $standbyValue = switch ($Standby.Trim().ToLowerInvariant()) {
+            ''      { '' }
+            'on'    { 'on' }
+            'true'  { 'on' }
+            'off'   { 'off' }
+            'false' { 'off' }
+            default { throw "-Standby must be 'on' or 'off'." }
+        }
+
+        $list = [System.Collections.Generic.List[string]]::new()
+        $list.Add('/i')
+        $list.Add($MsiPath)
+        $list.Add('/qn')
+        $list.Add('/norestart')
+        if (-not [string]::IsNullOrWhiteSpace($LogPath)) {
+            $list.Add('/l*v')
+            $list.Add($LogPath)
+        }
+        if ($cleanUser) {
+            $list.Add("VMLAB_USER=$cleanUser")
+        } elseif ($cleanUserSid) {
+            $list.Add("VMLAB_USER_SID=$cleanUserSid")
+        }
+        if ($standbyValue) {
+            $list.Add("VMLAB_STANDBY=$standbyValue")
+        }
+        return $list.ToArray()
     }
 
     function Get-VmlabExpectedHash {
@@ -1988,8 +2089,9 @@ exit `$__exitCode
     }
 
     $tempDir = ''
-    $exeLock = $null
+    $assetLock = $null
     $expectedHash = ''
+    $installerKind = 'msi'
     $hadVmmsBefore = Test-VmlabHyperVServicePresent
     $needsHyperVRestart = $false
     try {
@@ -2003,63 +2105,103 @@ exit `$__exitCode
             $resolvedTag
         }
 
-        $assetName = "vmlab-$arch.exe"
         $sumsUrl = "https://github.com/$repo/releases/download/$tag/SHA256SUMS.txt"
-        $exeUrl = "https://github.com/$repo/releases/download/$tag/$assetName"
 
         Write-Host "Fetching SHA256SUMS.txt ($tag)..."
         $sumsContent = Invoke-VmlabDownload -Url $sumsUrl -AsString -Repo $repo -Tag $tag -AssetName 'SHA256SUMS.txt'
-        $expectedHash = Get-VmlabExpectedHash -SumsContent $sumsContent -AssetName $assetName
+        $resolvedAsset = Resolve-VmlabInstallerAsset -SumsContent $sumsContent -Arch $arch
+        $assetName = [string]$resolvedAsset['AssetName']
+        $installerKind = [string]$resolvedAsset['Kind']
+        $expectedHash = [string]$resolvedAsset['ExpectedHash']
+        $assetUrl = "https://github.com/$repo/releases/download/$tag/$assetName"
 
         $tempDir = New-VmlabStagingDir
-        $exePath = [IO.Path]::Combine($tempDir, $assetName)
+        $assetPath = [IO.Path]::Combine($tempDir, $assetName)
 
         Write-Host "Downloading $assetName ($tag)..."
-        Invoke-VmlabDownload -Url $exeUrl -OutFile $exePath -Repo $repo -Tag $tag -AssetName $assetName
+        Invoke-VmlabDownload -Url $assetUrl -OutFile $assetPath -Repo $repo -Tag $tag -AssetName $assetName
 
         # Hold a read-only handle (blocking write/delete/rename) across hash, signature, and launch.
-        $exeLock = [IO.File]::Open($exePath, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+        $assetLock = [IO.File]::Open($assetPath, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
 
         Write-Host 'Verifying SHA-256 checksum...'
-        Assert-VmlabFileHash -FilePath $exePath -ExpectedHash $expectedHash
+        Assert-VmlabFileHash -FilePath $assetPath -ExpectedHash $expectedHash
 
         Write-Host 'Verifying Authenticode signature...'
-        Assert-VmlabSignature -FilePath $exePath -AllowUnsigned:$AllowUnsigned
+        Assert-VmlabSignature -FilePath $assetPath -AllowUnsigned:$AllowUnsigned
 
-        Write-Host "Running $assetName $($setupArgs -join ' ')..."
         if ($null -ne $bootstrap -and $bootstrap.ContainsKey('PipeBroken') -and [bool]$bootstrap['PipeBroken']) {
             throw 'Installer output pipe closed before setup started.'
         }
-        # Run with the admin-only staging directory as CWD so bare helper lookups (sc.exe, dism.exe, etc.)
-        # in elevated setup can never resolve untrusted binaries from the caller's working directory.
+
         $sawDism3010 = $false
         $exitCode = 0
-        Push-Location -LiteralPath $tempDir
-        try {
-            $prevEa = $ErrorActionPreference
-            $ErrorActionPreference = 'Continue'
-            try {
-                $global:LASTEXITCODE = 0
-                & $exePath @setupArgs 2>&1 | ForEach-Object {
-                    $line = $_.ToString()
-                    if ($line -match 'dism\.exe.*Microsoft-Hyper-V-All.*failed \(3010\)') {
-                        $sawDism3010 = $true
-                    }
-                    Write-Host $line
-                }
-                $exitCode = $global:LASTEXITCODE
-            } finally {
-                $ErrorActionPreference = $prevEa
+        if ($installerKind -eq 'msi') {
+            $msiUserSid = if ([string]::IsNullOrWhiteSpace($User)) {
+                if (-not [string]::IsNullOrWhiteSpace($callerUserSid)) { $callerUserSid } else { Get-VmlabCurrentUserSid }
+            } else {
+                ''
             }
-        } finally {
-            Pop-Location
+            $msiArgs = @(Get-VmlabMsiArguments -MsiPath $assetPath -User $User -UserSid $msiUserSid -Standby $Standby)
+            $msiexec = [IO.Path]::Combine([Environment]::GetFolderPath('System'), 'msiexec.exe')
+            Write-Host "Installing $assetName..."
+            Push-Location -LiteralPath $tempDir
+            try {
+                $prevEa = $ErrorActionPreference
+                $ErrorActionPreference = 'Continue'
+                try {
+                    $global:LASTEXITCODE = 0
+                    $quotedMsiArgs = @($msiArgs | ForEach-Object {
+                        if ($_ -match '^([A-Z0-9_]+)=(.*\s.*)$') {
+                            "$($Matches[1])=`"$($Matches[2])`""
+                        } elseif ($_ -match '\s') {
+                            '"' + $_.Replace('"', '\"') + '"'
+                        } else {
+                            $_
+                        }
+                    })
+                    $proc = Start-Process -FilePath $msiexec -ArgumentList $quotedMsiArgs -WorkingDirectory $tempDir -NoNewWindow -Wait -PassThru
+                    $exitCode = [int]$proc.ExitCode
+                } finally {
+                    $ErrorActionPreference = $prevEa
+                }
+            } finally {
+                Pop-Location
+            }
+            if ($exitCode -ne 0 -and $exitCode -ne 3010) {
+                throw "msiexec failed while installing $assetName (exit code $exitCode)."
+            }
+        } else {
+            Write-Host "Running $assetName $($setupArgs -join ' ')..."
+            # Run with the admin-only staging directory as CWD so bare helper lookups (sc.exe, dism.exe, etc.)
+            # in elevated setup can never resolve untrusted binaries from the caller's working directory.
+            Push-Location -LiteralPath $tempDir
+            try {
+                $prevEa = $ErrorActionPreference
+                $ErrorActionPreference = 'Continue'
+                try {
+                    $global:LASTEXITCODE = 0
+                    & $assetPath @setupArgs 2>&1 | ForEach-Object {
+                        $line = $_.ToString()
+                        if ($line -match 'dism\.exe.*Microsoft-Hyper-V-All.*failed \(3010\)') {
+                            $sawDism3010 = $true
+                        }
+                        Write-Host $line
+                    }
+                    $exitCode = $global:LASTEXITCODE
+                } finally {
+                    $ErrorActionPreference = $prevEa
+                }
+            } finally {
+                Pop-Location
+            }
         }
 
         $needsHyperVRestart = Test-VmlabSetupRebootRequired -ExitCode $exitCode -HadVmmsBefore $hadVmmsBefore -SawLegacyDism3010 $sawDism3010 -Tag $tag
     } finally {
-        if ($null -ne $exeLock) {
-            $exeLock.Dispose()
-            $exeLock = $null
+        if ($null -ne $assetLock) {
+            $assetLock.Dispose()
+            $assetLock = $null
         }
         Remove-VmlabStagingDir -Path $tempDir
         if ($restoreSecurityProtocol) {
@@ -2069,7 +2211,7 @@ exit `$__exitCode
 
     $installedNow = (-not $needsHyperVRestart) -and
                     (Test-Path -LiteralPath $installedExePath -PathType Leaf) -and
-                    ((Get-FileHash -LiteralPath $installedExePath -Algorithm SHA256).Hash.ToLowerInvariant() -eq $expectedHash)
+                    (($installerKind -eq 'msi') -or ((Get-FileHash -LiteralPath $installedExePath -Algorithm SHA256).Hash.ToLowerInvariant() -eq $expectedHash))
     if (-not $installedNow) {
         if ($null -ne $bootstrap) {
             $bootstrap['Outcome'] = if ($needsHyperVRestart) { 'reboot' } else { 'not-installed' }

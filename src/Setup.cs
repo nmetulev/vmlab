@@ -15,36 +15,42 @@ namespace Vmlab;
 // vmlab uninstall [--purge] [--force]
 static partial class Setup
 {
-    internal sealed record SetupOptions(string? User, string? UserSid, bool? Standby, bool Packaged = false, bool SuppressNextStep = false);
-
-    internal sealed record AppExecLinkInfo(string PackageFamilyName, string AppUserModelId, string TargetPath);
-
-    internal enum MachinePathAction { Add, Remove, KeepWarnShadowed, None }
+    internal sealed record SetupOptions(
+        string? User,
+        string? UserSid,
+        bool? Standby,
+        bool SuppressNextStep = false,
+        bool MsiPostInstall = false,
+        bool MsiUninstall = false,
+        bool MsiIsUpgrade = false);
 
     const int ErrorSuccess = 0;
-    const int ErrorAccessDenied = 5;
-    const int ErrorInsufficientBuffer = 122;
     const int ErrorCancelled = 1223;
-    const int ErrorCantAccessFile = 1920;
     const uint IoReparseTagWof = 0x80000017;
-    const uint IoReparseTagAppExecLink = 0x8000001B;
     const uint IoReparseTagCloudMask = 0xFFFF0FFF;
     const uint IoReparseTagCloudBase = 0x9000001A;
-    const uint FsctlGetReparsePoint = 0x000900A8;
-    const uint FileFlagBackupSemantics = 0x02000000;
     const uint FileFlagOpenReparsePoint = 0x00200000;
     const uint GenericRead = 0x80000000;
     const uint FileShareRead = 0x00000001;
-    const uint FileShareAll = 0x00000007;
     const uint OpenExisting = 3;
     const int FileAttributeTagInfoClass = 9;
     const uint VolumeNameNt = 0x2;
+    const uint WtsInvalidSessionId = 0xFFFFFFFF;
+    const int WtsStateActive = 0;
 
     [StructLayout(LayoutKind.Sequential)]
     struct FileAttributeTagInfo
     {
         public uint FileAttributes;
         public uint ReparseTag;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct WtsSessionInfoW
+    {
+        public uint SessionId;
+        public nint WinStationName;
+        public int State;
     }
 
     // Native WIN32_FIND_DATAW uses 4-byte aligned FILETIME pairs (sizeof == 592, dwReserved0 at offset 36).
@@ -64,29 +70,6 @@ static partial class Setup
         public uint dwReserved1;
         public fixed ushort cFileName[260];
         public fixed ushort cAlternateFileName[14];
-    }
-
-    // True when running with MSIX package identity (e.g. via the WindowsApps AppExecutionAlias or Start Menu).
-    internal static unsafe bool IsPackaged()
-    {
-        uint length = 0;
-        return GetCurrentPackageFullName(&length, null) is ErrorSuccess or ErrorInsufficientBuffer;
-    }
-
-    internal static unsafe string? CurrentPackageFamilyName()
-    {
-        uint length = 0;
-        if (GetCurrentPackageFamilyName(&length, null) != ErrorInsufficientBuffer || length == 0)
-            return null;
-        var buf = new ushort[length];
-        fixed (ushort* p = buf)
-        {
-            if (GetCurrentPackageFamilyName(&length, p) != ErrorSuccess || length == 0)
-                return null;
-            int chars = (int)length;
-            while (chars > 0 && buf[chars - 1] == 0) chars--;
-            return chars == 0 ? null : new string((char*)p, 0, chars);
-        }
     }
 
     internal static bool TryGetReparseTag(string path, out uint tag)
@@ -111,104 +94,6 @@ static partial class Setup
     internal static bool IsBenignFileReparseTag(uint tag) =>
         tag == IoReparseTagWof || (tag & IoReparseTagCloudMask) == IoReparseTagCloudBase;
 
-    internal static unsafe AppExecLinkInfo? ReadAppExecLink(string path)
-    {
-        var h = CreateFileW(path, 0, FileShareAll, 0, OpenExisting, FileFlagBackupSemantics | FileFlagOpenReparsePoint, 0);
-        if (h == new nint(-1)) return null;
-        try
-        {
-            byte* buf = stackalloc byte[16384];
-            if (!DeviceIoControl(h, FsctlGetReparsePoint, null, 0, buf, 16384, out uint bytesReturned, 0))
-                return null;
-            return ParseAppExecLinkReparseBuffer(new ReadOnlySpan<byte>(buf, (int)bytesReturned));
-        }
-        finally
-        {
-            CloseHandle(h);
-        }
-    }
-
-    internal static AppExecLinkInfo? ParseAppExecLinkReparseBuffer(ReadOnlySpan<byte> buffer)
-    {
-        // Reparse header: ReparseTag (4) + ReparseDataLength (2) + Reserved (2) + AppExecLink Version (4).
-        if (buffer.Length < 12) return null;
-        uint tag = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(buffer[..4]);
-        if (tag != IoReparseTagAppExecLink) return null;
-        ushort dataLen = System.Buffers.Binary.BinaryPrimitives.ReadUInt16LittleEndian(buffer.Slice(4, 2));
-        if (8 + dataLen > buffer.Length || dataLen < 4) return null;
-        uint version = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(buffer.Slice(8, 4));
-        if (version != 3) return null;
-
-        var payload = buffer.Slice(12, dataLen - 4);
-        if ((payload.Length & 1) != 0) return null;
-        var chars = MemoryMarshal.Cast<byte, char>(payload);
-        int s0End = chars.IndexOf('\0');
-        if (s0End <= 0) return null;
-        var pfn = new string(chars[..s0End]);
-        var rest1 = chars[(s0End + 1)..];
-        int s1End = rest1.IndexOf('\0');
-        if (s1End <= 0) return null;
-        var aumid = new string(rest1[..s1End]);
-        var rest2 = rest1[(s1End + 1)..];
-        int s2End = rest2.IndexOf('\0');
-        if (s2End <= 0) return null;
-        var target = new string(rest2[..s2End]);
-        return new AppExecLinkInfo(pfn, aumid, target);
-    }
-
-    internal static bool MatchesCurrentPackageAlias(AppExecLinkInfo? info, string? packageFamilyName, string processPath) =>
-        info is not null
-        && !string.IsNullOrEmpty(packageFamilyName)
-        && info.PackageFamilyName.Equals(packageFamilyName, StringComparison.OrdinalIgnoreCase)
-        && Path.GetFullPath(info.TargetPath).Equals(Path.GetFullPath(processPath), StringComparison.OrdinalIgnoreCase);
-
-    // Packaged MSIX installs elevate through the package-family-scoped WindowsApps APPEXECLINK alias (falling back to
-    // the shared alias) only after verifying the reparse buffer matches this package family and executable path.
-    internal static string ElevationTarget(
-        bool livePackaged,
-        string processPath,
-        string? packageFamilyName = null,
-        string? localAppData = null,
-        Func<string, AppExecLinkInfo?>? readAppExecLink = null)
-    {
-        if (!livePackaged) return processPath;
-        var pfn = packageFamilyName ?? CurrentPackageFamilyName();
-        var appData = localAppData ?? Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-        if (string.IsNullOrEmpty(pfn) || string.IsNullOrEmpty(appData)) return processPath;
-
-        var reader = readAppExecLink ?? ReadAppExecLink;
-        var scopedAlias = Path.Combine(appData, "Microsoft", "WindowsApps", pfn, "vmlab.exe");
-        if (MatchesCurrentPackageAlias(reader(scopedAlias), pfn, processPath))
-            return scopedAlias;
-
-        var sharedAlias = Path.Combine(appData, "Microsoft", "WindowsApps", "vmlab.exe");
-        if (MatchesCurrentPackageAlias(reader(sharedAlias), pfn, processPath))
-            return sharedAlias;
-
-        return processPath;
-    }
-
-    internal static bool IsWindowsAppsInUserPath(string userPath, string localAppData) =>
-        !string.IsNullOrWhiteSpace(userPath)
-        && !string.IsNullOrWhiteSpace(localAppData)
-        && PathContainsDir(userPath, Path.GetFullPath(Path.Combine(localAppData, "Microsoft", "WindowsApps")), expandEnv: true);
-
-    internal static bool IsUserAliasReady(
-        string processPath,
-        string? packageFamilyName = null,
-        string? localAppData = null,
-        string? userPath = null,
-        Func<string, AppExecLinkInfo?>? readAppExecLink = null)
-    {
-        var pfn = packageFamilyName ?? CurrentPackageFamilyName();
-        var appData = localAppData ?? Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-        if (string.IsNullOrEmpty(pfn) || string.IsNullOrEmpty(appData)) return false;
-        var pathVal = userPath ?? ReadUserPath();
-        if (!IsWindowsAppsInUserPath(pathVal, appData)) return false;
-        var sharedAlias = Path.Combine(appData, "Microsoft", "WindowsApps", "vmlab.exe");
-        return MatchesCurrentPackageAlias((readAppExecLink ?? ReadAppExecLink)(sharedAlias), pfn, processPath);
-    }
-
     internal static void AssertRealExecutable(string exePath)
     {
         if (!File.GetAttributes(exePath).HasFlag(FileAttributes.ReparsePoint)) return;
@@ -216,27 +101,18 @@ static partial class Setup
         throw new InvalidOperationException($"refusing to copy reparse point '{exePath}' as the vmlab service binary");
     }
 
-    internal static InvalidOperationException FormatElevationError(System.ComponentModel.Win32Exception ex, bool packaged = false, string action = "setup")
+    internal static InvalidOperationException FormatElevationError(System.ComponentModel.Win32Exception ex, string action = "setup")
     {
         if (ex.NativeErrorCode == ErrorCancelled)
             return new InvalidOperationException($"administrator permission is needed for {action}");
-        if (packaged && ex.NativeErrorCode is ErrorAccessDenied or ErrorCantAccessFile)
-        {
-            return action.Equals("uninstall", StringComparison.OrdinalIgnoreCase)
-                ? new InvalidOperationException(
-                    $"could not start elevated uninstall from the per-user MSIX package (Win32 error {ex.NativeErrorCode}: {ex.Message}). " +
-                    $"Run \"{Paths.Exe}\" uninstall from an Administrator terminal, then remove vmlab from Windows Installed Apps.")
-                : new InvalidOperationException(
-                    $"could not start elevated setup from the per-user MSIX package (Win32 error {ex.NativeErrorCode}: {ex.Message}). " +
-                    "If you elevated with a different administrator account, install the vmlab MSIX package for that account (or provision it with Add-AppxProvisionedPackage), or use install.ps1 / standalone vmlab.exe.");
-        }
         return new InvalidOperationException($"could not start elevated {action} (Win32 error {ex.NativeErrorCode}): {ex.Message}");
     }
 
-    internal static string[] BuildInstallElevateArgs(string[] args, string userSid, bool packaged) =>
-        packaged && !args.Contains("--packaged")
-            ? ["setup", .. args, "--user-sid", userSid, "--packaged"]
-            : ["setup", .. args, "--user-sid", userSid];
+    internal static string[] BuildInstallElevateArgs(string[] args, string userSid) =>
+        ["setup", .. args, "--user-sid", userSid];
+
+    internal static string[] BuildUninstallElevateArgs(string[] args) =>
+        ["uninstall", .. args];
 
     // Explicit --user always overrides the implicit --user-sid added when UAC elevates setup.
     internal static string ResolveTargetSid(
@@ -254,7 +130,76 @@ static partial class Setup
         return getCurrentSid();
     }
 
-    internal static string[] MergeAllowedSids(IEnumerable<string>? existingSids, string targetSid)
+    internal static bool IsInteractiveUserSid(string? sid)
+    {
+        if (string.IsNullOrWhiteSpace(sid)) return false;
+        var s = sid.Trim();
+        if (s is "S-1-5-18" or "S-1-5-19" or "S-1-5-20") return false;
+        return TryNormalizeSid(s, out _);
+    }
+
+    internal static string? ResolveMsiTargetSid(
+        string? user,
+        string? userSid,
+        Func<string, string> translateAccount,
+        Func<string?> getInteractiveUserSid)
+    {
+        if (!string.IsNullOrWhiteSpace(user))
+            return translateAccount(user);
+        if (!string.IsNullOrWhiteSpace(userSid))
+            return TryNormalizeSid(userSid, out var normalized)
+                ? normalized
+                : throw new ArgumentException($"invalid SID '{userSid}' passed to --user-sid");
+        var interactive = getInteractiveUserSid();
+        return IsInteractiveUserSid(interactive) ? interactive!.Trim() : null;
+    }
+
+    static string? TryQuerySessionUserSid(uint sessionId)
+    {
+        if (sessionId == 0 || sessionId == WtsInvalidSessionId) return null;
+        if (!WTSQueryUserToken(sessionId, out var token) || token == 0) return null;
+        try
+        {
+            using var id = new WindowsIdentity(token);
+            var sid = id.User?.Value;
+            return IsInteractiveUserSid(sid) ? sid : null;
+        }
+        catch
+        {
+            return null;
+        }
+        finally
+        {
+            CloseHandle(token);
+        }
+    }
+
+    // Resolves the logged-in interactive user's real SID from LocalSystem (works for Microsoft Accounts and Entra ID
+    // without NTAccount.Translate), trying the active console session first and then active RDP sessions.
+    internal static unsafe string? TryGetActiveInteractiveUserSid()
+    {
+        if (TryQuerySessionUserSid(WTSGetActiveConsoleSessionId()) is { } consoleSid)
+            return consoleSid;
+        if (!WTSEnumerateSessionsW(0, 0, 1, out var pSessions, out uint count) || pSessions == 0)
+            return null;
+        try
+        {
+            var sessions = (WtsSessionInfoW*)pSessions;
+            for (uint i = 0; i < count; i++)
+            {
+                if (sessions[i].State != WtsStateActive || sessions[i].SessionId == 0) continue;
+                if (TryQuerySessionUserSid(sessions[i].SessionId) is { } rdpSid)
+                    return rdpSid;
+            }
+            return null;
+        }
+        finally
+        {
+            WTSFreeMemory(pSessions);
+        }
+    }
+
+    internal static string[] MergeAllowedSids(IEnumerable<string>? existingSids, string? targetSid)
     {
         var merged = new List<string>();
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -304,40 +249,10 @@ static partial class Setup
         }
     }
 
-    internal static string[] BuildUninstallElevateArgs(string[] args, bool packaged) =>
-        packaged && !args.Contains("--packaged")
-            ? ["uninstall", .. args, "--packaged"]
-            : ["uninstall", .. args];
-
-    // Packaged MSIX installs put 'vmlab.exe' on User PATH via WindowsApps AppExecutionAlias.
-    // On single-user PCs, remove a stale Program Files Machine PATH entry only when the WindowsApps alias is enabled and
-    // on User PATH; otherwise keep Machine PATH and warn so the user never loses their working 'vmlab' command.
-    internal static MachinePathAction ResolveMachinePathAction(bool packaged, bool pathHasProgramDir, bool sharedPc, bool aliasReady = true)
-    {
-        if (!packaged) return MachinePathAction.Add;
-        if (!pathHasProgramDir) return MachinePathAction.None;
-        return !sharedPc && aliasReady ? MachinePathAction.Remove : MachinePathAction.KeepWarnShadowed;
-    }
-
-    internal static string ShadowedMachinePathWarning(bool sharedPc, bool aliasReady) =>
-        sharedPc
-            ? $"Note: {Paths.Program} is in Machine PATH and shadows the per-user MSIX 'vmlab' alias. To update the service after installing a newer vmlab MSIX package, open vmlab from the Start Menu or run: & \"$env:LOCALAPPDATA\\Microsoft\\WindowsApps\\vmlab.exe\" setup (or remove {Paths.Program} from Machine PATH once all users install the vmlab MSIX package)."
-            : $"Note: {Paths.Program} was kept in Machine PATH because the WindowsApps 'vmlab.exe' execution alias is disabled or not on User PATH. To update the service after installing a newer vmlab MSIX package, open vmlab from the Start Menu or re-enable the vmlab execution alias in Windows Settings.";
-
-    internal static string? PackagedSharedUserNote(bool packaged, bool addingUser, bool sharedPc) =>
-        packaged && (addingUser || sharedPc)
-            ? $"Note: The vmlab MSIX package installs per user. Other allowed users should install the vmlab MSIX package (or an admin can provision it machine-wide with Add-AppxProvisionedPackage) or run {Paths.Exe}."
-            : null;
-
-    internal static string UninstallMessage(bool purge, bool packaged)
-    {
-        var baseMsg = purge
+    internal static string UninstallMessage(bool purge) =>
+        purge
             ? "vmlab removed (including the base image)."
             : $"vmlab removed. The base image is kept in {Paths.Data} (use --purge to delete it).";
-        return packaged
-            ? baseMsg + Environment.NewLine + "To also remove the 'vmlab' command, uninstall vmlab from Windows Installed Apps."
-            : baseMsg;
-    }
 
     static string SysExe(string name) => Path.Combine(Environment.SystemDirectory, name);
     internal static readonly string PowerShellExe = Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe");
@@ -346,10 +261,29 @@ static partial class Setup
     {
         const string usage = "usage: vmlab setup [--user DOMAIN\\name] [--standby on|off]";
         string? user = null, userSid = null, standbyOpt = null;
-        bool packaged = false, suppressNextStep = false;
+        bool suppressNextStep = false, msiPostInstall = false, msiUninstall = false;
         for (int i = 0; i < a.Length; i++)
         {
-            switch (a[i])
+            var arg = a[i];
+            if (msiPostInstall && arg.StartsWith("--user=", StringComparison.Ordinal))
+            {
+                var val = arg["--user=".Length..].Trim();
+                if (val.Length > 0) user = val;
+                continue;
+            }
+            if (msiPostInstall && arg.StartsWith("--user-sid=", StringComparison.Ordinal))
+            {
+                var val = arg["--user-sid=".Length..].Trim();
+                if (val.Length > 0) userSid = val;
+                continue;
+            }
+            if (msiPostInstall && arg.StartsWith("--standby=", StringComparison.Ordinal))
+            {
+                var val = arg["--standby=".Length..].Trim();
+                if (val.Length > 0) standbyOpt = val;
+                continue;
+            }
+            switch (arg)
             {
                 case "--eval":
                 case "--image":
@@ -359,28 +293,32 @@ static partial class Setup
                     var hint = (isArm64 ?? Help.IsArm64())
                         ? "vmlab image add --source <windows-arm64.iso> (in an Administrator terminal)"
                         : "vmlab image add --eval   or   vmlab image add --source <windows.iso>";
-                    throw new ArgumentException($"'{a[i]}' is no longer part of 'vmlab setup'. First install with 'vmlab setup', then build images with: {hint}");
+                    throw new ArgumentException($"'{arg}' is no longer part of 'vmlab setup'. First install with 'vmlab setup', then build images with: {hint}");
                 case "--user":
                     if (i + 1 >= a.Length || a[i + 1].StartsWith('-')) throw new ArgumentException($"--user needs a user name. {usage}");
                     user = a[++i]; break;
                 case "--user-sid":
                     if (i + 1 >= a.Length || a[i + 1].StartsWith('-')) throw new ArgumentException("--user-sid needs a SID");
                     userSid = a[++i]; break;
-                case "--packaged":
-                    packaged = true; break;
                 case "--no-next-step":
                     suppressNextStep = true; break;
+                case "--msi-postinstall":
+                    msiPostInstall = true; break;
+                case "--msi-uninstall":
+                    msiUninstall = true; break;
                 case "--log-pipe":
                 case "--log-pid":
-                    if (i + 1 >= a.Length || a[i + 1].StartsWith('-')) throw new ArgumentException($"{a[i]} needs a value");
+                    if (i + 1 >= a.Length || a[i + 1].StartsWith('-')) throw new ArgumentException($"{arg} needs a value");
                     i++; break;
                 case "--standby":
                     if (i + 1 >= a.Length || a[i + 1].StartsWith('-')) throw new ArgumentException("--standby must be 'on' or 'off'");
                     standbyOpt = a[++i]; break;
                 default:
-                    throw new ArgumentException($"unknown option '{a[i]}'. {usage}");
+                    throw new ArgumentException($"unknown option '{arg}'. {usage}");
             }
         }
+        if (msiPostInstall && msiUninstall)
+            throw new ArgumentException("cannot combine --msi-postinstall and --msi-uninstall");
         bool? standbySetting = standbyOpt?.ToLowerInvariant() switch
         {
             null => null,
@@ -388,64 +326,29 @@ static partial class Setup
             "off" or "false" => false,
             _ => throw new ArgumentException("--standby must be 'on' or 'off'"),
         };
-        return new SetupOptions(user, userSid, standbySetting, packaged, suppressNextStep);
+        return new SetupOptions(user, userSid, standbySetting, suppressNextStep, msiPostInstall, msiUninstall);
     }
 
-    internal static string NextStepMessage(int imageCount, bool isArm64, bool sharedPc = false, bool packaged = false, bool removedOldPath = false, bool aliasReady = true)
+    internal static string NextStepMessage(int imageCount, bool isArm64, bool sharedPc = false)
     {
         if (imageCount > 0)
-            return packaged
-                ? (removedOldPath
-                    ? "Done. Open a new terminal (so the MSIX 'vmlab' command replaces the old PATH entry) and try:  vmlab new"
-                    : aliasReady
-                        ? "Done. 'vmlab' is ready in your terminal — try:  vmlab new"
-                        : "Done. Try:  vmlab new")
-                : "Done. Open a new terminal and try:  vmlab new";
+            return "Done. Open a new terminal and try:  vmlab new";
         if (isArm64)
-            return packaged
-                ? $"""
-                  vmlab service is ready. Open {(removedOldPath ? "a new " : "an ")}Administrator terminal and create your first base image:
-                    vmlab image add --source <windows-arm64.iso>  (Windows 10/11 Arm64 ISO or VHDX)
-                  """
-                : """
-                  vmlab is installed and added to PATH. Open an Administrator terminal and create your first base image:
-                    vmlab image add --source <windows-arm64.iso>  (Windows 10/11 Arm64 ISO or VHDX)
-                  """;
-        if (sharedPc)
-            return packaged
-                ? """
-                  vmlab service is ready. Open an Administrator terminal and create the first base image:
-                    vmlab image add --eval                  (free 90-day Windows 11 Eval, x64)
-                    vmlab image add --source <windows.iso>  (local Windows ISO or VHDX)
-                  """
-                : """
-                  vmlab is installed and added to PATH. Open an Administrator terminal and create the first base image:
-                    vmlab image add --eval                  (free 90-day Windows 11 Eval, x64)
-                    vmlab image add --source <windows.iso>  (local Windows ISO or VHDX)
-                  """;
-        return packaged
-            ? (removedOldPath
-                ? """
-                  vmlab service is ready. Open a new terminal (so the MSIX 'vmlab' command replaces the old PATH entry) and create your first base image:
-                    vmlab image add --eval                  (free 90-day Windows 11 Eval, x64, no admin)
-                    vmlab image add --source <windows.iso>  (local Windows ISO or VHDX, run as admin)
-                  """
-                : aliasReady
-                    ? """
-                      vmlab service is ready ('vmlab' is already on PATH). Create your first base image:
-                        vmlab image add --eval                  (free 90-day Windows 11 Eval, x64, no admin)
-                        vmlab image add --source <windows.iso>  (local Windows ISO or VHDX, run as admin)
-                      """
-                    : """
-                      vmlab service is ready. Create your first base image:
-                        vmlab image add --eval                  (free 90-day Windows 11 Eval, x64, no admin)
-                        vmlab image add --source <windows.iso>  (local Windows ISO or VHDX, run as admin)
-                      """)
-            : """
-              vmlab is installed and added to PATH. Open a new terminal and create your first base image:
-                vmlab image add --eval                  (free 90-day Windows 11 Eval, x64, no admin)
-                vmlab image add --source <windows.iso>  (local Windows ISO or VHDX, run as admin)
+            return """
+              vmlab is installed and added to PATH. Open an Administrator terminal and create your first base image:
+                vmlab image add --source <windows-arm64.iso>  (Windows 10/11 Arm64 ISO or VHDX)
               """;
+        if (sharedPc)
+            return """
+              vmlab is installed and added to PATH. Open an Administrator terminal and create the first base image:
+                vmlab image add --eval                  (free 90-day Windows 11 Eval, x64)
+                vmlab image add --source <windows.iso>  (local Windows ISO or VHDX)
+              """;
+        return """
+          vmlab is installed and added to PATH. Open a new terminal and create your first base image:
+            vmlab image add --eval                  (free 90-day Windows 11 Eval, x64, no admin)
+            vmlab image add --source <windows.iso>  (local Windows ISO or VHDX, run as admin)
+          """;
     }
 
     internal const int ExitRebootRequired = 3010;
@@ -903,19 +806,226 @@ static partial class Setup
 
     static string? TryReadInstalledExeVersion(string exePath)
     {
-        AssertRealExecutable(exePath);
+        using var _ = OpenPinnedExecutable(exePath);
         return FileVersionInfo.GetVersionInfo(exePath).ProductVersion;
+    }
+
+    internal const string LegacyMsixCleanupScript =
+        "Get-AppxPackage -AllUsers -Name 'nmetulev.vmlab' -ErrorAction SilentlyContinue | Remove-AppxPackage -AllUsers -ErrorAction SilentlyContinue; " +
+        "Get-AppxProvisionedPackage -Online -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName -eq 'nmetulev.vmlab' } | Remove-AppxProvisionedPackage -Online -ErrorAction SilentlyContinue";
+
+    static void TryRemoveLegacyMsix(Action<string>? log = null)
+    {
+        try
+        {
+            RunPsWithEnv(LegacyMsixCleanupScript, []);
+        }
+        catch (Exception ex)
+        {
+            log?.Invoke($"Legacy MSIX cleanup skipped: {ex.Message}");
+        }
+    }
+
+    static void AppendMsiLog(string message)
+    {
+        try
+        {
+            var logsDir = Path.Combine(Paths.Data, "logs");
+            if (!Directory.Exists(logsDir) || File.GetAttributes(logsDir).HasFlag(FileAttributes.ReparsePoint))
+                return;
+            var logFile = Path.Combine(logsDir, "msi-setup.log");
+            if (File.Exists(logFile) && File.GetAttributes(logFile).HasFlag(FileAttributes.ReparsePoint))
+                return;
+            File.AppendAllText(logFile, $"{DateTimeOffset.Now:yyyy-MM-dd HH:mm:ss} {message}{Environment.NewLine}");
+        }
+        catch { }
+    }
+
+    static int MsiPostInstall(SetupOptions opts)
+    {
+        if (!IsAdmin())
+            throw new InvalidOperationException("administrator permission is needed for MSI setup");
+        using var one = OneAtATime();
+
+        // Validate C:\ProgramData\vmlab ownership and absence of links before reading/writing config or logs.
+        AssertDataDirTrusted();
+
+        var targetSid = ResolveMsiTargetSid(
+            opts.User,
+            opts.UserSid,
+            account => new NTAccount(account).Translate(typeof(SecurityIdentifier)).Value,
+            TryGetActiveInteractiveUserSid);
+
+        bool hasVmms = ServiceExists("vmms");
+        if (hasVmms)
+        {
+            try { RepairInterruptedResets(failIfUnresolved: false); }
+            catch { }
+        }
+
+        IEnumerable<string>? existingSids = null;
+        try { existingSids = Config.Load().AllowedSids; } catch { }
+        SecureData(MergeAllowedSids(existingSids, targetSid));
+
+        void Log(string msg)
+        {
+            Say(msg);
+            AppendMsiLog(msg);
+        }
+
+        Log($"MSI post-install starting (v{Program.Version}, targetSid={targetSid ?? "(none)"})");
+
+        SweepOrphanSetupTemps(setupMutexName: "");
+        SweepOrphanImageTemps(setupMutexName: "");
+        SweepProgramTemps(Paths.Program, includeOldBackups: true);
+        if (!ScriptsUpToDate(Paths.Scripts))
+            ExtractScripts(Paths.Scripts);
+
+        var cfg = Config.Update(c =>
+        {
+            if (targetSid is not null && !c.AllowedSids.Contains(targetSid))
+                c.AllowedSids.Add(targetSid);
+            if (opts.Standby.HasValue)
+                c.Standby = opts.Standby.Value;
+        });
+
+        // Remove any legacy MSIX package so WindowsApps\vmlab.exe never shadows C:\Program Files\vmlab\vmlab.exe.
+        TryRemoveLegacyMsix(Log);
+
+        if (ServiceExists("vmlab"))
+            Run(SysExe("sc.exe"), "failure vmlab reset= 86400 actions= restart/5000/restart/5000/restart/30000", check: false);
+
+        if (((string?)Registry.GetValue(@"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion", "EditionID", null) ?? "").StartsWith("Core", StringComparison.OrdinalIgnoreCase))
+        {
+            Log("Windows Home does not include Hyper-V; skipping service start.");
+            return 0;
+        }
+
+        if (!hasVmms)
+        {
+            Log("Hyper-V (vmms) is not enabled. Enabling Microsoft-Hyper-V-All...");
+            var dismCode = Run(SysExe("dism.exe"), "/online /enable-feature /featurename:Microsoft-Hyper-V-All /all /norestart", check: false);
+            Log($"dism.exe exited with code {dismCode}. Restart the PC to finish enabling Hyper-V.");
+            return 0;
+        }
+
+        var host = RunOut(PowerShellExe, "-NoProfile -Command \"'{0} {1}' -f (Get-CimInstance Win32_ComputerSystem).HypervisorPresent, [bool](Get-VMSwitch -Name 'Default Switch' -ErrorAction SilentlyContinue)\"").Trim();
+        if (!host.StartsWith("True", StringComparison.OrdinalIgnoreCase))
+        {
+            Log("Hyper-V is installed but hypervisor is not running yet; skipping service start.");
+            return 0;
+        }
+        if (!host.EndsWith("True", StringComparison.OrdinalIgnoreCase))
+        {
+            Log("Hyper-V 'Default Switch' is missing; skipping service start.");
+            return 0;
+        }
+
+        try { RemoveStandbyVms(); }
+        catch (Exception ex) { Log($"Standby VM cleanup skipped: {ex.Message}"); }
+
+        if (ServiceExists("vmlab"))
+        {
+            if (!IsServiceRunning("vmlab"))
+            {
+                Run(SysExe("sc.exe"), "start vmlab", check: false);
+                WaitFor("RUNNING");
+            }
+            var ver = WaitForServicePing(PingServiceOnce, () => IsServiceRunning("vmlab"), TimeSpan.FromSeconds(15));
+            if (string.Equals(ver, Program.Version, StringComparison.Ordinal))
+            {
+                if (targetSid is not null)
+                {
+                    try
+                    {
+                        Client.Check(Client.Call(new System.Text.Json.Nodes.JsonObject
+                        {
+                            ["verb"] = "refresh-access", ["expectedSid"] = targetSid,
+                        }, 10).GetAwaiter().GetResult());
+                    }
+                    catch (Exception ex) { Log($"refresh-access warning: {ex.Message}"); }
+                }
+                if (opts.Standby.HasValue || !cfg.EffectiveStandby)
+                {
+                    try { Client.Check(Client.Call(new System.Text.Json.Nodes.JsonObject { ["verb"] = "standby-reconcile" }, 15).GetAwaiter().GetResult()); }
+                    catch (Exception ex) { Log($"standby-reconcile warning: {ex.Message}"); }
+                }
+                Log($"vmlab service v{ver} is running.");
+            }
+            else
+            {
+                Log($"Warning: vmlab service ping returned '{ver ?? "(none)"}' (expected '{Program.Version}').");
+            }
+        }
+        return 0;
+    }
+
+    static int MsiUninstallCleanup()
+    {
+        if (!IsAdmin()) return 0;
+        IDisposable? one = null;
+        try { one = OneAtATime(); } catch { }
+        try
+        {
+            if (Directory.Exists(Paths.Data))
+            {
+                try { AssertDataDirTrusted(); }
+                catch { return 0; }
+
+                bool hasUserVms = false;
+                if (ServiceExists("vmms"))
+                {
+                    try { RepairInterruptedResets(failIfUnresolved: false); } catch { }
+                    try { foreach (var vm in StandbyVms()) RemoveVmById(vm.Id, requireStandby: true); } catch { }
+                    try { foreach (var vm in CreatingVms()) RemoveVmById(vm.Id, requireStandby: false); } catch { }
+                    try { RunPsWithEnv(UninstallBuildCleanupScript, new() { ["VMLAB_DATA"] = Paths.Data }); } catch { }
+                    try { hasUserVms = VmlabVms().Length > 0; } catch { hasUserVms = true; }
+                }
+
+                if (!hasUserVms)
+                {
+                    var clonesDir = Path.Combine(Paths.Data, "clones");
+                    if (Directory.Exists(clonesDir))
+                    {
+                        foreach (var f in Directory.GetFiles(clonesDir))
+                            TryDelete(f);
+                    }
+                }
+
+                try { SweepOrphanImageTemps(setupMutexName: ""); } catch { }
+                try { SweepOrphanSetupTemps(setupMutexName: ""); } catch { }
+                try { Eval.ClearCache(); } catch { }
+
+                var tmpDir = Path.Combine(Paths.Data, "tmp");
+                if (Directory.Exists(tmpDir) && !File.GetAttributes(tmpDir).HasFlag(FileAttributes.ReparsePoint))
+                {
+                    foreach (var entry in new DirectoryInfo(tmpDir).EnumerateFileSystemInfos())
+                    {
+                        if (entry is DirectoryInfo sub) TryDeleteDir(sub.FullName);
+                        else TryDelete(entry.FullName);
+                    }
+                }
+            }
+
+            try { SweepProgramTemps(Paths.Program, includeOldBackups: true); } catch { }
+        }
+        finally
+        {
+            one?.Dispose();
+        }
+        return 0;
     }
 
     public static int Install(string[] a)
     {
         var opts = ParseArgs(a);
+        if (opts.MsiPostInstall) return MsiPostInstall(opts);
+        if (opts.MsiUninstall) return MsiUninstallCleanup();
+
         string? user = opts.User, userSid = opts.UserSid;
         bool? standbySetting = opts.Standby;
-        bool livePackaged = IsPackaged();
-        bool packaged = opts.Packaged || livePackaged;
         if (!IsAdmin())
-            return Elevate(BuildInstallElevateArgs(a, WindowsIdentity.GetCurrent().User!.Value, packaged), livePackaged);
+            return Elevate(BuildInstallElevateArgs(a, WindowsIdentity.GetCurrent().User!.Value));
         using var one = OneAtATime();
 
         // Resolve and pin our own executable immediately at elevated entry (read-only, no write/delete/rename share,
@@ -1017,38 +1127,16 @@ static partial class Setup
             try { Client.Check(Client.Call(new System.Text.Json.Nodes.JsonObject { ["verb"] = "standby-reconcile" }, 15).GetAwaiter().GetResult()); }
             catch (Exception e) { Say($"Warning: couldn't notify the running service to reconcile standby ({e.Message})"); }
         }
+        TryRemoveLegacyMsix();
+        AddToPath();
         bool sharedPc = cfg.AllowedSids.Count > 1;
-        bool sameAsCaller = user is null && WindowsIdentity.GetCurrent().User!.Value.Equals(sid, StringComparison.OrdinalIgnoreCase);
-        bool aliasReady = packaged && sameAsCaller && IsUserAliasReady(self);
-        var pathAction = ResolveMachinePathAction(packaged, MachinePathContains(Paths.Program), sharedPc, aliasReady);
-        bool removedOldPath = false;
-        switch (pathAction)
-        {
-            case MachinePathAction.Add:
-                AddToPath();
-                break;
-            case MachinePathAction.Remove:
-                RemoveFromPath();
-                removedOldPath = true;
-                Say($"Removed old {Paths.Program} from Machine PATH so the MSIX 'vmlab' command takes precedence.");
-                break;
-            case MachinePathAction.KeepWarnShadowed:
-                Say(ShadowedMachinePathWarning(sharedPc, aliasReady));
-                break;
-            case MachinePathAction.None:
-                if (packaged && sameAsCaller && !aliasReady)
-                    Say($"Note: the WindowsApps 'vmlab.exe' execution alias is disabled or %LOCALAPPDATA%\\Microsoft\\WindowsApps is not on User PATH. Re-enable the alias in Windows Settings, add WindowsApps to User PATH, or run {Paths.Exe}.");
-                break;
-        }
-        if (PackagedSharedUserNote(packaged, addingUser: user is not null, sharedPc: sharedPc) is { } sharedNote)
-            Say(sharedNote);
         if (standbySetting.HasValue)
             Say($"Standby VM is now {(cfg.EffectiveStandby ? "on" : "off")}.");
-        if (standbySetting.HasValue && !newExe && !newUser && !removedOldPath)
+        if (standbySetting.HasValue && !newExe && !newUser)
             return 0;
         Say(AccessEnabledMessage(sid, user));
         if (!opts.SuppressNextStep)
-            Say(NextStepMessage(cfg.Images.Count, Help.IsArm64(), sharedPc: sharedPc, packaged: packaged, removedOldPath: removedOldPath, aliasReady: aliasReady));
+            Say(NextStepMessage(cfg.Images.Count, Help.IsArm64(), sharedPc: sharedPc));
         return 0;
     }
 
@@ -1093,10 +1181,8 @@ static partial class Setup
 
     public static int Uninstall(string[] a)
     {
-        bool livePackaged = IsPackaged();
-        bool packaged = livePackaged || a.Contains("--packaged");
         if (!IsAdmin())
-            return Elevate(BuildUninstallElevateArgs(a, packaged), livePackaged);
+            return Elevate(BuildUninstallElevateArgs(a));
         using var one = OneAtATime();
         bool force = a.Contains("--force");
         AssertDataDirTrusted();
@@ -1138,7 +1224,7 @@ static partial class Setup
         }
         // The running exe may be the installed one; remove the folder after we exit.
         Process.Start(new ProcessStartInfo(SysExe("cmd.exe"), $"/c timeout /t 2 >nul & rmdir /s /q \"{Paths.Program}\"") { CreateNoWindow = true, UseShellExecute = false });
-        Say(UninstallMessage(a.Contains("--purge"), packaged));
+        Say(UninstallMessage(a.Contains("--purge")));
         return 0;
     }
 
@@ -1699,17 +1785,17 @@ static partial class Setup
 
     // Re-run elevated (one UAC prompt) and show its output here. The output comes back over a pipe this process
     // creates (not a file in the user's TEMP folder, which other programs of this user could swap for a link).
-    static int Elevate(string[] args, bool livePackaged = false)
+    static int Elevate(string[] args)
     {
         var name = $"vmlab-setup-{Guid.NewGuid():N}";
         using var pipe = new NamedPipeServerStream(name, PipeDirection.In, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous | PipeOptions.FirstPipeInstance);
         var argLine = string.Join(" ", args.Select(Quote)) + $" --log-pipe {name} --log-pid {Environment.ProcessId}";
         var action = args.Length > 0 ? args[0] : "setup";
-        var target = ElevationTarget(livePackaged, Environment.ProcessPath!);
+        var target = Environment.ProcessPath!;
         Console.WriteLine("Asking for administrator permission...");
         Process p;
         try { p = Process.Start(new ProcessStartInfo(target, argLine) { UseShellExecute = true, Verb = "runas", WindowStyle = ProcessWindowStyle.Hidden })!; }
-        catch (System.ComponentModel.Win32Exception ex) { throw FormatElevationError(ex, livePackaged, action); }
+        catch (System.ComponentModel.Win32Exception ex) { throw FormatElevationError(ex, action); }
         var connected = pipe.WaitForConnectionAsync();
         while (!connected.IsCompleted && !p.WaitForExit(200)) { }
         if (connected.IsCompletedSuccessfully)
@@ -1756,19 +1842,6 @@ static partial class Setup
     const string EnvKey = @"SYSTEM\CurrentControlSet\Control\Session Manager\Environment";
     static void AddToPath() => EditPath(p => WithDir(p, Paths.Program));
     static void RemoveFromPath() => EditPath(p => WithoutDir(p, Paths.Program));
-
-    internal static bool MachinePathContains(string dir)
-    {
-        using var k = Registry.LocalMachine.OpenSubKey(EnvKey, false);
-        var path = (string?)k?.GetValue("Path", "", RegistryValueOptions.DoNotExpandEnvironmentNames) ?? "";
-        return PathContainsDir(path, dir);
-    }
-
-    static string ReadUserPath()
-    {
-        using var k = Registry.CurrentUser.OpenSubKey("Environment", false);
-        return (string?)k?.GetValue("Path", "", RegistryValueOptions.DoNotExpandEnvironmentNames) ?? "";
-    }
 
     static void EditPath(Func<string, string> edit)
     {
@@ -1865,12 +1938,6 @@ static partial class Setup
     [LibraryImport("kernel32.dll", SetLastError = true)]
     private static unsafe partial uint K32GetMappedFileNameW(nint hProcess, nint lpv, ushort* lpFilename, uint nSize);
 
-    [LibraryImport("kernel32.dll")]
-    private static unsafe partial int GetCurrentPackageFullName(uint* packageFullNameLength, char* packageFullName);
-
-    [LibraryImport("kernel32.dll")]
-    private static unsafe partial int GetCurrentPackageFamilyName(uint* packageFamilyNameLength, ushort* packageFamilyName);
-
     [LibraryImport("kernel32.dll", StringMarshalling = StringMarshalling.Utf16)]
     private static partial nint FindFirstFileW(string lpFileName, out Win32FindDataW lpFindFileData);
 
@@ -1890,19 +1957,21 @@ static partial class Setup
 
     [LibraryImport("kernel32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]
-    private static unsafe partial bool DeviceIoControl(
-        nint hDevice,
-        uint dwIoControlCode,
-        void* lpInBuffer,
-        uint nInBufferSize,
-        void* lpOutBuffer,
-        uint nOutBufferSize,
-        out uint lpBytesReturned,
-        nint lpOverlapped);
+    private static partial bool CloseHandle(nint hObject);
 
     [LibraryImport("kernel32.dll")]
+    private static partial uint WTSGetActiveConsoleSessionId();
+
+    [LibraryImport("wtsapi32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
-    private static partial bool CloseHandle(nint hObject);
+    private static partial bool WTSQueryUserToken(uint sessionId, out nint phToken);
+
+    [LibraryImport("wtsapi32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool WTSEnumerateSessionsW(nint hServer, uint reserved, uint version, out nint ppSessionInfo, out uint pCount);
+
+    [LibraryImport("wtsapi32.dll")]
+    private static partial void WTSFreeMemory(nint pMemory);
 
     [LibraryImport("user32.dll", StringMarshalling = StringMarshalling.Utf16)]
     private static partial nint SendMessageTimeoutW(nint hwnd, uint msg, nint wParam, string lParam, uint flags, uint timeout, out nint result);

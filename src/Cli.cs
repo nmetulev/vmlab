@@ -221,9 +221,7 @@ static partial class Cli
     internal sealed record DoctorReport(
         string CliVersion,
         string? ProcessPath,
-        bool IsPackaged,
         string? PathResolvedExe,
-        string? PathResolvedTarget,
         string? UserName,
         string? UserSid,
         bool IsAdmin,
@@ -253,15 +251,7 @@ static partial class Cli
     static async Task<DoctorReport> CollectDoctorReportAsync()
     {
         var processPath = Environment.ProcessPath;
-        bool packaged = false;
-        try { packaged = Setup.IsPackaged(); } catch { }
-
         var pathExe = FindExecutableOnPath(Environment.GetEnvironmentVariable("PATH"));
-        string? pathTarget = null;
-        if (pathExe is not null)
-        {
-            try { pathTarget = Setup.ReadAppExecLink(pathExe)?.TargetPath; } catch { }
-        }
 
         string? userName = null, userSid = null;
         bool isAdmin = false, isHyperVAdmin = false;
@@ -288,9 +278,7 @@ static partial class Cli
         return new DoctorReport(
             CliVersion: Program.Version,
             ProcessPath: processPath,
-            IsPackaged: packaged,
             PathResolvedExe: pathExe,
-            PathResolvedTarget: pathTarget,
             UserName: userName,
             UserSid: userSid,
             IsAdmin: isAdmin,
@@ -384,19 +372,19 @@ static partial class Cli
         return null;
     }
 
-    internal static bool IsDifferentPathBinary(string? processPath, string? pathResolvedExe, string? pathResolvedTarget = null)
+    internal static bool IsDifferentPathBinary(string? processPath, string? pathResolvedExe)
     {
         if (string.IsNullOrWhiteSpace(processPath) || string.IsNullOrWhiteSpace(pathResolvedExe))
             return false;
         try
         {
             var current = Path.GetFullPath(processPath);
-            var resolved = Path.GetFullPath(string.IsNullOrWhiteSpace(pathResolvedTarget) ? pathResolvedExe : pathResolvedTarget);
+            var resolved = Path.GetFullPath(pathResolvedExe);
             return !string.Equals(current, resolved, StringComparison.OrdinalIgnoreCase);
         }
         catch
         {
-            return !string.Equals(processPath, pathResolvedTarget ?? pathResolvedExe, StringComparison.OrdinalIgnoreCase);
+            return !string.Equals(processPath, pathResolvedExe, StringComparison.OrdinalIgnoreCase);
         }
     }
 
@@ -631,11 +619,10 @@ static partial class Cli
             _ => "unknown",
         };
 
-        var mode = report.IsPackaged ? "MSIX" : "standalone";
         var cliPath = string.IsNullOrWhiteSpace(report.ProcessPath)
             ? "(unknown)"
             : OutputSanitizer.SanitizeSingleLine(report.ProcessPath);
-        bool pathShadowed = IsDifferentPathBinary(report.ProcessPath, report.PathResolvedExe, report.PathResolvedTarget);
+        bool pathShadowed = IsDifferentPathBinary(report.ProcessPath, report.PathResolvedExe);
 
         var user = string.IsNullOrWhiteSpace(report.UserName)
             ? "(unknown)"
@@ -667,7 +654,7 @@ static partial class Cli
 
         var lines = new List<string>
         {
-            $"CLI:      {Errors.FormatVersion(report.CliVersion)} ({cliPath}, {mode})",
+            $"CLI:      {Errors.FormatVersion(report.CliVersion)} ({cliPath})",
         };
         if (pathShadowed)
             lines.Add($"  Warning: 'vmlab' on PATH points to {OutputSanitizer.SanitizeSingleLine(report.PathResolvedExe!)}");
@@ -710,8 +697,6 @@ static partial class Cli
     {
         if (!pathShadowed)
             return Help.SetupExecutable(report.ProcessPath);
-        if (report.IsPackaged)
-            return @"& ""$env:LOCALAPPDATA\Microsoft\WindowsApps\vmlab.exe""";
         if (!string.IsNullOrWhiteSpace(report.ProcessPath))
             return $"& \"{OutputSanitizer.SanitizeSingleLine(report.ProcessPath)}\"";
         return Help.SetupExecutable(report.ProcessPath);
@@ -754,11 +739,6 @@ static partial class Cli
                 if (pathShadowed)
                 {
                     var shadowExe = OutputSanitizer.SanitizeSingleLine(report.PathResolvedExe!);
-                    if (report.IsPackaged)
-                    {
-                        var shadowDir = OutputSanitizer.SanitizeSingleLine(Path.GetDirectoryName(report.PathResolvedExe) ?? report.PathResolvedExe!);
-                        return $"'vmlab' on PATH points to {shadowExe}. Open a new terminal or remove '{shadowDir}' from PATH so the WindowsApps alias takes precedence.";
-                    }
                     return $"'vmlab' on PATH points to {shadowExe}. Run '{exe} setup' to update the installed binary or open a new terminal.";
                 }
                 if (report.Pipe.ImageCount == 0)

@@ -64,10 +64,8 @@ static partial class Program
     internal static bool ShouldPromptInteractiveInstall(string[] args, bool isInputRedirected, bool isOutputRedirected, Func<uint> getConsoleProcessCount) =>
         args.Length == 0 && !isInputRedirected && !isOutputRedirected && getConsoleProcessCount() == 1;
 
-    internal static string InteractiveInstallPrompt(bool packaged) =>
-        packaged
-            ? $"Set up the vmlab background service (installs service to {Paths.Program})? [Y/n] "
-            : $"Install vmlab to {Paths.Program} and add 'vmlab' to PATH? [Y/n] ";
+    internal static string InteractiveInstallPrompt() =>
+        $"Install vmlab to {Paths.Program} and add 'vmlab' to PATH? [Y/n] ";
 
     internal static InteractiveLaunchAction ClassifyInteractiveLaunch(InteractiveServiceStatus status, string cliVersion)
     {
@@ -97,13 +95,12 @@ static partial class Program
 
     internal static string InteractivePromptForAction(
         InteractiveLaunchAction action,
-        bool packaged,
         string? serviceVersion,
         string cliVersion,
         Client.ServiceState serviceState = Client.ServiceState.Stopped) =>
         action switch
         {
-            InteractiveLaunchAction.InstallService => InteractiveInstallPrompt(packaged),
+            InteractiveLaunchAction.InstallService => InteractiveInstallPrompt(),
             InteractiveLaunchAction.UpdateService =>
                 $"Update the vmlab background service ({Errors.FormatVersion(serviceVersion)} to {Errors.FormatVersion(cliVersion)})? [Y/n] ",
             InteractiveLaunchAction.EnableAccess =>
@@ -186,17 +183,6 @@ static partial class Program
         return string.Join(Environment.NewLine, lines);
     }
 
-    internal static string? InteractivePackagedPathNote(
-        bool isPackaged,
-        string? childPath,
-        Func<string, bool>? fileExists = null)
-    {
-        if (!isPackaged) return null;
-        if (Cli.FindExecutableOnPath(childPath, "vmlab.exe", fileExists) is not null)
-            return null;
-        return $"Note: 'vmlab' is not on PATH (the WindowsApps execution alias may be disabled or not on User PATH). Re-enable the alias in Windows Settings, add %LOCALAPPDATA%\\Microsoft\\WindowsApps to User PATH, or run {Paths.Exe}.";
-    }
-
     internal static async Task<InteractiveServiceStatus> ProbeInteractiveServiceAsync(string cliVersion)
     {
         var state = Client.ServiceState.Unknown;
@@ -221,22 +207,16 @@ static partial class Program
         TextWriter output,
         TextWriter error,
         Func<string[], int> runSetup,
-        bool? packaged = null,
         Func<string, Task<InteractiveServiceStatus>>? probe = null,
-        Action<bool>? runShell = null,
+        Action? runShell = null,
         bool? isArm64 = null,
         string? cliVersion = null,
-        string? processPath = null,
-        Func<bool, string?>? getPackagedPathNote = null)
+        string? processPath = null)
     {
         var version = cliVersion ?? Version;
-        bool isPackaged = packaged ?? Setup.IsPackaged();
         bool arm64 = isArm64 ?? Help.IsArm64(processPath);
         var probeService = probe ?? ProbeInteractiveServiceAsync;
         var launchShell = runShell ?? RunInteractiveShell;
-        var pathNoteCheck = getPackagedPathNote ?? (pkg => pkg
-            ? InteractivePackagedPathNote(true, BuildInteractiveShellConfig(true, processPath: processPath).EffectivePath)
-            : null);
 
         InteractiveServiceStatus status;
         try
@@ -254,14 +234,9 @@ static partial class Program
         if (action == InteractiveLaunchAction.Ready)
         {
             OutputSanitizer.WriteLineSafe(output, FormatInteractiveWelcome(version, status.Pipe.ServiceVersion, status.Pipe.ImageCount, arm64));
-            if (pathNoteCheck(isPackaged) is { } readyPathNote)
-            {
-                output.WriteLine();
-                OutputSanitizer.WriteLineSafe(output, readyPathNote);
-            }
             output.WriteLine();
             output.Flush();
-            return TryLaunchShellOrWait(input, output, error, launchShell, isPackaged, fallbackExitCode: 1);
+            return TryLaunchShellOrWait(input, output, error, launchShell, fallbackExitCode: 1);
         }
 
         OutputSanitizer.WriteLineSafe(output, $"vmlab {version} - throwaway Windows VMs on Hyper-V");
@@ -285,7 +260,7 @@ static partial class Program
         if (action == InteractiveLaunchAction.RepairService && !string.IsNullOrWhiteSpace(status.Pipe.Detail))
             OutputSanitizer.WriteLineSafe(output, $"Details: {OutputSanitizer.SanitizeSingleLine(status.Pipe.Detail)}");
 
-        OutputSanitizer.WriteSafe(output, InteractivePromptForAction(action, isPackaged, status.Pipe.ServiceVersion, version, status.ServiceState));
+        OutputSanitizer.WriteSafe(output, InteractivePromptForAction(action, status.Pipe.ServiceVersion, version, status.ServiceState));
         output.Flush();
         var reply = input.ReadLine();
         int exitCode = 0;
@@ -326,14 +301,9 @@ static partial class Program
                     output.WriteLine();
                 }
                 OutputSanitizer.WriteLineSafe(output, FormatInteractiveQuickStart(imageCount, arm64));
-                if (pathNoteCheck(isPackaged) is { } postSetupPathNote)
-                {
-                    output.WriteLine();
-                    OutputSanitizer.WriteLineSafe(output, postSetupPathNote);
-                }
                 output.WriteLine();
                 output.Flush();
-                return TryLaunchShellOrWait(input, output, error, launchShell, isPackaged, fallbackExitCode: 0);
+                return TryLaunchShellOrWait(input, output, error, launchShell, fallbackExitCode: 0);
             }
         }
         else
@@ -370,37 +340,19 @@ static partial class Program
         string? userProfile = null,
         string? systemDir = null,
         string? windowsDir = null,
-        string? programFilesDir = null,
-        string? localAppDataDir = null,
         string? programDir = null,
-        Func<string, bool>? dirExists = null,
-        bool isPackaged = false,
-        string? processPath = null)
+        Func<string, bool>? dirExists = null)
     {
         var profile = userProfile ?? Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
         var sys = systemDir ?? Environment.SystemDirectory;
         var win = windowsDir ?? Environment.GetFolderPath(Environment.SpecialFolder.Windows);
-        var pf = programFilesDir ?? Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
-        var localApp = localAppDataDir ?? Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
         var prog = programDir ?? Paths.Program;
         var exists = dirExists ?? Directory.Exists;
-
-        var windowsAppsProgramFiles = string.IsNullOrWhiteSpace(pf) ? null : Path.Combine(pf, "WindowsApps");
-        var windowsAppsLocal = string.IsNullOrWhiteSpace(localApp) ? null : Path.Combine(localApp, "Microsoft", "WindowsApps");
-        var effectiveProcessPath = isPackaged ? (processPath ?? Environment.ProcessPath) : null;
-        string? packageDir = null;
-        if (!string.IsNullOrWhiteSpace(effectiveProcessPath))
-        {
-            try { packageDir = Path.GetDirectoryName(effectiveProcessPath); } catch { }
-        }
 
         bool needsProfileFallback =
             string.IsNullOrWhiteSpace(currentDir) ||
             IsPathUnder(currentDir, sys) ||
             IsPathUnder(currentDir, win) ||
-            IsPathUnder(currentDir, windowsAppsProgramFiles) ||
-            IsPathUnder(currentDir, windowsAppsLocal) ||
-            IsPathUnder(currentDir, packageDir) ||
             IsPathUnder(currentDir, prog);
 
         if (needsProfileFallback)
@@ -424,20 +376,13 @@ static partial class Program
         return $"{programDir};{pathEnv}";
     }
 
-    internal static string RemoveProgramDirFromPath(string? pathEnv, string programDir) =>
-        Setup.WithoutDir(pathEnv, programDir, expandEnv: true, requireFullyQualified: true);
-
     internal static InteractiveShellConfig BuildInteractiveShellConfig(
-        bool isPackaged,
         string? pathEnv = null,
         string? currentDir = null,
         string? userProfile = null,
         string? programDir = null,
         Func<string, bool>? fileExists = null,
-        Func<string, bool>? dirExists = null,
-        bool? userAliasReady = null,
-        bool? machinePathHasProgramDir = null,
-        string? processPath = null)
+        Func<string, bool>? dirExists = null)
     {
         var effectivePath = pathEnv ?? Environment.GetEnvironmentVariable("PATH") ?? "";
         var effectiveProgramDir = programDir ?? Paths.Program;
@@ -455,38 +400,18 @@ static partial class Program
             currentDir ?? Environment.CurrentDirectory,
             userProfile: userProfile,
             programDir: effectiveProgramDir,
-            dirExists: dirExists,
-            isPackaged: isPackaged,
-            processPath: processPath);
+            dirExists: dirExists);
         if (!string.IsNullOrWhiteSpace(workDir))
             psi.WorkingDirectory = workDir;
 
         bool modifiedEnv = false;
         var childPath = effectivePath;
-        if (!isPackaged)
+        var updatedPath = EnsureProgramDirOnPath(effectivePath, effectiveProgramDir);
+        if (!string.Equals(updatedPath, effectivePath, StringComparison.Ordinal))
         {
-            var updatedPath = EnsureProgramDirOnPath(effectivePath, effectiveProgramDir);
-            if (!string.Equals(updatedPath, effectivePath, StringComparison.Ordinal))
-            {
-                psi.Environment["PATH"] = updatedPath;
-                childPath = updatedPath;
-                modifiedEnv = true;
-            }
-        }
-        else
-        {
-            bool aliasReady = userAliasReady ?? TryCheckUserAliasReady(processPath);
-            bool machineHasProg = machinePathHasProgramDir ?? TryCheckMachinePathContains(effectiveProgramDir);
-            if (aliasReady && !machineHasProg)
-            {
-                var cleanedPath = RemoveProgramDirFromPath(effectivePath, effectiveProgramDir);
-                if (!string.Equals(cleanedPath, effectivePath, StringComparison.Ordinal))
-                {
-                    psi.Environment["PATH"] = cleanedPath;
-                    childPath = cleanedPath;
-                    modifiedEnv = true;
-                }
-            }
+            psi.Environment["PATH"] = updatedPath;
+            childPath = updatedPath;
+            modifiedEnv = true;
         }
 
         return new InteractiveShellConfig(psi, modifiedEnv, childPath);
@@ -507,9 +432,9 @@ static partial class Program
         }
     }
 
-    static void RunInteractiveShell(bool isPackaged)
+    static void RunInteractiveShell()
     {
-        var cfg = BuildInteractiveShellConfig(isPackaged);
+        var cfg = BuildInteractiveShellConfig();
         // Let Ctrl+C interrupt commands inside the child PowerShell instead of terminating vmlab.exe.
         ConsoleCancelEventHandler ignoreCancel = (_, e) => e.Cancel = true;
         Console.CancelKeyPress += ignoreCancel;
@@ -527,36 +452,16 @@ static partial class Program
         }
     }
 
-    static bool TryCheckUserAliasReady(string? processPath)
-    {
-        try
-        {
-            var path = processPath ?? Environment.ProcessPath;
-            return !string.IsNullOrWhiteSpace(path) && Setup.IsUserAliasReady(path);
-        }
-        catch
-        {
-            return false;
-        }
-    }
-
-    static bool TryCheckMachinePathContains(string programDir)
-    {
-        try { return Setup.MachinePathContains(programDir); }
-        catch { return false; }
-    }
-
     static int TryLaunchShellOrWait(
         TextReader input,
         TextWriter output,
         TextWriter error,
-        Action<bool> launchShell,
-        bool isPackaged,
+        Action launchShell,
         int fallbackExitCode)
     {
         try
         {
-            launchShell(isPackaged);
+            launchShell();
             return 0;
         }
         catch (Exception e)

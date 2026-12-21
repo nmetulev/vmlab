@@ -10,14 +10,13 @@ https://github.com/user-attachments/assets/1232d5a7-86bd-4c6d-87e5-c149ed710501
 Requires Windows 10 or 11 Pro, Enterprise, or Education (x64 or Arm64) with Hyper-V.
 
 1. **Install vmlab** (~3 seconds, one UAC prompt):
-   - **MSIX installer (instant `PATH`, signed releases):** Download [vmlab-x64.msix](https://github.com/nmetulev/vmlab/releases/latest/download/vmlab-x64.msix) (most PCs) or [vmlab-arm64.msix](https://github.com/nmetulev/vmlab/releases/latest/download/vmlab-arm64.msix) (Arm PCs), double-click to install (adds `vmlab` to `PATH` in open terminals), then run `vmlab setup` (or open **vmlab** from the Start Menu) to start the service.
-   - **PowerShell one-liner** (any PowerShell terminal; prompts once for UAC and refreshes `PATH` in your current shell):
+   - **MSI installer (recommended):** Download [vmlab-x64.msi](https://github.com/nmetulev/vmlab/releases/latest/download/vmlab-x64.msi) (most PCs) or [vmlab-arm64.msi](https://github.com/nmetulev/vmlab/releases/latest/download/vmlab-arm64.msi) (Arm PCs), or browse all [Releases](https://github.com/nmetulev/vmlab/releases). Double-click the `.msi` file to install `vmlab` into `C:\Program Files\vmlab`, add it to `PATH`, and start the `vmlab` service.
+   - **PowerShell one-liner** (any PowerShell terminal; prompts once for UAC, verifies the MSI checksum and signature, installs silently, and refreshes `PATH` in your current shell):
      ```powershell
      irm https://raw.githubusercontent.com/nmetulev/vmlab/main/install.ps1 | iex
      ```
-   - **Standalone exe:** Download [vmlab-x64.exe](https://github.com/nmetulev/vmlab/releases/latest/download/vmlab-x64.exe) or [vmlab-arm64.exe](https://github.com/nmetulev/vmlab/releases/latest/download/vmlab-arm64.exe) (or browse all [Releases](https://github.com/nmetulev/vmlab/releases)), [verify your download](docs/setup.md#manual-download-and-verification), and double-click it or run `.\vmlab-x64.exe setup`.
 
-   If Hyper-V is off, setup turns it on — restart your PC and run setup again.
+   If Hyper-V is off, setup turns it on. Restart your PC, and the `vmlab` service starts automatically.
 
 2. **Create your first base image** (takes 5–15 min):
 
@@ -83,10 +82,10 @@ Measured on idle Windows 11 hosts running 1 VM at a time (4 vCPUs, 4 GB Dynamic 
 
 ## More docs
 
-- [Setup guide](docs/setup.md) — requirements, installer options, manual downloads and verification, Windows images, `--provision`, multi-user setup, standby pool, Arm64, uninstall, and licensing.
-- [Agents, CI & app testing](docs/automation.md) — MCP server (`vmlab mcp`), unattended CI and `--json` outcomes, `vmlab ui`, `vmlab record`, and testing notes.
-- [Images & VM lifecycle](docs/images.md) — multiple base images, `image save`, `reset`, `sleep`/`start`/`stop`, `open`, Dynamic Memory, and standby pool.
-- [Architecture & building](docs/architecture.md) — how vmlab works, isolation model, and building from source.
-- [Security](SECURITY.md) — reporting vulnerabilities and isolation boundaries.
+- [Setup guide](docs/setup.md): requirements, installer options, manual downloads and verification, Windows images, `--provision`, multi-user setup, standby pool, Arm64, uninstall, and licensing.
+- [Agents, CI & app testing](docs/automation.md): MCP server (`vmlab mcp`), unattended CI and `--json` outcomes, `vmlab ui`, `vmlab record`, and testing notes.
+- [Images & VM lifecycle](docs/images.md): multiple base images, `image save`, `reset`, `sleep`/`start`/`stop`, `open`, Dynamic Memory, and standby pool.
+- [Architecture & building](docs/architecture.md): how vmlab works, isolation model, and building from source.
+- [Security](SECURITY.md): reporting vulnerabilities and isolation boundaries.
 
 Licensed under the [MIT license](LICENSE).

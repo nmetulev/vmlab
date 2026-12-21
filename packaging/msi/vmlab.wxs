@@ -1,0 +1,98 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="vmlab"
+           Manufacturer="$(var.Manufacturer)"
+           Version="$(var.MsiVersion)"
+           UpgradeCode="7E93899B-82A1-4E53-9F9E-464212C75C16"
+           Scope="perMachine"
+           InstallerVersion="500">
+    <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+    <MajorUpgrade AllowSameVersionUpgrades="yes"
+                  DowngradeErrorMessage="A newer version of vmlab is already installed."
+                  Schedule="afterInstallInitialize" />
+
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/nmetulev/vmlab" />
+    <Property Id="ARPHELPLINK" Value="https://github.com/nmetulev/vmlab/blob/main/docs/setup.md" />
+    <Property Id="ARPNOMODIFY" Value="yes" />
+
+    <Property Id="VMLAB_USER_SID" Secure="yes" />
+    <Property Id="VMLAB_USER" Secure="yes" />
+    <Property Id="VMLAB_STANDBY" Secure="yes" />
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="vmlab">
+        <Component Id="VmlabExeComponent" Guid="E4C2A815-6B9F-4D3A-8E1C-2F7B9A4D6E01">
+          <File Id="VmlabExe" Source="$(var.ExePath)" KeyPath="yes" />
+          <ServiceInstall Id="VmlabServiceInstall"
+                          Name="vmlab"
+                          DisplayName="vmlab"
+                          Description="Creates and runs throwaway Windows VMs for allowed users."
+                          Arguments="service"
+                          Type="ownProcess"
+                          Start="auto"
+                          Account="LocalSystem"
+                          ErrorControl="normal" />
+          <ServiceControl Id="VmlabServiceControl"
+                          Name="vmlab"
+                          Stop="both"
+                          Remove="uninstall"
+                          Wait="yes" />
+        </Component>
+
+        <Component Id="VmlabPathComponent" Guid="A93F6D21-7C1E-4B8F-9A42-3D5C8E1B2F04">
+          <Environment Id="VmlabPath"
+                       Name="PATH"
+                       Value="[INSTALLFOLDER]"
+                       Permanent="no"
+                       Part="last"
+                       Action="set"
+                       System="yes" />
+          <RegistryValue Root="HKLM"
+                         Key="Software\vmlab"
+                         Name="PathInstalled"
+                         Type="integer"
+                         Value="1"
+                         KeyPath="yes" />
+        </Component>
+
+        <Directory Id="SCRIPTSFOLDER" Name="scripts">
+          <Files Include="$(var.ScriptsDir)\*" />
+        </Directory>
+      </Directory>
+    </StandardDirectory>
+
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Component Id="StartMenuShortcutComponent" Guid="4B1C8E92-3F5D-4A71-8C2E-9F6A1D3B5E78">
+        <Shortcut Id="VmlabStartMenuShortcut"
+                  Name="vmlab"
+                  Description="Throwaway Windows VMs on Hyper-V"
+                  Target="[INSTALLFOLDER]vmlab.exe"
+                  WorkingDirectory="INSTALLFOLDER" />
+        <RegistryValue Root="HKLM"
+                       Key="Software\vmlab"
+                       Name="StartMenuShortcut"
+                       Type="integer"
+                       Value="1"
+                       KeyPath="yes" />
+      </Component>
+    </StandardDirectory>
+
+    <CustomAction Id="MsiPostInstall"
+                  FileRef="VmlabExe"
+                  ExeCommand='setup --msi-postinstall "--user-sid=[VMLAB_USER_SID]" "--user=[VMLAB_USER]" "--standby=[VMLAB_STANDBY]"'
+                  Execute="deferred"
+                  Impersonate="no"
+                  Return="check" />
+
+    <CustomAction Id="MsiUninstallCleanup"
+                  FileRef="VmlabExe"
+                  ExeCommand="setup --msi-uninstall"
+                  Execute="deferred"
+                  Impersonate="no"
+                  Return="ignore" />
+
+    <InstallExecuteSequence>
+      <Custom Action="MsiUninstallCleanup" After="StopServices" Condition='REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE' />
+      <Custom Action="MsiPostInstall" After="InstallServices" Condition='NOT REMOVE="ALL"' />
+    </InstallExecuteSequence>
+  </Package>
+</Wix>

@@ -19,6 +19,8 @@ jobs:
         run: |
           dotnet publish ui/vmlab-ui.csproj -c Release -r win-x64 -o out/ui
           dotnet publish src/vmlab.csproj -c Release -r win-x64 -p:VmlabUi=${{ github.workspace }}/out/ui/vmlab-ui.exe -o out/vmlab
-      - name: Package MSIX (x64, unsigned)
+      - name: Restore WiX tool
+        run: dotnet tool restore
+      - name: Package MSI (x64, unsigned)
         shell: pwsh
-        run: ./packaging/msix/Build-Msix.ps1 -X64Exe out/vmlab/vmlab.exe -OutDir out/msix
+        run: ./packaging/msi/Build-Msi.ps1 -X64Exe out/vmlab/vmlab.exe -X64UiExe out/ui/vmlab-ui.exe -OutDir out/msi -SkipToolRestore

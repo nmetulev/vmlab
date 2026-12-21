@@ -383,12 +383,10 @@ public class OutputSanitizerTests
             output,
             error,
             _ => throw new InvalidOperationException("boom \u001b]52;c;QQ==\u0007\u001b[31mred\u001b[0m\u202E"),
-            packaged: false,
             probe: _ => Task.FromResult(new Program.InteractiveServiceStatus(
                 Client.ServiceState.NotInstalled,
                 new Cli.PipeProbeResult(Cli.PipeProbeStatus.NotReachable))),
-            runShell: _ => { },
-            getPackagedPathNote: _ => null);
+            runShell: () => { });
 
         Assert.Equal(1, code);
         Assert.Equal("vmlab: boom red" + Environment.NewLine, error.ToString());

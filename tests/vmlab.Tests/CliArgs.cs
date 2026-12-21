@@ -1764,9 +1764,7 @@ public class CliHelpAndFormatting
         static Cli.DoctorReport BaseReport() => new(
             CliVersion: "0.8.0",
             ProcessPath: @"C:\Program Files\vmlab\vmlab.exe",
-            IsPackaged: false,
             PathResolvedExe: @"C:\Program Files\vmlab\vmlab.exe",
-            PathResolvedTarget: null,
             UserName: @"MYPC\alice",
             UserSid: "S-1-5-21-1-2-3-1001",
             IsAdmin: false,
@@ -1781,16 +1779,9 @@ public class CliHelpAndFormatting
             LogStatus: Cli.LogReadStatus.Ok,
             RecentLogLines: ["2026-12-18 service started", "2026-12-18 ready"]);
 
-        // 1. Healthy MSIX install with matching WindowsApps AppExecLink target: no PATH warning, no Next step.
-        var healthyMsix = BaseReport() with
-        {
-            ProcessPath = @"C:\Program Files\WindowsApps\nmetulev.vmlab_0.8.0.0_x64__abc\vmlab.exe",
-            IsPackaged = true,
-            PathResolvedExe = @"C:\Users\alice\AppData\Local\Microsoft\WindowsApps\vmlab.exe",
-            PathResolvedTarget = @"C:\Program Files\WindowsApps\nmetulev.vmlab_0.8.0.0_x64__abc\vmlab.exe",
-        };
-        var healthyOut = Cli.FormatDoctor(healthyMsix);
-        Assert.Contains("CLI:      v0.8.0 (C:\\Program Files\\WindowsApps\\nmetulev.vmlab_0.8.0.0_x64__abc\\vmlab.exe, MSIX)", healthyOut);
+        // 1. Healthy MSI install in Program Files: no PATH warning, no Next step.
+        var healthyOut = Cli.FormatDoctor(BaseReport());
+        Assert.Contains(@"CLI:      v0.8.0 (C:\Program Files\vmlab\vmlab.exe)", healthyOut);
         Assert.DoesNotContain("Warning: 'vmlab' on PATH", healthyOut);
         Assert.Contains(@"Account:  MYPC\alice (S-1-5-21-1-2-3-1001), standard user, Hyper-V Administrators: yes", healthyOut);
         Assert.Contains("Hyper-V:  running", healthyOut);
@@ -1853,39 +1844,17 @@ public class CliHelpAndFormatting
         Assert.Contains("Pipe:     version mismatch (service v0.8.0, CLI v0.7.0)", olderCliOut);
         Assert.Contains("Next step: Open a new terminal or run the newer vmlab installation", olderCliOut);
 
-        // 5. Shadowed PATH (running MSIX binary while old Program Files binary is first on PATH).
-        var shadowedMsixOk = BaseReport() with
-        {
-            ProcessPath = @"C:\Program Files\WindowsApps\nmetulev.vmlab_0.8.0.0_x64__abc\vmlab.exe",
-            IsPackaged = true,
-            PathResolvedExe = @"C:\Program Files\vmlab\vmlab.exe",
-            PathResolvedTarget = null,
-        };
-        var shadowedMsixOut = Cli.FormatDoctor(shadowedMsixOk);
-        Assert.Contains(@"Warning: 'vmlab' on PATH points to C:\Program Files\vmlab\vmlab.exe", shadowedMsixOut);
-        Assert.Contains(@"remove 'C:\Program Files\vmlab' from PATH so the WindowsApps alias takes precedence", shadowedMsixOut);
-        Assert.DoesNotContain(@"WindowsApps\nmetulev.vmlab_0.8.0.0_x64__abc", shadowedMsixOut.Split("Next step:")[1]);
-
+        // 5. Shadowed PATH (running another copy while Program Files binary is first on PATH).
         var shadowedStandaloneOk = BaseReport() with
         {
             ProcessPath = @"C:\Downloads\vmlab-x64.exe",
-            IsPackaged = false,
             PathResolvedExe = @"C:\Program Files\vmlab\vmlab.exe",
-            PathResolvedTarget = null,
         };
         var shadowedStandaloneOut = Cli.FormatDoctor(shadowedStandaloneOk);
+        Assert.Contains(@"Warning: 'vmlab' on PATH points to C:\Program Files\vmlab\vmlab.exe", shadowedStandaloneOut);
         Assert.Contains(@"Run '& ""C:\Downloads\vmlab-x64.exe"" setup' to update the installed binary or open a new terminal.", shadowedStandaloneOut);
 
         // 6. VersionMismatch + shadowed PATH uses explicit setup command (never bare 'vmlab setup').
-        var mismatchShadowedMsix = shadowedMsixOk with
-        {
-            CliVersion = "0.8.0",
-            Pipe = new Cli.PipeProbeResult(Cli.PipeProbeStatus.VersionMismatch, "0.7.0", "default", 1, false),
-        };
-        var mismatchMsixOut = Cli.FormatDoctor(mismatchShadowedMsix);
-        Assert.Contains(@"Next step: Update the vmlab service to match this CLI (asks for admin permission): & ""$env:LOCALAPPDATA\Microsoft\WindowsApps\vmlab.exe"" setup", mismatchMsixOut);
-        Assert.DoesNotContain(": vmlab setup", mismatchMsixOut);
-
         var mismatchShadowedStandalone = shadowedStandaloneOk with
         {
             CliVersion = "0.8.0",
@@ -2097,7 +2066,7 @@ public class CliHelpAndFormatting
         // RunDoctor rejects extra args and accepts both "doctor" and "--doctor".
         await Assert.ThrowsAsync<ArgumentException>(() => Cli.RunDoctor(["doctor", "extra"]));
         var fakeReport = new Cli.DoctorReport(
-            "0.8.0", @"C:\Program Files\vmlab\vmlab.exe", false, @"C:\Program Files\vmlab\vmlab.exe", null,
+            "0.8.0", @"C:\Program Files\vmlab\vmlab.exe", @"C:\Program Files\vmlab\vmlab.exe",
             @"MYPC\alice", "S-1-5-21-1-1001", false, false,
             Client.ServiceState.Running, Client.ServiceState.NotInstalled, 0,
             @"C:\Program Files\vmlab\vmlab.exe", false,
