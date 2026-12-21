@@ -1887,7 +1887,7 @@ public class CoreFunctions
             var code = $$"""
                 $ErrorActionPreference = 'Stop'
                 $ast = [Management.Automation.Language.Parser]::ParseFile('{{corePath}}', [ref]$null, [ref]$null)
-                foreach ($fn in 'Clear-VmCache','Get-VmCloneFiles','Remove-VmAndDisks','Test-Owner','New-AdminMutexSecurity','New-StandbyMutex','Invoke-WithStandbyLock','Test-StrandedStandbyClaim','Test-UserVmlabVm','Test-VmBusy','Repair-InterruptedReset','Done','Invoke-Request') {
+                foreach ($fn in 'Clear-VmCache','Get-VmCloneFiles','Remove-VmAndDisks','Test-CreatingVm','Test-Owner','New-AdminMutexSecurity','New-StandbyMutex','Invoke-WithStandbyLock','Test-StrandedStandbyClaim','Test-UserVmlabVm','Test-VmBusy','Repair-InterruptedReset','Done','Invoke-Request') {
                   . ([scriptblock]::Create($ast.Find({ param($a) $a -is [Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq $fn }, $true).Extent.Text))
                 }
                 $data = '{{dir}}'

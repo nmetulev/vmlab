@@ -67,6 +67,8 @@ vmlab image add --source C:\path\to\windows.iso  # x64 or Arm64: your own Window
    ```
 6. Run `vmlab new`.
 
+During `vmlab image add`, the terminal shows elapsed time and the current build step. For `--eval`, the ISO download reports MiB transferred and average speed, plus a percentage and estimated time remaining when the server supplies the file size. The estimate covers the download only. Progress goes to stderr, with periodic updates when redirected. The final result goes to stdout.
+
 ## Where to get a Windows image
 
 `vmlab` does not include Windows and never downloads it from anywhere except Microsoft. Choose the source that matches your license:
