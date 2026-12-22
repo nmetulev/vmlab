@@ -8,7 +8,7 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <AssemblyName>vmlab-ui</AssemblyName>
     <RootNamespace>VmlabUi</RootNamespace>
-    <Version>0.8.0</Version>
+    <Version>0.9.0-rc1</Version>
     <InvariantGlobalization>true</InvariantGlobalization>
     <PublishAot>true</PublishAot>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
