@@ -700,9 +700,10 @@ static partial class Setup
         "    $c = $seed; " +
         "    for ($i = 0; $i -lt 64 -and $c; $i++) { " +
         "      $cf = [IO.Path]::GetFullPath($c); " +
-        "      if (-not $seen.Add($cf)) { break }; " +
+        "      if (-not $seen.Add($cf)) { $c = $null; break }; " +
         "      $c = (Get-VHD -Path $cf -EA Stop).ParentPath " +
-        "    } " +
+        "    }; " +
+        "    if ($c -and -not $seen.Contains([IO.Path]::GetFullPath($c))) { throw 'VHD parent chain exceeded 64 hops' } " +
         "  } " +
         "}; " +
         "$seen";

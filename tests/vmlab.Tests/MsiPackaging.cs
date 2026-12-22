@@ -66,24 +66,37 @@ public class MsiPackaging
 
         var setInstallerSid = pkg.Elements(ns + "SetProperty").Single(e => e.Attribute("Id")?.Value == "VMLAB_INSTALLER_SID");
         Assert.Contains("NOT VMLAB_INSTALLER_SID", setInstallerSid.Attribute("Condition")?.Value);
+        Assert.Contains("NOT Installed", setInstallerSid.Attribute("Condition")?.Value);
+
+        var setIsUpgrade = pkg.Elements(ns + "SetProperty").Single(e => e.Attribute("Id")?.Value == "VMLAB_IS_UPGRADE");
+        Assert.Contains("OR Installed", setIsUpgrade.Attribute("Condition")?.Value);
 
         var setReinstall = pkg.Elements(ns + "SetProperty").Single(e => e.Attribute("Id")?.Value == "VMLAB_IS_REINSTALL");
         Assert.Equal("REINSTALL", setReinstall.Attribute("Condition")?.Value);
 
-        // M6: Every unversioned script in src\scripts\ is bound to VmlabExe via CompanionFile="VmlabExe".
+        // C1 + M6: Every unversioned script in src\scripts\ AND vmlab-ui.exe are bound to VmlabExe via CompanionFile="VmlabExe".
         var scriptFilesOnDisk = Directory.GetFiles(Path.Combine(RepoRoot, "src", "scripts"))
             .Select(Path.GetFileName)
             .OrderBy(n => n, StringComparer.OrdinalIgnoreCase)
             .ToArray();
-        var companionFiles = doc.Descendants(ns + "File")
+        var scriptsComponent = doc.Descendants(ns + "Component").Single(c => c.Attribute("Id")?.Value == "VmlabScriptsComponent");
+        var companionScriptFiles = scriptsComponent.Elements(ns + "File")
             .Where(f => f.Attribute("CompanionFile")?.Value == "VmlabExe")
             .ToArray();
-        Assert.All(companionFiles, f => Assert.Equal("no", f.Attribute("KeyPath")?.Value));
-        var companionNames = companionFiles
+        Assert.All(companionScriptFiles, f => Assert.Equal("no", f.Attribute("KeyPath")?.Value));
+        var companionNames = companionScriptFiles
             .Select(f => Path.GetFileName(f.Attribute("Source")!.Value))
             .OrderBy(n => n, StringComparer.OrdinalIgnoreCase)
             .ToArray();
         Assert.Equal(scriptFilesOnDisk, companionNames);
+
+        var uiComponent = doc.Descendants(ns + "Component").Single(c => c.Attribute("Id")?.Value == "VmlabUiComponent");
+        var uiFile = uiComponent.Element(ns + "File")!;
+        Assert.Equal("VmlabExe", uiFile.Attribute("CompanionFile")?.Value);
+        Assert.Equal("no", uiFile.Attribute("KeyPath")?.Value);
+        var uiReg = uiComponent.Element(ns + "RegistryValue")!;
+        Assert.Equal("UiInstalled", uiReg.Attribute("Name")?.Value);
+        Assert.Equal("yes", uiReg.Attribute("KeyPath")?.Value);
 
         var svcInstall = doc.Descendants(ns + "ServiceInstall").Single();
         Assert.Equal("vmlab", svcInstall.Attribute("Name")?.Value);
@@ -401,6 +414,7 @@ function Query-Map([string]$sql) {{
                 var fileVersions = info["fileVersions"]!.AsObject();
                 Assert.Equal("VmlabExe", fileVersions["ScriptVmlabCore"]!.GetValue<string>());
                 Assert.Equal("VmlabExe", fileVersions["ScriptUnattend"]!.GetValue<string>());
+                Assert.Equal("VmlabExe", fileVersions["VmlabUiExe"]!.GetValue<string>());
 
                 var caTargets = info["caTargets"]!.AsObject();
                 Assert.Contains("--msi-postinstall", caTargets["MsiPostInstall"]!.GetValue<string>());
@@ -485,6 +499,33 @@ function Query-Map([string]$sql) {{
                 Assert.Contains(files, f => f.EndsWith("vmlab-core.ps1", StringComparison.OrdinalIgnoreCase));
                 Assert.Contains(files, f => f.EndsWith("guest-helper.ps1", StringComparison.OrdinalIgnoreCase));
             }
+
+            // C1 regression test: run Windows Installer CostInitialize/FileCost/CostFinalize in-memory against
+            // a planted higher-version (10.0.x > 0.8.0.0) scripts\vmlab-ui.exe (simulating pre-MSI v0.7/v0.8
+            // vmlab-ui.exe with default FileVersion 1.0.0.0) and verify VmlabExeComponent, VmlabScriptsComponent,
+            // and VmlabUiComponent all cost RequestState == 3 (msiInstallStateLocal).
+            var costTarget = Path.Combine(tmp, "cost-target");
+            Directory.CreateDirectory(Path.Combine(costTarget, "scripts"));
+            File.Copy(Path.Combine(Environment.SystemDirectory, "cmd.exe"), Path.Combine(costTarget, "scripts", "vmlab-ui.exe"), overwrite: true);
+            var escX64Msi = x64Msi.Replace("'", "''");
+            var escCostTarget = (costTarget + "\\").Replace("'", "''");
+            var costJson = Ps.RunCode($@"
+$wi = New-Object -ComObject WindowsInstaller.Installer
+$session = $wi.GetType().InvokeMember('OpenPackage', 'InvokeMethod', $null, $wi, @('{escX64Msi}', 1))
+$null = $session.GetType().InvokeMember('Property', 'SetProperty', $null, $session, @('INSTALLFOLDER', '{escCostTarget}'))
+foreach ($act in 'CostInitialize', 'FileCost', 'CostFinalize') {{
+    $rc = [int]$session.GetType().InvokeMember('DoAction', 'InvokeMethod', $null, $session, @($act))
+    if ($rc -ne 1) {{ throw ""$act returned $rc"" }}
+}}
+@{{
+    exe = [int]$session.GetType().InvokeMember('ComponentRequestState', 'GetProperty', $null, $session, @('VmlabExeComponent'))
+    scripts = [int]$session.GetType().InvokeMember('ComponentRequestState', 'GetProperty', $null, $session, @('VmlabScriptsComponent'))
+    ui = [int]$session.GetType().InvokeMember('ComponentRequestState', 'GetProperty', $null, $session, @('VmlabUiComponent'))
+}} | ConvertTo-Json -Compress");
+            var costStates = JsonNode.Parse(costJson)!.AsObject();
+            Assert.Equal(3, costStates["exe"]!.GetValue<int>());
+            Assert.Equal(3, costStates["scripts"]!.GetValue<int>());
+            Assert.Equal(3, costStates["ui"]!.GetValue<int>());
         }
         finally
         {
@@ -997,6 +1038,54 @@ function Query-Map([string]$sql) {{
             Assert.Contains("Get-VMSnapshot -VM $v -EA Stop", Setup.ListAttachedVhdxScript);
             Assert.Contains("Get-VMHardDiskDrive -VMSnapshot $s -EA Stop", Setup.ListAttachedVhdxScript);
             Assert.Contains("(Get-VHD -Path $cf -EA Stop).ParentPath", Setup.ListAttachedVhdxScript);
+
+            // L2 + L4: Behavioral PowerShell execution of ListAttachedVhdxScript with stubbed Hyper-V cmdlets
+            // verifying active VM disks, snapshot disks, multi-hop parent chains, cycle dedup, and >64-hop throw.
+            var escapedListScript = Setup.ListAttachedVhdxScript.Replace("'", "''");
+            var psJson = Ps.RunCode($@"
+$scriptBlock = [scriptblock]::Create('{escapedListScript}')
+
+# Case 1: active disk chain (leaf -> mid -> base), snapshot disk chain (snap -> base), and cyclic disks (cycA <-> cycB).
+function Get-VM {{ param($ErrorAction) @([pscustomobject]@{{ Name='vm1' }}, [pscustomobject]@{{ Name='vm-cyc' }}) }}
+function Get-VMSnapshot {{ param($VM, $ErrorAction) if ($VM.Name -eq 'vm1') {{ @([pscustomobject]@{{ Id='s1' }}) }} else {{ @() }} }}
+function Get-VMHardDiskDrive {{
+    param($VM, $VMSnapshot, $ErrorAction)
+    if ($null -ne $VMSnapshot) {{ return @([pscustomobject]@{{ Path='C:\vhds\snap.avhdx' }}) }}
+    if ($VM.Name -eq 'vm1') {{ return @([pscustomobject]@{{ Path='C:\vhds\leaf.vhdx' }}) }}
+    return @([pscustomobject]@{{ Path='C:\vhds\cycA.vhdx' }})
+}}
+$parents = @{{
+    'C:\vhds\leaf.vhdx'  = 'C:\vhds\mid.vhdx'
+    'C:\vhds\mid.vhdx'   = 'C:\vhds\base.vhdx'
+    'C:\vhds\base.vhdx'  = ''
+    'C:\vhds\snap.avhdx' = 'C:\vhds\base.vhdx'
+    'C:\vhds\cycA.vhdx'  = 'C:\vhds\cycB.vhdx'
+    'C:\vhds\cycB.vhdx'  = 'C:\vhds\cycA.vhdx'
+}}
+function Get-VHD {{ param($Path, $ErrorAction) [pscustomobject]@{{ ParentPath = $parents[$Path] }} }}
+$res1 = @(& $scriptBlock)
+
+# Case 2: chain exceeding 64 hops throws fail-closed error (L2).
+function Get-VM {{ param($ErrorAction) @([pscustomobject]@{{ Name='vm-deep' }}) }}
+function Get-VMSnapshot {{ param($VM, $ErrorAction) @() }}
+function Get-VMHardDiskDrive {{ param($VM, $VMSnapshot, $ErrorAction) @([pscustomobject]@{{ Path='C:\vhds\d0.vhdx' }}) }}
+function Get-VHD {{
+    param($Path, $ErrorAction)
+    if ($Path -match 'd(\d+)\.vhdx$') {{
+        $n = [int]$Matches[1]
+        return [pscustomobject]@{{ ParentPath = if ($n -lt 70) {{ ""C:\vhds\d$($n + 1).vhdx"" }} else {{ '' }} }}
+    }}
+    return [pscustomobject]@{{ ParentPath = '' }}
+}}
+$deepErr = try {{ $null = & $scriptBlock; 'OK' }} catch {{ $_.Exception.Message }}
+
+@{{ paths = $res1; deepErr = $deepErr }} | ConvertTo-Json -Compress");
+            var psObj = JsonNode.Parse(psJson)!.AsObject();
+            var returnedPaths = psObj["paths"]!.AsArray().Select(n => n!.GetValue<string>()).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            foreach (var expected in new[] { @"C:\vhds\leaf.vhdx", @"C:\vhds\mid.vhdx", @"C:\vhds\base.vhdx", @"C:\vhds\snap.avhdx", @"C:\vhds\cycA.vhdx", @"C:\vhds\cycB.vhdx" })
+                Assert.Contains(expected, returnedPaths);
+            Assert.Equal(6, returnedPaths.Count);
+            Assert.Contains("exceeded 64 hops", psObj["deepErr"]!.GetValue<string>());
         }
         finally
         {

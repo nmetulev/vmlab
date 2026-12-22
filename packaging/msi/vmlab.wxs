@@ -47,12 +47,12 @@
                  Value="[UserSID]"
                  Before="MsiPostInstall"
                  Sequence="execute"
-                 Condition='NOT VMLAB_INSTALLER_SID AND NOT VMLAB_USER_SID AND NOT VMLAB_USER AND NOT WIX_UPGRADE_DETECTED AND NOT REINSTALL AND NOT REMOVE="ALL"' />
+                 Condition='NOT VMLAB_INSTALLER_SID AND NOT VMLAB_USER_SID AND NOT VMLAB_USER AND NOT WIX_UPGRADE_DETECTED AND NOT REINSTALL AND NOT Installed AND NOT REMOVE="ALL"' />
     <SetProperty Id="VMLAB_IS_UPGRADE"
                  Value="1"
                  Before="MsiPostInstall"
                  Sequence="execute"
-                 Condition='WIX_UPGRADE_DETECTED OR REINSTALL' />
+                 Condition='WIX_UPGRADE_DETECTED OR REINSTALL OR Installed' />
     <SetProperty Id="VMLAB_IS_REINSTALL"
                  Value="1"
                  Before="MsiPostInstall"
@@ -119,8 +119,16 @@
                            KeyPath="yes" />
           </Component>
           <?ifdef UiExePath?>
+          <!-- Bind vmlab-ui.exe to VmlabExe via CompanionFile so pre-MSI v0.7/v0.8 binaries with default
+               FileVersion 1.0.0.0 (> 0.8.0.0) are always replaced during upgrade instead of skipped. -->
           <Component Id="VmlabUiComponent" Guid="9D3B7F24-6E81-4C5A-9B0F-2A6E8C4D1E35">
-            <File Id="VmlabUiExe" Source="$(var.UiExePath)" KeyPath="yes" />
+            <File Id="VmlabUiExe" Source="$(var.UiExePath)" CompanionFile="VmlabExe" KeyPath="no" />
+            <RegistryValue Root="HKLM"
+                           Key="Software\vmlab"
+                           Name="UiInstalled"
+                           Type="integer"
+                           Value="1"
+                           KeyPath="yes" />
           </Component>
           <?endif?>
         </Directory>
