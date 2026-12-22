@@ -4,7 +4,7 @@ This guide covers managing multiple base images, saving derived images, resettin
 
 ## Base images
 
-A base image is the read-only Windows disk that new VMs start from. After `vmlab setup` installs the service, build your first image (named `default` by default) or add more images with `vmlab image add` (`--eval` runs without admin on x64; `--source` requires an Administrator terminal):
+A base image is the read-only Windows disk that new VMs start from. After installing vmlab, build your first image (named `default` by default) or add more images with `vmlab image add` (`--eval` runs without admin on x64; `--source` requires an Administrator terminal):
 ```powershell
 vmlab image add --eval                                                    # x64: free 90-day Windows 11 Eval (no admin)
 vmlab image add --source C:\iso\win10-ltsc-2021.iso --name win10-ltsc     # add a second image (Administrator terminal)
@@ -137,6 +137,6 @@ Secure Boot stays off across `vmlab stop`, `vmlab start`, `vmlab sleep`, and `vm
 When enabled, `vmlab` keeps at most one **saved-state standby VM** (0 GB idle RAM, hidden from `vmlab list`) built from the default image. A default `vmlab new` claims it atomically and resumes in seconds instead of booting cold.
 
 - **Defaults:** Enabled by default on single-user PCs; disabled by default on multi-user/shared hosts.
-- **Toggle:** `vmlab setup --standby on|off` (inspect with `vmlab status`).
+- **Toggle:** `vmlab standby on|off` (inspect with `vmlab standby` or `vmlab status`).
 - **When standby is bypassed:** VMs created with `--offline`, `--static-memory`, `--no-secure-boot`, custom `--cpu` or `--memory`, or a non-default `--image` boot cold without using the standby VM.
 - **Low-RAM safeguard:** Standby replenishes after 60 seconds of idleness. On PCs with 16 GB or less total RAM, replenishment waits until no user VMs are running (and any in-flight standby build is cancelled before a foreground `new`, `start`, or `reset`) so background standby never competes for RAM with active VMs.

@@ -32,7 +32,7 @@ static class ServiceHost
 
 sealed partial class PipeServer : BackgroundService
 {
-    internal static readonly HashSet<string> Verbs = ["new", "start", "sleep", "reset", "net", "exec", "exec-admin", "ui", "record-start", "record-stop", "cp-in", "cp-out", "screenshot", "rm", "list", "ping", "images", "image-add", "image-rm", "image-default", "image-save", "stop", "console", "standby-reconcile", "refresh-access"];
+    internal static readonly HashSet<string> Verbs = ["new", "start", "sleep", "reset", "net", "exec", "exec-admin", "ui", "record-start", "record-stop", "cp-in", "cp-out", "screenshot", "rm", "list", "ping", "images", "image-add", "image-rm", "image-default", "image-save", "stop", "console", "standby", "standby-reconcile", "refresh-access"];
     internal const long LowRamThresholdBytes = 16L << 30;
     internal static bool IsLowRamHost(long totalMemoryBytes) => totalMemoryBytes > 0 && totalMemoryBytes <= LowRamThresholdBytes;
     internal static bool ShouldCancelStandbyForVerb(string verb, long totalMemoryBytes) =>
@@ -70,7 +70,10 @@ sealed partial class PipeServer : BackgroundService
     readonly ConcurrentDictionary<string, SemaphoreSlim> _vmLocks = new(StringComparer.OrdinalIgnoreCase);
     readonly ConcurrentDictionary<string, int> _vmGen = new(StringComparer.OrdinalIgnoreCase);
     readonly SemaphoreSlim _standbyGate = new(1, 1);
+    readonly SemaphoreSlim _standbyToggleLock = new(1, 1);
     readonly SemaphoreSlim _standbyClaimLock = new(1, 1);
+    int _standbyReplenishPending;
+    int _standbyPendingIdleDelayMs = int.MaxValue;
     readonly SemaphoreSlim _imageBuildLock = new(1, 1);
     readonly SemaphoreSlim _preFlightVmLookupLock = new(1, 1);
     readonly SwapGate _swapGate = new();
@@ -241,7 +244,7 @@ sealed partial class PipeServer : BackgroundService
         if (name is not null && !NameRx().IsMatch(name)) throw new ArgumentException("VM names are 2-40 letters, digits, '.', '_' or '-'");
         if (name is not null && name.StartsWith("vmlab-standby", StringComparison.OrdinalIgnoreCase))
             throw new ArgumentException("VM names starting with 'vmlab-standby' are reserved for internal standby VMs");
-        if (name is null && verb is not ("new" or "list" or "images" or "image-add" or "image-rm" or "image-default" or "standby-reconcile" or "refresh-access")) throw new ArgumentException("missing VM name");
+        if (name is null && verb is not ("new" or "list" or "images" or "image-add" or "image-rm" or "image-default" or "standby" or "standby-reconcile" or "refresh-access")) throw new ArgumentException("missing VM name");
         var image = req["image"]?.GetValue<string>();
         if (image is not null && !Config.ValidName(image)) throw new ArgumentException("image names are 2-40 letters, digits, '.', '_' or '-'");
 
@@ -258,14 +261,21 @@ sealed partial class PipeServer : BackgroundService
         args.AddRange(["-Owner", owner, "-Admin", admin ? "true" : "false"]);
         if (verb == "image-add")
             return await HandleImageAddAsync(pipe, req, image ?? Config.DefaultName, owner, admin, progress, gone, stop);
+        if (verb == "standby")
+            return await HandleStandbyAsync(req, owner, admin, gone, stop);
         if (verb == "standby-reconcile")
         {
             if (!admin) throw new UnauthorizedAccessException("only an administrator can reconcile standby");
             var cfg = Config.Load();
             if (!cfg.EffectiveStandby)
+            {
+                await _standbyPrep.CancelAndWaitAsync(stop);
                 _ = Task.Run(async () => { try { await RunCoreAsync(["-Verb", "standby-prune"], 120, null, stop); } catch { } }, stop);
+            }
             else
+            {
                 ScheduleStandbyReplenish(stop, startupDelayMs: 5_000, idleDelayMs: 60_000);
+            }
             return new JsonObject { ["ok"] = true, ["standbyEnabled"] = cfg.EffectiveStandby };
         }
         if (verb == "image-default")
@@ -506,6 +516,136 @@ sealed partial class PipeServer : BackgroundService
         }
     }
 
+    internal static void AssertCanToggleStandby(Config cfg, string owner, bool admin)
+    {
+        if (!admin && !ImageBuilder.IsSingleUserForCaller(cfg, owner))
+            throw new UnauthorizedAccessException("on a shared PC, changing the standby pool requires an Administrator terminal.");
+    }
+
+    internal static Config ApplyStandbySetting(string configFile, bool enable, string owner, bool admin, string? mutexName = @"Global\vmlab-config") =>
+        Config.Update(configFile, c =>
+        {
+            AssertCanToggleStandby(c, owner, admin);
+            c.Standby = enable;
+        }, mutexName);
+
+    internal sealed record StandbyOps(
+        SemaphoreSlim ToggleLock,
+        Func<Config> LoadConfig,
+        Func<bool, string, bool, Config> ApplySetting,
+        Func<string, bool, CancellationToken, Task<string?>> QueryLiveStateAsync,
+        Func<CancellationToken, Task> CancelStandbyPrepAsync,
+        Func<CancellationToken, Task> PruneStandbyAsync,
+        Action<CancellationToken, int, int> ScheduleReplenish,
+        Action<string> Log);
+
+    internal static async Task<JsonObject> ExecuteStandbyAsync(
+        JsonObject req,
+        string owner,
+        bool admin,
+        CancellationToken gone,
+        CancellationToken stop,
+        StandbyOps ops)
+    {
+        var requested = ValidateNetState(req);
+        if (requested is null)
+        {
+            var cfg = ops.LoadConfig();
+            string status = cfg.EffectiveStandby ? "idle" : "off";
+            if (cfg.EffectiveStandby)
+            {
+                try
+                {
+                    if (await ops.QueryLiveStateAsync(owner, admin, gone) is { Length: > 0 } liveState)
+                        status = liveState;
+                }
+                catch { }
+            }
+            return new JsonObject
+            {
+                ["ok"] = true,
+                ["enabled"] = cfg.EffectiveStandby,
+                ["state"] = status,
+                ["defaultImage"] = cfg.DefaultImage,
+                ["hasImages"] = cfg.Images.Count > 0,
+            };
+        }
+
+        await ops.ToggleLock.WaitAsync(gone);
+        try
+        {
+            bool enable = requested == "on";
+            var updated = ops.ApplySetting(enable, owner, admin);
+            if (!enable)
+            {
+                // Once Standby=false is persisted, bind cancellation to service stop (not caller gone)
+                // so a client disconnect cannot skip pruning warm or in-progress standby VMs.
+                await ops.CancelStandbyPrepAsync(stop);
+                try { await ops.PruneStandbyAsync(stop); }
+                catch (Exception e) { ops.Log($"standby prune warning: {e.Message}"); }
+                return new JsonObject
+                {
+                    ["ok"] = true,
+                    ["enabled"] = false,
+                    ["state"] = "off",
+                    ["defaultImage"] = updated.DefaultImage,
+                    ["hasImages"] = updated.Images.Count > 0,
+                };
+            }
+
+            ops.ScheduleReplenish(stop, 0, 0);
+            string liveStatus = "idle";
+            if (updated.Images.Count > 0)
+            {
+                try
+                {
+                    if (await ops.QueryLiveStateAsync(owner, admin, gone) is { Length: > 0 } queried)
+                        liveStatus = queried;
+                }
+                catch { }
+            }
+            return new JsonObject
+            {
+                ["ok"] = true,
+                ["enabled"] = updated.EffectiveStandby,
+                ["state"] = liveStatus,
+                ["defaultImage"] = updated.DefaultImage,
+                ["hasImages"] = updated.Images.Count > 0,
+            };
+        }
+        finally
+        {
+            ops.ToggleLock.Release();
+        }
+    }
+
+    Task<JsonObject> HandleStandbyAsync(JsonObject req, string owner, bool admin, CancellationToken gone, CancellationToken stop) =>
+        ExecuteStandbyAsync(
+            req, owner, admin, gone, stop,
+            new StandbyOps(
+                ToggleLock: _standbyToggleLock,
+                LoadConfig: () => Config.Load(),
+                ApplySetting: (enable, callerOwner, isAdmin) => ApplyStandbySetting(Paths.ConfigFile, enable, callerOwner, isAdmin),
+                QueryLiveStateAsync: async (callerOwner, isAdmin, ct) =>
+                {
+                    var listRes = await RunCoreAsync(["-Verb", "list", "-Owner", callerOwner, "-Admin", isAdmin ? "true" : "false"], 60, null, ct);
+                    return listRes["standby"]?.GetValue<string>();
+                },
+                CancelStandbyPrepAsync: ct => _standbyPrep.CancelAndWaitAsync(ct),
+                PruneStandbyAsync: ct => RunCoreAsync(["-Verb", "standby-prune"], 120, null, ct),
+                ScheduleReplenish: (ct, startupMs, idleMs) => ScheduleStandbyReplenish(ct, startupMs, idleMs),
+                Log: Log));
+
+    static void RecordMinIdleDelay(ref int target, int candidate)
+    {
+        while (true)
+        {
+            int cur = Volatile.Read(ref target);
+            if (cur <= candidate) return;
+            if (Interlocked.CompareExchange(ref target, candidate, cur) == cur) return;
+        }
+    }
+
     void ScheduleStandbyReplenish(CancellationToken stop, int startupDelayMs, int idleDelayMs)
     {
         if (stop.IsCancellationRequested) return;
@@ -513,50 +653,66 @@ sealed partial class PipeServer : BackgroundService
         {
             try
             {
-                await Task.Delay(startupDelayMs, stop);
-                if (!await _standbyGate.WaitAsync(0, stop)) return;
-                try
+                if (startupDelayMs > 0)
+                    await Task.Delay(startupDelayMs, stop);
+                RecordMinIdleDelay(ref _standbyPendingIdleDelayMs, idleDelayMs);
+                Interlocked.Exchange(ref _standbyReplenishPending, 1);
+
+                while (!stop.IsCancellationRequested)
                 {
-                    // Wait for real idleness (>= 60 s since last mutating/VM command, and zero active commands) so
-                    // background standby building never competes with foreground work or benchmarks.
-                    while (!stop.IsCancellationRequested)
-                    {
-                        var idleMs = Environment.TickCount64 - Interlocked.Read(ref _lastActivityTicks);
-                        if (Volatile.Read(ref _activeRequests) == 0 && idleMs >= idleDelayMs) break;
-                        await Task.Delay(1000, stop);
-                    }
-                    if (stop.IsCancellationRequested) return;
-                    var cfg = Config.Load();
-                    if (!cfg.EffectiveStandby)
-                    {
-                        await RunCoreAsync(["-Verb", "standby-prune"], 120, null, stop);
-                        return;
-                    }
-                    if (cfg.Images.Count == 0) return;
-                    var prepCts = _standbyPrep.TryBegin(stop, () => Volatile.Read(ref _activeRequests) > 0);
-                    if (prepCts is null) return;
+                    if (!await _standbyGate.WaitAsync(0, stop)) return;
                     try
                     {
-                        var r = await RunCoreAsync(["-Verb", "standby-prepare"], 600, null, prepCts.Token);
-                        if (r["created"]?.GetValue<bool>() == true)
-                            Log($"standby ready: {r["name"]} ({r["sec"]}s)");
-                        else if (r["skipped"]?.GetValue<string>() is { } sk)
-                            Log($"standby skipped: {sk}");
-                        else if (r["ok"]?.GetValue<bool>() != true && !prepCts.IsCancellationRequested)
-                            Log($"standby failed: {r["error"]}");
-                    }
-                    finally
-                    {
-                        if (prepCts.IsCancellationRequested && !stop.IsCancellationRequested)
+                        while (!stop.IsCancellationRequested && Interlocked.Exchange(ref _standbyReplenishPending, 0) == 1)
                         {
-                            Log("standby prepare cancelled for foreground VM; pruning in-progress standby");
-                            try { await RunCoreAsync(["-Verb", "standby-prune", "-BuildingOnly", "true"], 120, null, stop); }
-                            catch (Exception e) { Log($"standby prune after cancel failed: {e.Message}"); }
+                            int delayMs = Interlocked.Exchange(ref _standbyPendingIdleDelayMs, int.MaxValue);
+                            if (delayMs == int.MaxValue) delayMs = idleDelayMs;
+
+                            // Wait for real idleness (>= 60 s since last mutating/VM command, and zero active commands) so
+                            // background standby building never competes with foreground work or benchmarks.
+                            while (!stop.IsCancellationRequested)
+                            {
+                                var idleMs = Environment.TickCount64 - Interlocked.Read(ref _lastActivityTicks);
+                                if (Volatile.Read(ref _activeRequests) == 0 && idleMs >= delayMs) break;
+                                await Task.Delay(1000, stop);
+                            }
+                            if (stop.IsCancellationRequested) return;
+                            var cfg = Config.Load();
+                            if (!cfg.EffectiveStandby)
+                            {
+                                await RunCoreAsync(["-Verb", "standby-prune"], 120, null, stop);
+                                continue;
+                            }
+                            if (cfg.Images.Count == 0) continue;
+                            var prepCts = _standbyPrep.TryBegin(stop, () => Volatile.Read(ref _activeRequests) > 0);
+                            if (prepCts is null) continue;
+                            try
+                            {
+                                var r = await RunCoreAsync(["-Verb", "standby-prepare"], 600, null, prepCts.Token);
+                                if (r["created"]?.GetValue<bool>() == true)
+                                    Log($"standby ready: {r["name"]} ({r["sec"]}s)");
+                                else if (r["skipped"]?.GetValue<string>() is { } sk)
+                                    Log($"standby skipped: {sk}");
+                                else if (r["ok"]?.GetValue<bool>() != true && !prepCts.IsCancellationRequested)
+                                    Log($"standby failed: {r["error"]}");
+                            }
+                            finally
+                            {
+                                if (prepCts.IsCancellationRequested && !stop.IsCancellationRequested)
+                                {
+                                    Log("standby prepare cancelled for foreground VM; pruning in-progress standby");
+                                    try { await RunCoreAsync(["-Verb", "standby-prune", "-BuildingOnly", "true"], 120, null, stop); }
+                                    catch (Exception e) { Log($"standby prune after cancel failed: {e.Message}"); }
+                                }
+                                _standbyPrep.Complete(prepCts);
+                            }
                         }
-                        _standbyPrep.Complete(prepCts);
                     }
+                    finally { _standbyGate.Release(); }
+
+                    if (Volatile.Read(ref _standbyReplenishPending) == 0)
+                        return;
                 }
-                finally { _standbyGate.Release(); }
             }
             catch (OperationCanceledException) { }
             catch (Exception e) { Log($"standby error: {e.Message}"); }

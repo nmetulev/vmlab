@@ -1,260 +1,183 @@
 using System.Diagnostics;
-using System.IO.Pipes;
 using System.Runtime.InteropServices;
 using System.Security.AccessControl;
-using System.Security.Cryptography;
 using System.Security.Principal;
 using System.Text;
 using System.Text.RegularExpressions;
 using Microsoft.Win32;
-using Microsoft.Win32.SafeHandles;
 
 namespace Vmlab;
 
-// vmlab setup [--user DOMAIN\name] [--standby on|off]   (as admin; asks for elevation if needed)
-// vmlab uninstall [--purge] [--force]
+// Internal Windows Installer custom-action hooks (setup --msi-postinstall / --msi-uninstall) and shared host helpers.
 static partial class Setup
 {
-    internal sealed record SetupOptions(string? User, string? UserSid, bool? Standby, bool Packaged = false, bool SuppressNextStep = false);
+    internal sealed record MsiOptions(
+        string? User,
+        string? UserSid,
+        bool? Standby,
+        bool MsiPostInstall = false,
+        bool MsiUninstall = false,
+        bool Purge = false,
+        string? MsiInstallerSid = null,
+        bool MsiIsUpgrade = false,
+        int? MsiUiLevel = null,
+        bool MsiIsReinstall = false);
 
-    internal sealed record AppExecLinkInfo(string PackageFamilyName, string AppUserModelId, string TargetPath);
+    [GeneratedRegex(@"^S-1-5-21-[0-9]+-[0-9]+-[0-9]+-([0-9]+)$", RegexOptions.CultureInvariant)]
+    private static partial Regex DomainUserSidRx();
 
-    internal enum MachinePathAction { Add, Remove, KeepWarnShadowed, None }
+    [GeneratedRegex(@"^S-1-12-1-[0-9]+-[0-9]+-[0-9]+-[0-9]+$", RegexOptions.CultureInvariant)]
+    private static partial Regex EntraUserSidRx();
 
-    const int ErrorSuccess = 0;
-    const int ErrorAccessDenied = 5;
-    const int ErrorInsufficientBuffer = 122;
-    const int ErrorCancelled = 1223;
-    const int ErrorCantAccessFile = 1920;
-    const uint IoReparseTagWof = 0x80000017;
-    const uint IoReparseTagAppExecLink = 0x8000001B;
-    const uint IoReparseTagCloudMask = 0xFFFF0FFF;
-    const uint IoReparseTagCloudBase = 0x9000001A;
-    const uint FsctlGetReparsePoint = 0x000900A8;
-    const uint FileFlagBackupSemantics = 0x02000000;
-    const uint FileFlagOpenReparsePoint = 0x00200000;
-    const uint GenericRead = 0x80000000;
-    const uint FileShareRead = 0x00000001;
-    const uint FileShareAll = 0x00000007;
-    const uint OpenExisting = 3;
-    const int FileAttributeTagInfoClass = 9;
-    const uint VolumeNameNt = 0x2;
+    const uint WtsInvalidSessionId = 0xFFFFFFFF;
+    const int WtsStateActive = 0;
+    const int SidTypeUser = 1;
 
     [StructLayout(LayoutKind.Sequential)]
-    struct FileAttributeTagInfo
+    struct WtsSessionInfoW
     {
-        public uint FileAttributes;
-        public uint ReparseTag;
+        public uint SessionId;
+        public nint WinStationName;
+        public int State;
     }
 
-    // Native WIN32_FIND_DATAW uses 4-byte aligned FILETIME pairs (sizeof == 592, dwReserved0 at offset 36).
-    [StructLayout(LayoutKind.Sequential, Pack = 4)]
-    internal unsafe struct Win32FindDataW
+    // Verifies the SID resolves to an actual user account (SidTypeUser == 1), rejecting custom local/AD groups.
+    internal static unsafe bool IsSidTypeUser(string sid)
     {
-        public uint dwFileAttributes;
-        public uint ftCreationTimeLow;
-        public uint ftCreationTimeHigh;
-        public uint ftLastAccessTimeLow;
-        public uint ftLastAccessTimeHigh;
-        public uint ftLastWriteTimeLow;
-        public uint ftLastWriteTimeHigh;
-        public uint nFileSizeHigh;
-        public uint nFileSizeLow;
-        public uint dwReserved0;
-        public uint dwReserved1;
-        public fixed ushort cFileName[260];
-        public fixed ushort cAlternateFileName[14];
-    }
-
-    // True when running with MSIX package identity (e.g. via the WindowsApps AppExecutionAlias or Start Menu).
-    internal static unsafe bool IsPackaged()
-    {
-        uint length = 0;
-        return GetCurrentPackageFullName(&length, null) is ErrorSuccess or ErrorInsufficientBuffer;
-    }
-
-    internal static unsafe string? CurrentPackageFamilyName()
-    {
-        uint length = 0;
-        if (GetCurrentPackageFamilyName(&length, null) != ErrorInsufficientBuffer || length == 0)
-            return null;
-        var buf = new ushort[length];
-        fixed (ushort* p = buf)
-        {
-            if (GetCurrentPackageFamilyName(&length, p) != ErrorSuccess || length == 0)
-                return null;
-            int chars = (int)length;
-            while (chars > 0 && buf[chars - 1] == 0) chars--;
-            return chars == 0 ? null : new string((char*)p, 0, chars);
-        }
-    }
-
-    internal static bool TryGetReparseTag(string path, out uint tag)
-    {
-        tag = 0;
-        var h = FindFirstFileW(path, out var data);
-        if (h == new nint(-1)) return false;
         try
         {
-            if ((data.dwFileAttributes & (uint)FileAttributes.ReparsePoint) == 0) return false;
-            tag = data.dwReserved0;
-            return true;
+            var parsed = new SecurityIdentifier(sid);
+            var bytes = new byte[parsed.BinaryLength];
+            parsed.GetBinaryForm(bytes, 0);
+            uint nameLen = 256, domLen = 256;
+            ushort* nameBuf = stackalloc ushort[256];
+            ushort* domBuf = stackalloc ushort[256];
+            fixed (byte* pSid = bytes)
+            {
+                if (LookupAccountSidW(null, pSid, nameBuf, ref nameLen, domBuf, ref domLen, out int use))
+                    return use == SidTypeUser;
+                if (Marshal.GetLastWin32Error() == 122 && nameLen > 0 && domLen > 0 && nameLen <= 4096 && domLen <= 4096)
+                {
+                    var nArr = new ushort[nameLen];
+                    var dArr = new ushort[domLen];
+                    fixed (ushort* np = nArr)
+                    fixed (ushort* dp = dArr)
+                    {
+                        if (LookupAccountSidW(null, pSid, np, ref nameLen, dp, ref domLen, out use))
+                            return use == SidTypeUser;
+                    }
+                }
+                return false;
+            }
         }
-        finally
+        catch
         {
-            FindClose(h);
+            return false;
         }
     }
 
-    // Only transparent file-backing reparse tags (CompactOS WOF and OneDrive cloud files) are allowed when copying
-    // an executable into Program Files; fails closed on APPEXECLINK (0x8000001B), name surrogates, and unknown tags.
-    internal static bool IsBenignFileReparseTag(uint tag) =>
-        tag == IoReparseTagWof || (tag & IoReparseTagCloudMask) == IoReparseTagCloudBase;
-
-    internal static unsafe AppExecLinkInfo? ReadAppExecLink(string path)
+    // Restricts allowed SIDs to individual local/AD user accounts (RID 500 or >= 1000, excluding domain
+    // group RIDs 512-999) and 4-subauthority Entra ID user SIDs (S-1-12-1-a-b-c-d). When isSidTypeUser is
+    // provided, also verifies LookupAccountSidW reports SidTypeUser (rejecting custom local/AD groups).
+    internal static bool IsAllowedUserSid(string? sid, Func<string, bool>? isSidTypeUser = null)
     {
-        var h = CreateFileW(path, 0, FileShareAll, 0, OpenExisting, FileFlagBackupSemantics | FileFlagOpenReparsePoint, 0);
-        if (h == new nint(-1)) return null;
-        try
-        {
-            byte* buf = stackalloc byte[16384];
-            if (!DeviceIoControl(h, FsctlGetReparsePoint, null, 0, buf, 16384, out uint bytesReturned, 0))
-                return null;
-            return ParseAppExecLinkReparseBuffer(new ReadOnlySpan<byte>(buf, (int)bytesReturned));
-        }
-        finally
-        {
-            CloseHandle(h);
-        }
+        if (!TryNormalizeSid(sid, out var normalized)) return false;
+        bool shapeOk;
+        var m = DomainUserSidRx().Match(normalized);
+        if (m.Success)
+            shapeOk = uint.TryParse(m.Groups[1].Value, out var rid) && (rid == 500 || rid >= 1000);
+        else
+            shapeOk = EntraUserSidRx().IsMatch(normalized);
+        if (!shapeOk) return false;
+        return isSidTypeUser is null || isSidTypeUser(normalized);
     }
 
-    internal static AppExecLinkInfo? ParseAppExecLinkReparseBuffer(ReadOnlySpan<byte> buffer)
-    {
-        // Reparse header: ReparseTag (4) + ReparseDataLength (2) + Reserved (2) + AppExecLink Version (4).
-        if (buffer.Length < 12) return null;
-        uint tag = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(buffer[..4]);
-        if (tag != IoReparseTagAppExecLink) return null;
-        ushort dataLen = System.Buffers.Binary.BinaryPrimitives.ReadUInt16LittleEndian(buffer.Slice(4, 2));
-        if (8 + dataLen > buffer.Length || dataLen < 4) return null;
-        uint version = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(buffer.Slice(8, 4));
-        if (version != 3) return null;
-
-        var payload = buffer.Slice(12, dataLen - 4);
-        if ((payload.Length & 1) != 0) return null;
-        var chars = MemoryMarshal.Cast<byte, char>(payload);
-        int s0End = chars.IndexOf('\0');
-        if (s0End <= 0) return null;
-        var pfn = new string(chars[..s0End]);
-        var rest1 = chars[(s0End + 1)..];
-        int s1End = rest1.IndexOf('\0');
-        if (s1End <= 0) return null;
-        var aumid = new string(rest1[..s1End]);
-        var rest2 = rest1[(s1End + 1)..];
-        int s2End = rest2.IndexOf('\0');
-        if (s2End <= 0) return null;
-        var target = new string(rest2[..s2End]);
-        return new AppExecLinkInfo(pfn, aumid, target);
-    }
-
-    internal static bool MatchesCurrentPackageAlias(AppExecLinkInfo? info, string? packageFamilyName, string processPath) =>
-        info is not null
-        && !string.IsNullOrEmpty(packageFamilyName)
-        && info.PackageFamilyName.Equals(packageFamilyName, StringComparison.OrdinalIgnoreCase)
-        && Path.GetFullPath(info.TargetPath).Equals(Path.GetFullPath(processPath), StringComparison.OrdinalIgnoreCase);
-
-    // Packaged MSIX installs elevate through the package-family-scoped WindowsApps APPEXECLINK alias (falling back to
-    // the shared alias) only after verifying the reparse buffer matches this package family and executable path.
-    internal static string ElevationTarget(
-        bool livePackaged,
-        string processPath,
-        string? packageFamilyName = null,
-        string? localAppData = null,
-        Func<string, AppExecLinkInfo?>? readAppExecLink = null)
-    {
-        if (!livePackaged) return processPath;
-        var pfn = packageFamilyName ?? CurrentPackageFamilyName();
-        var appData = localAppData ?? Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-        if (string.IsNullOrEmpty(pfn) || string.IsNullOrEmpty(appData)) return processPath;
-
-        var reader = readAppExecLink ?? ReadAppExecLink;
-        var scopedAlias = Path.Combine(appData, "Microsoft", "WindowsApps", pfn, "vmlab.exe");
-        if (MatchesCurrentPackageAlias(reader(scopedAlias), pfn, processPath))
-            return scopedAlias;
-
-        var sharedAlias = Path.Combine(appData, "Microsoft", "WindowsApps", "vmlab.exe");
-        if (MatchesCurrentPackageAlias(reader(sharedAlias), pfn, processPath))
-            return sharedAlias;
-
-        return processPath;
-    }
-
-    internal static bool IsWindowsAppsInUserPath(string userPath, string localAppData) =>
-        !string.IsNullOrWhiteSpace(userPath)
-        && !string.IsNullOrWhiteSpace(localAppData)
-        && PathContainsDir(userPath, Path.GetFullPath(Path.Combine(localAppData, "Microsoft", "WindowsApps")), expandEnv: true);
-
-    internal static bool IsUserAliasReady(
-        string processPath,
-        string? packageFamilyName = null,
-        string? localAppData = null,
-        string? userPath = null,
-        Func<string, AppExecLinkInfo?>? readAppExecLink = null)
-    {
-        var pfn = packageFamilyName ?? CurrentPackageFamilyName();
-        var appData = localAppData ?? Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-        if (string.IsNullOrEmpty(pfn) || string.IsNullOrEmpty(appData)) return false;
-        var pathVal = userPath ?? ReadUserPath();
-        if (!IsWindowsAppsInUserPath(pathVal, appData)) return false;
-        var sharedAlias = Path.Combine(appData, "Microsoft", "WindowsApps", "vmlab.exe");
-        return MatchesCurrentPackageAlias((readAppExecLink ?? ReadAppExecLink)(sharedAlias), pfn, processPath);
-    }
-
-    internal static void AssertRealExecutable(string exePath)
-    {
-        if (!File.GetAttributes(exePath).HasFlag(FileAttributes.ReparsePoint)) return;
-        if (TryGetReparseTag(exePath, out var tag) && IsBenignFileReparseTag(tag)) return;
-        throw new InvalidOperationException($"refusing to copy reparse point '{exePath}' as the vmlab service binary");
-    }
-
-    internal static InvalidOperationException FormatElevationError(System.ComponentModel.Win32Exception ex, bool packaged = false, string action = "setup")
-    {
-        if (ex.NativeErrorCode == ErrorCancelled)
-            return new InvalidOperationException($"administrator permission is needed for {action}");
-        if (packaged && ex.NativeErrorCode is ErrorAccessDenied or ErrorCantAccessFile)
-        {
-            return action.Equals("uninstall", StringComparison.OrdinalIgnoreCase)
-                ? new InvalidOperationException(
-                    $"could not start elevated uninstall from the per-user MSIX package (Win32 error {ex.NativeErrorCode}: {ex.Message}). " +
-                    $"Run \"{Paths.Exe}\" uninstall from an Administrator terminal, then remove vmlab from Windows Installed Apps.")
-                : new InvalidOperationException(
-                    $"could not start elevated setup from the per-user MSIX package (Win32 error {ex.NativeErrorCode}: {ex.Message}). " +
-                    "If you elevated with a different administrator account, install the vmlab MSIX package for that account (or provision it with Add-AppxProvisionedPackage), or use install.ps1 / standalone vmlab.exe.");
-        }
-        return new InvalidOperationException($"could not start elevated {action} (Win32 error {ex.NativeErrorCode}): {ex.Message}");
-    }
-
-    internal static string[] BuildInstallElevateArgs(string[] args, string userSid, bool packaged) =>
-        packaged && !args.Contains("--packaged")
-            ? ["setup", .. args, "--user-sid", userSid, "--packaged"]
-            : ["setup", .. args, "--user-sid", userSid];
-
-    // Explicit --user always overrides the implicit --user-sid added when UAC elevates setup.
-    internal static string ResolveTargetSid(
+    internal static string? ResolveMsiTargetSid(
         string? user,
         string? userSid,
+        string? installerSid,
+        bool isUpgrade,
+        bool hasExistingAllowedSids,
+        int? uiLevel,
         Func<string, string> translateAccount,
-        Func<string> getCurrentSid)
+        Func<string?> getActiveConsoleUserSid,
+        Func<string, bool>? isSidTypeUser = null)
     {
-        if (user is not null)
-            return translateAccount(user);
-        if (userSid is not null)
-            return TryNormalizeSid(userSid, out var normalized)
-                ? normalized
-                : throw new ArgumentException($"invalid SID '{userSid}' passed to --user-sid");
-        return getCurrentSid();
+        var checkUserType = isSidTypeUser ?? IsSidTypeUser;
+        if (!string.IsNullOrWhiteSpace(user))
+        {
+            var translated = translateAccount(user);
+            if (!IsAllowedUserSid(translated, checkUserType))
+                throw new ArgumentException($"account '{user}' resolved to '{translated}', which is not an individual user account SID");
+            return translated;
+        }
+        if (!string.IsNullOrWhiteSpace(userSid))
+        {
+            if (!IsAllowedUserSid(userSid, checkUserType))
+                throw new ArgumentException($"invalid SID '{userSid}' passed to --user-sid");
+            TryNormalizeSid(userSid, out var normalized);
+            return normalized;
+        }
+        if (isUpgrade || hasExistingAllowedSids)
+            return null;
+        if (IsAllowedUserSid(installerSid, checkUserType))
+        {
+            TryNormalizeSid(installerSid, out var normInstaller);
+            return normInstaller;
+        }
+        // Fail closed on missing UILevel and Basic UI (/qb = 3): only fall back to the active console user
+        // on fresh full/reduced interactive UI installs (UILevel >= 4).
+        if (uiLevel is null or < 4)
+            return null;
+        var consoleSid = getActiveConsoleUserSid();
+        return IsAllowedUserSid(consoleSid, checkUserType) && TryNormalizeSid(consoleSid, out var normConsole) ? normConsole : null;
     }
 
-    internal static string[] MergeAllowedSids(IEnumerable<string>? existingSids, string targetSid)
+    static string? TryQuerySessionUserSid(uint sessionId)
+    {
+        if (sessionId == 0 || sessionId == WtsInvalidSessionId) return null;
+        if (!WTSQueryUserToken(sessionId, out var token) || token == 0) return null;
+        try
+        {
+            using var id = new WindowsIdentity(token);
+            var sid = id.User?.Value;
+            return IsAllowedUserSid(sid, IsSidTypeUser) ? sid : null;
+        }
+        catch
+        {
+            return null;
+        }
+        finally
+        {
+            CloseHandle(token);
+        }
+    }
+
+    // Resolves the active (unlocked) console session user's SID from LocalSystem without NTAccount.Translate.
+    internal static unsafe string? TryGetActiveInteractiveUserSid()
+    {
+        uint consoleSession = WTSGetActiveConsoleSessionId();
+        if (consoleSession == 0 || consoleSession == WtsInvalidSessionId)
+            return null;
+        if (!WTSEnumerateSessionsW(0, 0, 1, out var pSessions, out uint count) || pSessions == 0)
+            return null;
+        try
+        {
+            var sessions = (WtsSessionInfoW*)pSessions;
+            for (uint i = 0; i < count; i++)
+            {
+                if (sessions[i].SessionId == consoleSession && sessions[i].State == WtsStateActive)
+                    return TryQuerySessionUserSid(consoleSession);
+            }
+            return null;
+        }
+        finally
+        {
+            WTSFreeMemory(pSessions);
+        }
+    }
+
+    internal static string[] MergeAllowedSids(IEnumerable<string>? existingSids, string? targetSid)
     {
         var merged = new List<string>();
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -269,24 +192,6 @@ static partial class Setup
         if (!string.IsNullOrWhiteSpace(targetSid) && seen.Add(targetSid.Trim()))
             merged.Add(targetSid.Trim());
         return merged.ToArray();
-    }
-
-    internal static string AccessEnabledMessage(string sid, string? requestedUser, Func<string, string?>? resolveSidName = null)
-    {
-        string? resolved = null;
-        try { resolved = (resolveSidName ?? TryResolveSidName)(sid); } catch { }
-        var label = !string.IsNullOrWhiteSpace(resolved)
-            ? resolved
-            : !string.IsNullOrWhiteSpace(requestedUser)
-                ? requestedUser
-                : sid;
-        return $"Non-admin access is enabled for {label}.";
-    }
-
-    static string? TryResolveSidName(string sid)
-    {
-        try { return new SecurityIdentifier(sid).Translate(typeof(NTAccount)).Value; }
-        catch { return null; }
     }
 
     internal static bool TryNormalizeSid(string? sid, out string normalized)
@@ -304,83 +209,60 @@ static partial class Setup
         }
     }
 
-    internal static string[] BuildUninstallElevateArgs(string[] args, bool packaged) =>
-        packaged && !args.Contains("--packaged")
-            ? ["uninstall", .. args, "--packaged"]
-            : ["uninstall", .. args];
-
-    // Packaged MSIX installs put 'vmlab.exe' on User PATH via WindowsApps AppExecutionAlias.
-    // On single-user PCs, remove a stale Program Files Machine PATH entry only when the WindowsApps alias is enabled and
-    // on User PATH; otherwise keep Machine PATH and warn so the user never loses their working 'vmlab' command.
-    internal static MachinePathAction ResolveMachinePathAction(bool packaged, bool pathHasProgramDir, bool sharedPc, bool aliasReady = true)
-    {
-        if (!packaged) return MachinePathAction.Add;
-        if (!pathHasProgramDir) return MachinePathAction.None;
-        return !sharedPc && aliasReady ? MachinePathAction.Remove : MachinePathAction.KeepWarnShadowed;
-    }
-
-    internal static string ShadowedMachinePathWarning(bool sharedPc, bool aliasReady) =>
-        sharedPc
-            ? $"Note: {Paths.Program} is in Machine PATH and shadows the per-user MSIX 'vmlab' alias. To update the service after installing a newer vmlab MSIX package, open vmlab from the Start Menu or run: & \"$env:LOCALAPPDATA\\Microsoft\\WindowsApps\\vmlab.exe\" setup (or remove {Paths.Program} from Machine PATH once all users install the vmlab MSIX package)."
-            : $"Note: {Paths.Program} was kept in Machine PATH because the WindowsApps 'vmlab.exe' execution alias is disabled or not on User PATH. To update the service after installing a newer vmlab MSIX package, open vmlab from the Start Menu or re-enable the vmlab execution alias in Windows Settings.";
-
-    internal static string? PackagedSharedUserNote(bool packaged, bool addingUser, bool sharedPc) =>
-        packaged && (addingUser || sharedPc)
-            ? $"Note: The vmlab MSIX package installs per user. Other allowed users should install the vmlab MSIX package (or an admin can provision it machine-wide with Add-AppxProvisionedPackage) or run {Paths.Exe}."
-            : null;
-
-    internal static string UninstallMessage(bool purge, bool packaged)
-    {
-        var baseMsg = purge
-            ? "vmlab removed (including the base image)."
-            : $"vmlab removed. The base image is kept in {Paths.Data} (use --purge to delete it).";
-        return packaged
-            ? baseMsg + Environment.NewLine + "To also remove the 'vmlab' command, uninstall vmlab from Windows Installed Apps."
-            : baseMsg;
-    }
-
     static string SysExe(string name) => Path.Combine(Environment.SystemDirectory, name);
     internal static readonly string PowerShellExe = Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe");
 
-    internal static SetupOptions ParseArgs(string[] a, bool? isArm64 = null)
+    static string? ParseMsiEqualsArg(string arg, string prefix, bool rejectUserDelimiters = false)
     {
-        const string usage = "usage: vmlab setup [--user DOMAIN\\name] [--standby on|off]";
-        string? user = null, userSid = null, standbyOpt = null;
-        bool packaged = false, suppressNextStep = false;
-        for (int i = 0; i < a.Length; i++)
+        if (!arg.StartsWith(prefix, StringComparison.Ordinal))
+            throw new ArgumentException($"expected '{prefix}...' in MSI setup invocation, got '{arg}'");
+        var raw = arg[prefix.Length..];
+        foreach (var ch in raw)
         {
-            switch (a[i])
-            {
-                case "--eval":
-                case "--image":
-                case "--name":
-                case "--provision":
-                case "--force":
-                    var hint = (isArm64 ?? Help.IsArm64())
-                        ? "vmlab image add --source <windows-arm64.iso> (in an Administrator terminal)"
-                        : "vmlab image add --eval   or   vmlab image add --source <windows.iso>";
-                    throw new ArgumentException($"'{a[i]}' is no longer part of 'vmlab setup'. First install with 'vmlab setup', then build images with: {hint}");
-                case "--user":
-                    if (i + 1 >= a.Length || a[i + 1].StartsWith('-')) throw new ArgumentException($"--user needs a user name. {usage}");
-                    user = a[++i]; break;
-                case "--user-sid":
-                    if (i + 1 >= a.Length || a[i + 1].StartsWith('-')) throw new ArgumentException("--user-sid needs a SID");
-                    userSid = a[++i]; break;
-                case "--packaged":
-                    packaged = true; break;
-                case "--no-next-step":
-                    suppressNextStep = true; break;
-                case "--log-pipe":
-                case "--log-pid":
-                    if (i + 1 >= a.Length || a[i + 1].StartsWith('-')) throw new ArgumentException($"{a[i]} needs a value");
-                    i++; break;
-                case "--standby":
-                    if (i + 1 >= a.Length || a[i + 1].StartsWith('-')) throw new ArgumentException("--standby must be 'on' or 'off'");
-                    standbyOpt = a[++i]; break;
-                default:
-                    throw new ArgumentException($"unknown option '{a[i]}'. {usage}");
-            }
+            if (ch == '"' || ch < 0x20)
+                throw new ArgumentException($"invalid character in '{prefix}' MSI property value");
         }
+        var trimmed = raw.Trim();
+        if (trimmed.Length == 0) return null;
+        if (rejectUserDelimiters && (trimmed.StartsWith('-') || trimmed.EndsWith('\\')))
+            throw new ArgumentException($"invalid user name '{trimmed}' in MSI property");
+        return trimmed;
+    }
+
+    internal static MsiOptions ParseMsiArgs(string[] a)
+    {
+        if (a.Length == 0)
+            throw new ArgumentException("missing MSI setup action");
+
+        if (a[0] == "--msi-uninstall")
+        {
+            if (a.Length != 2)
+                throw new ArgumentException($"--msi-uninstall requires 1 property argument, got {a.Length - 1}");
+            var purgeOpt = ParseMsiEqualsArg(a[1], "--purge=");
+            bool purge = purgeOpt?.ToLowerInvariant() switch
+            {
+                null or "0" or "false" => false,
+                "1" or "true" => true,
+                _ => throw new ArgumentException($"invalid --purge value '{purgeOpt}'"),
+            };
+            return new MsiOptions(null, null, null, MsiUninstall: true, Purge: purge);
+        }
+
+        if (a[0] != "--msi-postinstall")
+            throw new ArgumentException($"unknown MSI setup action '{a[0]}'");
+
+        // Exact 8-argument positional schema from packaging/msi/vmlab.wxs prevents quote breakout and flag injection.
+        if (a.Length != 8)
+            throw new ArgumentException($"--msi-postinstall requires 7 property arguments, got {a.Length - 1}");
+
+        var userSid = ParseMsiEqualsArg(a[1], "--user-sid=");
+        var user = ParseMsiEqualsArg(a[2], "--user=", rejectUserDelimiters: true);
+        var standbyOpt = ParseMsiEqualsArg(a[3], "--standby=");
+        var installerSid = ParseMsiEqualsArg(a[4], "--installer-sid=");
+        var isUpgradeOpt = ParseMsiEqualsArg(a[5], "--is-upgrade=");
+        var uiLevelOpt = ParseMsiEqualsArg(a[6], "--ui-level=");
+        var isReinstallOpt = ParseMsiEqualsArg(a[7], "--is-reinstall=");
+
         bool? standbySetting = standbyOpt?.ToLowerInvariant() switch
         {
             null => null,
@@ -388,100 +270,38 @@ static partial class Setup
             "off" or "false" => false,
             _ => throw new ArgumentException("--standby must be 'on' or 'off'"),
         };
-        return new SetupOptions(user, userSid, standbySetting, packaged, suppressNextStep);
+        bool isUpgrade = isUpgradeOpt?.ToLowerInvariant() switch
+        {
+            null or "0" or "false" => false,
+            "1" or "true" => true,
+            _ => throw new ArgumentException($"invalid --is-upgrade value '{isUpgradeOpt}'"),
+        };
+        bool isReinstall = isReinstallOpt?.ToLowerInvariant() switch
+        {
+            null or "0" or "false" => false,
+            "1" or "true" => true,
+            _ => throw new ArgumentException($"invalid --is-reinstall value '{isReinstallOpt}'"),
+        };
+        int? uiLevel = null;
+        if (uiLevelOpt is not null)
+        {
+            if (!int.TryParse(uiLevelOpt, out var parsedUi) || parsedUi < 0)
+                throw new ArgumentException($"invalid --ui-level value '{uiLevelOpt}'");
+            uiLevel = parsedUi;
+        }
+        return new MsiOptions(
+            user, userSid, standbySetting,
+            MsiPostInstall: true,
+            MsiInstallerSid: installerSid,
+            MsiIsUpgrade: isUpgrade,
+            MsiUiLevel: uiLevel,
+            MsiIsReinstall: isReinstall);
     }
 
-    internal static string NextStepMessage(int imageCount, bool isArm64, bool sharedPc = false, bool packaged = false, bool removedOldPath = false, bool aliasReady = true)
+    public static int RunMsiAction(string[] a)
     {
-        if (imageCount > 0)
-            return packaged
-                ? (removedOldPath
-                    ? "Done. Open a new terminal (so the MSIX 'vmlab' command replaces the old PATH entry) and try:  vmlab new"
-                    : aliasReady
-                        ? "Done. 'vmlab' is ready in your terminal — try:  vmlab new"
-                        : "Done. Try:  vmlab new")
-                : "Done. Open a new terminal and try:  vmlab new";
-        if (isArm64)
-            return packaged
-                ? $"""
-                  vmlab service is ready. Open {(removedOldPath ? "a new " : "an ")}Administrator terminal and create your first base image:
-                    vmlab image add --source <windows-arm64.iso>  (Windows 10/11 Arm64 ISO or VHDX)
-                  """
-                : """
-                  vmlab is installed and added to PATH. Open an Administrator terminal and create your first base image:
-                    vmlab image add --source <windows-arm64.iso>  (Windows 10/11 Arm64 ISO or VHDX)
-                  """;
-        if (sharedPc)
-            return packaged
-                ? """
-                  vmlab service is ready. Open an Administrator terminal and create the first base image:
-                    vmlab image add --eval                  (free 90-day Windows 11 Eval, x64)
-                    vmlab image add --source <windows.iso>  (local Windows ISO or VHDX)
-                  """
-                : """
-                  vmlab is installed and added to PATH. Open an Administrator terminal and create the first base image:
-                    vmlab image add --eval                  (free 90-day Windows 11 Eval, x64)
-                    vmlab image add --source <windows.iso>  (local Windows ISO or VHDX)
-                  """;
-        return packaged
-            ? (removedOldPath
-                ? """
-                  vmlab service is ready. Open a new terminal (so the MSIX 'vmlab' command replaces the old PATH entry) and create your first base image:
-                    vmlab image add --eval                  (free 90-day Windows 11 Eval, x64, no admin)
-                    vmlab image add --source <windows.iso>  (local Windows ISO or VHDX, run as admin)
-                  """
-                : aliasReady
-                    ? """
-                      vmlab service is ready ('vmlab' is already on PATH). Create your first base image:
-                        vmlab image add --eval                  (free 90-day Windows 11 Eval, x64, no admin)
-                        vmlab image add --source <windows.iso>  (local Windows ISO or VHDX, run as admin)
-                      """
-                    : """
-                      vmlab service is ready. Create your first base image:
-                        vmlab image add --eval                  (free 90-day Windows 11 Eval, x64, no admin)
-                        vmlab image add --source <windows.iso>  (local Windows ISO or VHDX, run as admin)
-                      """)
-            : """
-              vmlab is installed and added to PATH. Open a new terminal and create your first base image:
-                vmlab image add --eval                  (free 90-day Windows 11 Eval, x64, no admin)
-                vmlab image add --source <windows.iso>  (local Windows ISO or VHDX, run as admin)
-              """;
-    }
-
-    internal const int ExitRebootRequired = 3010;
-
-    internal sealed record ServiceUpgradeOps(
-        string ProgramDir,
-        string ExePath,
-        string ScriptsDir,
-        string ExpectedVersion,
-        bool UpdateExe,
-        bool UpdateScripts,
-        Action<string> StageExe,
-        Action<string> StageScripts,
-        Func<bool> ServiceExists,
-        Func<bool> IsServiceRunning,
-        Func<bool> StopService,
-        Action CreateService,
-        Action StartService,
-        Func<bool> WaitForRunning,
-        Func<string?> PingServiceVersion,
-        Action? DeleteService = null,
-        Action? OnStoppedBeforeSwap = null,
-        Action? OnSwappedBeforeStart = null,
-        Action<string>? SweepBackups = null,
-        Action<string>? Log = null,
-        Action<string, string>? MoveFile = null,
-        Action<string, string>? MoveDirectory = null);
-
-    internal static int EnableHyperV(Func<int> runDism, Action<string> log)
-    {
-        log("Hyper-V isn't enabled. Enabling it now...");
-        var dismCode = runDism();
-        if (!IsDismSuccessExitCode(dismCode))
-            throw new InvalidOperationException($"dism.exe /online /enable-feature /featurename:Microsoft-Hyper-V-All /all /norestart failed ({dismCode})");
-        log("Restart your PC, then run this setup again.");
-        return ExitRebootRequired;
+        var opts = ParseMsiArgs(a);
+        return opts.MsiUninstall ? MsiUninstallCleanup(opts.Purge) : MsiPostInstall(opts);
     }
 
     internal static string? WaitForServicePing(Func<string?> pingOnce, Func<bool> isServiceRunning, TimeSpan timeout, int pollMs = 250)
@@ -509,252 +329,18 @@ static partial class Setup
         foreach (var pat in filePats)
             foreach (var f in Directory.GetFiles(programDir, pat))
                 TryDelete(f);
+        var scriptsDir = Path.Combine(programDir, "scripts");
+        if (includeOldBackups && Directory.Exists(scriptsDir) && !File.GetAttributes(scriptsDir).HasFlag(FileAttributes.ReparsePoint))
+        {
+            foreach (var f in Directory.GetFiles(scriptsDir, "vmlab-ui.exe.*.old"))
+                TryDelete(f);
+        }
         var dirPats = includeOldBackups
             ? new[] { "scripts.*.old", "scripts.*.stage", "scripts.*.failed" }
             : new[] { "scripts.*.stage", "scripts.*.failed" };
         foreach (var pat in dirPats)
             foreach (var d in Directory.GetDirectories(programDir, pat))
                 TryDeleteDir(d);
-    }
-
-    static void RemoveOrMoveAsideFile(string path, string fallbackPath, Action<string, string> moveFile)
-    {
-        if (!File.Exists(path)) return;
-        TryDelete(path);
-        if (!File.Exists(path)) return;
-        moveFile(path, fallbackPath);
-        TryDelete(fallbackPath);
-    }
-
-    static void RemoveOrMoveAsideDir(string path, string fallbackPath, Action<string, string> moveDir)
-    {
-        if (!Directory.Exists(path)) return;
-        if (TryDeleteDir(path) && !Directory.Exists(path)) return;
-        moveDir(path, fallbackPath);
-        TryDeleteDir(fallbackPath);
-    }
-
-    // Stages the new executable and complete script set before stopping the running service, tracks both moved-aside
-    // backups explicitly, verifies the restarted service answers a versioned ping, and rolls back both exe and scripts
-    // + restarts the previous service if publishing, startup, or ping verification fails.
-    internal static void UpgradeService(ServiceUpgradeOps ops)
-    {
-        Directory.CreateDirectory(ops.ProgramDir);
-        // Preserve any *.old recovery backups until the new service passes versioned ping.
-        SweepProgramTemps(ops.ProgramDir, includeOldBackups: false);
-
-        bool serviceExists = ops.ServiceExists();
-        bool serviceWasRunning = serviceExists && ops.IsServiceRunning();
-        bool needsSwap = ops.UpdateExe || ops.UpdateScripts;
-        var moveFile = ops.MoveFile ?? ((src, dst) => File.Move(src, dst));
-        var moveDir = ops.MoveDirectory ?? ((src, dst) => Directory.Move(src, dst));
-        var tag = Guid.NewGuid().ToString("N");
-
-        string? stagedExe = null;
-        string? stagedScripts = null;
-        string? backupExe = null;
-        string? backupScripts = null;
-        bool stoppedService = false;
-        bool hadBackup = false;
-        bool placedNewExe = false;
-        bool placedNewScripts = false;
-        bool createdService = false;
-        bool startedService = false;
-        bool committed = false;
-
-        try
-        {
-            // Stage full binary and script set into admin-only ProgramDir BEFORE touching the running service so
-            // full-disk or I/O failures leave the existing service running uninterrupted.
-            if (ops.UpdateExe)
-            {
-                stagedExe = $"{ops.ExePath}.{tag}.stage";
-                ops.StageExe(stagedExe);
-            }
-            if (ops.UpdateScripts)
-            {
-                stagedScripts = $"{ops.ScriptsDir}.{tag}.stage";
-                ops.StageScripts(stagedScripts);
-            }
-
-            if (needsSwap && serviceExists)
-            {
-                ops.Log?.Invoke("Stopping the vmlab service");
-                if (!ops.StopService())
-                    throw new InvalidOperationException("the vmlab service didn't stop, so nothing was changed. Try again in a minute.");
-                stoppedService = true;
-            }
-
-            try
-            {
-                if (stoppedService) ops.OnStoppedBeforeSwap?.Invoke();
-
-                if (needsSwap)
-                {
-                    if (ops.UpdateExe) ops.Log?.Invoke($"Installing to {ops.ProgramDir}");
-                    if (stagedExe is not null)
-                    {
-                        // vmlab.exe may still be running (an agent's 'vmlab mcp', for example). A running exe can't be
-                        // overwritten but can be renamed, so move it aside and delete it only after the new service passes ping.
-                        if (File.Exists(ops.ExePath))
-                        {
-                            var bExe = $"{ops.ExePath}.{tag}.old";
-                            moveFile(ops.ExePath, bExe);
-                            backupExe = bExe;
-                            hadBackup = true;
-                        }
-                        moveFile(stagedExe, ops.ExePath);
-                        stagedExe = null;
-                        placedNewExe = true;
-                    }
-                    if (stagedScripts is not null)
-                    {
-                        if (Directory.Exists(ops.ScriptsDir))
-                        {
-                            var bScripts = $"{ops.ScriptsDir}.{tag}.old";
-                            moveDir(ops.ScriptsDir, bScripts);
-                            backupScripts = bScripts;
-                            hadBackup = true;
-                        }
-                        moveDir(stagedScripts, ops.ScriptsDir);
-                        stagedScripts = null;
-                        placedNewScripts = true;
-                    }
-                    ops.OnSwappedBeforeStart?.Invoke();
-                }
-
-                if (!ops.ServiceExists() && File.Exists(ops.ExePath))
-                {
-                    ops.CreateService();
-                    serviceExists = true;
-                    createdService = true;
-                }
-
-                bool mustStart = stoppedService || !ops.IsServiceRunning();
-                if (serviceExists && mustStart)
-                {
-                    ops.Log?.Invoke("Starting the vmlab service");
-                    ops.StartService();
-                    startedService = true;
-                    if (!ops.WaitForRunning())
-                        throw new InvalidOperationException("the vmlab service didn't start. See C:\\ProgramData\\vmlab\\logs\\service.log");
-                }
-
-                // Always verify the running service answers a versioned ping (including no-swap retries).
-                if (serviceExists)
-                {
-                    var ver = ops.PingServiceVersion();
-                    if (string.IsNullOrEmpty(ver))
-                        throw new InvalidOperationException("the vmlab service did not respond to ping after starting. See C:\\ProgramData\\vmlab\\logs\\service.log");
-                    if (!string.Equals(ver, ops.ExpectedVersion, StringComparison.Ordinal))
-                        throw new InvalidOperationException($"the vmlab service responded with version '{ver}' instead of expected '{ops.ExpectedVersion}'.");
-                }
-
-                // Versioned ping passed: commit point reached. Do not roll back on post-commit cleanup errors.
-                committed = true;
-            }
-            catch (Exception ex) when (hadBackup || stoppedService || placedNewExe || placedNewScripts || createdService || startedService)
-            {
-                bool canRestorePrevious = hadBackup || (stoppedService && serviceWasRunning);
-                bool restoredPreviousService = false;
-                var rollbackErrors = new List<string>();
-                try
-                {
-                    if (ops.ServiceExists() && (startedService || ops.IsServiceRunning()))
-                    {
-                        if (!ops.StopService())
-                            rollbackErrors.Add("could not stop failed service before rollback");
-                    }
-                }
-                catch (Exception re) { rollbackErrors.Add($"stopping failed service: {re.Message}"); }
-
-                // Only restore or remove live files once the failed service is confirmed stopped (avoids mutating
-                // exe/scripts underneath a still-running service and preserves *.old recovery backups).
-                if (rollbackErrors.Count == 0)
-                {
-                    if (backupExe is not null)
-                    {
-                        try
-                        {
-                            RemoveOrMoveAsideFile(ops.ExePath, $"{ops.ExePath}.{tag}.failed", moveFile);
-                            moveFile(backupExe, ops.ExePath);
-                            backupExe = null;
-                        }
-                        catch (Exception re) { rollbackErrors.Add($"restoring vmlab.exe: {re.Message}"); }
-                    }
-                    else if (placedNewExe)
-                    {
-                        try { RemoveOrMoveAsideFile(ops.ExePath, $"{ops.ExePath}.{tag}.failed", moveFile); }
-                        catch (Exception re) { rollbackErrors.Add($"cleaning failed vmlab.exe: {re.Message}"); }
-                    }
-
-                    if (backupScripts is not null)
-                    {
-                        try
-                        {
-                            RemoveOrMoveAsideDir(ops.ScriptsDir, $"{ops.ScriptsDir}.{tag}.failed", moveDir);
-                            moveDir(backupScripts, ops.ScriptsDir);
-                            backupScripts = null;
-                        }
-                        catch (Exception re) { rollbackErrors.Add($"restoring scripts: {re.Message}"); }
-                    }
-                    else if (placedNewScripts)
-                    {
-                        try { RemoveOrMoveAsideDir(ops.ScriptsDir, $"{ops.ScriptsDir}.{tag}.failed", moveDir); }
-                        catch (Exception re) { rollbackErrors.Add($"cleaning failed scripts: {re.Message}"); }
-                    }
-
-                    if (createdService && !hadBackup)
-                    {
-                        try { ops.DeleteService?.Invoke(); }
-                        catch (Exception re) { rollbackErrors.Add($"removing failed service: {re.Message}"); }
-                    }
-
-                    // Never start the service if stopping or restoring exe/scripts failed (avoids running mixed versions).
-                    if (canRestorePrevious && rollbackErrors.Count == 0 && ops.ServiceExists() && File.Exists(ops.ExePath))
-                    {
-                        try
-                        {
-                            ops.Log?.Invoke("Restoring previous vmlab service");
-                            ops.StartService();
-                            if (!ops.WaitForRunning())
-                                rollbackErrors.Add("previous vmlab service did not reach RUNNING");
-                            else if (string.IsNullOrEmpty(ops.PingServiceVersion()))
-                                rollbackErrors.Add("previous vmlab service did not respond to ping");
-                            else
-                                restoredPreviousService = true;
-                        }
-                        catch (Exception re) { rollbackErrors.Add($"restarting previous service: {re.Message}"); }
-                    }
-                }
-
-                if (rollbackErrors.Count > 0)
-                    throw new InvalidOperationException($"{ex.Message} ({(canRestorePrevious ? "rollback" : "cleanup")} also failed: {string.Join("; ", rollbackErrors)})", ex);
-                if (restoredPreviousService)
-                    throw new InvalidOperationException($"{ex.Message} Restored the previous vmlab service.", ex);
-                throw;
-            }
-
-            if (committed)
-            {
-                try
-                {
-                    if (backupExe is not null) TryDelete(backupExe);
-                    if (backupScripts is not null) TryDeleteDir(backupScripts);
-                    if (ops.SweepBackups is not null) ops.SweepBackups(ops.ProgramDir);
-                    else SweepProgramTemps(ops.ProgramDir, includeOldBackups: true);
-                }
-                catch (Exception ce)
-                {
-                    ops.Log?.Invoke($"Warning: post-upgrade backup cleanup failed ({ce.Message})");
-                }
-            }
-        }
-        finally
-        {
-            if (stagedExe is not null) TryDelete(stagedExe);
-            if (stagedScripts is not null) TryDeleteDir(stagedScripts);
-        }
     }
 
     static bool IsServiceRunning(string name) => Client.ServicePid(name) != 0;
@@ -765,290 +351,552 @@ static partial class Setup
         return resp["version"]?.GetValue<string>();
     }
 
-    internal static unsafe string CurrentProcessImagePath()
-    {
-        uint len = 32768;
-        var buf = new ushort[len];
-        fixed (ushort* p = buf)
-        {
-            if (QueryFullProcessImageNameW(GetCurrentProcess(), 0, p, &len) && len > 0)
-                return new string((char*)p, 0, (int)len);
-        }
-        throw new InvalidOperationException($"could not resolve current executable path (Win32 error {Marshal.GetLastWin32Error()})");
-    }
+    internal const string LegacyMsixCleanupScript =
+        "Get-AppxPackage -AllUsers -Name 'nmetulev.vmlab' -ErrorAction SilentlyContinue | Remove-AppxPackage -AllUsers -ErrorAction SilentlyContinue; " +
+        "Get-AppxProvisionedPackage -Online -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName -eq 'nmetulev.vmlab' } | Remove-AppxProvisionedPackage -Online -ErrorAction SilentlyContinue";
 
-    static unsafe string FinalNtPath(SafeFileHandle handle)
+    static void TryRemoveLegacyMsix(Action<string>? log = null)
     {
-        uint len = 32768;
-        var buf = new ushort[len];
-        fixed (ushort* p = buf)
-        {
-            uint ret = GetFinalPathNameByHandleW(handle, p, len, VolumeNameNt);
-            if (ret == 0 || ret >= len)
-                throw new InvalidOperationException($"could not verify pinned executable path (Win32 error {Marshal.GetLastWin32Error()})");
-            return new string((char*)p, 0, (int)ret);
-        }
-    }
-
-    static unsafe string CurrentMappedImageNtPath()
-    {
-        var mod = GetModuleHandleW(null);
-        if (mod == 0)
-            throw new InvalidOperationException($"could not resolve running module handle (Win32 error {Marshal.GetLastWin32Error()})");
-        uint len = 32768;
-        var buf = new ushort[len];
-        fixed (ushort* p = buf)
-        {
-            uint ret = K32GetMappedFileNameW(GetCurrentProcess(), mod, p, len);
-            if (ret == 0 || ret >= len)
-                throw new InvalidOperationException($"could not resolve running image NT path (Win32 error {Marshal.GetLastWin32Error()})");
-            return new string((char*)p, 0, (int)ret);
-        }
-    }
-
-    // Opens the executable without following reparse points, checks attributes directly on the open handle (closing
-    // check-then-open symlink races), holds FILE_SHARE_READ only (blocking write/delete/rename), and optionally
-    // verifies the open handle's final NT path matches the running process's live mapped image.
-    internal static unsafe FileStream OpenPinnedExecutable(string exePath, bool verifyMappedImage = false)
-    {
-        var rawHandle = CreateFileW(exePath, GenericRead, FileShareRead, 0, OpenExisting, FileFlagOpenReparsePoint, 0);
-        if (rawHandle == new nint(-1))
-            throw new IOException($"could not open executable '{exePath}' (Win32 error {Marshal.GetLastWin32Error()})");
-        var handle = new SafeFileHandle(rawHandle, ownsHandle: true);
-        FileStream? fs = null;
         try
         {
-            FileAttributeTagInfo tagInfo;
-            if (!GetFileInformationByHandleEx(handle, FileAttributeTagInfoClass, &tagInfo, (uint)sizeof(FileAttributeTagInfo)))
-                throw new IOException($"could not inspect attributes of '{exePath}' (Win32 error {Marshal.GetLastWin32Error()})");
-
-            if ((tagInfo.FileAttributes & (uint)FileAttributes.ReparsePoint) != 0)
-            {
-                if (!IsBenignFileReparseTag(tagInfo.ReparseTag))
-                    throw new InvalidOperationException($"refusing to copy reparse point '{exePath}' as the vmlab service binary");
-                // Transparent backing reparse points (CompactOS WOF / OneDrive) must be opened without
-                // FILE_FLAG_OPEN_REPARSE_POINT so reads transparently hydrate/decompress the file bytes.
-                handle.Dispose();
-                var backed = CreateFileW(exePath, GenericRead, FileShareRead, 0, OpenExisting, 0, 0);
-                if (backed == new nint(-1))
-                    throw new IOException($"could not open backed executable '{exePath}' (Win32 error {Marshal.GetLastWin32Error()})");
-                handle = new SafeFileHandle(backed, ownsHandle: true);
-            }
-
-            if (verifyMappedImage)
-            {
-                var openedNtPath = FinalNtPath(handle);
-                var mappedNtPath = CurrentMappedImageNtPath();
-                if (!openedNtPath.Equals(mappedNtPath, StringComparison.OrdinalIgnoreCase))
-                    throw new InvalidOperationException($"refusing to copy '{exePath}': executable on disk no longer matches the running vmlab image");
-            }
-
-            fs = new FileStream(handle, FileAccess.Read);
-            return fs;
+            RunPsWithEnv(LegacyMsixCleanupScript, []);
         }
-        catch
+        catch (Exception ex)
         {
-            if (fs is not null) fs.Dispose();
-            else handle.Dispose();
+            log?.Invoke($"Legacy MSIX cleanup skipped: {ex.Message}");
+        }
+    }
+
+    internal static bool IsWindowsHome(Func<string?>? readEditionId = null)
+    {
+        var edition = readEditionId is not null
+            ? readEditionId()
+            : (string?)Registry.GetValue(@"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion", "EditionID", null);
+        return (edition ?? "").StartsWith("Core", StringComparison.OrdinalIgnoreCase);
+    }
+
+    internal static (bool HypervisorPresent, bool DefaultSwitchPresent) ProbeHyperVHost(Func<string>? runProbe = null)
+    {
+        var host = (runProbe ?? (() => RunOut(
+            PowerShellExe,
+            "-NoProfile -Command \"'{0} {1}' -f (Get-CimInstance Win32_ComputerSystem).HypervisorPresent, [bool](Get-VMSwitch -Name 'Default Switch' -ErrorAction SilentlyContinue)\"")))().Trim();
+        var parts = host.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        bool hypervisor = parts.Length >= 1 && parts[0].Equals("True", StringComparison.OrdinalIgnoreCase);
+        bool defaultSwitch = parts.Length >= 2 && parts[1].Equals("True", StringComparison.OrdinalIgnoreCase);
+        return (hypervisor, defaultSwitch);
+    }
+
+    static void NotifyRunningService(string? expectedSid, bool reconcileStandby, Action<string> log)
+    {
+        if (!string.IsNullOrWhiteSpace(expectedSid))
+        {
+            try
+            {
+                Client.Check(Client.Call(new System.Text.Json.Nodes.JsonObject
+                {
+                    ["verb"] = "refresh-access", ["expectedSid"] = expectedSid,
+                }, 10).GetAwaiter().GetResult());
+            }
+            catch (Exception ex)
+            {
+                log($"refresh-access warning: {ex.Message}");
+            }
+        }
+        if (reconcileStandby)
+        {
+            try { Client.Check(Client.Call(new System.Text.Json.Nodes.JsonObject { ["verb"] = "standby-reconcile" }, 15).GetAwaiter().GetResult()); }
+            catch (Exception ex) { log($"Warning: couldn't notify the running service to reconcile standby ({ex.Message})"); }
+        }
+    }
+
+    internal static void AppendMsiLog(string message, string? dataDir = null)
+    {
+        try
+        {
+            var logsDir = Path.Combine(dataDir ?? Paths.Data, "logs");
+            if (!Directory.Exists(logsDir) || File.GetAttributes(logsDir).HasFlag(FileAttributes.ReparsePoint))
+                return;
+            var logFile = Path.Combine(logsDir, "msi-setup.log");
+            if (File.Exists(logFile) && File.GetAttributes(logFile).HasFlag(FileAttributes.ReparsePoint))
+                return;
+            File.AppendAllText(logFile, $"{DateTimeOffset.Now:yyyy-MM-dd HH:mm:ss} {message}{Environment.NewLine}");
+        }
+        catch { }
+    }
+
+    static string? SnapshotConfigFile(string configFile) =>
+        File.Exists(configFile) ? File.ReadAllText(configFile) : null;
+
+    static void RestoreConfigFile(string configFile, string? priorJson)
+    {
+        if (priorJson is null)
+        {
+            TryDelete(configFile);
+            return;
+        }
+        var tmp = $"{configFile}.{Guid.NewGuid():N}.restore";
+        try
+        {
+            File.WriteAllText(tmp, priorJson, new UTF8Encoding(false));
+            File.Move(tmp, configFile, overwrite: true);
+        }
+        finally { TryDelete(tmp); }
+    }
+
+    internal sealed record MsiPostInstallOps(
+        Func<bool> IsAdmin,
+        Func<IDisposable> AcquireSetupMutex,
+        Action AssertDataDirTrusted,
+        Func<bool> IsWindowsHome,
+        Func<string[]> LoadExistingAllowedSids,
+        Func<string, string> TranslateAccount,
+        Func<string, bool> IsSidTypeUser,
+        Func<string?> GetActiveConsoleUserSid,
+        Func<string, bool> ServiceExists,
+        Action RepairInterruptedResets,
+        Action<string[]> SecureData,
+        Func<string?> SnapshotConfig,
+        Action<string?> RestoreConfig,
+        Action SweepTemps,
+        Func<string?, bool?, bool> UpdateConfig,
+        Action DeduplicateMachinePath,
+        Action<Action<string>> RemoveLegacyMsix,
+        Action ConfigureServiceFailureActions,
+        Func<int> EnableHyperVFeature,
+        Func<(bool HypervisorPresent, bool DefaultSwitchPresent)> ProbeHyperVHost,
+        Action RemoveStandbyVms,
+        Func<bool> IsServiceRunning,
+        Action StartService,
+        Action StopService,
+        Func<bool> WaitForRunning,
+        Func<string?> PingServiceVersion,
+        Action<string?, bool, Action<string>> NotifyRunningService,
+        Action<string> Log,
+        string ExpectedVersion);
+
+    internal static int MsiPostInstall(MsiOptions opts, MsiPostInstallOps? customOps = null)
+    {
+        var ops = customOps ?? new MsiPostInstallOps(
+            IsAdmin: IsAdmin,
+            AcquireSetupMutex: () => OneAtATime(),
+            AssertDataDirTrusted: () => AssertDataDirTrusted(),
+            IsWindowsHome: () => IsWindowsHome(),
+            LoadExistingAllowedSids: () =>
+            {
+                try { return Config.Load().AllowedSids.ToArray(); }
+                catch { return []; }
+            },
+            TranslateAccount: account => new NTAccount(account).Translate(typeof(SecurityIdentifier)).Value,
+            IsSidTypeUser: IsSidTypeUser,
+            GetActiveConsoleUserSid: TryGetActiveInteractiveUserSid,
+            ServiceExists: ServiceExists,
+            RepairInterruptedResets: () => RepairInterruptedResets(failIfUnresolved: false),
+            SecureData: sids => SecureData(sids),
+            SnapshotConfig: () => SnapshotConfigFile(Paths.ConfigFile),
+            RestoreConfig: prior => RestoreConfigFile(Paths.ConfigFile, prior),
+            SweepTemps: () =>
+            {
+                SweepOrphanSetupTemps(setupMutexName: "");
+                SweepOrphanImageTemps(setupMutexName: "");
+                // Leave *.[ProductCode].old backups intact until MSI's Execute="commit" action runs
+                // so a late rollback can still restore prior binaries.
+                SweepProgramTemps(Paths.Program, includeOldBackups: false);
+            },
+            UpdateConfig: (sid, standby) =>
+            {
+                var cfg = Config.Update(c =>
+                {
+                    if (sid is not null && !c.AllowedSids.Contains(sid))
+                        c.AllowedSids.Add(sid);
+                    if (standby.HasValue)
+                        c.Standby = standby.Value;
+                });
+                return cfg.EffectiveStandby;
+            },
+            DeduplicateMachinePath: () => EditPath(p => StripLegacyNonSlashProgramPath(p, Paths.Program)),
+            RemoveLegacyMsix: TryRemoveLegacyMsix,
+            ConfigureServiceFailureActions: () =>
+            {
+                if (ServiceExists("vmlab"))
+                    Run(SysExe("sc.exe"), "failure vmlab reset= 86400 actions= restart/5000/restart/5000/restart/30000", check: false);
+            },
+            EnableHyperVFeature: () => Run(SysExe("dism.exe"), "/online /enable-feature /featurename:Microsoft-Hyper-V-All /all /norestart", check: false),
+            ProbeHyperVHost: () => ProbeHyperVHost(),
+            RemoveStandbyVms: RemoveStandbyVms,
+            IsServiceRunning: () => IsServiceRunning("vmlab"),
+            StartService: () => Run(SysExe("sc.exe"), "start vmlab", check: false),
+            StopService: () =>
+            {
+                if (ServiceExists("vmlab"))
+                {
+                    Run(SysExe("sc.exe"), "stop vmlab", check: false);
+                    WaitFor("STOPPED");
+                }
+            },
+            WaitForRunning: () => WaitFor("RUNNING"),
+            PingServiceVersion: () => WaitForServicePing(PingServiceOnce, () => IsServiceRunning("vmlab"), TimeSpan.FromSeconds(15)),
+            NotifyRunningService: NotifyRunningService,
+            Log: msg => { Say(msg); AppendMsiLog(msg); },
+            ExpectedVersion: Program.Version);
+
+        if (!ops.IsAdmin())
+            throw new InvalidOperationException("administrator permission is needed for MSI setup");
+        using var one = ops.AcquireSetupMutex();
+
+        // Validate C:\ProgramData\vmlab ownership and absence of links before reading/writing config or logs.
+        ops.AssertDataDirTrusted();
+
+        bool canLog = false;
+        bool configMutated = false;
+        bool serviceStartAttempted = false;
+        string? priorConfig = null;
+        try
+        {
+            if (ops.IsWindowsHome())
+                throw new InvalidOperationException("Windows Home doesn't include Hyper-V. vmlab needs Windows 10 or 11 Pro, Enterprise or Education.");
+
+            var existingSids = ops.LoadExistingAllowedSids();
+            // Ignore user and standby mutation properties during maintenance repair (REINSTALL) so msiexec /fa
+            // cannot alter AllowedSids or standby on hosts without repair-UAC hardening.
+            var effectiveUser = opts.MsiIsReinstall ? null : opts.User;
+            var effectiveUserSid = opts.MsiIsReinstall ? null : opts.UserSid;
+            var effectiveInstallerSid = opts.MsiIsReinstall ? null : opts.MsiInstallerSid;
+            var effectiveStandbyOpt = opts.MsiIsReinstall ? null : opts.Standby;
+            var targetSid = ResolveMsiTargetSid(
+                effectiveUser,
+                effectiveUserSid,
+                effectiveInstallerSid,
+                opts.MsiIsUpgrade || opts.MsiIsReinstall,
+                hasExistingAllowedSids: existingSids.Length > 0,
+                opts.MsiUiLevel,
+                ops.TranslateAccount,
+                ops.GetActiveConsoleUserSid,
+                ops.IsSidTypeUser);
+
+            bool hasVmms = ops.ServiceExists("vmms");
+
+            // Probe Hyper-V host readiness BEFORE mutating config.json, removing legacy MSIX, or sweeping temps
+            // so any failed install rolls back cleanly without damaging the prior installation.
+            if (hasVmms)
+            {
+                var (hypervisorPresent, defaultSwitchPresent) = ops.ProbeHyperVHost();
+                if (!hypervisorPresent)
+                    throw new InvalidOperationException("Hyper-V is installed but not running. Restart the PC; if that doesn't help, turn on virtualization in the PC's BIOS/UEFI settings.");
+                if (!defaultSwitchPresent)
+                    throw new InvalidOperationException("Hyper-V's 'Default Switch' is missing. vmlab needs it for the VMs' internet; Windows 10/11 creates it (Windows Server doesn't).");
+                try { ops.RepairInterruptedResets(); }
+                catch { }
+            }
+
+            ops.SecureData(MergeAllowedSids(existingSids, targetSid));
+            canLog = true;
+
+            ops.Log($"MSI post-install starting (v{ops.ExpectedVersion}, targetSid={targetSid ?? "(none)"}, upgrade={opts.MsiIsUpgrade}, reinstall={opts.MsiIsReinstall})");
+
+            priorConfig = ops.SnapshotConfig();
+            bool effectiveStandby = ops.UpdateConfig(targetSid, effectiveStandbyOpt);
+            configMutated = true;
+
+            ops.ConfigureServiceFailureActions();
+
+            if (!hasVmms)
+            {
+                ops.Log("Hyper-V (vmms) is not enabled. Enabling Microsoft-Hyper-V-All...");
+                var dismCode = ops.EnableHyperVFeature();
+                if (!IsDismSuccessExitCode(dismCode))
+                    throw new InvalidOperationException($"dism.exe /online /enable-feature /featurename:Microsoft-Hyper-V-All /all /norestart failed ({dismCode})");
+                try { ops.DeduplicateMachinePath(); }
+                catch (Exception ex) { ops.Log($"PATH deduplication warning: {ex.Message}"); }
+                ops.RemoveLegacyMsix(ops.Log);
+                ops.SweepTemps();
+                ops.Log($"dism.exe exited with code {dismCode}. Restart the PC to finish enabling Hyper-V.");
+                return 0;
+            }
+
+            try { ops.RemoveStandbyVms(); }
+            catch (Exception ex) { ops.Log($"Standby VM cleanup skipped: {ex.Message}"); }
+
+            if (!ops.ServiceExists("vmlab"))
+                throw new InvalidOperationException("the vmlab service was not registered by the installer.");
+
+            if (!ops.IsServiceRunning())
+            {
+                serviceStartAttempted = true;
+                ops.StartService();
+                if (!ops.WaitForRunning())
+                    throw new InvalidOperationException("the vmlab service didn't start. See C:\\ProgramData\\vmlab\\logs\\service.log");
+            }
+            var ver = ops.PingServiceVersion();
+            if (string.IsNullOrEmpty(ver))
+                throw new InvalidOperationException("the vmlab service did not respond to ping after starting. See C:\\ProgramData\\vmlab\\logs\\service.log");
+            if (!string.Equals(ver, ops.ExpectedVersion, StringComparison.Ordinal))
+                throw new InvalidOperationException($"the vmlab service responded with version '{ver}' instead of expected '{ops.ExpectedVersion}'.");
+
+            // Commit point reached: service is running and verified. Now perform post-verification cleanup.
+            ops.NotifyRunningService(targetSid, effectiveStandbyOpt.HasValue || !effectiveStandby, ops.Log);
+            try { ops.DeduplicateMachinePath(); }
+            catch (Exception ex) { ops.Log($"PATH deduplication warning: {ex.Message}"); }
+            ops.RemoveLegacyMsix(ops.Log);
+            ops.SweepTemps();
+            ops.Log($"vmlab service v{ver} is running.");
+            return 0;
+        }
+        catch (Exception ex)
+        {
+            if (serviceStartAttempted)
+            {
+                // Release the file lock on vmlab.exe before MSI rollback restores prior binaries.
+                try { ops.StopService(); } catch { }
+            }
+            if (configMutated)
+            {
+                try { ops.RestoreConfig(priorConfig); } catch { }
+            }
+            if (canLog) ops.Log($"ERROR: {ex.Message}");
             throw;
         }
     }
 
-    internal static void CopyStreamToFile(Stream src, string dst)
-    {
-        src.Position = 0;
-        using var fs = new FileStream(dst, FileMode.Create, FileAccess.Write, FileShare.None);
-        src.CopyTo(fs);
-    }
+    internal sealed record MsiUninstallOps(
+        Func<bool> IsAdmin,
+        Func<IDisposable?> TryAcquireSetupMutex,
+        Func<bool> DataDirExists,
+        Action AssertDataDirTrusted,
+        Func<string, bool> ServiceExists,
+        Action RepairInterruptedResetsFailClosed,
+        Action RemoveUserVms,
+        Action RemoveStandbyVms,
+        Action RemoveCreatingVms,
+        Action RunUninstallBuildCleanup,
+        Func<(Guid Id, string Name)[]> ListUserVms,
+        Func<HashSet<string>> ListAttachedVhdxPaths,
+        Action<HashSet<string>> DeleteUnattachedCloneFiles,
+        Action<HashSet<string>> PurgeDataDirPreservingAttached,
+        Action SweepOrphanTemps,
+        Action ClearEvalCache,
+        Action CleanTmpAndLogsContents,
+        Action SweepProgramTemps);
 
-    // Refuse to replace a newer machine-wide service when an older CLI runs setup (for example from a shared-PC
-    // access-denied prompt, a stopped-service repair prompt, or an older binary still on disk).
-    internal static void AssertNotDowngradingService(string? runningVersion, string cliVersion, string? processPath = null)
+    internal static void CleanDirectoryContentsNoFollow(string dir)
     {
-        if (string.IsNullOrWhiteSpace(runningVersion))
+        if (!Directory.Exists(dir) || File.GetAttributes(dir).HasFlag(FileAttributes.ReparsePoint))
             return;
-        if (Errors.CompareVersions(cliVersion, runningVersion) < 0)
-            throw new InvalidOperationException(
-                $"refusing to downgrade the vmlab service: {Errors.ServiceVersionMismatch(runningVersion, cliVersion, processPath)} Run 'vmlab setup' from the newer installation.");
+        foreach (var entry in new DirectoryInfo(dir).EnumerateFileSystemInfos())
+        {
+            if (entry is DirectoryInfo sub) TryDeleteDir(sub.FullName);
+            else TryDelete(entry.FullName);
+        }
     }
 
-    internal static string? ResolveInstalledServiceVersion(
-        Func<bool> isServiceRunning,
-        Func<string?> tryPingVersion,
-        Func<bool> installedExeExists,
-        Func<string?> readInstalledExeVersion)
+    internal const string ListAttachedVhdxScript =
+        "$seen = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase); " +
+        "foreach ($v in @(Get-VM -EA Stop)) { " +
+        "  $seeds = @(); " +
+        "  foreach ($d in @(Get-VMHardDiskDrive -VM $v -EA Stop)) { if ($d.Path) { $seeds += $d.Path } }; " +
+        "  foreach ($s in @(Get-VMSnapshot -VM $v -EA Stop)) { " +
+        "    foreach ($d in @(Get-VMHardDiskDrive -VMSnapshot $s -EA Stop)) { if ($d.Path) { $seeds += $d.Path } } " +
+        "  }; " +
+        "  foreach ($seed in $seeds) { " +
+        "    $c = $seed; " +
+        "    for ($i = 0; $i -lt 64 -and $c; $i++) { " +
+        "      $cf = [IO.Path]::GetFullPath($c); " +
+        "      if (-not $seen.Add($cf)) { $c = $null; break }; " +
+        "      $c = (Get-VHD -Path $cf -EA Stop).ParentPath " +
+        "    }; " +
+        "    if ($c -and -not $seen.Contains([IO.Path]::GetFullPath($c))) { throw 'VHD parent chain exceeded 64 hops' } " +
+        "  } " +
+        "}; " +
+        "$seen";
+
+    internal static HashSet<string> ListAttachedHyperVVhdxPaths()
     {
-        if (isServiceRunning())
+        var raw = RunPsWithEnv(ListAttachedVhdxScript, []);
+        var set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var line in raw.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
         {
-            try
+            set.Add(Path.GetFullPath(line));
+        }
+        return set;
+    }
+
+    internal static void DeleteUnattachedFilesInDir(string dir, HashSet<string> attachedPaths)
+    {
+        if (!Directory.Exists(dir) || File.GetAttributes(dir).HasFlag(FileAttributes.ReparsePoint))
+            return;
+        foreach (var f in Directory.GetFiles(dir))
+        {
+            var full = Path.GetFullPath(f);
+            if (attachedPaths.Contains(full)) continue;
+            TryDelete(full);
+        }
+    }
+
+    // Recursively removes a trusted data directory while skipping any .vhdx still attached to a Hyper-V VM.
+    internal static bool PurgeDirectoryPreservingAttached(string dir, HashSet<string> attachedPaths)
+    {
+        if (!Directory.Exists(dir)) return true;
+        if (File.GetAttributes(dir).HasFlag(FileAttributes.ReparsePoint)) return false;
+        bool keptAny = false;
+        foreach (var entry in new DirectoryInfo(dir).EnumerateFileSystemInfos())
+        {
+            bool isReparse = entry.Attributes.HasFlag(FileAttributes.ReparsePoint);
+            if (entry is DirectoryInfo sub)
             {
-                var liveVer = tryPingVersion();
-                if (!string.IsNullOrWhiteSpace(liveVer))
-                    return liveVer;
+                if (isReparse)
+                {
+                    keptAny = true;
+                    continue;
+                }
+                if (!PurgeDirectoryPreservingAttached(sub.FullName, attachedPaths))
+                    keptAny = true;
             }
-            catch { }
-        }
-        if (installedExeExists())
-        {
-            try
+            else
             {
-                var fileVer = readInstalledExeVersion();
-                if (!string.IsNullOrWhiteSpace(fileVer))
-                    return fileVer;
+                var full = Path.GetFullPath(entry.FullName);
+                if (attachedPaths.Contains(full))
+                {
+                    keptAny = true;
+                    continue;
+                }
+                try
+                {
+                    if (!isReparse) entry.Attributes = FileAttributes.Normal;
+                    File.Delete(full);
+                }
+                catch { keptAny = true; }
             }
-            catch { }
         }
-        return null;
+        if (!keptAny)
+        {
+            try { Directory.Delete(dir, recursive: false); }
+            catch { keptAny = true; }
+        }
+        return !keptAny;
     }
 
-    static string? TryReadInstalledExeVersion(string exePath)
+    internal static int MsiUninstallCleanup(bool purge = false, MsiUninstallOps? customOps = null)
     {
-        AssertRealExecutable(exePath);
-        return FileVersionInfo.GetVersionInfo(exePath).ProductVersion;
-    }
-
-    public static int Install(string[] a)
-    {
-        var opts = ParseArgs(a);
-        string? user = opts.User, userSid = opts.UserSid;
-        bool? standbySetting = opts.Standby;
-        bool livePackaged = IsPackaged();
-        bool packaged = opts.Packaged || livePackaged;
-        if (!IsAdmin())
-            return Elevate(BuildInstallElevateArgs(a, WindowsIdentity.GetCurrent().User!.Value, packaged), livePackaged);
-        using var one = OneAtATime();
-
-        // Resolve and pin our own executable immediately at elevated entry (read-only, no write/delete/rename share,
-        // verified against the live mapped image) so standalone runs from user-writable folders cannot be swapped.
-        var self = CurrentProcessImagePath();
-        using var selfStream = OpenPinnedExecutable(self, verifyMappedImage: true);
-
-        // Check both the live service ping and on-disk installed binary version so an older CLI can never downgrade a
-        // newer machine-wide installation, even when the service is stopped or temporarily unresponsive.
-        var existingVersion = ResolveInstalledServiceVersion(
-            isServiceRunning: () => ServiceExists("vmlab") && IsServiceRunning("vmlab"),
-            tryPingVersion: () =>
+        var ops = customOps ?? new MsiUninstallOps(
+            IsAdmin: IsAdmin,
+            TryAcquireSetupMutex: () => TryAcquireOneAtATime(timeoutMs: 5000),
+            DataDirExists: () => Directory.Exists(Paths.Data),
+            AssertDataDirTrusted: () => AssertDataDirTrusted(),
+            ServiceExists: ServiceExists,
+            RepairInterruptedResetsFailClosed: () => RepairInterruptedResets(failIfUnresolved: true),
+            RemoveUserVms: () =>
             {
-                var (pingKind, pingRes, _) = Client.TryPingAsync(connectTimeoutMs: 2000, readTimeoutSec: 5).GetAwaiter().GetResult();
-                return pingKind == Client.PipePingKind.Ok &&
-                    pingRes?["version"] is System.Text.Json.Nodes.JsonValue verVal &&
-                    verVal.TryGetValue<string>(out var v)
-                    ? v
-                    : null;
+                foreach (var vm in VmlabVms())
+                {
+                    try { RemoveVmById(vm.Id, requireStandby: false); }
+                    catch { }
+                }
             },
-            installedExeExists: () => File.Exists(Paths.Exe),
-            readInstalledExeVersion: () => TryReadInstalledExeVersion(Paths.Exe));
-        AssertNotDowngradingService(existingVersion, Program.Version, self);
-
-        var sid = ResolveTargetSid(
-            user,
-            userSid,
-            account => new NTAccount(account).Translate(typeof(SecurityIdentifier)).Value,
-            () => WindowsIdentity.GetCurrent().User!.Value);
-        if (((string?)Registry.GetValue(@"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion", "EditionID", null) ?? "").StartsWith("Core", StringComparison.OrdinalIgnoreCase))
-            throw new InvalidOperationException("Windows Home doesn't include Hyper-V. vmlab needs Windows 10 or 11 Pro, Enterprise or Education.");
-
-        if (!ServiceExists("vmms"))
-            return EnableHyperV(
-                () => Run(SysExe("dism.exe"), "/online /enable-feature /featurename:Microsoft-Hyper-V-All /all /norestart", check: false),
-                Say);
-
-        var host = RunOut(PowerShellExe, "-NoProfile -Command \"'{0} {1}' -f (Get-CimInstance Win32_ComputerSystem).HypervisorPresent, [bool](Get-VMSwitch -Name 'Default Switch' -ErrorAction SilentlyContinue)\"").Trim();
-        if (host.StartsWith("False")) throw new InvalidOperationException("Hyper-V is installed but not running. Restart the PC; if that doesn't help, turn on virtualization in the PC's BIOS/UEFI settings.");
-        if (host.EndsWith("False")) throw new InvalidOperationException("Hyper-V's 'Default Switch' is missing. vmlab needs it for the VMs' internet; Windows 10/11 creates it (Windows Server doesn't).");
-
-        // Validate C:\ProgramData\vmlab ownership and absence of links before reading config or replaying reset journals.
-        AssertDataDirTrusted();
-        RepairInterruptedResets();
-        IEnumerable<string>? existingSids = null;
-        try { existingSids = Config.Load().AllowedSids; } catch { }
-        SecureData(MergeAllowedSids(existingSids, sid));
-        SweepOrphanSetupTemps(setupMutexName: "");
-
-        // The service only stops when its exe or scripts change (setup --user / --standby don't interrupt running VMs).
-        bool newExe = !SameFile(selfStream, Paths.Exe);
-        bool updateScripts = newExe || !ScriptsUpToDate(Paths.Scripts);
-
-        UpgradeService(new ServiceUpgradeOps(
-            ProgramDir: Paths.Program,
-            ExePath: Paths.Exe,
-            ScriptsDir: Paths.Scripts,
-            ExpectedVersion: Program.Version,
-            UpdateExe: newExe,
-            UpdateScripts: updateScripts,
-            StageExe: dst => CopyStreamToFile(selfStream, dst),
-            StageScripts: ExtractScripts,
-            ServiceExists: () => ServiceExists("vmlab"),
-            IsServiceRunning: () => IsServiceRunning("vmlab"),
-            StopService: () =>
+            RemoveStandbyVms: RemoveStandbyVms,
+            RemoveCreatingVms: () => { foreach (var vm in CreatingVms()) RemoveVmById(vm.Id, requireStandby: false); },
+            RunUninstallBuildCleanup: () => RunPsWithEnv(UninstallBuildCleanupScript, new() { ["VMLAB_DATA"] = Paths.Data }),
+            ListUserVms: VmlabVms,
+            ListAttachedVhdxPaths: ListAttachedHyperVVhdxPaths,
+            DeleteUnattachedCloneFiles: attached => DeleteUnattachedFilesInDir(Path.Combine(Paths.Data, "clones"), attached),
+            PurgeDataDirPreservingAttached: attached => PurgeDirectoryPreservingAttached(Paths.Data, attached),
+            SweepOrphanTemps: () =>
             {
-                Run(SysExe("sc.exe"), "stop vmlab", check: false);
-                return WaitFor("STOPPED");
+                SweepOrphanImageTemps(setupMutexName: "");
+                SweepOrphanSetupTemps(setupMutexName: "");
             },
-            CreateService: () =>
+            ClearEvalCache: () => Eval.ClearCache(),
+            CleanTmpAndLogsContents: () =>
             {
-                Run(SysExe("sc.exe"), $"create vmlab binPath= \"\\\"{Paths.Exe}\\\" service\" start= auto DisplayName= \"vmlab\"");
-                Run(SysExe("sc.exe"), "description vmlab \"Creates and runs throwaway Windows VMs for allowed users.\"");
-                Run(SysExe("sc.exe"), "failure vmlab reset= 86400 actions= restart/5000/restart/5000/restart/30000");
+                CleanDirectoryContentsNoFollow(Path.Combine(Paths.Data, "tmp"));
+                CleanDirectoryContentsNoFollow(Path.Combine(Paths.Data, "logs"));
             },
-            StartService: () => Run(SysExe("sc.exe"), "start vmlab", check: false),
-            WaitForRunning: () => WaitFor("RUNNING"),
-            PingServiceVersion: () => WaitForServicePing(PingServiceOnce, () => IsServiceRunning("vmlab"), TimeSpan.FromSeconds(15)),
-            DeleteService: () => Run(SysExe("sc.exe"), "delete vmlab", check: false),
-            OnStoppedBeforeSwap: () => { RepairInterruptedResets(); SweepOrphanImageTemps(setupMutexName: ""); },
-            OnSwappedBeforeStart: () => { if (newExe) RemoveStandbyVms(); },
-            Log: Say));
+            SweepProgramTemps: () => SweepProgramTemps(Paths.Program, includeOldBackups: true));
 
-        // Reload and merge delta under cross-process config lock after the service upgrade is verified, so failed
-        // upgrades never mutate config.json and concurrent live-service image changes are never clobbered.
-        bool newUser = false;
-        var cfg = Config.Update(c =>
+        if (!ops.IsAdmin()) return 0;
+
+        // Never run destructive cleanup concurrently with an active setup or image build.
+        using var one = ops.TryAcquireSetupMutex();
+        if (one is null) return 0;
+
+        if (ops.DataDirExists())
         {
-            if (!c.AllowedSids.Contains(sid)) { c.AllowedSids.Add(sid); newUser = true; }
-            if (standbySetting.HasValue) c.Standby = standbySetting.Value;
-        });
-        // Retry even for an existing entry: a previous setup may have saved it without updating the live pipe.
-        Client.Check(Client.Call(new System.Text.Json.Nodes.JsonObject
-        {
-            ["verb"] = "refresh-access", ["expectedSid"] = sid,
-        }, 10).GetAwaiter().GetResult());
-        if (standbySetting.HasValue || !cfg.EffectiveStandby)
-        {
-            try { Client.Check(Client.Call(new System.Text.Json.Nodes.JsonObject { ["verb"] = "standby-reconcile" }, 15).GetAwaiter().GetResult()); }
-            catch (Exception e) { Say($"Warning: couldn't notify the running service to reconcile standby ({e.Message})"); }
+            try { ops.AssertDataDirTrusted(); }
+            catch { return 0; }
+
+            if (ops.ServiceExists("vmms"))
+            {
+                bool resetsRecovered = false;
+                try
+                {
+                    ops.RepairInterruptedResetsFailClosed();
+                    resetsRecovered = true;
+                }
+                catch { }
+
+                if (resetsRecovered)
+                {
+                    if (purge)
+                    {
+                        try { ops.RemoveUserVms(); } catch { }
+                        try { ops.RemoveStandbyVms(); } catch { }
+                        try { ops.RemoveCreatingVms(); } catch { }
+                        try { ops.RunUninstallBuildCleanup(); } catch { }
+                        try { ops.ClearEvalCache(); } catch { }
+                        // Fail closed: only purge C:\ProgramData\vmlab when zero user VMs remain AND Hyper-V disk
+                        // enumeration succeeds, skipping any .vhdx still attached to any non-vmlab Hyper-V VM.
+                        HashSet<string>? attached = null;
+                        bool allUserVmsGone = false;
+                        try
+                        {
+                            if (ops.ListUserVms().Length == 0)
+                            {
+                                allUserVmsGone = true;
+                                attached = ops.ListAttachedVhdxPaths();
+                            }
+                        }
+                        catch
+                        {
+                            allUserVmsGone = false;
+                            attached = null;
+                        }
+                        if (allUserVmsGone && attached is not null)
+                        {
+                            try { ops.PurgeDataDirPreservingAttached(attached); } catch { }
+                        }
+                        try { ops.SweepProgramTemps(); } catch { }
+                        return 0;
+                    }
+
+                    try { ops.RemoveStandbyVms(); } catch { }
+                    try { ops.RemoveCreatingVms(); } catch { }
+                    try { ops.RunUninstallBuildCleanup(); } catch { }
+
+                    bool hasUserVms = true;
+                    HashSet<string>? attachedPaths = null;
+                    try
+                    {
+                        hasUserVms = ops.ListUserVms().Length > 0;
+                        if (!hasUserVms)
+                            attachedPaths = ops.ListAttachedVhdxPaths();
+                    }
+                    catch
+                    {
+                        hasUserVms = true;
+                        attachedPaths = null;
+                    }
+
+                    if (!hasUserVms && attachedPaths is not null)
+                    {
+                        try { ops.DeleteUnattachedCloneFiles(attachedPaths); } catch { }
+                    }
+                }
+            }
+
+            try { ops.SweepOrphanTemps(); } catch { }
+            try { ops.ClearEvalCache(); } catch { }
+            try { ops.CleanTmpAndLogsContents(); } catch { }
         }
-        bool sharedPc = cfg.AllowedSids.Count > 1;
-        bool sameAsCaller = user is null && WindowsIdentity.GetCurrent().User!.Value.Equals(sid, StringComparison.OrdinalIgnoreCase);
-        bool aliasReady = packaged && sameAsCaller && IsUserAliasReady(self);
-        var pathAction = ResolveMachinePathAction(packaged, MachinePathContains(Paths.Program), sharedPc, aliasReady);
-        bool removedOldPath = false;
-        switch (pathAction)
-        {
-            case MachinePathAction.Add:
-                AddToPath();
-                break;
-            case MachinePathAction.Remove:
-                RemoveFromPath();
-                removedOldPath = true;
-                Say($"Removed old {Paths.Program} from Machine PATH so the MSIX 'vmlab' command takes precedence.");
-                break;
-            case MachinePathAction.KeepWarnShadowed:
-                Say(ShadowedMachinePathWarning(sharedPc, aliasReady));
-                break;
-            case MachinePathAction.None:
-                if (packaged && sameAsCaller && !aliasReady)
-                    Say($"Note: the WindowsApps 'vmlab.exe' execution alias is disabled or %LOCALAPPDATA%\\Microsoft\\WindowsApps is not on User PATH. Re-enable the alias in Windows Settings, add WindowsApps to User PATH, or run {Paths.Exe}.");
-                break;
-        }
-        if (PackagedSharedUserNote(packaged, addingUser: user is not null, sharedPc: sharedPc) is { } sharedNote)
-            Say(sharedNote);
-        if (standbySetting.HasValue)
-            Say($"Standby VM is now {(cfg.EffectiveStandby ? "on" : "off")}.");
-        if (standbySetting.HasValue && !newExe && !newUser && !removedOldPath)
-            return 0;
-        Say(AccessEnabledMessage(sid, user));
-        if (!opts.SuppressNextStep)
-            Say(NextStepMessage(cfg.Images.Count, Help.IsArm64(), sharedPc: sharedPc, packaged: packaged, removedOldPath: removedOldPath, aliasReady: aliasReady));
+
+        try { ops.SweepProgramTemps(); } catch { }
         return 0;
     }
 
@@ -1090,57 +938,6 @@ static partial class Setup
         "$imgs = Join-Path $data 'images'; if (Test-Path -LiteralPath $imgs) { " +
         "  Get-ChildItem -LiteralPath $imgs -Filter '.*.tmp.vhdx' -File -EA SilentlyContinue | % { try { Dismount-VHD -Path $_.FullName -EA SilentlyContinue } catch { } } " +
         "}";
-
-    public static int Uninstall(string[] a)
-    {
-        bool livePackaged = IsPackaged();
-        bool packaged = livePackaged || a.Contains("--packaged");
-        if (!IsAdmin())
-            return Elevate(BuildUninstallElevateArgs(a, packaged), livePackaged);
-        using var one = OneAtATime();
-        bool force = a.Contains("--force");
-        AssertDataDirTrusted();
-        RepairInterruptedResets();
-        var vms = VmlabVms();
-        if (vms.Length > 0 && !force)
-            throw new InvalidOperationException($"uninstalling deletes all {vms.Length} vmlab VMs on this PC ({string.Join(", ", vms.Select(v => v.Name))}). Delete them first (vmlab rm), or run again with --force.");
-        bool hadService = ServiceExists("vmlab");
-        if (hadService) { Run(SysExe("sc.exe"), "stop vmlab", check: false); WaitFor("STOPPED"); }
-        // Stopping the service may have interrupted an active reset worker; recover any journaled Notes and re-check VMs
-        // inside try/catch so any failure restarts the service rather than leaving it stopped.
-        try
-        {
-            RepairInterruptedResets();
-            vms = VmlabVms();
-            if (vms.Length > 0 && !force)
-                throw new InvalidOperationException($"uninstalling deletes all {vms.Length} vmlab VMs on this PC ({string.Join(", ", vms.Select(v => v.Name))}). Delete them first (vmlab rm), or run again with --force.");
-        }
-        catch
-        {
-            if (hadService) Run(SysExe("sc.exe"), "start vmlab", check: false);
-            throw;
-        }
-        if (hadService) Run(SysExe("sc.exe"), "delete vmlab", check: false);
-        foreach (var vm in vms) RemoveVmById(vm.Id, requireStandby: false);
-        foreach (var vm in StandbyVms()) RemoveVmById(vm.Id, requireStandby: true);
-        foreach (var vm in CreatingVms()) RemoveVmById(vm.Id, requireStandby: false);
-        try { RunPsWithEnv(UninstallBuildCleanupScript, new() { ["VMLAB_DATA"] = Paths.Data }); } catch { }
-        RemoveFromPath();
-        var clonesDir = Path.Combine(Paths.Data, "clones");
-        foreach (var f in Directory.Exists(clonesDir) ? Directory.GetFiles(clonesDir) : []) TryDelete(f);
-        SweepOrphanImageTemps(setupMutexName: "");
-        SweepOrphanSetupTemps(setupMutexName: "");
-        Eval.ClearCache();
-        if (a.Contains("--purge") && Directory.Exists(Paths.Data))
-        {
-            foreach (var f in Directory.GetFiles(Paths.Data, "*", SearchOption.AllDirectories)) File.SetAttributes(f, FileAttributes.Normal);
-            Directory.Delete(Paths.Data, true);
-        }
-        // The running exe may be the installed one; remove the folder after we exit.
-        Process.Start(new ProcessStartInfo(SysExe("cmd.exe"), $"/c timeout /t 2 >nul & rmdir /s /q \"{Paths.Program}\"") { CreateNoWindow = true, UseShellExecute = false });
-        Say(UninstallMessage(a.Contains("--purge"), packaged));
-        return 0;
-    }
 
     // Verifies C:\ProgramData\vmlab is owned by SYSTEM/Administrators/TrustedInstaller and contains no junctions/symlinks
     // before elevated setup/uninstall reads or deletes anything inside it.
@@ -1579,58 +1376,27 @@ static partial class Setup
         }
     }
 
-    internal static IDisposable OneAtATime(string mutexName = @"Global\vmlab-setup")
+    internal static IDisposable? TryAcquireOneAtATime(string mutexName = @"Global\vmlab-setup", int timeoutMs = 0)
     {
         var m = mutexName.StartsWith(@"Global\", StringComparison.OrdinalIgnoreCase)
             ? Config.CreateAdminMutex(mutexName)
             : new Mutex(false, mutexName);
-        try { if (m.WaitOne(0)) return new MutexLease(m); } catch (AbandonedMutexException) { return new MutexLease(m); }
+        try
+        {
+            if (m.WaitOne(timeoutMs)) return new MutexLease(m);
+        }
+        catch (AbandonedMutexException)
+        {
+            return new MutexLease(m);
+        }
         m.Dispose();
-        throw new InvalidOperationException("another vmlab setup, uninstall, or image build is running");
+        return null;
     }
 
-    internal static bool SameFile(Stream a, string b)
-    {
-        if (!File.Exists(b) || a.Length != new FileInfo(b).Length) return false;
-        a.Position = 0;
-        var hashA = SHA256.HashData(a);
-        using var fb = File.OpenRead(b);
-        return hashA.AsSpan().SequenceEqual(SHA256.HashData(fb));
-    }
+    internal static IDisposable OneAtATime(string mutexName = @"Global\vmlab-setup") =>
+        TryAcquireOneAtATime(mutexName, timeoutMs: 0)
+            ?? throw new InvalidOperationException("another vmlab setup, uninstall, or image build is running");
 
-    internal static bool ScriptsUpToDate(string dir)
-    {
-        if (!Directory.Exists(dir)) return false;
-        var asm = typeof(Setup).Assembly;
-        foreach (var res in asm.GetManifestResourceNames().Where(n => n.StartsWith("scripts.")))
-        {
-            using var s = asm.GetManifestResourceStream(res)!;
-            if (!SameFile(s, Path.Combine(dir, res["scripts.".Length..]))) return false;
-        }
-        return true;
-    }
-
-    internal static void ExtractScripts(string dir)
-    {
-        Directory.CreateDirectory(dir);
-        var asm = typeof(Setup).Assembly;
-        foreach (var res in asm.GetManifestResourceNames().Where(n => n.StartsWith("scripts.")))
-        {
-            using var s = asm.GetManifestResourceStream(res)!;
-            var dst = Path.Combine(dir, res["scripts.".Length..]);
-            if (SameFile(s, dst)) continue;
-            s.Position = 0;
-            var tmp = $"{dst}.{Guid.NewGuid():N}.tmp";
-            try
-            {
-                using (var fs = File.Create(tmp)) s.CopyTo(fs);
-                File.Move(tmp, dst, overwrite: true);
-            }
-            finally { TryDelete(tmp); }
-        }
-    }
-
-    static string? Opt(string[] a, string name) { var i = Array.IndexOf(a, name); return i >= 0 && i + 1 < a.Length ? a[i + 1] : null; }
     internal static bool IsDismSuccessExitCode(int exitCode) => exitCode is 0 or 3010;
     internal static bool IsAdmin() => new WindowsPrincipal(WindowsIdentity.GetCurrent()).IsInRole(WindowsBuiltInRole.Administrator);
     static void Say(string m) => Console.WriteLine(m);
@@ -1697,44 +1463,6 @@ static partial class Setup
         return sb.Append('\\', slashes * 2).Append('"').ToString();
     }
 
-    // Re-run elevated (one UAC prompt) and show its output here. The output comes back over a pipe this process
-    // creates (not a file in the user's TEMP folder, which other programs of this user could swap for a link).
-    static int Elevate(string[] args, bool livePackaged = false)
-    {
-        var name = $"vmlab-setup-{Guid.NewGuid():N}";
-        using var pipe = new NamedPipeServerStream(name, PipeDirection.In, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous | PipeOptions.FirstPipeInstance);
-        var argLine = string.Join(" ", args.Select(Quote)) + $" --log-pipe {name} --log-pid {Environment.ProcessId}";
-        var action = args.Length > 0 ? args[0] : "setup";
-        var target = ElevationTarget(livePackaged, Environment.ProcessPath!);
-        Console.WriteLine("Asking for administrator permission...");
-        Process p;
-        try { p = Process.Start(new ProcessStartInfo(target, argLine) { UseShellExecute = true, Verb = "runas", WindowStyle = ProcessWindowStyle.Hidden })!; }
-        catch (System.ComponentModel.Win32Exception ex) { throw FormatElevationError(ex, livePackaged, action); }
-        var connected = pipe.WaitForConnectionAsync();
-        while (!connected.IsCompleted && !p.WaitForExit(200)) { }
-        if (connected.IsCompletedSuccessfully)
-        {
-            using var r = new StreamReader(pipe, Encoding.UTF8); var buf = new char[4096]; int n;
-            while ((n = r.Read(buf)) > 0) Console.Write(buf, 0, n);
-        }
-        p.WaitForExit();
-        return p.ExitCode;
-    }
-
-    // In the elevated copy: send all output back to the process that asked for elevation.
-    public static void RedirectIfLogging(string[] args)
-    {
-        string? name = Opt(args, "--log-pipe"), pid = Opt(args, "--log-pid");
-        if (name is null || !uint.TryParse(pid, out var parent) || !System.Text.RegularExpressions.Regex.IsMatch(name, "^vmlab-setup-[0-9a-f]{32}$")) return;
-        // Identification only: the other end can't act as this administrator.
-        var c = new NamedPipeClientStream(".", name, PipeDirection.Out, PipeOptions.None, TokenImpersonationLevel.Identification);
-        try { c.Connect(5000); } catch { c.Dispose(); return; }
-        if (Client.ServerPid(c) != parent) { c.Dispose(); return; }
-        var w = new StreamWriter(c, new UTF8Encoding(false)) { AutoFlush = true };
-        Console.SetOut(w); Console.SetError(w);
-        OutputSanitizer.DisableDirectConsole();
-    }
-
     static int Run(string exe, string args, bool check = true, bool echo = false)
     {
         using var p = Process.Start(CreateStartInfo(exe, args))!;
@@ -1754,21 +1482,6 @@ static partial class Setup
     // The system PATH is REG_EXPAND_SZ (it contains %SystemRoot% and the like). It's edited as stored, unexpanded, and
     // written back as REG_EXPAND_SZ; vmlab 0.2 and earlier wrote REG_SZ, which this also repairs.
     const string EnvKey = @"SYSTEM\CurrentControlSet\Control\Session Manager\Environment";
-    static void AddToPath() => EditPath(p => WithDir(p, Paths.Program));
-    static void RemoveFromPath() => EditPath(p => WithoutDir(p, Paths.Program));
-
-    internal static bool MachinePathContains(string dir)
-    {
-        using var k = Registry.LocalMachine.OpenSubKey(EnvKey, false);
-        var path = (string?)k?.GetValue("Path", "", RegistryValueOptions.DoNotExpandEnvironmentNames) ?? "";
-        return PathContainsDir(path, dir);
-    }
-
-    static string ReadUserPath()
-    {
-        using var k = Registry.CurrentUser.OpenSubKey("Environment", false);
-        return (string?)k?.GetValue("Path", "", RegistryValueOptions.DoNotExpandEnvironmentNames) ?? "";
-    }
 
     static void EditPath(Func<string, string> edit)
     {
@@ -1834,75 +1547,50 @@ static partial class Setup
         return false;
     }
 
-    internal static string WithDir(string path, string dir) =>
-        PathContainsDir(path, dir) ? path : path.TrimEnd(';') + ";" + dir;
-
-    internal static string WithoutDir(string? path, string dir, bool expandEnv = false, bool requireFullyQualified = false)
+    // Removes a legacy pre-MSI entry without trailing backslash (e.g. "C:\Program Files\vmlab") when the MSI's
+    // trailing-backslash entry ("C:\Program Files\vmlab\") is already present so MSI owns a single clean PATH entry.
+    internal static string StripLegacyNonSlashProgramPath(string? path, string programDir)
     {
-        if (string.IsNullOrWhiteSpace(path) || string.IsNullOrWhiteSpace(dir))
+        if (string.IsNullOrWhiteSpace(path) || string.IsNullOrWhiteSpace(programDir))
             return path ?? "";
-        var expected = NormalizeExpectedDir(dir, requireFullyQualified);
-        return string.Join(";", path.Split(';').Where(raw => !PathEntryMatchesDir(raw, expected, expandEnv, requireFullyQualified)));
+        var noSlash = TrimTrailingSeparators(programDir.Trim().Trim('"').Trim()).Replace('/', '\\');
+        var withSlash = noSlash + "\\";
+        var parts = path.Split(';');
+        bool hasWithSlash = parts.Any(raw =>
+            raw.Trim().Trim('"').Trim().Replace('/', '\\').Equals(withSlash, StringComparison.OrdinalIgnoreCase));
+        if (!hasWithSlash) return path;
+        return string.Join(";", parts.Where(raw =>
+            !raw.Trim().Trim('"').Trim().Replace('/', '\\').Equals(noSlash, StringComparison.OrdinalIgnoreCase)));
     }
-
-    [LibraryImport("kernel32.dll")]
-    private static partial nint GetCurrentProcess();
-
-    [LibraryImport("kernel32.dll", SetLastError = true)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static unsafe partial bool QueryFullProcessImageNameW(nint hProcess, uint dwFlags, ushort* lpExeName, uint* lpdwSize);
-
-    [LibraryImport("kernel32.dll", SetLastError = true)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static unsafe partial bool GetFileInformationByHandleEx(SafeFileHandle hFile, int fileInformationClass, void* lpFileInformation, uint dwBufferSize);
-
-    [LibraryImport("kernel32.dll", SetLastError = true)]
-    private static unsafe partial uint GetFinalPathNameByHandleW(SafeFileHandle hFile, ushort* lpszFilePath, uint cchFilePath, uint dwFlags);
-
-    [LibraryImport("kernel32.dll", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
-    private static partial nint GetModuleHandleW(string? lpModuleName);
-
-    [LibraryImport("kernel32.dll", SetLastError = true)]
-    private static unsafe partial uint K32GetMappedFileNameW(nint hProcess, nint lpv, ushort* lpFilename, uint nSize);
-
-    [LibraryImport("kernel32.dll")]
-    private static unsafe partial int GetCurrentPackageFullName(uint* packageFullNameLength, char* packageFullName);
-
-    [LibraryImport("kernel32.dll")]
-    private static unsafe partial int GetCurrentPackageFamilyName(uint* packageFamilyNameLength, ushort* packageFamilyName);
-
-    [LibraryImport("kernel32.dll", StringMarshalling = StringMarshalling.Utf16)]
-    private static partial nint FindFirstFileW(string lpFileName, out Win32FindDataW lpFindFileData);
-
-    [LibraryImport("kernel32.dll")]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static partial bool FindClose(nint hFindFile);
-
-    [LibraryImport("kernel32.dll", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
-    private static partial nint CreateFileW(
-        string lpFileName,
-        uint dwDesiredAccess,
-        uint dwShareMode,
-        nint lpSecurityAttributes,
-        uint dwCreationDisposition,
-        uint dwFlagsAndAttributes,
-        nint hTemplateFile);
-
-    [LibraryImport("kernel32.dll")]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static unsafe partial bool DeviceIoControl(
-        nint hDevice,
-        uint dwIoControlCode,
-        void* lpInBuffer,
-        uint nInBufferSize,
-        void* lpOutBuffer,
-        uint nOutBufferSize,
-        out uint lpBytesReturned,
-        nint lpOverlapped);
 
     [LibraryImport("kernel32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static partial bool CloseHandle(nint hObject);
+
+    [LibraryImport("kernel32.dll")]
+    private static partial uint WTSGetActiveConsoleSessionId();
+
+    [LibraryImport("wtsapi32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool WTSQueryUserToken(uint sessionId, out nint phToken);
+
+    [LibraryImport("wtsapi32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool WTSEnumerateSessionsW(nint hServer, uint reserved, uint version, out nint ppSessionInfo, out uint pCount);
+
+    [LibraryImport("wtsapi32.dll")]
+    private static partial void WTSFreeMemory(nint pMemory);
+
+    [LibraryImport("advapi32.dll", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static unsafe partial bool LookupAccountSidW(
+        string? lpSystemName,
+        byte* lpSid,
+        ushort* lpName,
+        ref uint cchName,
+        ushort* lpReferencedDomainName,
+        ref uint cchReferencedDomainName,
+        out int peUse);
 
     [LibraryImport("user32.dll", StringMarshalling = StringMarshalling.Utf16)]
     private static partial nint SendMessageTimeoutW(nint hwnd, uint msg, nint wParam, string lParam, uint flags, uint timeout, out nint result);

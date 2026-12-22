@@ -19,7 +19,7 @@ Example configuration for Copilot CLI (`~/.copilot/mcp-config.json`):
   }
 }
 ```
-Restart your agent app after `vmlab setup` so it sees `vmlab` on `PATH`.
+Restart your agent app after installing vmlab so it sees `vmlab` on `PATH`.
 
 ### Restricting host file access (`--root`)
 
@@ -173,7 +173,7 @@ Agents use `vm_record` with `action` set to `start` and `stop`. Only one recordi
   ```powershell
   vmlab exec <vm> --admin -- "reg add HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\AppModelUnlock /v AllowDevelopmentWithoutDevLicense /t REG_DWORD /d 0 /f"
   ```
-- **Restart open shells after `vmlab setup`.** Already-open terminals and agent shells do not inherit the updated Machine `PATH` until restarted. Until then, call `C:\Program Files\vmlab\vmlab.exe` directly.
+- **Restart open shells after installing vmlab.** Already-open terminals and agent shells do not inherit the updated Machine `PATH` until restarted. Until then, call `C:\Program Files\vmlab\vmlab.exe` directly.
 - **Screen recordings default to `15 fps`.** You can change the rate with `--fps`, up to the VM's software capture limit. Recordings are for visual verification, not frame-rate benchmarking.
 - **No GPU inside VMs.** Hyper-V VMs render in software (WARP), so GPU and rendering benchmarks do not reflect real hardware.
 - **VMs share host CPU.** Heavy builds or other work on your PC skew timing measurements inside a VM.
