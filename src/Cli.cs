@@ -172,12 +172,69 @@ static partial class Cli
                 }
             case "status":
                 return await RunStatus(a);
+            case "standby":
+                return await RunStandby(a);
             case "doctor":
             case "--doctor":
                 return await RunDoctor(a);
             default:
                 throw new ArgumentException(Help.UnknownCommandMessage(a[0]));
         }
+    }
+
+    internal static (string? State, bool Json) ParseStandbyArgs(string[] a)
+    {
+        const string usage = "usage: vmlab standby [on|off] [--json]";
+        string? state = null;
+        bool json = false;
+        for (int i = 1; i < a.Length; i++)
+        {
+            if (a[i] == "--json") { json = true; continue; }
+            if (a[i].StartsWith('-')) throw new ArgumentException($"unknown option '{a[i]}'. {usage}");
+            if (state is not null) throw new ArgumentException($"unexpected argument '{a[i]}'. {usage}");
+            var v = a[i].ToLowerInvariant();
+            if (v is not ("on" or "off"))
+                throw new ArgumentException($"invalid state '{a[i]}'. {usage}");
+            state = v;
+        }
+        return (state, json);
+    }
+
+    internal static string FormatStandbyOutput(JsonObject r)
+    {
+        bool enabled = r["enabled"]?.GetValue<bool>() == true;
+        var state = r["state"]?.GetValue<string>() ?? (enabled ? "idle" : "off");
+        var defaultImage = r["defaultImage"]?.GetValue<string>();
+        bool hasImages = r["hasImages"]?.GetValue<bool>() ?? true;
+        if (!enabled)
+            return "standby: off";
+        var detail = state switch
+        {
+            "ready" => !string.IsNullOrWhiteSpace(defaultImage) ? $"ready ({OutputSanitizer.SanitizeSingleLine(defaultImage)})" : "ready",
+            "preparing" => !string.IsNullOrWhiteSpace(defaultImage) ? $"preparing ({OutputSanitizer.SanitizeSingleLine(defaultImage)})" : "preparing",
+            "paused-low-ram" => "paused (<=16 GB RAM; resumes when no VMs are running)",
+            "idle" => hasImages ? "prepares when idle" : "waiting for first image",
+            _ => OutputSanitizer.SanitizeSingleLine(state),
+        };
+        return $"standby: on ({detail})";
+    }
+
+    internal static async Task<int> RunStandby(
+        string[] a,
+        TextWriter? stdout = null,
+        Func<JsonObject, int, Task<JsonObject>>? call = null)
+    {
+        var (state, json) = ParseStandbyArgs(a);
+        var req = new JsonObject { ["verb"] = "standby" };
+        if (state is not null) req["state"] = state;
+        var invoke = call ?? ((r, t) => Client.Call(r, t));
+        var res = Client.Check(await invoke(req, 120));
+        var writer = stdout ?? Console.Out;
+        if (json)
+            writer.WriteLine(res.ToJsonString());
+        else
+            OutputSanitizer.WriteLineSafe(writer, FormatStandbyOutput(res));
+        return 0;
     }
 
     internal static async Task<int> RunStatus(
@@ -693,28 +750,19 @@ static partial class Cli
         return string.Join(Environment.NewLine, lines);
     }
 
-    static string DoctorSetupExe(DoctorReport report, bool pathShadowed)
-    {
-        if (!pathShadowed)
-            return Help.SetupExecutable(report.ProcessPath);
-        if (!string.IsNullOrWhiteSpace(report.ProcessPath))
-            return $"& \"{OutputSanitizer.SanitizeSingleLine(report.ProcessPath)}\"";
-        return Help.SetupExecutable(report.ProcessPath);
-    }
-
     static string? DoctorNextStep(DoctorReport report, bool pathShadowed, Architecture? osArch)
     {
-        var exe = DoctorSetupExe(report, pathShadowed);
+        var installerHint = Help.InstallerName(report.ProcessPath, osArch);
         if (report.VmmsState == Client.ServiceState.NotInstalled)
-            return $"Hyper-V is not installed. Run '{exe} setup' (asks for admin permission) to enable Hyper-V and install vmlab.";
+            return $"Hyper-V is not installed. Run the vmlab MSI installer ({installerHint} or install.ps1) to enable Hyper-V and install vmlab.";
         if (report.VmmsState == Client.ServiceState.Stopped)
-            return $"Hyper-V (vmms) is stopped. Start it as administrator ('net start vmms') or run '{exe} setup'.";
+            return "Hyper-V (vmms) is stopped. Start it as administrator ('net start vmms').";
         if (report.VmmsState is Client.ServiceState.StartPending or Client.ServiceState.StopPending)
             return "Wait a few seconds for Hyper-V (vmms) to finish changing state, then run 'vmlab doctor' again.";
         if (report.ServiceState == Client.ServiceState.NotInstalled)
-            return $"Install the vmlab service once (asks for admin permission): {exe} setup";
+            return $"Install the vmlab service by running {installerHint} or install.ps1.";
         if (report.ServiceState == Client.ServiceState.Stopped)
-            return $"Start the vmlab service as administrator ('net start vmlab') or run '{exe} setup'.";
+            return $"Start the vmlab service as administrator ('net start vmlab') or reinstall with {installerHint}.";
         if (report.ServiceState is Client.ServiceState.StartPending or Client.ServiceState.StopPending)
             return "Wait a few seconds for the vmlab service to finish changing state, then run 'vmlab doctor' again.";
 
@@ -723,23 +771,23 @@ static partial class Cli
             case PipeProbeStatus.AccessDenied:
                 var userArg = Errors.FormatSafeUser(report.UserName);
                 return userArg is not null
-                    ? $"Run '{exe} setup' to grant non-admin access for {userArg} (or '{exe} setup --user {userArg}' from another administrator account)."
-                    : $"Run '{exe} setup' to grant non-admin access (or '{exe} setup --user <DOMAIN\\name>' from another administrator account).";
+                    ? $"Grant non-admin access for {userArg} by running: msiexec /i {installerHint} VMLAB_USER={userArg}"
+                    : $"Grant non-admin access by running: msiexec /i {installerHint} VMLAB_USER=<DOMAIN\\name>";
             case PipeProbeStatus.VersionMismatch:
                 var cmp = Errors.CompareVersions(report.CliVersion, report.Pipe.ServiceVersion);
                 if (cmp > 0)
-                    return $"Update the vmlab service to match this CLI (asks for admin permission): {exe} setup";
+                    return $"Upgrade the vmlab service by running the newer MSI installer ({installerHint} or install.ps1).";
                 if (cmp < 0)
                     return "Open a new terminal or run the newer vmlab installation (the running service is newer than this CLI).";
-                return $"Run '{exe} setup' from the newer vmlab package to align CLI and service versions.";
+                return $"Reinstall vmlab using {installerHint} or install.ps1 to align CLI and service versions.";
             case PipeProbeStatus.NotReachable:
             case PipeProbeStatus.Error:
-                return $"Restart the vmlab service as administrator ('net stop vmlab' then 'net start vmlab') or run '{exe} setup'.";
+                return "Restart the vmlab service as administrator ('net stop vmlab' then 'net start vmlab').";
             case PipeProbeStatus.Ok:
                 if (pathShadowed)
                 {
                     var shadowExe = OutputSanitizer.SanitizeSingleLine(report.PathResolvedExe!);
-                    return $"'vmlab' on PATH points to {shadowExe}. Run '{exe} setup' to update the installed binary or open a new terminal.";
+                    return $"'vmlab' on PATH points to {shadowExe}. Open a new terminal or remove the stale binary so {Paths.Exe} is used.";
                 }
                 if (report.Pipe.ImageCount == 0)
                     return Help.IsArm64(report.ProcessPath, osArch)
@@ -1365,7 +1413,7 @@ static partial class Cli
             }
         }
         if (serviceVersion != cliVersion)
-            notes.Add($"Note: CLI and service versions differ (this CLI is {cliVersion}, service is {serviceVersion}). Run 'setup' from the newer package.");
+            notes.Add($"Note: CLI and service versions differ (this CLI is {cliVersion}, service is {serviceVersion}). Run the newer vmlab MSI installer.");
 
         if (notes.Count > 0)
         {

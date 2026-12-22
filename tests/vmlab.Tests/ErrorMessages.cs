@@ -6,29 +6,24 @@ namespace Vmlab.Tests;
 public class ErrorMessages
 {
     [Fact]
-    public void ServiceNotRunningDistinguishesNotInstalledStoppedStartPendingStopPendingAndExeName()
+    public void ServiceNotRunningDistinguishesNotInstalledStoppedStartPendingStopPendingAndInstallerName()
     {
         var notInstalledDefault = Errors.ServiceNotRunning(Client.ServiceState.NotInstalled, @"C:\Program Files\vmlab\vmlab.exe");
         Assert.Contains("the vmlab service is not installed on this PC", notInstalledDefault);
-        Assert.Contains("  vmlab setup", notInstalledDefault);
+        Assert.Contains("vmlab-x64.msi", notInstalledDefault);
+        Assert.Contains("install.ps1", notInstalledDefault);
+        Assert.DoesNotContain("vmlab setup", notInstalledDefault);
         Assert.DoesNotContain("net start vmlab", notInstalledDefault);
 
-        var notInstalledDownload = Errors.ServiceNotRunning(Client.ServiceState.NotInstalled, @"C:\Users\alice\Downloads\vmlab-x64.exe");
-        Assert.Contains("the vmlab service is not installed on this PC", notInstalledDownload);
-        Assert.Contains(@"  .\vmlab-x64.exe setup", notInstalledDownload);
-
         var notInstalledArm = Errors.ServiceNotRunning(Client.ServiceState.NotInstalled, @"C:\Users\alice\Downloads\vmlab-arm64.exe");
-        Assert.Contains(@"  .\vmlab-arm64.exe setup", notInstalledArm);
+        Assert.Contains("vmlab-arm64.msi", notInstalledArm);
 
         var stopped = Errors.ServiceNotRunning(Client.ServiceState.Stopped, @"C:\Program Files\vmlab\vmlab.exe");
         Assert.Contains("the vmlab service is stopped", stopped);
         Assert.Contains("  net start vmlab", stopped);
-        Assert.Contains("  vmlab setup", stopped);
+        Assert.Contains("vmlab-x64.msi", stopped);
+        Assert.DoesNotContain("vmlab setup", stopped);
         Assert.DoesNotContain("sc start", stopped);
-
-        var stoppedDownload = Errors.ServiceNotRunning(Client.ServiceState.Stopped, @"C:\Downloads\vmlab-x64.exe");
-        Assert.Contains("  net start vmlab", stoppedDownload);
-        Assert.Contains(@"  .\vmlab-x64.exe setup", stoppedDownload);
 
         var startPending = Errors.ServiceNotRunning(Client.ServiceState.StartPending);
         Assert.Contains("still starting", startPending);
@@ -46,23 +41,21 @@ public class ErrorMessages
         Assert.DoesNotContain("sc ", runningTimeout);
 
         var unknown = Errors.ServiceNotRunning(Client.ServiceState.Unknown, @"C:\Downloads\vmlab-x64.exe");
-        Assert.Contains(@"  .\vmlab-x64.exe setup", unknown);
+        Assert.Contains("vmlab-x64.msi", unknown);
         Assert.Contains("  net start vmlab", unknown);
-        Assert.DoesNotContain("sc start", unknown);
+        Assert.DoesNotContain("vmlab setup", unknown);
     }
 
     [Fact]
-    public void ServiceVersionMismatchHandlesUpgradeDowngradeUncomparableAndExeName()
+    public void ServiceVersionMismatchHandlesUpgradeDowngradeUncomparableAndInstallerName()
     {
         var upgrade = Errors.ServiceVersionMismatch("0.7.0", "0.8.0", @"C:\Program Files\vmlab\vmlab.exe");
-        Assert.Equal(
-            "the vmlab service needs to be updated (service is v0.7.0, CLI is v0.8.0). Update it once (requires admin):\n  vmlab setup",
-            upgrade);
+        Assert.Contains("the vmlab service needs to be updated (service is v0.7.0, CLI is v0.8.0).", upgrade);
+        Assert.Contains("vmlab-x64.msi", upgrade);
+        Assert.DoesNotContain("vmlab setup", upgrade);
 
-        var prereleaseUpgrade = Errors.ServiceVersionMismatch("0.7.0-rc2", "0.7.0", @"C:\Users\alice\Downloads\vmlab-x64.exe");
-        Assert.Equal(
-            "the vmlab service needs to be updated (service is v0.7.0-rc2, CLI is v0.7.0). Update it once (requires admin):\n  .\\vmlab-x64.exe setup",
-            prereleaseUpgrade);
+        var prereleaseUpgrade = Errors.ServiceVersionMismatch("0.7.0-rc2", "0.7.0", @"C:\Users\alice\Downloads\vmlab-arm64.exe");
+        Assert.Contains("vmlab-arm64.msi", prereleaseUpgrade);
 
         var olderCli = Errors.ServiceVersionMismatch("0.8.0", "0.7.0", @"C:\Program Files\vmlab\vmlab.exe");
         Assert.Equal(
@@ -75,19 +68,14 @@ public class ErrorMessages
         Assert.DoesNotContain("setup", olderPrereleaseCli);
 
         var uncomparable = Errors.ServiceVersionMismatch("unknown", "0.7.0", @"C:\Program Files\vmlab\vmlab.exe");
-        Assert.Equal(
-            "the vmlab service version (unknown) does not match this CLI (v0.7.0). Update the service from the newer package (requires admin):\n  vmlab setup",
-            uncomparable);
+        Assert.Contains("the vmlab service version (unknown) does not match this CLI (v0.7.0).", uncomparable);
+        Assert.Contains("vmlab-x64.msi", uncomparable);
 
         var uncomparableDownload = Errors.ServiceVersionMismatch("dev", "0.7.0", @"C:\Downloads\vmlab-arm64.exe");
-        Assert.Equal(
-            "the vmlab service version (dev) does not match this CLI (v0.7.0). Update the service from the newer package (requires admin):\n  .\\vmlab-arm64.exe setup",
-            uncomparableDownload);
+        Assert.Contains("vmlab-arm64.msi", uncomparableDownload);
 
         var buildMetadataMismatch = Errors.ServiceVersionMismatch("0.7.0+1", "0.7.0+2", @"C:\Program Files\vmlab\vmlab.exe");
-        Assert.Equal(
-            "the vmlab service version (v0.7.0+1) does not match this CLI (v0.7.0+2). Update the service from the newer package (requires admin):\n  vmlab setup",
-            buildMetadataMismatch);
+        Assert.Contains("(v0.7.0+1)", buildMetadataMismatch);
 
         var prefixedNonSemver = Errors.ServiceVersionMismatch("v0.7.0", "0.8.0", @"C:\Program Files\vmlab\vmlab.exe");
         Assert.Contains("(v0.7.0)", prefixedNonSemver);
@@ -161,31 +149,21 @@ public class ErrorMessages
     [Fact]
     public void AccessDeniedIncludesCallerIdentityQuotesSpacesAndRejectsShellMetacharacters()
     {
-        var simple = Errors.AccessDenied(@"CONTOSO\alice");
-        Assert.Equal(
-            "your account (CONTOSO\\alice) does not have non-admin access to the vmlab service yet.\n"
-            + "Run setup once to grant access (asks for admin permission):\n"
-            + "  vmlab setup\n"
-            + "If a different administrator account sets up this PC, run:\n"
-            + @"  vmlab setup --user CONTOSO\alice",
-            simple);
+        var simple = Errors.AccessDenied(@"CONTOSO\alice", @"C:\Program Files\vmlab\vmlab.exe");
+        Assert.Contains(@"your account (CONTOSO\alice) does not have non-admin access to the vmlab service yet.", simple);
+        Assert.Contains(@"msiexec /i vmlab-x64.msi VMLAB_USER=CONTOSO\alice", simple);
+        Assert.DoesNotContain("vmlab setup", simple);
         Assert.DoesNotContain("not allowed", simple);
 
-        var spaced = Errors.AccessDenied(@"CONTOSO\Ada Lovelace");
+        var spaced = Errors.AccessDenied(@"CONTOSO\Ada Lovelace", @"C:\Program Files\vmlab\vmlab.exe");
         Assert.Contains("your account (\"CONTOSO\\Ada Lovelace\") does not have non-admin access to the vmlab service yet.", spaced);
-        Assert.Contains("  vmlab setup", spaced);
-        Assert.Contains("  vmlab setup --user \"CONTOSO\\Ada Lovelace\"", spaced);
+        Assert.Contains("msiexec /i vmlab-x64.msi VMLAB_USER=\"CONTOSO\\Ada Lovelace\"", spaced);
 
         foreach (var missing in new string?[] { null, "", "   " })
         {
-            var fallback = Errors.AccessDenied(missing);
-            Assert.Equal(
-                "your Windows account does not have non-admin access to the vmlab service yet.\n"
-                + "Run setup once to grant access (asks for admin permission):\n"
-                + "  vmlab setup\n"
-                + "If a different administrator account sets up this PC, run:\n"
-                + @"  vmlab setup --user <DOMAIN\name>",
-                fallback);
+            var fallback = Errors.AccessDenied(missing, @"C:\Program Files\vmlab\vmlab.exe");
+            Assert.Contains("your Windows account does not have non-admin access to the vmlab service yet.", fallback);
+            Assert.Contains(@"msiexec /i vmlab-x64.msi VMLAB_USER=<DOMAIN\name>", fallback);
         }
 
         foreach (var unsafeName in new[]
@@ -198,9 +176,9 @@ public class ErrorMessages
             "CONTOSO\\alice\nwhoami",
         })
         {
-            var msg = Errors.AccessDenied(unsafeName);
+            var msg = Errors.AccessDenied(unsafeName, @"C:\Program Files\vmlab\vmlab.exe");
             Assert.Contains("your Windows account does not have non-admin access to the vmlab service yet.", msg);
-            Assert.Contains(@"  vmlab setup --user <DOMAIN\name>", msg);
+            Assert.Contains(@"msiexec /i vmlab-x64.msi VMLAB_USER=<DOMAIN\name>", msg);
             Assert.DoesNotContain(unsafeName, msg);
         }
     }

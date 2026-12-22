@@ -537,123 +537,35 @@ public class CliArgs
                 Client.ServiceState.NotInstalled,
                 new Cli.PipeProbeResult(Cli.PipeProbeStatus.NotReachable)));
 
-        // Enter (default Y) runs setup(["--no-next-step"]), re-probes, prints quick-start commands, and keeps the terminal open via runShell.
-        int setupCalls = 0, shellCalls = 0, enterProbes = 0;
+        // NotInstalled prints MSI installer remediation and waits at 'Press Enter to close...' without launching shell.
+        int shellCalls = 0;
         var stdout = new StringWriter();
         var stderr = new StringWriter();
-        int codeEnter = await Program.RunInteractiveInstallAsync(
+        int codeNotInstalled = await Program.RunInteractiveInstallAsync(
             new StringReader("\n"),
             stdout,
             stderr,
-            a => { setupCalls++; Assert.Equal(["--no-next-step"], a); return 0; },
-            probe: v => Task.FromResult(++enterProbes == 1
-                ? new Program.InteractiveServiceStatus(Client.ServiceState.NotInstalled, new Cli.PipeProbeResult(Cli.PipeProbeStatus.NotReachable))
-                : new Program.InteractiveServiceStatus(Client.ServiceState.Running, new Cli.PipeProbeResult(Cli.PipeProbeStatus.Ok, ServiceVersion: v, ImageCount: 0))),
+            probe: NotInstalledProbe,
             runShell: () => shellCalls++,
             isArm64: false);
-        Assert.Equal(0, codeEnter);
-        Assert.Equal(1, setupCalls);
-        Assert.Equal(1, shellCalls);
+        Assert.Equal(1, codeNotInstalled);
+        Assert.Equal(0, shellCalls);
         Assert.Contains($"vmlab {Program.Version}", stdout.ToString());
-        Assert.Contains("Install vmlab to", stdout.ToString());
-        Assert.Contains("Try these commands:", stdout.ToString());
-        Assert.Contains("vmlab image add --eval", stdout.ToString());
-        Assert.Contains("Type 'exit' or close this window when done.", stdout.ToString());
-        Assert.DoesNotContain("Press Enter to close...", stdout.ToString());
-        Assert.DoesNotContain("could not verify the vmlab service after setup", stdout.ToString());
+        Assert.Contains("vmlab-x64.msi", stdout.ToString());
+        Assert.Contains("Press Enter to close...", stdout.ToString());
+        Assert.DoesNotContain("[Y/n]", stdout.ToString());
         Assert.Equal("", stderr.ToString());
 
-        // M2: Setup.ParseArgs supports --no-next-step and BuildInstallElevateArgs forwards it.
-        Assert.False(Setup.ParseArgs([]).SuppressNextStep);
-        Assert.True(Setup.ParseArgs(["--no-next-step"]).SuppressNextStep);
-        Assert.Contains("--no-next-step", Setup.BuildInstallElevateArgs(["--no-next-step"], "S-1-5-21-1-2-3-1000"));
+        // Removed 'setup' and 'uninstall' write concise migration hints to stderr and exit 1.
+        var setupHintErr = new StringWriter();
+        Assert.Equal(1, Program.WriteRemovedCommandHint(setupHintErr, Program.RemovedSetupHint));
+        Assert.Contains("vmlab standby on|off", setupHintErr.ToString());
+        Assert.Contains("install.ps1", setupHintErr.ToString());
 
-        // 'YES' runs setup and launches the interactive shell.
-        setupCalls = 0;
-        shellCalls = 0;
-        Assert.Equal(0, await Program.RunInteractiveInstallAsync(
-            new StringReader("YES\n"),
-            new StringWriter(),
-            new StringWriter(),
-            _ => { setupCalls++; return 0; },
-            probe: NotInstalledProbe,
-            runShell: () => shellCalls++,
-            isArm64: false));
-        Assert.Equal(1, setupCalls);
-        Assert.Equal(1, shellCalls);
-
-        // 'n' and EOF cancel without calling setup or launching the shell.
-        setupCalls = 0;
-        shellCalls = 0;
-        var cancelOut = new StringWriter();
-        Assert.Equal(0, await Program.RunInteractiveInstallAsync(
-            new StringReader("n\n\n"),
-            cancelOut,
-            new StringWriter(),
-            _ => { setupCalls++; return 0; },
-            probe: NotInstalledProbe,
-            runShell: () => shellCalls++));
-        Assert.Equal(0, setupCalls);
-        Assert.Equal(0, shellCalls);
-        Assert.Contains("Canceled. Nothing was changed.", cancelOut.ToString());
-        Assert.Contains("Press Enter to close...", cancelOut.ToString());
-
-        setupCalls = 0;
-        shellCalls = 0;
-        var eofOut = new StringWriter();
-        Assert.Equal(0, await Program.RunInteractiveInstallAsync(
-            new StringReader(""),
-            eofOut,
-            new StringWriter(),
-            _ => { setupCalls++; return 0; },
-            probe: NotInstalledProbe,
-            runShell: () => shellCalls++));
-        Assert.Equal(0, setupCalls);
-        Assert.Equal(0, shellCalls);
-        Assert.Contains("Canceled. Nothing was changed.", eofOut.ToString());
-
-        // Reboot-required (3010) and non-zero setup exit codes do not launch the shell and wait for Enter.
-        shellCalls = 0;
-        var rebootOut = new StringWriter();
-        int rebootCode = await Program.RunInteractiveInstallAsync(
-            new StringReader("y\n\n"),
-            rebootOut,
-            new StringWriter(),
-            _ => Setup.ExitRebootRequired,
-            probe: NotInstalledProbe,
-            runShell: () => shellCalls++);
-        Assert.Equal(Setup.ExitRebootRequired, rebootCode);
-        Assert.Equal(0, shellCalls);
-        Assert.Contains("Press Enter to close...", rebootOut.ToString());
-
-        shellCalls = 0;
-        var failOut = new StringWriter();
-        int failExitCode = await Program.RunInteractiveInstallAsync(
-            new StringReader("y\n\n"),
-            failOut,
-            new StringWriter(),
-            _ => 1,
-            probe: NotInstalledProbe,
-            runShell: () => shellCalls++);
-        Assert.Equal(1, failExitCode);
-        Assert.Equal(0, shellCalls);
-        Assert.Contains("Press Enter to close...", failOut.ToString());
-
-        // Setup exception prints error to stderr, skips shell, and waits at 'Press Enter to close...'.
-        shellCalls = 0;
-        var errOut = new StringWriter();
-        var errErr = new StringWriter();
-        int failCode = await Program.RunInteractiveInstallAsync(
-            new StringReader("y\n\n"),
-            errOut,
-            errErr,
-            _ => throw new InvalidOperationException("administrator permission is needed for setup"),
-            probe: NotInstalledProbe,
-            runShell: () => shellCalls++);
-        Assert.Equal(1, failCode);
-        Assert.Equal(0, shellCalls);
-        Assert.Contains("administrator permission is needed for setup", errErr.ToString());
-        Assert.Contains("Press Enter to close...", errOut.ToString());
+        var uninstHintErr = new StringWriter();
+        Assert.Equal(1, Program.WriteRemovedCommandHint(uninstHintErr, Program.RemovedUninstallHint));
+        Assert.Contains("Installed apps", uninstHintErr.ToString());
+        Assert.Contains("winget uninstall nmetulev.vmlab", uninstHintErr.ToString());
     }
 
     [Theory]
@@ -691,14 +603,13 @@ public class CliArgs
     public async Task InteractiveLaunchWhenServiceIsReadySkipsSetupAndOpensShell()
     {
         // 0 base images on x64
-        int setupCalls = 0, shellCalls = 0;
+        int shellCalls = 0;
         var x64ZeroOut = new StringWriter();
         var x64ZeroErr = new StringWriter();
         int rc0 = await Program.RunInteractiveInstallAsync(
             new StringReader(""),
             x64ZeroOut,
             x64ZeroErr,
-            _ => { setupCalls++; return 0; },
             probe: v => Task.FromResult(new Program.InteractiveServiceStatus(
                 Client.ServiceState.Running,
                 new Cli.PipeProbeResult(Cli.PipeProbeStatus.Ok, ServiceVersion: v, ImageCount: 0))),
@@ -706,7 +617,6 @@ public class CliArgs
             isArm64: false,
             cliVersion: "0.8.0");
         Assert.Equal(0, rc0);
-        Assert.Equal(0, setupCalls);
         Assert.Equal(1, shellCalls);
         Assert.Equal("", x64ZeroErr.ToString());
         var x64ZeroText = x64ZeroOut.ToString();
@@ -728,7 +638,6 @@ public class CliArgs
             new StringReader(""),
             armZeroOut,
             new StringWriter(),
-            _ => { setupCalls++; return 0; },
             probe: v => Task.FromResult(new Program.InteractiveServiceStatus(
                 Client.ServiceState.Running,
                 new Cli.PipeProbeResult(Cli.PipeProbeStatus.Ok, ServiceVersion: v, ImageCount: 0))),
@@ -736,7 +645,6 @@ public class CliArgs
             isArm64: true,
             cliVersion: "0.8.0");
         Assert.Equal(0, rcArm);
-        Assert.Equal(0, setupCalls);
         Assert.Equal(1, shellCalls);
         var armZeroText = armZeroOut.ToString();
         Assert.Contains("vmlab image add --source <windows-arm64.iso>", armZeroText);
@@ -750,7 +658,6 @@ public class CliArgs
             new StringReader(""),
             readyOut,
             new StringWriter(),
-            _ => { setupCalls++; return 0; },
             probe: v => Task.FromResult(new Program.InteractiveServiceStatus(
                 Client.ServiceState.Running,
                 new Cli.PipeProbeResult(Cli.PipeProbeStatus.Ok, ServiceVersion: v, ImageCount: 2))),
@@ -758,7 +665,6 @@ public class CliArgs
             isArm64: false,
             cliVersion: "0.8.0");
         Assert.Equal(0, rcReady);
-        Assert.Equal(0, setupCalls);
         Assert.Equal(1, shellCalls);
         var readyText = readyOut.ToString();
         Assert.Contains("Service: running (v0.8.0), 2 base images", readyText);
@@ -776,7 +682,6 @@ public class CliArgs
             new StringReader("\n"),
             fallbackOut,
             fallbackErr,
-            _ => 0,
             probe: v => Task.FromResult(new Program.InteractiveServiceStatus(
                 Client.ServiceState.Running,
                 new Cli.PipeProbeResult(Cli.PipeProbeStatus.Ok, ServiceVersion: v, ImageCount: 1))),
@@ -791,45 +696,31 @@ public class CliArgs
     [Fact]
     public async Task InteractiveLaunchHandlesVersionMismatchAccessDeniedServiceStatesAndRecovery()
     {
-        // Service older than CLI -> prompts update, runs setup, re-probes, and opens shell.
-        int setupCalls = 0, shellCalls = 0, probeCalls = 0;
+        // Service older than CLI -> prints MSI upgrade instructions and waits for Enter.
+        int shellCalls = 0;
         var updateOut = new StringWriter();
         int rcUpdate = await Program.RunInteractiveInstallAsync(
-            new StringReader("y\n"),
+            new StringReader("\n"),
             updateOut,
             new StringWriter(),
-            _ => { setupCalls++; return 0; },
-            probe: v =>
-            {
-                probeCalls++;
-                return Task.FromResult(probeCalls == 1
-                    ? new Program.InteractiveServiceStatus(
-                        Client.ServiceState.Running,
-                        new Cli.PipeProbeResult(Cli.PipeProbeStatus.VersionMismatch, ServiceVersion: "0.7.0", ImageCount: 1))
-                    : new Program.InteractiveServiceStatus(
-                        Client.ServiceState.Running,
-                        new Cli.PipeProbeResult(Cli.PipeProbeStatus.Ok, ServiceVersion: v, ImageCount: 1)));
-            },
+            probe: _ => Task.FromResult(new Program.InteractiveServiceStatus(
+                Client.ServiceState.Running,
+                new Cli.PipeProbeResult(Cli.PipeProbeStatus.VersionMismatch, ServiceVersion: "0.7.0", ImageCount: 1))),
             runShell: () => shellCalls++,
             isArm64: false,
             cliVersion: "0.8.0");
-        Assert.Equal(0, rcUpdate);
-        Assert.Equal(1, setupCalls);
-        Assert.Equal(1, shellCalls);
-        Assert.Contains("Update the vmlab background service (v0.7.0 to v0.8.0)? [Y/n] ", updateOut.ToString());
-        Assert.Contains("vmlab new", updateOut.ToString());
-        Assert.DoesNotContain("Press Enter to close...", updateOut.ToString());
+        Assert.Equal(1, rcUpdate);
+        Assert.Equal(0, shellCalls);
+        Assert.Contains("vmlab-x64.msi", updateOut.ToString());
+        Assert.Contains("Press Enter to close...", updateOut.ToString());
 
-        // Service newer than CLI -> does NOT prompt downgrade, prints mismatch message, waits for Enter.
-        setupCalls = 0;
-        shellCalls = 0;
+        // Service newer than CLI -> prints mismatch message on stderr, waits for Enter.
         var olderOut = new StringWriter();
         var olderErr = new StringWriter();
         int rcOlder = await Program.RunInteractiveInstallAsync(
             new StringReader("\n"),
             olderOut,
             olderErr,
-            _ => { setupCalls++; return 0; },
             probe: _ => Task.FromResult(new Program.InteractiveServiceStatus(
                 Client.ServiceState.Running,
                 new Cli.PipeProbeResult(Cli.PipeProbeStatus.VersionMismatch, ServiceVersion: "0.9.0", ImageCount: 1))),
@@ -837,142 +728,49 @@ public class CliArgs
             isArm64: false,
             cliVersion: "0.8.0");
         Assert.Equal(1, rcOlder);
-        Assert.Equal(0, setupCalls);
         Assert.Equal(0, shellCalls);
         Assert.Contains(Errors.ServiceVersionMismatch("0.9.0", "0.8.0"), olderErr.ToString());
-        Assert.DoesNotContain("[Y/n]", olderOut.ToString());
         Assert.Contains("Press Enter to close...", olderOut.ToString());
 
-        // H3 & H2: Setup.AssertNotDowngradingService refuses downgrades (including +gitsha ProductVersion) and
-        // ResolveInstalledServiceVersion falls back to on-disk exe version when stopped or ping fails.
-        var downgradeEx = Assert.Throws<InvalidOperationException>(() => Setup.AssertNotDowngradingService("0.9.0", "0.8.0"));
-        Assert.Contains(Errors.ServiceVersionMismatch("0.9.0", "0.8.0"), downgradeEx.Message);
-        Assert.Contains("vmlab setup", downgradeEx.Message);
-        Assert.Throws<InvalidOperationException>(() => Setup.AssertNotDowngradingService("0.9.0+abc123", "0.8.0"));
-        Assert.Throws<InvalidOperationException>(() => Setup.AssertNotDowngradingService("0.8.0", "0.8.0-rc1"));
-        Setup.AssertNotDowngradingService("0.8.0", "0.8.0");
-        Setup.AssertNotDowngradingService("0.8.0+abc123", "0.8.0");
-        Setup.AssertNotDowngradingService("0.7.0", "0.8.0");
-        Setup.AssertNotDowngradingService(null, "0.8.0");
-        Setup.AssertNotDowngradingService("unknown", "0.8.0");
-
-        // Stopped service falls back to on-disk ProductVersion without pinging.
-        bool pingCalledWhenStopped = false;
-        var stoppedVer = Setup.ResolveInstalledServiceVersion(
-            isServiceRunning: () => false,
-            tryPingVersion: () => { pingCalledWhenStopped = true; return "0.7.0"; },
-            installedExeExists: () => true,
-            readInstalledExeVersion: () => "0.9.0+abc123");
-        Assert.False(pingCalledWhenStopped);
-        Assert.Equal("0.9.0+abc123", stoppedVer);
-        Assert.Throws<InvalidOperationException>(() => Setup.AssertNotDowngradingService(stoppedVer, "0.8.0"));
-
-        // Running service whose ping fails or returns null falls back to on-disk ProductVersion.
-        var pingFailVer = Setup.ResolveInstalledServiceVersion(
-            isServiceRunning: () => true,
-            tryPingVersion: () => throw new TimeoutException("ping timed out"),
-            installedExeExists: () => true,
-            readInstalledExeVersion: () => "0.9.0+deadbeef");
-        Assert.Equal("0.9.0+deadbeef", pingFailVer);
-        Assert.Throws<InvalidOperationException>(() => Setup.AssertNotDowngradingService(pingFailVer, "0.8.0"));
-
-        var pingNullVer = Setup.ResolveInstalledServiceVersion(
-            isServiceRunning: () => true,
-            tryPingVersion: () => null,
-            installedExeExists: () => true,
-            readInstalledExeVersion: () => "0.9.0+1234");
-        Assert.Equal("0.9.0+1234", pingNullVer);
-
-        // Live ping wins when available; unreadable/missing exe returns null safely.
-        Assert.Equal("0.8.0", Setup.ResolveInstalledServiceVersion(
-            isServiceRunning: () => true,
-            tryPingVersion: () => "0.8.0",
-            installedExeExists: () => true,
-            readInstalledExeVersion: () => "0.9.0+abc123"));
-        Assert.Null(Setup.ResolveInstalledServiceVersion(
-            isServiceRunning: () => false,
-            tryPingVersion: () => null,
-            installedExeExists: () => true,
-            readInstalledExeVersion: () => throw new InvalidOperationException("reparse point")));
-        Assert.Null(Setup.ResolveInstalledServiceVersion(
-            isServiceRunning: () => false,
-            tryPingVersion: () => null,
-            installedExeExists: () => false,
-            readInstalledExeVersion: () => "0.9.0"));
-
-        // H3: AccessDenied on an older CLI -> elevated setup refuses downgrade, skips shell, waits for Enter.
-        shellCalls = 0;
-        var downgradeOut = new StringWriter();
-        var downgradeErr = new StringWriter();
-        int rcDowngrade = await Program.RunInteractiveInstallAsync(
-            new StringReader("y\n\n"),
-            downgradeOut,
-            downgradeErr,
-            _ => { Setup.AssertNotDowngradingService("0.9.0", "0.8.0"); return 0; },
+        // Pipe access denied -> instructs running MSI installer with VMLAB_USER.
+        var accessOut = new StringWriter();
+        int rcAccess = await Program.RunInteractiveInstallAsync(
+            new StringReader("\n"),
+            accessOut,
+            new StringWriter(),
             probe: _ => Task.FromResult(new Program.InteractiveServiceStatus(
                 Client.ServiceState.Running,
                 new Cli.PipeProbeResult(Cli.PipeProbeStatus.AccessDenied))),
             runShell: () => shellCalls++,
             isArm64: false,
             cliVersion: "0.8.0");
-        Assert.Equal(1, rcDowngrade);
+        Assert.Equal(1, rcAccess);
         Assert.Equal(0, shellCalls);
-        Assert.Contains("refusing to downgrade", downgradeErr.ToString());
-        Assert.Contains("Press Enter to close...", downgradeOut.ToString());
+        Assert.Contains("VMLAB_USER", accessOut.ToString());
+        Assert.Contains("Press Enter to close...", accessOut.ToString());
 
-        // Pipe access denied -> prompts to enable non-admin access, runs setup, opens shell.
-        setupCalls = 0;
-        shellCalls = 0;
-        int accessProbes = 0;
-        var accessOut = new StringWriter();
-        int rcAccess = await Program.RunInteractiveInstallAsync(
-            new StringReader("\n"),
-            accessOut,
-            new StringWriter(),
-            _ => { setupCalls++; return 0; },
-            probe: v => Task.FromResult(++accessProbes == 1
-                ? new Program.InteractiveServiceStatus(Client.ServiceState.Running, new Cli.PipeProbeResult(Cli.PipeProbeStatus.AccessDenied))
-                : new Program.InteractiveServiceStatus(Client.ServiceState.Running, new Cli.PipeProbeResult(Cli.PipeProbeStatus.Ok, ServiceVersion: v, ImageCount: 0))),
-            runShell: () => shellCalls++,
-            isArm64: false,
-            cliVersion: "0.8.0");
-        Assert.Equal(0, rcAccess);
-        Assert.Equal(1, setupCalls);
-        Assert.Equal(1, shellCalls);
-        Assert.Contains("Enable non-admin access for your account on the vmlab service? [Y/n] ", accessOut.ToString());
-        Assert.DoesNotContain("Press Enter to close...", accessOut.ToString());
-
-        // M1 & M4: Service stopped -> says "stopped", surfaces Detail, runs setup, reports non-Ok re-probe note, opens shell.
-        setupCalls = 0;
-        shellCalls = 0;
+        // Service stopped -> says "stopped", surfaces Detail, points to net start vmlab.
         var stoppedOut = new StringWriter();
         int rcStopped = await Program.RunInteractiveInstallAsync(
-            new StringReader("y\n"),
+            new StringReader("\n"),
             stoppedOut,
             new StringWriter(),
-            _ => { setupCalls++; return 0; },
             probe: _ => Task.FromResult(new Program.InteractiveServiceStatus(
                 Client.ServiceState.Stopped,
                 new Cli.PipeProbeResult(Cli.PipeProbeStatus.NotReachable, Detail: "pipe closed"))),
             runShell: () => shellCalls++,
             isArm64: false,
             cliVersion: "0.8.0");
-        Assert.Equal(0, rcStopped);
-        Assert.Equal(1, setupCalls);
-        Assert.Equal(1, shellCalls);
+        Assert.Equal(1, rcStopped);
         Assert.Contains("Details: pipe closed", stoppedOut.ToString());
-        Assert.Contains("The vmlab service is stopped. Run setup to start or repair it? [Y/n] ", stoppedOut.ToString());
-        Assert.Contains("Note: could not verify the vmlab service after setup (NotReachable)", stoppedOut.ToString());
+        Assert.Contains("net start vmlab", stoppedOut.ToString());
 
-        // M1: Running + unresponsive pipe -> does NOT say "not running" or invoke setup; surfaces Detail and waits for Enter.
-        setupCalls = 0;
-        shellCalls = 0;
+        // Running + unresponsive pipe -> surfaces Detail and waits for Enter.
         var runningErrOut = new StringWriter();
         int rcRunningErr = await Program.RunInteractiveInstallAsync(
             new StringReader("\n"),
             runningErrOut,
             new StringWriter(),
-            _ => { setupCalls++; return 0; },
             probe: _ => Task.FromResult(new Program.InteractiveServiceStatus(
                 Client.ServiceState.Running,
                 new Cli.PipeProbeResult(Cli.PipeProbeStatus.Error, Detail: "ping timed out"))),
@@ -980,20 +778,16 @@ public class CliArgs
             isArm64: false,
             cliVersion: "0.8.0");
         Assert.Equal(1, rcRunningErr);
-        Assert.Equal(0, setupCalls);
-        Assert.Equal(0, shellCalls);
         Assert.Contains("The vmlab service is running, but did not answer the pipe check.", runningErrOut.ToString());
         Assert.Contains("Details: ping timed out", runningErrOut.ToString());
-        Assert.DoesNotContain("is not running", runningErrOut.ToString());
         Assert.Contains("Press Enter to close...", runningErrOut.ToString());
 
-        // M1: StartPending -> says "still starting", does NOT say "not running", waits for Enter.
+        // StartPending -> says "still starting", waits for Enter.
         var startingOut = new StringWriter();
         int rcStarting = await Program.RunInteractiveInstallAsync(
             new StringReader("\n"),
             startingOut,
             new StringWriter(),
-            _ => 0,
             probe: _ => Task.FromResult(new Program.InteractiveServiceStatus(
                 Client.ServiceState.StartPending,
                 new Cli.PipeProbeResult(Cli.PipeProbeStatus.NotReachable))),
@@ -1001,52 +795,20 @@ public class CliArgs
             cliVersion: "0.8.0");
         Assert.Equal(1, rcStarting);
         Assert.Contains("still starting", startingOut.ToString());
-        Assert.DoesNotContain("is not running", startingOut.ToString());
         Assert.Contains("Press Enter to close...", startingOut.ToString());
 
-        // M6/L2: Initial probe throws -> falls back to Unknown status prompt with Detail; post-setup re-probe throws ->
-        // prints vmlab doctor note, preserves pre-setup ImageCount, and shell failure after setup returns fallbackExitCode 0.
-        int initProbeCalls = 0;
+        // Initial probe throws -> falls back to Unknown status message with Detail.
         var initThrowOut = new StringWriter();
         int rcInitThrow = await Program.RunInteractiveInstallAsync(
-            new StringReader("n\n\n"),
+            new StringReader("\n"),
             initThrowOut,
             new StringWriter(),
-            _ => 0,
-            probe: _ => { initProbeCalls++; throw new InvalidOperationException("scm offline"); },
+            probe: _ => throw new InvalidOperationException("scm offline"),
             runShell: () => { },
             cliVersion: "0.8.0");
-        Assert.Equal(0, rcInitThrow);
-        Assert.Equal(1, initProbeCalls);
+        Assert.Equal(1, rcInitThrow);
         Assert.Contains("Details: scm offline", initThrowOut.ToString());
         Assert.Contains("Could not check the vmlab service status.", initThrowOut.ToString());
-
-        int reprobeCalls = 0;
-        var reprobeOut = new StringWriter();
-        var reprobeErr = new StringWriter();
-        int rcReprobe = await Program.RunInteractiveInstallAsync(
-            new StringReader("y\n\n"),
-            reprobeOut,
-            reprobeErr,
-            _ => 0,
-            probe: _ =>
-            {
-                reprobeCalls++;
-                if (reprobeCalls == 1)
-                    return Task.FromResult(new Program.InteractiveServiceStatus(
-                        Client.ServiceState.Running,
-                        new Cli.PipeProbeResult(Cli.PipeProbeStatus.VersionMismatch, ServiceVersion: "0.7.0", ImageCount: 2)));
-                throw new InvalidOperationException("transient pipe error");
-            },
-            runShell: () => throw new InvalidOperationException("pwsh crashed"),
-            isArm64: false,
-            cliVersion: "0.8.0");
-        Assert.Equal(0, rcReprobe);
-        Assert.Contains("vmlab doctor", reprobeOut.ToString());
-        Assert.Contains("transient pipe error", reprobeOut.ToString());
-        Assert.Contains("vmlab new", reprobeOut.ToString());
-        Assert.Contains("pwsh crashed", reprobeErr.ToString());
-        Assert.Contains("Press Enter to close...", reprobeOut.ToString());
     }
 
     [Fact]
@@ -1252,42 +1014,30 @@ public class CliArgs
 public class CliHelpAndFormatting
 {
     [Fact]
-    public void RootHelpShowsGroupedCommandsGetStartedAndSmartSetupExecutable()
+    public void RootHelpShowsGroupedCommandsGetStartedAndArchitectureAwareHints()
     {
         var installedX64 = Help.Root(@"C:\Program Files\vmlab\vmlab.exe", Architecture.X64);
         Assert.StartsWith($"vmlab {Program.Version} - throwaway Windows VMs on Hyper-V", installedX64);
         Assert.Contains("Get started:", installedX64);
-        Assert.Contains("  vmlab setup", installedX64);
+        Assert.DoesNotContain("  vmlab setup", installedX64);
+        Assert.DoesNotContain("  uninstall", installedX64);
+        Assert.Contains("  standby", installedX64);
         Assert.Contains("  vmlab image add --eval", installedX64);
         Assert.Contains("Work in a VM:", installedX64);
         Assert.Contains("Manage VMs:", installedX64);
         Assert.Contains("Images & setup:", installedX64);
         Assert.Contains("Run 'vmlab <command> --help' for options and examples.", installedX64);
 
-        // Uninstalled downloaded x64 binary uses its own exe name in the setup step.
-        var portableX64 = Help.Root(@"C:\Users\alice\Downloads\vmlab-x64.exe", Architecture.X64);
-        Assert.Contains(@"  .\vmlab-x64.exe setup", portableX64);
-        Assert.Contains("  vmlab image add --eval", portableX64);
-        Assert.Contains("  vmlab new myvm", portableX64);
-
         // Arm64 (by binary name or OS architecture) leads with 'image add --source' instead of x64-only '--eval'.
-        var portableArm = Help.Root(@"C:\Users\alice\Downloads\vmlab-arm64.exe", Architecture.X64);
-        Assert.Contains(@"  .\vmlab-arm64.exe setup", portableArm);
-        Assert.Contains("  vmlab image add --source <iso>", portableArm);
-        Assert.DoesNotContain("image add --eval", portableArm);
-
         var installedArm = Help.Root(@"C:\Program Files\vmlab\vmlab.exe", Architecture.Arm64);
-        Assert.Contains("  vmlab setup", installedArm);
         Assert.Contains("  vmlab image add --source <iso>", installedArm);
         Assert.DoesNotContain("image add --eval", installedArm);
 
-        // Non-vmlab hosts (e.g. dotnet/testhost) fall back to 'vmlab'.
-        Assert.Equal("vmlab", Help.SetupExecutable(@"C:\Program Files\dotnet\dotnet.exe"));
-        Assert.Equal("vmlab", Help.SetupExecutable(@"C:\Program Files\vmlab\vmlab.exe"));
-        Assert.Equal(@".\vmlab-x64.exe", Help.SetupExecutable(@"D:\bin\vmlab-x64.exe"));
+        Assert.Equal("vmlab-x64.msi", Help.InstallerName(@"C:\Program Files\vmlab\vmlab.exe", Architecture.X64));
+        Assert.Equal("vmlab-arm64.msi", Help.InstallerName(@"C:\Program Files\vmlab\vmlab.exe", Architecture.Arm64));
 
         // Every root help line fits comfortably within 85 columns on both x64 and Arm64.
-        foreach (var text in new[] { installedX64, portableX64, portableArm, installedArm })
+        foreach (var text in new[] { installedX64, installedArm })
             foreach (var line in text.Split('\n'))
                 Assert.True(line.TrimEnd('\r').Length <= 85, $"Line exceeds 85 columns ({line.TrimEnd('\r').Length}): {line}");
     }
@@ -1295,7 +1045,10 @@ public class CliHelpAndFormatting
     [Fact]
     public void EveryCommandHasConciseHelpAccessibleViaBothFlagsAndHelpSubcommand()
     {
-        Assert.Equal(21, Help.Commands.Count);
+        Assert.Equal(20, Help.Commands.Count);
+        Assert.DoesNotContain("setup", Help.Commands);
+        Assert.DoesNotContain("uninstall", Help.Commands);
+        Assert.Contains("standby", Help.Commands);
         foreach (var cmd in Help.Commands)
         {
             var viaHelp = Help.ForArgs(["help", cmd], @"C:\Program Files\vmlab\vmlab.exe", Architecture.X64);
@@ -1331,12 +1084,7 @@ public class CliHelpAndFormatting
         Assert.Equal(Help.ForCommand("image"), Help.ForArgs(["image", "save", "--help"]));
         Assert.Equal(Help.ForCommand("image"), Help.ForArgs(["image", "add", "--help"]));
         Assert.Equal(Help.ForCommand("cp"), Help.ForArgs(["cp", "--json", "--help"]));
-
-        // Setup per-command help adapts to uninstalled binary name and focuses on host install/standby/user.
-        var setupPortableX64 = Help.ForArgs(["setup", "--help"], @"C:\Downloads\vmlab-x64.exe", Architecture.X64);
-        Assert.Contains(@".\vmlab-x64.exe setup", setupPortableX64);
-        Assert.Contains("vmlab image add", setupPortableX64);
-        Assert.DoesNotContain("--provision", setupPortableX64);
+        Assert.Equal(Help.ForCommand("standby"), Help.ForArgs(["standby", "--help"]));
 
         // Image per-command help documents image add, --provision, --force, --json, and adapts to Arm64.
         var imagesHelp = Help.ForArgs(["images", "--help"], @"C:\Program Files\vmlab\vmlab.exe", Architecture.X64);
@@ -1404,7 +1152,6 @@ public class CliHelpAndFormatting
     [InlineData("wake", "start")]
     [InlineData("pause", "sleep")]
     [InlineData("suspend", "sleep")]
-    [InlineData("install", "setup")]
     [InlineData("network", "net")]
     [InlineData("LS", "list")]
     [InlineData("lst", "list")]
@@ -1415,7 +1162,7 @@ public class CliHelpAndFormatting
     [InlineData("exce", "exec")]
     [InlineData("recrod", "record")]
     [InlineData("screnshot", "screenshot")]
-    [InlineData("uninstal", "uninstall")]
+    [InlineData("standb", "standby")]
     [InlineData("mr", "rm")]
     [InlineData("pc", "cp")]
     [InlineData("iu", "ui")]
@@ -1633,10 +1380,67 @@ public class CliHelpAndFormatting
         var list = new JsonObject { ["standby"] = "off", ["vms"] = new JsonArray() };
 
         var output = Cli.FormatStatus(ping, list, cliVersion: cliVersion, today: new DateTime(2026, 12, 10), processPath: processPath);
-        Assert.Contains($"Note: CLI and service versions differ (this CLI is {cliVersion}, service is {serviceVersion}). Run 'setup' from the newer package.", output);
+        Assert.Contains($"Note: CLI and service versions differ (this CLI is {cliVersion}, service is {serviceVersion}). Run the newer vmlab MSI installer.", output);
         Assert.DoesNotContain("Update with:", output);
         Assert.DoesNotContain(@"vmlab-x64.exe setup", output);
         Assert.DoesNotContain("vmlab setup", output);
+    }
+
+    [Fact]
+    public async Task StandbyCliAndSharedPcAuthorizationWorkCleanly()
+    {
+        Assert.Contains("standby", PipeServer.Verbs);
+        Assert.Equal((null, false), Cli.ParseStandbyArgs(["standby"]));
+        Assert.Equal((null, true), Cli.ParseStandbyArgs(["standby", "--json"]));
+        Assert.Equal(("on", false), Cli.ParseStandbyArgs(["standby", "ON"]));
+        Assert.Equal(("off", true), Cli.ParseStandbyArgs(["standby", "--json", "off"]));
+        Assert.Throws<ArgumentException>(() => Cli.ParseStandbyArgs(["standby", "maybe"]));
+        Assert.Throws<ArgumentException>(() => Cli.ParseStandbyArgs(["standby", "on", "extra"]));
+        Assert.Throws<ArgumentException>(() => Cli.ParseStandbyArgs(["standby", "--unknown"]));
+
+        Assert.Equal("standby: off", Cli.FormatStandbyOutput(new JsonObject { ["enabled"] = false, ["state"] = "off" }));
+        Assert.Equal("standby: on (ready (default))", Cli.FormatStandbyOutput(new JsonObject { ["enabled"] = true, ["state"] = "ready", ["defaultImage"] = "default" }));
+        Assert.Equal("standby: on (preparing (default))", Cli.FormatStandbyOutput(new JsonObject { ["enabled"] = true, ["state"] = "preparing", ["defaultImage"] = "default" }));
+        Assert.Equal("standby: on (waiting for first image)", Cli.FormatStandbyOutput(new JsonObject { ["enabled"] = true, ["state"] = "idle", ["hasImages"] = false }));
+        Assert.Equal("standby: on (prepares when idle)", Cli.FormatStandbyOutput(new JsonObject { ["enabled"] = true, ["state"] = "idle", ["hasImages"] = true }));
+
+        var sw = new StringWriter();
+        JsonObject? sent = null;
+        int rc = await Cli.RunStandby(["standby", "off"], sw, (req, _) =>
+        {
+            sent = req;
+            return Task.FromResult(new JsonObject { ["ok"] = true, ["enabled"] = false, ["state"] = "off" });
+        });
+        Assert.Equal(0, rc);
+        Assert.Equal("standby", sent!["verb"]!.GetValue<string>());
+        Assert.Equal("off", sent["state"]!.GetValue<string>());
+        Assert.Equal("standby: off" + Environment.NewLine, sw.ToString());
+
+        var swJson = new StringWriter();
+        await Cli.RunStandby(["standby", "--json"], swJson, (_, _) =>
+            Task.FromResult(new JsonObject { ["ok"] = true, ["enabled"] = true, ["state"] = "ready", ["defaultImage"] = "default" }));
+        var parsed = JsonNode.Parse(swJson.ToString())!.AsObject();
+        Assert.True(parsed["enabled"]!.GetValue<bool>());
+        Assert.Equal("ready", parsed["state"]!.GetValue<string>());
+
+        // Single-user PC allows non-admin standby toggle; shared PC (>1 AllowedSids) requires Administrator.
+        var tmp = Path.Combine(Path.GetTempPath(), $"vmlab-sb-cfg-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tmp);
+        try
+        {
+            var cfgFile = Path.Combine(tmp, "config.json");
+            File.WriteAllText(cfgFile, """{"allowedSids":["S-1-5-21-1-2-3-1001"],"defaultImage":"default","images":{}}""");
+            var singleOff = PipeServer.ApplyStandbySetting(cfgFile, enable: false, admin: false, mutexName: null);
+            Assert.False(singleOff.EffectiveStandby);
+            var singleOn = PipeServer.ApplyStandbySetting(cfgFile, enable: true, admin: false, mutexName: null);
+            Assert.True(singleOn.EffectiveStandby);
+
+            File.WriteAllText(cfgFile, """{"allowedSids":["S-1-5-21-1-2-3-1001","S-1-5-21-1-2-3-1002"],"defaultImage":"default","images":{}}""");
+            Assert.Throws<UnauthorizedAccessException>(() => PipeServer.ApplyStandbySetting(cfgFile, enable: true, admin: false, mutexName: null));
+            var sharedAdmin = PipeServer.ApplyStandbySetting(cfgFile, enable: true, admin: true, mutexName: null);
+            Assert.True(sharedAdmin.EffectiveStandby);
+        }
+        finally { Directory.Delete(tmp, true); }
     }
 
     [Fact]
@@ -1681,12 +1485,11 @@ public class CliHelpAndFormatting
             LogStatus = Cli.LogReadStatus.NotReadable,
             RecentLogLines = [],
         };
-        var deniedOut = Cli.FormatDoctor(accessDenied);
+        var deniedOut = Cli.FormatDoctor(accessDenied, Architecture.X64);
         Assert.Contains("Hyper-V Administrators: no (needed for 'vmlab open')", deniedOut);
         Assert.Contains("Pipe:     access denied", deniedOut);
         Assert.Contains("Recent log: (not readable)", deniedOut);
-        Assert.Contains("Next step: Run 'vmlab setup' to grant non-admin access for \"MYPC\\Ada L\"", deniedOut);
-        Assert.Contains("vmlab setup --user \"MYPC\\Ada L\"", deniedOut);
+        Assert.Contains("Next step: Grant non-admin access for \"MYPC\\Ada L\" by running: msiexec /i vmlab-x64.msi VMLAB_USER=\"MYPC\\Ada L\"", deniedOut);
 
         // 3. Missing service and missing log file.
         var missingSvc = BaseReport() with
@@ -1700,11 +1503,11 @@ public class CliHelpAndFormatting
             LogStatus = Cli.LogReadStatus.NotFound,
             RecentLogLines = [],
         };
-        var missingOut = Cli.FormatDoctor(missingSvc);
+        var missingOut = Cli.FormatDoctor(missingSvc, Architecture.X64);
         Assert.Contains(@"Service:  not installed, binary: C:\Program Files\vmlab\vmlab.exe (missing)", missingOut);
         Assert.Contains("Pipe:     not reachable", missingOut);
         Assert.Contains("Recent log: (no log file yet)", missingOut);
-        Assert.Contains(@"Next step: Install the vmlab service once (asks for admin permission): .\vmlab-x64.exe setup", missingOut);
+        Assert.Contains("Next step: Install the vmlab service by running vmlab-x64.msi or install.ps1.", missingOut);
 
         // 4. Version mismatch (CLI newer vs CLI older).
         var newerCli = BaseReport() with
@@ -1712,16 +1515,16 @@ public class CliHelpAndFormatting
             CliVersion = "0.8.0",
             Pipe = new Cli.PipeProbeResult(Cli.PipeProbeStatus.VersionMismatch, "0.7.0", "default", 1, false),
         };
-        var newerCliOut = Cli.FormatDoctor(newerCli);
+        var newerCliOut = Cli.FormatDoctor(newerCli, Architecture.X64);
         Assert.Contains("Pipe:     version mismatch (service v0.7.0, CLI v0.8.0)", newerCliOut);
-        Assert.Contains("Next step: Update the vmlab service to match this CLI (asks for admin permission): vmlab setup", newerCliOut);
+        Assert.Contains("Next step: Upgrade the vmlab service by running the newer MSI installer (vmlab-x64.msi or install.ps1).", newerCliOut);
 
         var olderCli = BaseReport() with
         {
             CliVersion = "0.7.0",
             Pipe = new Cli.PipeProbeResult(Cli.PipeProbeStatus.VersionMismatch, "0.8.0", "default", 1, false),
         };
-        var olderCliOut = Cli.FormatDoctor(olderCli);
+        var olderCliOut = Cli.FormatDoctor(olderCli, Architecture.X64);
         Assert.Contains("Pipe:     version mismatch (service v0.8.0, CLI v0.7.0)", olderCliOut);
         Assert.Contains("Next step: Open a new terminal or run the newer vmlab installation", olderCliOut);
 
@@ -1731,23 +1534,23 @@ public class CliHelpAndFormatting
             ProcessPath = @"C:\Downloads\vmlab-x64.exe",
             PathResolvedExe = @"C:\Program Files\vmlab\vmlab.exe",
         };
-        var shadowedStandaloneOut = Cli.FormatDoctor(shadowedStandaloneOk);
+        var shadowedStandaloneOut = Cli.FormatDoctor(shadowedStandaloneOk, Architecture.X64);
         Assert.Contains(@"Warning: 'vmlab' on PATH points to C:\Program Files\vmlab\vmlab.exe", shadowedStandaloneOut);
-        Assert.Contains(@"Run '& ""C:\Downloads\vmlab-x64.exe"" setup' to update the installed binary or open a new terminal.", shadowedStandaloneOut);
+        Assert.Contains(@"Open a new terminal or remove the stale binary so C:\Program Files\vmlab\vmlab.exe is used.", shadowedStandaloneOut);
 
-        // 6. VersionMismatch + shadowed PATH uses explicit setup command (never bare 'vmlab setup').
+        // 6. VersionMismatch + shadowed PATH points to MSI installer (never 'vmlab setup').
         var mismatchShadowedStandalone = shadowedStandaloneOk with
         {
             CliVersion = "0.8.0",
             Pipe = new Cli.PipeProbeResult(Cli.PipeProbeStatus.VersionMismatch, "0.7.0", "default", 1, false),
         };
-        var mismatchStandaloneOut = Cli.FormatDoctor(mismatchShadowedStandalone);
-        Assert.Contains(@"Next step: Update the vmlab service to match this CLI (asks for admin permission): & ""C:\Downloads\vmlab-x64.exe"" setup", mismatchStandaloneOut);
-        Assert.DoesNotContain(": vmlab setup", mismatchStandaloneOut);
+        var mismatchStandaloneOut = Cli.FormatDoctor(mismatchShadowedStandalone, Architecture.X64);
+        Assert.Contains("vmlab-x64.msi", mismatchStandaloneOut);
+        Assert.DoesNotContain("vmlab setup", mismatchStandaloneOut);
 
         // 7. Healthy install with vmlab missing from PATH prints a helpful Note under CLI.
         var noPathHealthy = BaseReport() with { PathResolvedExe = null };
-        var noPathOut = Cli.FormatDoctor(noPathHealthy);
+        var noPathOut = Cli.FormatDoctor(noPathHealthy, Architecture.X64);
         Assert.Contains("Note: 'vmlab' was not found on PATH in this terminal.", noPathOut);
         Assert.DoesNotContain("Warning: 'vmlab' on PATH", noPathOut);
 
@@ -1759,9 +1562,9 @@ public class CliHelpAndFormatting
             LogStatus = Cli.LogReadStatus.Ok,
             RecentLogLines = [],
         };
-        var unsafeDeniedOut = Cli.FormatDoctor(unsafeDenied);
+        var unsafeDeniedOut = Cli.FormatDoctor(unsafeDenied, Architecture.X64);
         Assert.Contains("Recent log: (empty)", unsafeDeniedOut);
-        Assert.Contains(@"vmlab setup --user <DOMAIN\name>", unsafeDeniedOut);
+        Assert.Contains(@"msiexec /i vmlab-x64.msi VMLAB_USER=<DOMAIN\name>", unsafeDeniedOut);
         Assert.DoesNotContain("a&calc", unsafeDeniedOut.Split("Next step:")[1]);
 
         Assert.Contains("Hyper-V is not installed", Cli.FormatDoctor(BaseReport() with { VmmsState = Client.ServiceState.NotInstalled }));

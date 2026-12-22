@@ -54,6 +54,7 @@ Requires Windows 10 or 11 Pro, Enterprise, or Education (x64 or Arm64) with Hype
 | `vmlab list` / `rm <vm>...` | List your VMs (`--json`) or delete them (`--all`) |
 | `vmlab open <vm>` | Open the VM's Hyper-V desktop window |
 | `vmlab images` / `image` | Add, list, save, set default, or remove base images (`image add --eval` / `--source`) |
+| `vmlab standby [on\|off]` | Check or toggle the warm standby VM pool (`--json`) |
 | `vmlab status` | Show service health, active VMs, standby pool, and image expiry |
 | `vmlab doctor` | Check CLI, account, Hyper-V, service, pipe access, and recent logs (no admin) |
 

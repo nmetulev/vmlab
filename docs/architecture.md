@@ -21,13 +21,14 @@ flowchart TD
 `install.ps1`, which downloads, verifies, and runs `msiexec /i ... /qn`). Windows Installer elevates once, stops any
 running `vmlab` service, installs `vmlab.exe` and `scripts\*` (including `vmlab-ui.exe`) into `C:\Program Files\vmlab`,
 adds `C:\Program Files\vmlab` to Machine `PATH`, creates the **vmlab** Start Menu shortcut, and registers the `vmlab`
-`LocalSystem` service. Its deferred post-install step validates `C:\ProgramData\vmlab` ownership and absence of links,
-secures `C:\ProgramData\vmlab`, records the installing user's SID in `config.json` (preserving existing images and
-`AllowedSids`), removes any legacy `nmetulev.vmlab` MSIX package, enables Hyper-V if needed (without rolling back the
-MSI), and starts the `vmlab` service when Hyper-V is active. Upgrading installs the new `.msi` in place, and
-uninstalling from Windows Installed Apps cleans up standby and temporary files, removes the `vmlab` service, files,
-Start Menu shortcut, and Machine `PATH` entry, and preserves base images. Running `vmlab setup` remains available to
-repair the service or toggle `--standby` / `--user` without touching existing images.
+`LocalSystem` service. Its deferred post-install step validates `C:\ProgramData\vmlab` ownership and absence of links, probes Hyper-V before
+mutating `config.json`, secures `C:\ProgramData\vmlab`, records the installing user's SID in `config.json` (preserving
+existing images and `AllowedSids`), enables Hyper-V if needed (scheduling a reboot with exit `3010`), starts and
+verifies the `vmlab` service, and then removes any legacy `nmetulev.vmlab` MSIX package and temporary backups.
+Upgrading installs the new `.msi` in place, and uninstalling from Windows Installed Apps cleans up standby and
+temporary files, removes the `vmlab` service, files, Start Menu shortcut, and Machine `PATH` entry, and preserves user
+VMs and base images (pass `VMLAB_PURGE=1` to `msiexec /x` to remove all vmlab VMs and `C:\ProgramData\vmlab`). Day-to-day
+standby pool toggling uses `vmlab standby [on|off]` over the named pipe.
 
 **Build a base image (`vmlab image add`):** Once the service is running, `vmlab image add --eval` (no admin needed on
 single-user x64 PCs) or `vmlab image add --source <windows.iso | windows.vhdx>` (elevated Administrator terminal) builds

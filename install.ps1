@@ -608,9 +608,21 @@ param(
         }
         try {
             $lines = @(Get-Content -LiteralPath $LogPath -ErrorAction SilentlyContinue)
-            $hit = $lines | Where-Object { $_ -match 'Error 1722|Return value 3|Windows Home does not include Hyper-V|LaunchConditions' } | Select-Object -Last 1
-            if ($null -ne $hit) {
-                return ([string]$hit).Trim()
+            $specific = $lines | Where-Object {
+                $_ -match 'Error 1721|Error 1722|Error 1920|Windows Home does not include Hyper-V|A newer version of vmlab is already installed|LaunchConditions'
+            } | Select-Object -First 1
+            $summary = if ($null -ne $specific) {
+                ([string]$specific).Trim()
+            } else {
+                $rv3 = $lines | Where-Object { $_ -match 'Return value 3' } | Select-Object -First 1
+                if ($null -ne $rv3) { ([string]$rv3).Trim() } else { '' }
+            }
+            if ($summary) {
+                $isPostInstall = ($summary -match 'MsiPostInstall') -or [bool]($lines | Where-Object { $_ -match 'Action ended .*MsiPostInstall.*Return value 3' } | Select-Object -First 1)
+                if ($isPostInstall) {
+                    return "$summary (see C:\ProgramData\vmlab\logs\msi-setup.log)"
+                }
+                return $summary
             }
         } catch {
             # Best-effort log extraction.

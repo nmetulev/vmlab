@@ -1062,7 +1062,7 @@ $mockScript = $mockScript.Replace('function Get-VmlabCurrentUserSid {{', 'functi
 $mockScript = $mockScript.Replace('function Invoke-VmlabDownload {{', @'
 function Invoke-VmlabDownload {{
     param([string]$Url, [string]$OutFile = '', [switch]$AsString, [string]$Repo = '', [string]$Tag = '', [string]$AssetName = '')
-    if ($AsString) {{ return '{msiHash}  vmlab-x64.msi' }}
+    if ($AsString) {{ return ""{msiHash}  vmlab-x64.msi`n{msiHash}  vmlab-arm64.msi"" }}
     [IO.File]::WriteAllBytes($OutFile, [Text.Encoding]::UTF8.GetBytes('fake-msi-payload-0.9.0'))
 }}; function __UnusedDl {{
 '@)
@@ -1115,9 +1115,10 @@ $scOk = Run-Scenario -MockExit 0 -MockVmms $true -MockSid 'S-1-5-21-1-2-3-1001' 
 $scSys = Run-Scenario -MockExit 0 -MockVmms $true -MockSid 'S-1-5-18' -Params @{{}} -WriteInstalledExe $true
 $sc3010Hv = Run-Scenario -MockExit 3010 -MockVmms $false -MockSid 'S-1-5-21-1-2-3-1001' -Params @{{}} -WriteInstalledExe $true
 $sc3010Lock = Run-Scenario -MockExit 3010 -MockVmms $true -MockSid 'S-1-5-21-1-2-3-1001' -Params @{{}} -WriteInstalledExe $true
-$sc1603 = Run-Scenario -MockExit 1603 -MockVmms $true -MockSid 'S-1-5-21-1-2-3-1001' -Params @{{}} -WriteInstalledExe $false -MockLogLine 'Error 1722. There is a problem with this Windows Installer package. MsiPostInstall failed.'
+$sc1603 = Run-Scenario -MockExit 1603 -MockVmms $true -MockSid 'S-1-5-21-1-2-3-1001' -Params @{{}} -WriteInstalledExe $false -MockLogLine (""Error 1722. There is a problem with this Windows Installer package. MsiPostInstall failed.`r`nAction ended 12:00:01: MsiPostInstall. Return value 3.`r`nAction ended 12:00:02: InstallFinalize. Return value 3.`r`nAction ended 12:00:02: INSTALL. Return value 3."")
+$sc1603Rv3 = Run-Scenario -MockExit 1603 -MockVmms $true -MockSid 'S-1-5-21-1-2-3-1001' -Params @{{}} -WriteInstalledExe $false -MockLogLine (""Action ended 12:00:01: MsiPostInstall. Return value 3.`r`nAction ended 12:00:02: INSTALL. Return value 3."")
 
-@{{ ok = $scOk; sys = $scSys; hv3010 = $sc3010Hv; lock3010 = $sc3010Lock; err1603 = $sc1603 }} | ConvertTo-Json -Depth 5 -Compress
+@{{ ok = $scOk; sys = $scSys; hv3010 = $sc3010Hv; lock3010 = $sc3010Lock; err1603 = $sc1603; err1603Rv3 = $sc1603Rv3 }} | ConvertTo-Json -Depth 5 -Compress
 ", new UTF8Encoding(encoderShouldEmitUTF8Identifier: true));
 
             var res = JsonNode.Parse(RunPsFile("powershell.exe", runner))!.AsObject();
@@ -1147,10 +1148,17 @@ $sc1603 = Run-Scenario -MockExit 1603 -MockVmms $true -MockSid 'S-1-5-21-1-2-3-1
             Assert.DoesNotContain("Hyper-V enabled", lock3010["out"]!.GetValue<string>());
             Assert.Equal(3010, lock3010["lastExit"]!.GetValue<int>());
 
-            // 4. Exit 1603 surfaces failing custom-action line from /l*v log (H5).
+            // 4. Exit 1603 surfaces specific Error 1722 line (NOT trailing INSTALL Return value 3) + msi-setup.log hint (M3).
             var err1603 = res["err1603"]!.AsObject();
             Assert.Contains("exit code 1603", err1603["err"]!.GetValue<string>());
             Assert.Contains("Error 1722", err1603["err"]!.GetValue<string>());
+            Assert.Contains("msi-setup.log", err1603["err"]!.GetValue<string>());
+            Assert.DoesNotContain("INSTALL. Return value 3", err1603["err"]!.GetValue<string>());
+
+            var err1603Rv3 = res["err1603Rv3"]!.AsObject();
+            Assert.Contains("MsiPostInstall. Return value 3", err1603Rv3["err"]!.GetValue<string>());
+            Assert.Contains("msi-setup.log", err1603Rv3["err"]!.GetValue<string>());
+            Assert.DoesNotContain("INSTALL. Return value 3", err1603Rv3["err"]!.GetValue<string>());
         }
         finally
         {

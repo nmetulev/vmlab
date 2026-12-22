@@ -374,25 +374,6 @@ public class OutputSanitizerTests
     [Fact]
     public async Task RunInteractiveInstallSanitizesExceptionMessage()
     {
-        using var input = new StringReader("y\n\n");
-        using var output = new StringWriter();
-        using var error = new StringWriter();
-
-        var code = await Program.RunInteractiveInstallAsync(
-            input,
-            output,
-            error,
-            _ => throw new InvalidOperationException("boom \u001b]52;c;QQ==\u0007\u001b[31mred\u001b[0m\u202E"),
-            probe: _ => Task.FromResult(new Program.InteractiveServiceStatus(
-                Client.ServiceState.NotInstalled,
-                new Cli.PipeProbeResult(Cli.PipeProbeStatus.NotReachable))),
-            runShell: () => { });
-
-        Assert.Equal(1, code);
-        Assert.Equal("vmlab: boom red" + Environment.NewLine, error.ToString());
-        Assert.DoesNotContain("\u001b", error.ToString(), StringComparison.Ordinal);
-        Assert.DoesNotContain("\u202E", error.ToString(), StringComparison.Ordinal);
-
         // L1/M6: Hostile ServiceVersion and pipe/shell details are single-line sanitized across interactive paths.
         const string hostileVer = "0.7.0\u001b]0;pwn\u0007\r\nFORGED\u001b[31m\u202E";
         Assert.Equal("v0.7.0 FORGED", Errors.FormatVersion(hostileVer));
@@ -406,7 +387,6 @@ public class OutputSanitizerTests
             new StringReader("\n"),
             readyOut,
             readyErr,
-            _ => 0,
             probe: _ => Task.FromResult(new Program.InteractiveServiceStatus(
                 Client.ServiceState.Running,
                 new Cli.PipeProbeResult(Cli.PipeProbeStatus.Ok, ServiceVersion: hostileVer, ImageCount: 1))),
@@ -420,44 +400,34 @@ public class OutputSanitizerTests
         Assert.Contains("vmlab: could not start PowerShell: badshell", readyErr.ToString(), StringComparison.Ordinal);
         Assert.DoesNotContain("\u001b", readyErr.ToString(), StringComparison.Ordinal);
 
-        // UpdateService prompt with hostile ServiceVersion.
+        // UpdateService remediation with hostile ServiceVersion.
         var updOut = new StringWriter();
         int rcUpd = await Program.RunInteractiveInstallAsync(
-            new StringReader("n\n\n"),
+            new StringReader("\n"),
             updOut,
             new StringWriter(),
-            _ => 0,
             probe: _ => Task.FromResult(new Program.InteractiveServiceStatus(
                 Client.ServiceState.Running,
                 new Cli.PipeProbeResult(Cli.PipeProbeStatus.VersionMismatch, ServiceVersion: hostileVer, ImageCount: 0))),
             runShell: () => { },
             cliVersion: "0.8.0");
-        Assert.Equal(0, rcUpd);
-        Assert.Contains("Update the vmlab background service (v0.7.0 FORGED to v0.8.0)? [Y/n] ", updOut.ToString(), StringComparison.Ordinal);
+        Assert.Equal(1, rcUpd);
+        Assert.Contains("The vmlab service (v0.7.0 FORGED) does not match this CLI (v0.8.0).", updOut.ToString(), StringComparison.Ordinal);
         Assert.DoesNotContain("\u001b", updOut.ToString(), StringComparison.Ordinal);
 
-        // M4: RepairService with hostile Pipe.Detail + hostile post-setup re-probe exception are single-line sanitized.
-        int reprobeCount = 0;
+        // RepairService with hostile Pipe.Detail is single-line sanitized.
         var repairOut = new StringWriter();
         int rcRepair = await Program.RunInteractiveInstallAsync(
-            new StringReader("y\n"),
+            new StringReader("\n"),
             repairOut,
             new StringWriter(),
-            _ => 0,
-            probe: _ =>
-            {
-                reprobeCount++;
-                if (reprobeCount == 1)
-                    return Task.FromResult(new Program.InteractiveServiceStatus(
-                        Client.ServiceState.Stopped,
-                        new Cli.PipeProbeResult(Cli.PipeProbeStatus.NotReachable, Detail: "detail\u001b[31m\r\nline2\u202E")));
-                throw new InvalidOperationException("reprobe\u001b]0;title\u0007\r\nboom\u202E");
-            },
+            probe: _ => Task.FromResult(new Program.InteractiveServiceStatus(
+                Client.ServiceState.Stopped,
+                new Cli.PipeProbeResult(Cli.PipeProbeStatus.NotReachable, Detail: "detail\u001b[31m\r\nline2\u202E"))),
             runShell: () => { },
             cliVersion: "0.8.0");
-        Assert.Equal(0, rcRepair);
+        Assert.Equal(1, rcRepair);
         Assert.Contains("Details: detail line2", repairOut.ToString(), StringComparison.Ordinal);
-        Assert.Contains("Note: could not verify the vmlab service after setup (reprobe boom).", repairOut.ToString(), StringComparison.Ordinal);
         Assert.DoesNotContain("\u001b", repairOut.ToString(), StringComparison.Ordinal);
         Assert.DoesNotContain("\u202E", repairOut.ToString(), StringComparison.Ordinal);
 
@@ -467,7 +437,6 @@ public class OutputSanitizerTests
             new StringReader("\n"),
             unreachOut,
             new StringWriter(),
-            _ => 0,
             probe: _ => Task.FromResult(new Program.InteractiveServiceStatus(
                 Client.ServiceState.Running,
                 new Cli.PipeProbeResult(Cli.PipeProbeStatus.Error, Detail: "pipe\u001b]52;c;QQ==\u0007\r\nerr\u202E"))),

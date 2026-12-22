@@ -32,7 +32,7 @@ static class ServiceHost
 
 sealed partial class PipeServer : BackgroundService
 {
-    internal static readonly HashSet<string> Verbs = ["new", "start", "sleep", "reset", "net", "exec", "exec-admin", "ui", "record-start", "record-stop", "cp-in", "cp-out", "screenshot", "rm", "list", "ping", "images", "image-add", "image-rm", "image-default", "image-save", "stop", "console", "standby-reconcile", "refresh-access"];
+    internal static readonly HashSet<string> Verbs = ["new", "start", "sleep", "reset", "net", "exec", "exec-admin", "ui", "record-start", "record-stop", "cp-in", "cp-out", "screenshot", "rm", "list", "ping", "images", "image-add", "image-rm", "image-default", "image-save", "stop", "console", "standby", "standby-reconcile", "refresh-access"];
     internal const long LowRamThresholdBytes = 16L << 30;
     internal static bool IsLowRamHost(long totalMemoryBytes) => totalMemoryBytes > 0 && totalMemoryBytes <= LowRamThresholdBytes;
     internal static bool ShouldCancelStandbyForVerb(string verb, long totalMemoryBytes) =>
@@ -241,7 +241,7 @@ sealed partial class PipeServer : BackgroundService
         if (name is not null && !NameRx().IsMatch(name)) throw new ArgumentException("VM names are 2-40 letters, digits, '.', '_' or '-'");
         if (name is not null && name.StartsWith("vmlab-standby", StringComparison.OrdinalIgnoreCase))
             throw new ArgumentException("VM names starting with 'vmlab-standby' are reserved for internal standby VMs");
-        if (name is null && verb is not ("new" or "list" or "images" or "image-add" or "image-rm" or "image-default" or "standby-reconcile" or "refresh-access")) throw new ArgumentException("missing VM name");
+        if (name is null && verb is not ("new" or "list" or "images" or "image-add" or "image-rm" or "image-default" or "standby" or "standby-reconcile" or "refresh-access")) throw new ArgumentException("missing VM name");
         var image = req["image"]?.GetValue<string>();
         if (image is not null && !Config.ValidName(image)) throw new ArgumentException("image names are 2-40 letters, digits, '.', '_' or '-'");
 
@@ -258,14 +258,21 @@ sealed partial class PipeServer : BackgroundService
         args.AddRange(["-Owner", owner, "-Admin", admin ? "true" : "false"]);
         if (verb == "image-add")
             return await HandleImageAddAsync(pipe, req, image ?? Config.DefaultName, owner, admin, progress, gone, stop);
+        if (verb == "standby")
+            return await HandleStandbyAsync(req, owner, admin, gone, stop);
         if (verb == "standby-reconcile")
         {
             if (!admin) throw new UnauthorizedAccessException("only an administrator can reconcile standby");
             var cfg = Config.Load();
             if (!cfg.EffectiveStandby)
+            {
+                await _standbyPrep.CancelAndWaitAsync(gone);
                 _ = Task.Run(async () => { try { await RunCoreAsync(["-Verb", "standby-prune"], 120, null, stop); } catch { } }, stop);
+            }
             else
+            {
                 ScheduleStandbyReplenish(stop, startupDelayMs: 5_000, idleDelayMs: 60_000);
+            }
             return new JsonObject { ["ok"] = true, ["standbyEnabled"] = cfg.EffectiveStandby };
         }
         if (verb == "image-default")
@@ -504,6 +511,69 @@ sealed partial class PipeServer : BackgroundService
             }
             try { Directory.Delete(stage, true); } catch { }
         }
+    }
+
+    internal static void AssertCanToggleStandby(Config cfg, bool admin)
+    {
+        if (cfg.AllowedSids.Count > 1 && !admin)
+            throw new UnauthorizedAccessException("on a shared PC, changing the standby pool requires an Administrator terminal.");
+    }
+
+    internal static Config ApplyStandbySetting(string configFile, bool enable, bool admin, string? mutexName = @"Global\vmlab-config") =>
+        Config.Update(configFile, c =>
+        {
+            AssertCanToggleStandby(c, admin);
+            c.Standby = enable;
+        }, mutexName);
+
+    async Task<JsonObject> HandleStandbyAsync(JsonObject req, string owner, bool admin, CancellationToken gone, CancellationToken stop)
+    {
+        var requested = ValidateNetState(req);
+        if (requested is null)
+        {
+            var cfg = Config.Load();
+            string status = cfg.EffectiveStandby ? "idle" : "off";
+            if (cfg.EffectiveStandby)
+            {
+                try
+                {
+                    var listRes = await RunCoreAsync(["-Verb", "list", "-Owner", owner, "-Admin", admin ? "true" : "false"], 60, null, gone);
+                    if (listRes["standby"]?.GetValue<string>() is { Length: > 0 } liveState)
+                        status = liveState;
+                }
+                catch { }
+            }
+            return new JsonObject
+            {
+                ["ok"] = true,
+                ["enabled"] = cfg.EffectiveStandby,
+                ["state"] = status,
+                ["defaultImage"] = cfg.DefaultImage,
+                ["hasImages"] = cfg.Images.Count > 0,
+            };
+        }
+
+        bool enable = requested == "on";
+        var updated = ApplyStandbySetting(Paths.ConfigFile, enable, admin);
+        if (!enable)
+        {
+            await _standbyPrep.CancelAndWaitAsync(gone);
+            try { await RunCoreAsync(["-Verb", "standby-prune"], 120, null, stop); }
+            catch (Exception e) { Log($"standby prune warning: {e.Message}"); }
+        }
+        else
+        {
+            ScheduleStandbyReplenish(stop, startupDelayMs: 0, idleDelayMs: 0);
+        }
+
+        return new JsonObject
+        {
+            ["ok"] = true,
+            ["enabled"] = updated.EffectiveStandby,
+            ["state"] = updated.EffectiveStandby ? (updated.Images.Count > 0 ? "preparing" : "idle") : "off",
+            ["defaultImage"] = updated.DefaultImage,
+            ["hasImages"] = updated.Images.Count > 0,
+        };
     }
 
     void ScheduleStandbyReplenish(CancellationToken stop, int startupDelayMs, int idleDelayMs)

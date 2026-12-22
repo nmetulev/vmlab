@@ -35,18 +35,29 @@ static partial class Program
     {
         OutputSanitizer.InitConsoleWriters(Console.Out, Console.Error);
         if (ShouldPromptInteractiveInstall(args, Console.IsInputRedirected, Console.IsOutputRedirected, ConsoleProcessCount))
-            return await RunInteractiveInstallAsync(Console.In, Console.Out, Console.Error, Setup.Install);
+            return await RunInteractiveInstallAsync(Console.In, Console.Out, Console.Error);
 
-        bool isMsiAction = IsMsiSetupAction(args);
-        var cmd = !isMsiAction && ShouldShowHelp(args) ? "help" : args[0].ToLowerInvariant();
-        if (!isMsiAction && cmd is "setup" or "uninstall") Setup.RedirectIfLogging(args);
+        if (IsMsiSetupAction(args))
+        {
+            try { return Setup.RunMsiAction(args[1..]); }
+            catch (Exception e)
+            {
+                OutputSanitizer.WriteLineSafe(Console.Error, $"vmlab: {e.Message}");
+                return 1;
+            }
+        }
+
+        if (args.Length > 0 && args[0].Equals("setup", StringComparison.OrdinalIgnoreCase))
+            return WriteRemovedCommandHint(Console.Error, RemovedSetupHint);
+        if (args.Length > 0 && args[0].Equals("uninstall", StringComparison.OrdinalIgnoreCase))
+            return WriteRemovedCommandHint(Console.Error, RemovedUninstallHint);
+
+        var cmd = ShouldShowHelp(args) ? "help" : args[0].ToLowerInvariant();
         try
         {
             return cmd switch
             {
                 "service" => ServiceHost.Run([]),
-                "setup" => Setup.Install(args[1..]),
-                "uninstall" => Setup.Uninstall(args[1..]),
                 "mcp" => await Mcp.Run(args[1..]),
                 "help" or "-h" or "--help" or "/?" => Print(Help.ForArgs(args)),
                 "--version" or "version" => Print($"vmlab {Version}"),
@@ -60,13 +71,22 @@ static partial class Program
         }
     }
 
+    internal const string RemovedSetupHint =
+        "'vmlab setup' was removed. Install or configure vmlab with the MSI installer (vmlab-<arch>.msi or install.ps1), or toggle standby with 'vmlab standby on|off'.";
+
+    internal const string RemovedUninstallHint =
+        "'vmlab uninstall' was removed. Uninstall vmlab from Windows Settings > Installed apps, or run: winget uninstall nmetulev.vmlab";
+
+    internal static int WriteRemovedCommandHint(TextWriter error, string hint)
+    {
+        OutputSanitizer.WriteLineSafe(error, $"vmlab: {hint}");
+        return 1;
+    }
+
     // True only when launched with no arguments in a brand-new standalone console (for example Start Menu or
     // double-clicked in File Explorer), never when run inside an existing terminal or with redirected stdin/stdout.
     internal static bool ShouldPromptInteractiveInstall(string[] args, bool isInputRedirected, bool isOutputRedirected, Func<uint> getConsoleProcessCount) =>
         args.Length == 0 && !isInputRedirected && !isOutputRedirected && getConsoleProcessCount() == 1;
-
-    internal static string InteractiveInstallPrompt() =>
-        $"Install vmlab to {Paths.Program} and add 'vmlab' to PATH? [Y/n] ";
 
     internal static InteractiveLaunchAction ClassifyInteractiveLaunch(InteractiveServiceStatus status, string cliVersion)
     {
@@ -94,23 +114,45 @@ static partial class Program
         };
     }
 
-    internal static string InteractivePromptForAction(
+    internal static string FormatInteractiveRemediation(
         InteractiveLaunchAction action,
-        string? serviceVersion,
+        InteractiveServiceStatus status,
         string cliVersion,
-        Client.ServiceState serviceState = Client.ServiceState.Stopped) =>
-        action switch
+        bool isArm64,
+        string? processPath = null)
+    {
+        var msi = isArm64 ? "vmlab-arm64.msi" : "vmlab-x64.msi";
+        var lines = new List<string>();
+        switch (action)
         {
-            InteractiveLaunchAction.InstallService => InteractiveInstallPrompt(),
-            InteractiveLaunchAction.UpdateService =>
-                $"Update the vmlab background service ({Errors.FormatVersion(serviceVersion)} to {Errors.FormatVersion(cliVersion)})? [Y/n] ",
-            InteractiveLaunchAction.EnableAccess =>
-                "Enable non-admin access for your account on the vmlab service? [Y/n] ",
-            InteractiveLaunchAction.RepairService when serviceState == Client.ServiceState.Unknown =>
-                "Could not check the vmlab service status. Run setup to install or repair it? [Y/n] ",
-            _ =>
-                "The vmlab service is stopped. Run setup to start or repair it? [Y/n] ",
-        };
+            case InteractiveLaunchAction.InstallService:
+                lines.Add($"The vmlab service is not installed. Run {msi} or install.ps1 to install vmlab.");
+                break;
+            case InteractiveLaunchAction.UpdateService:
+                lines.Add($"The vmlab service ({Errors.FormatVersion(status.Pipe.ServiceVersion)}) does not match this CLI ({Errors.FormatVersion(cliVersion)}).");
+                lines.Add($"Upgrade vmlab using {msi} or install.ps1.");
+                break;
+            case InteractiveLaunchAction.EnableAccess:
+                lines.Add("Your account does not have non-admin access to the vmlab service yet.");
+                lines.Add($"Run {msi} (or: msiexec /i {msi} VMLAB_USER=<DOMAIN\\name>) as administrator.");
+                break;
+            case InteractiveLaunchAction.RepairService when status.ServiceState == Client.ServiceState.Unknown:
+                lines.Add("Could not check the vmlab service status. Run 'vmlab doctor' or reinstall with " + msi + ".");
+                break;
+            case InteractiveLaunchAction.RepairService:
+                lines.Add("The vmlab service is stopped. Start it as administrator ('net start vmlab') or reinstall with " + msi + ".");
+                break;
+            case InteractiveLaunchAction.CliOlderThanService:
+                var svcVersion = string.IsNullOrWhiteSpace(status.Pipe.ServiceVersion) ? "unknown" : status.Pipe.ServiceVersion;
+                lines.Add(Errors.ServiceVersionMismatch(svcVersion, cliVersion, processPath));
+                break;
+            default:
+                return FormatInteractiveServiceIssue(status);
+        }
+        if (action == InteractiveLaunchAction.RepairService && !string.IsNullOrWhiteSpace(status.Pipe.Detail))
+            lines.Add($"Details: {OutputSanitizer.SanitizeSingleLine(status.Pipe.Detail)}");
+        return string.Join(Environment.NewLine, lines);
+    }
 
     internal static string FormatInteractiveServiceIssue(InteractiveServiceStatus status)
     {
@@ -121,7 +163,7 @@ static partial class Program
                 lines.Add("The vmlab service is still starting. Wait a few seconds and run 'vmlab status' or 'vmlab doctor'.");
                 break;
             case Client.ServiceState.StopPending:
-                lines.Add("The vmlab service is stopping. Wait a few seconds, then start it as administrator ('net start vmlab') or run 'vmlab setup'.");
+                lines.Add("The vmlab service is stopping. Wait a few seconds, then start it as administrator ('net start vmlab').");
                 break;
             default:
                 lines.Add("The vmlab service is running, but did not answer the pipe check.");
@@ -207,7 +249,6 @@ static partial class Program
         TextReader input,
         TextWriter output,
         TextWriter error,
-        Func<string[], int> runSetup,
         Func<string, Task<InteractiveServiceStatus>>? probe = null,
         Action? runShell = null,
         bool? isArm64 = null,
@@ -243,77 +284,14 @@ static partial class Program
         OutputSanitizer.WriteLineSafe(output, $"vmlab {version} - throwaway Windows VMs on Hyper-V");
         output.WriteLine();
 
+        var remediation = FormatInteractiveRemediation(action, status, version, arm64, processPath);
         if (action == InteractiveLaunchAction.CliOlderThanService)
-        {
-            var svcVersion = string.IsNullOrWhiteSpace(status.Pipe.ServiceVersion) ? "unknown" : status.Pipe.ServiceVersion;
-            OutputSanitizer.WriteLineSafe(error, $"vmlab: {Errors.ServiceVersionMismatch(svcVersion, version, processPath)}");
-            WaitForClose(input, output);
-            return 1;
-        }
-
-        if (action is InteractiveLaunchAction.ServicePending or InteractiveLaunchAction.ServiceUnreachable)
-        {
-            OutputSanitizer.WriteLineSafe(output, FormatInteractiveServiceIssue(status));
-            WaitForClose(input, output);
-            return 1;
-        }
-
-        if (action == InteractiveLaunchAction.RepairService && !string.IsNullOrWhiteSpace(status.Pipe.Detail))
-            OutputSanitizer.WriteLineSafe(output, $"Details: {OutputSanitizer.SanitizeSingleLine(status.Pipe.Detail)}");
-
-        OutputSanitizer.WriteSafe(output, InteractivePromptForAction(action, status.Pipe.ServiceVersion, version, status.ServiceState));
-        output.Flush();
-        var reply = input.ReadLine();
-        int exitCode = 0;
-        if (IsAffirmativeReply(reply))
-        {
-            output.WriteLine();
-            try
-            {
-                exitCode = runSetup(["--no-next-step"]);
-            }
-            catch (Exception e)
-            {
-                OutputSanitizer.WriteLineSafe(error, $"vmlab: {e.Message}");
-                exitCode = 1;
-            }
-
-            if (exitCode == 0)
-            {
-                int imageCount = status.Pipe.Status == Cli.PipeProbeStatus.VersionMismatch ? status.Pipe.ImageCount : 0;
-                string? reprobeNote = null;
-                try
-                {
-                    var after = await probeService(version);
-                    if (after.Pipe.Status == Cli.PipeProbeStatus.Ok)
-                        imageCount = after.Pipe.ImageCount;
-                    else
-                        reprobeNote = $"Note: could not verify the vmlab service after setup ({after.Pipe.Status}). Run 'vmlab doctor' to check setup and access.";
-                }
-                catch (Exception e)
-                {
-                    reprobeNote = $"Note: could not verify the vmlab service after setup ({OutputSanitizer.SanitizeSingleLine(e.Message)}). Run 'vmlab doctor' to check setup and access.";
-                }
-
-                output.WriteLine();
-                if (reprobeNote is not null)
-                {
-                    OutputSanitizer.WriteLineSafe(output, reprobeNote);
-                    output.WriteLine();
-                }
-                OutputSanitizer.WriteLineSafe(output, FormatInteractiveQuickStart(imageCount, arm64));
-                output.WriteLine();
-                output.Flush();
-                return TryLaunchShellOrWait(input, output, error, launchShell, fallbackExitCode: 0);
-            }
-        }
+            OutputSanitizer.WriteLineSafe(error, $"vmlab: {remediation}");
         else
-        {
-            output.WriteLine("Canceled. Nothing was changed.");
-        }
+            OutputSanitizer.WriteLineSafe(output, remediation);
 
         WaitForClose(input, output);
-        return exitCode;
+        return 1;
     }
 
     // Prefer standard PowerShell 7 in ProgramFiles, falling back to Windows PowerShell (avoids arbitrary PATH lookup).

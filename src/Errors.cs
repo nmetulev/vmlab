@@ -15,13 +15,13 @@ static partial class Errors
 
     public static string ServiceNotRunning(Client.ServiceState state, string? processPath = null)
     {
-        var exe = Help.SetupExecutable(processPath);
+        var msi = Help.InstallerName(processPath);
         return state switch
         {
             Client.ServiceState.NotInstalled =>
-                $"the vmlab service is not installed on this PC. Install it once (requires admin):\n  {exe} setup",
+                $"the vmlab service is not installed on this PC. Install it with {msi} or run:\n  irm https://raw.githubusercontent.com/nmetulev/vmlab/main/install.ps1 | iex",
             Client.ServiceState.Stopped =>
-                $"the vmlab service is stopped. Start it as administrator:\n  net start vmlab\nOr re-run setup:\n  {exe} setup",
+                $"the vmlab service is stopped. Start it as administrator:\n  net start vmlab\nOr reinstall with {msi}.",
             Client.ServiceState.StartPending =>
                 "the vmlab service is still starting. Wait a few seconds and try again.",
             Client.ServiceState.StopPending =>
@@ -29,7 +29,7 @@ static partial class Errors
             Client.ServiceState.Running =>
                 "the vmlab service is running but did not answer in time. Wait a few seconds and try again, or restart it as administrator:\n  net stop vmlab\n  net start vmlab",
             _ =>
-                $"could not connect to the vmlab service. If it is not installed yet, run (as administrator):\n  {exe} setup\nIf it is already installed, start it as administrator:\n  net start vmlab",
+                $"could not connect to the vmlab service. Start it as administrator:\n  net start vmlab\nOr install/reinstall with {msi}.",
         };
     }
 
@@ -42,15 +42,15 @@ static partial class Errors
 
     public static string ServiceVersionMismatch(string serviceVersion, string cliVersion, string? processPath = null)
     {
-        var exe = Help.SetupExecutable(processPath);
+        var msi = Help.InstallerName(processPath);
         var svc = FormatVersion(serviceVersion);
         var cli = FormatVersion(cliVersion);
         var cmp = CompareVersions(cliVersion, serviceVersion);
         if (cmp > 0)
-            return $"the vmlab service needs to be updated (service is {svc}, CLI is {cli}). Update it once (requires admin):\n  {exe} setup";
+            return $"the vmlab service needs to be updated (service is {svc}, CLI is {cli}). Upgrade by running {msi} or install.ps1.";
         if (cmp < 0)
             return $"this vmlab CLI ({cli}) is older than the running service ({svc}). Open a new terminal or run the newer vmlab installation.";
-        return $"the vmlab service version ({svc}) does not match this CLI ({cli}). Update the service from the newer package (requires admin):\n  {exe} setup";
+        return $"the vmlab service version ({svc}) does not match this CLI ({cli}). Reinstall vmlab using {msi} or install.ps1.";
     }
 
     internal static int? CompareVersions(string? left, string? right)
@@ -135,22 +135,19 @@ static partial class Errors
         return currentUser.Contains(' ') ? $"\"{currentUser}\"" : currentUser;
     }
 
-    public static string AccessDenied(string? currentUser)
+    public static string AccessDenied(string? currentUser, string? processPath = null)
     {
+        var msi = Help.InstallerName(processPath);
         var userArg = FormatSafeUser(currentUser);
         if (userArg is not null)
         {
             return $"your account ({userArg}) does not have non-admin access to the vmlab service yet.\n"
-                + "Run setup once to grant access (asks for admin permission):\n"
-                + "  vmlab setup\n"
-                + "If a different administrator account sets up this PC, run:\n"
-                + $"  vmlab setup --user {userArg}";
+                + $"Grant access by running the MSI installer ({msi}) or install.ps1, or from another administrator account:\n"
+                + $"  msiexec /i {msi} VMLAB_USER={userArg}";
         }
         return "your Windows account does not have non-admin access to the vmlab service yet.\n"
-            + "Run setup once to grant access (asks for admin permission):\n"
-            + "  vmlab setup\n"
-            + "If a different administrator account sets up this PC, run:\n"
-            + @"  vmlab setup --user <DOMAIN\name>";
+            + $"Grant access by running the MSI installer ({msi}) or install.ps1, or from another administrator account:\n"
+            + $"  msiexec /i {msi} VMLAB_USER=<DOMAIN\\name>";
     }
 
     public static string NoBaseImages(bool isArm64) =>

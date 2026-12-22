@@ -13,6 +13,7 @@
     <Property Id="ARPURLINFOABOUT" Value="https://github.com/nmetulev/vmlab" />
     <Property Id="ARPHELPLINK" Value="https://github.com/nmetulev/vmlab/blob/main/docs/setup.md" />
     <Property Id="ARPNOMODIFY" Value="yes" />
+    <Property Id="ARPNOREPAIR" Value="yes" />
 
     <Property Id="WIN_EDITION_ID">
       <RegistrySearch Id="WinEditionIdSearch"
@@ -37,6 +38,7 @@
     <Property Id="VMLAB_USER_SID" Secure="yes" />
     <Property Id="VMLAB_USER" Secure="yes" />
     <Property Id="VMLAB_STANDBY" Secure="yes" />
+    <Property Id="VMLAB_PURGE" Secure="yes" />
     <Property Id="VMLAB_INSTALLER_SID" Secure="yes" />
     <Property Id="VMLAB_IS_UPGRADE" Secure="yes" />
 
@@ -114,11 +116,20 @@
       </Component>
     </StandardDirectory>
 
-    <!-- Move any existing pre-MSI or in-use vmlab.exe / vmlab-ui.exe aside before InstallFiles so same-version
-         pre-MSI binaries and running non-service copies (e.g. vmlab mcp) never block or defer file replacement. -->
+    <!-- On fresh installs and major upgrades (NOT Installed), move any existing pre-MSI or in-use vmlab.exe
+         and scripts\ directory aside before InstallFiles so same-version pre-MSI binaries, locked non-service
+         processes (e.g. vmlab mcp), and modified unversioned scripts are always replaced cleanly. The paired
+         rollback action restores them if installation fails. Never runs in maintenance mode. -->
+    <CustomAction Id="RollbackMoveAsideExistingBinaries"
+                  Directory="System64Folder"
+                  ExeCommand='cmd.exe /d /c "if exist "[INSTALLFOLDER]vmlab.exe.[ProductCode].old" ((if exist "[INSTALLFOLDER]vmlab.exe" del /f /q "[INSTALLFOLDER]vmlab.exe") &amp; move /y "[INSTALLFOLDER]vmlab.exe.[ProductCode].old" "[INSTALLFOLDER]vmlab.exe") &amp; if exist "[INSTALLFOLDER]scripts.[ProductCode].old" ((if exist "[INSTALLFOLDER]scripts" rmdir /s /q "[INSTALLFOLDER]scripts") &amp; move /y "[INSTALLFOLDER]scripts.[ProductCode].old" "[INSTALLFOLDER]scripts")"'
+                  Execute="rollback"
+                  Impersonate="no"
+                  Return="ignore" />
+
     <CustomAction Id="MoveAsideExistingBinaries"
                   Directory="System64Folder"
-                  ExeCommand='cmd.exe /d /v:on /c "set &quot;T=!RANDOM!_!RANDOM!&quot; &amp; if exist "[INSTALLFOLDER]vmlab.exe" move /y "[INSTALLFOLDER]vmlab.exe" "[INSTALLFOLDER]vmlab.exe.!T!.old" &amp; if exist "[INSTALLFOLDER]scripts\vmlab-ui.exe" move /y "[INSTALLFOLDER]scripts\vmlab-ui.exe" "[INSTALLFOLDER]scripts\vmlab-ui.exe.!T!.old""'
+                  ExeCommand='cmd.exe /d /c "if exist "[INSTALLFOLDER]vmlab.exe" ((if exist "[INSTALLFOLDER]vmlab.exe.[ProductCode].old" del /f /q "[INSTALLFOLDER]vmlab.exe.[ProductCode].old") &amp; move /y "[INSTALLFOLDER]vmlab.exe" "[INSTALLFOLDER]vmlab.exe.[ProductCode].old") &amp; if exist "[INSTALLFOLDER]scripts" ((if exist "[INSTALLFOLDER]scripts.[ProductCode].old" rmdir /s /q "[INSTALLFOLDER]scripts.[ProductCode].old") &amp; move /y "[INSTALLFOLDER]scripts" "[INSTALLFOLDER]scripts.[ProductCode].old")"'
                   Execute="deferred"
                   Impersonate="no"
                   Return="ignore" />
@@ -132,14 +143,15 @@
 
     <CustomAction Id="MsiUninstallCleanup"
                   FileRef="VmlabExe"
-                  ExeCommand="setup --msi-uninstall"
+                  ExeCommand='setup --msi-uninstall "--purge=[VMLAB_PURGE]"'
                   Execute="deferred"
                   Impersonate="no"
                   Return="ignore" />
 
     <InstallExecuteSequence>
       <Custom Action="MsiUninstallCleanup" After="StopServices" Condition='REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE' />
-      <Custom Action="MoveAsideExistingBinaries" Before="InstallFiles" Condition='NOT REMOVE="ALL"' />
+      <Custom Action="RollbackMoveAsideExistingBinaries" Before="MoveAsideExistingBinaries" Condition='NOT Installed AND NOT REMOVE="ALL"' />
+      <Custom Action="MoveAsideExistingBinaries" Before="InstallFiles" Condition='NOT Installed AND NOT REMOVE="ALL"' />
       <Custom Action="MsiPostInstall" After="InstallServices" Condition='NOT REMOVE="ALL"' />
       <ScheduleReboot After="MsiPostInstall" Condition='NOT REMOVE="ALL" AND NOT VMMS_IMAGE_PATH' />
     </InstallExecuteSequence>

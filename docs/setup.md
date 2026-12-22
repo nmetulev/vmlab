@@ -10,7 +10,7 @@ This guide covers requirements, installing or upgrading `vmlab`, getting a Windo
   - If Hyper-V is off, setup turns it on and exits with code `3010` (restart required). Restart your PC and run setup again.
 - **Windows image:** A Windows `.iso` or sysprepped `.vhdx` matching your PC's CPU architecture (`x64` or `Arm64`), in any language. On x64 PCs, `vmlab image add --eval` downloads Microsoft's free 90-day Windows 11 Enterprise evaluation ISO automatically.
 
-Only `vmlab setup`, `vmlab uninstall`, and building from a local `--source` ISO/VHDX require administrator rights. Creating a base image with `vmlab image add --eval` (x64, single-user PC) and all day-to-day VM commands run **without admin** through the `vmlab` service.
+Only installing/uninstalling the MSI and building from a local `--source` ISO/VHDX require administrator rights. Creating a base image with `vmlab image add --eval` (x64, single-user PC), toggling `vmlab standby` (single-user PC), and all day-to-day VM commands run **without admin** through the `vmlab` service.
 
 ## Install with MSI (recommended)
 
@@ -108,26 +108,28 @@ Supported file extensions: `.ps1`, `.dsc.yaml`, `.winget`, and `.yaml` (must be 
 - If the script or `winget configure` exits non-zero, or if `winget.exe` is not installed on that Windows image (such as Windows LTSC), the build aborts, deletes the build VM and temporary disk, and leaves existing images untouched.
 - To apply a `.dsc.yaml`, `.winget`, `.yaml`, or `.ps1` file to an individual VM without rebuilding a base image, pass `--provision <file>` to `vmlab new` (see [Provision a new VM](images.md#provision-a-new-vm---provision)). Because `vmlab new --provision` modifies only your own throwaway VM, it requires no host administrator rights.
 
-## Multi-user PCs (`--user`)
+## Multi-user PCs (`VMLAB_USER`)
 
-To allow another local or domain user on this PC to use `vmlab`, run as admin:
+To allow another local or domain user on this PC to use `vmlab`, run the MSI installer as administrator with `VMLAB_USER` (or `install.ps1 -User`):
 ```powershell
-vmlab setup --user <DOMAIN\name>
+msiexec /i .\vmlab-x64.msi /qn VMLAB_USER="DOMAIN\alice"
 ```
 Each user sees and controls only their own VMs. Elevated administrators can manage any VM.
 On shared multi-user PCs:
-- Creating or replacing the machine-wide default image, changing the default (`vmlab image default`), and using `--provision` or `--source` require an elevated administrator terminal.
+- Creating or replacing the machine-wide default image, changing the default (`vmlab image default`), changing `vmlab standby on|off`, and using `--provision` or `--source` require an elevated administrator terminal.
 - Non-admin users can still build their own named `--eval` images, and cannot overwrite another user's base image or use `--force` to delete another user's VMs.
 - All allowed users on a shared PC have read access to `C:\ProgramData\vmlab\logs\service.log` (which records service requests and outcomes, without VM output or secrets), and `vmlab doctor` prints its recent entries.
 - Because the MSI installer installs machine-wide into `C:\Program Files\vmlab` and adds it to Machine `PATH`, `vmlab` is available to every allowed user without extra per-user installs.
 
-## Standby pool (`--standby`)
+## Standby pool (`vmlab standby`)
 
 `vmlab` can keep one saved-state standby VM (0 GB idle RAM) for the default image so `vmlab new` returns in seconds:
 ```powershell
-vmlab setup --standby on
-vmlab setup --standby off
+vmlab standby       # show current standby state (--json supported)
+vmlab standby on    # enable standby pool and start preparing a warm VM
+vmlab standby off   # disable standby pool and remove any warm standby VM
 ```
+On single-user PCs, `vmlab standby` needs no admin rights. On multi-user/shared hosts, toggling standby requires an Administrator terminal. For unattended installs, pass `VMLAB_STANDBY=on|off` to `msiexec` or `-Standby on|off` to `install.ps1`.
 Standby defaults to **on** on single-user PCs and **off** on multi-user/shared hosts. Run `vmlab status` to inspect standby state, and see [Images & VM lifecycle](images.md#standby-pool) for full behavior and low-RAM safeguards.
 
 ## Updating vmlab and rebuilding images
@@ -160,14 +162,25 @@ It prints a read-only summary of the active CLI binary and `PATH` resolution, yo
 
 ## Uninstall
 
-Uninstall **vmlab** from Windows **Settings > Apps > Installed apps** (or run `msiexec /x vmlab-x64.msi /qn`) to stop and delete the `vmlab` service, remove `C:\Program Files\vmlab`, remove the Machine `PATH` entry and Start Menu shortcut, and clean up standby and temporary files. Your base images in `C:\ProgramData\vmlab\images` are preserved.
+**Normal uninstall (keeps user VMs and base images):**
 
-To also delete all vmlab VMs or remove base images and `C:\ProgramData\vmlab`:
-
+Uninstall **vmlab** from Windows **Settings > Apps > Installed apps**, run `winget uninstall nmetulev.vmlab`, or run:
 ```powershell
-vmlab uninstall                 # removes the vmlab service and binaries, keeping base images (stops with an error if VMs exist)
-vmlab uninstall --force         # also deletes all vmlab VMs on this PC
-vmlab uninstall --purge         # also deletes base images and C:\ProgramData\vmlab (combine with --force if VMs exist)
+msiexec /x .\vmlab-x64.msi /qn
+```
+This stops and removes the `vmlab` service, removes `C:\Program Files\vmlab`, removes the Machine `PATH` entry and Start Menu shortcut, and cleans up standby/creating VMs, `tmp\`, `logs\`, and unattached `clones\`. Your user VMs and base images in `C:\ProgramData\vmlab\images` are preserved.
+
+**Full removal (also deletes all vmlab VMs and `C:\ProgramData\vmlab`):**
+
+Either delete your VMs first and remove the data folder after uninstall:
+```powershell
+vmlab rm --all
+# Uninstall vmlab from Settings > Apps > Installed apps, then (as admin):
+Remove-Item C:\ProgramData\vmlab -Recurse -Force
+```
+Or pass `VMLAB_PURGE=1` to `msiexec` from an Administrator terminal (requires Hyper-V `vmms` to be reachable; skips any `.vhdx` attached to non-vmlab Hyper-V VMs):
+```powershell
+msiexec /x .\vmlab-x64.msi VMLAB_PURGE=1 /qn
 ```
 
 ## Licensing

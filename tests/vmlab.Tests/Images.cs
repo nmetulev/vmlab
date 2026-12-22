@@ -283,64 +283,9 @@ public class Images
         Assert.True(Config.Parse("""{"allowedSids":["S-1-5-21-1","S-1-5-21-2"],"standby":true}""").EffectiveStandby);
     }
 
-    [Theory]
-    [InlineData("--standby")]
-    [InlineData("--standby", "--force")]
-    [InlineData("--standby", "maybe")]
-    [InlineData("--standby=off")]
-    [InlineData("--standy", "off")]
-    [InlineData("--unknown-flag")]
-    public void SetupRejectsMissingInvalidOrUnknownFlags(params string[] args) =>
-        Assert.Throws<ArgumentException>(() => Setup.ParseArgs(args));
-
-    [Theory]
-    [InlineData(null)]
-    [InlineData(true, "--standby", "on")]
-    [InlineData(true, "--standby", "true")]
-    [InlineData(false, "--standby", "off")]
-    [InlineData(false, "--standby", "false")]
-    [InlineData(false, "--standby", "off", "--user-sid", "S-1-5-21-1", "--log-pipe", "vmlab-setup-123", "--log-pid", "456")]
-    public void SetupParsesValidStandbyValues(bool? expected, params string[] args)
-    {
-        var opts = Setup.ParseArgs(args);
-        Assert.Equal(expected, opts.Standby);
-    }
-
-    [Theory]
-    [InlineData("--eval")]
-    [InlineData("--image", "win11.iso")]
-    [InlineData("--name", "win11")]
-    [InlineData("--provision", "tools.ps1")]
-    [InlineData("--force")]
-    public void SetupRejectsLegacyImageBuildingFlagsWithImageAddHint(params string[] args)
-    {
-        var exX64 = Assert.Throws<ArgumentException>(() => Setup.ParseArgs(args, isArm64: false));
-        Assert.Contains("vmlab image add --eval", exX64.Message);
-
-        var exArm = Assert.Throws<ArgumentException>(() => Setup.ParseArgs(args, isArm64: true));
-        Assert.Contains("vmlab image add --source <windows-arm64.iso>", exArm.Message);
-        Assert.DoesNotContain("add --eval", exArm.Message);
-    }
-
     [Fact]
-    public void SetupNextStepAndEmptyConfigPointToImageAdd()
+    public void EmptyConfigPointsToImageAdd()
     {
-        var x64Zero = Setup.NextStepMessage(0, isArm64: false);
-        Assert.Contains("vmlab image add --eval", x64Zero);
-        Assert.Contains("vmlab image add --source <windows.iso>", x64Zero);
-        Assert.Contains("no admin", x64Zero);
-
-        var x64Shared = Setup.NextStepMessage(0, isArm64: false, sharedPc: true);
-        Assert.Contains("Administrator terminal", x64Shared);
-        Assert.DoesNotContain("no admin", x64Shared);
-
-        var armZero = Setup.NextStepMessage(0, isArm64: true);
-        Assert.Contains("vmlab image add --source <windows-arm64.iso>", armZero);
-        Assert.DoesNotContain("--eval", armZero);
-
-        var hasImages = Setup.NextStepMessage(1, isArm64: false);
-        Assert.Contains("vmlab new", hasImages);
-
         var emptyCfg = new Config();
         var ex = Assert.Throws<ArgumentException>(() => emptyCfg.Image("default"));
         Assert.Contains("vmlab image add --eval", ex.Message);

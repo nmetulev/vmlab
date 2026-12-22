@@ -361,42 +361,26 @@ static class Help
               vmlab status
             """),
 
-        new("Images & setup", "setup", "Install or update vmlab, configure standby or users (as admin)", (setupExe, isArm64) => $"""
-            Install or update vmlab, start the service, or configure standby/users.
+        new("Images & setup", "standby", "Show or toggle the warm standby VM pool (on|off)", (_, _) => """
+            Show or toggle the warm standby VM pool for the default base image.
 
             Usage:
-              {setupExe} setup [options]
+              vmlab standby [on|off] [--json]
 
             Options:
-              --standby on|off       Turn the warm standby VM pool on or off
-              --user <DOMAIN\name>   Allow another user to create and run VMs
+              on       Enable the standby pool and start preparing a warm VM
+              off      Disable the standby pool and remove any warm standby VM
+              --json   Print one JSON status object to stdout
 
-            {(isArm64
-                ? "After setup, create images with 'vmlab image add --source <iso>' (as admin)."
-                : "After setup, run 'vmlab image add --eval' (no admin) or '--source' (admin).")}
-
-            Examples:
-              {setupExe} setup
-              vmlab setup --standby off
-              vmlab setup --user DOMAIN\alice
-            """),
-
-        new("Images & setup", "uninstall", "Remove the vmlab service and VMs (--purge deletes base images)", (_, _) => """
-            Remove the vmlab service, binaries, and VMs (requires Administrator).
-
-            Usage:
-              vmlab uninstall [options]
-
-            Options:
-              --force   Delete existing vmlab VMs without asking you to run 'rm'
-              --purge   Also delete base images and C:\ProgramData\vmlab
-
-            You can also uninstall 'vmlab' from Windows Installed Apps (keeps base images).
+            Omit on/off to show the current state. On single-user PCs, no admin
+            rights are required. On shared PCs, changing standby needs an
+            Administrator terminal.
 
             Examples:
-              vmlab uninstall
-              vmlab uninstall --force
-              vmlab uninstall --force --purge
+              vmlab standby
+              vmlab standby off
+              vmlab standby on
+              vmlab standby --json
             """),
 
         new("Images & setup", "mcp", "Run vmlab as a stdio MCP server for AI agents", (_, _) => """
@@ -442,7 +426,6 @@ static class Help
         ["halt"] = "stop",
         ["clean"] = "reset",
         ["wipe"] = "reset",
-        ["install"] = "setup",
         ["console"] = "open",
         ["rec"] = "record",
         ["info"] = "status",
@@ -453,17 +436,8 @@ static class Help
 
     public static IReadOnlyList<string> Commands { get; } = Entries.Select(e => e.Name).ToArray();
 
-    // Show '.\vmlab-x64.exe' (or the actual exe name) before install so the setup hint works as printed.
-    internal static string SetupExecutable(string? processPath = null)
-    {
-        var name = Path.GetFileName(processPath ?? Environment.ProcessPath);
-        if (string.IsNullOrEmpty(name)
-            || name.Equals("vmlab.exe", StringComparison.OrdinalIgnoreCase)
-            || name.Equals("vmlab", StringComparison.OrdinalIgnoreCase)
-            || !name.StartsWith("vmlab", StringComparison.OrdinalIgnoreCase))
-            return "vmlab";
-        return @".\" + name;
-    }
+    internal static string InstallerName(string? processPath = null, Architecture? osArch = null) =>
+        IsArm64(processPath, osArch) ? "vmlab-arm64.msi" : "vmlab-x64.msi";
 
     internal static bool IsArm64(string? processPath = null, Architecture? osArch = null)
     {
@@ -474,14 +448,12 @@ static class Help
 
     internal static string Root(string? processPath = null, Architecture? osArch = null)
     {
-        var setupExe = SetupExecutable(processPath);
         var isArm64 = IsArm64(processPath, osArch);
-        var setupCmd = $"{setupExe} setup";
         var addCmd = isArm64 ? "vmlab image add --source <iso>" : "vmlab image add --eval";
         var addDesc = isArm64
             ? "Create a base image from a Windows Arm64 ISO"
             : "Create a free 90-day Windows 11 base image";
-        var stepCol = Math.Max(30, Math.Max(setupCmd.Length, addCmd.Length) + 2);
+        var stepCol = Math.Max(30, addCmd.Length + 2);
         var cmdCol = Entries.Max(e => e.Name.Length) + 3;
         static string Row(string left, int width, string desc) => $"  {left.PadRight(width)}{desc}";
 
@@ -490,7 +462,6 @@ static class Help
             $"vmlab {Program.Version} - throwaway Windows VMs on Hyper-V",
             "",
             "Get started:",
-            Row(setupCmd, stepCol, "Install vmlab and start the service (once)"),
             Row(addCmd, stepCol, addDesc),
             Row("vmlab new myvm", stepCol, "Create a ready Windows VM (prints its name)"),
             Row("vmlab exec myvm -- \"whoami\"", stepCol, "Run a PowerShell command on the VM desktop"),
@@ -531,7 +502,7 @@ static class Help
 
     internal static string? ForCommand(string command, string? processPath = null, Architecture? osArch = null) =>
         ByName.TryGetValue(command, out var entry)
-            ? entry.Details(SetupExecutable(processPath), IsArm64(processPath, osArch))
+            ? entry.Details(InstallerName(processPath, osArch), IsArm64(processPath, osArch))
             : null;
 
     internal static string? SuggestCommand(string input)
