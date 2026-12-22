@@ -166,11 +166,13 @@ function New-MsiPackage {
     $stagedExe = Join-Path $StageDir 'vmlab.exe'
     Copy-Item -LiteralPath $ExePath -Destination $stagedExe -Force
     Copy-Item -Path (Join-Path $SourceScriptsDir '*') -Destination $stagedScriptsDir -Force
+    $stagedUiExe = ''
     if (-not [string]::IsNullOrWhiteSpace($UiExePath)) {
         if (-not (Test-Path -LiteralPath $UiExePath -PathType Leaf)) {
             throw "$Arch vmlab-ui executable not found at '$UiExePath'."
         }
-        Copy-Item -LiteralPath $UiExePath -Destination (Join-Path $stagedScriptsDir 'vmlab-ui.exe') -Force
+        $stagedUiExe = Join-Path $stagedScriptsDir 'vmlab-ui.exe'
+        Copy-Item -LiteralPath $UiExePath -Destination $stagedUiExe -Force
     }
 
     New-Item -ItemType Directory -Force -Path (Split-Path -Parent $OutMsi) | Out-Null
@@ -179,15 +181,21 @@ function New-MsiPackage {
 
     Push-Location -LiteralPath $RepoRoot
     try {
-        $output = & dotnet wix build $WxsPath `
-            -arch $Arch `
-            -pdbType none `
-            -intermediateFolder $wixIntermediate `
-            -d "ExePath=$stagedExe" `
-            -d "ScriptsDir=$stagedScriptsDir" `
-            -d "MsiVersion=$msiVersion" `
-            -d "Manufacturer=$($Manufacturer.Trim())" `
-            -o $OutMsi 2>&1
+        $wixArgs = @(
+            'wix', 'build', $WxsPath,
+            '-arch', $Arch,
+            '-pdbType', 'none',
+            '-intermediateFolder', $wixIntermediate,
+            '-d', "ExePath=$stagedExe",
+            '-d', "ScriptsDir=$stagedScriptsDir",
+            '-d', "MsiVersion=$msiVersion",
+            '-d', "Manufacturer=$($Manufacturer.Trim())",
+            '-o', $OutMsi
+        )
+        if ($stagedUiExe) {
+            $wixArgs += @('-d', "UiExePath=$stagedUiExe")
+        }
+        $output = & dotnet @wixArgs 2>&1
         if ($LASTEXITCODE -ne 0) {
             throw "dotnet wix build ($Arch) failed (exit $LASTEXITCODE):`n$($output -join "`n")"
         }

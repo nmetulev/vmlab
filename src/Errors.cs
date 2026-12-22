@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Runtime.InteropServices;
 using System.Text.RegularExpressions;
 
 namespace Vmlab;
@@ -13,9 +14,9 @@ static partial class Errors
     [GeneratedRegex(@"^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$")]
     private static partial Regex SemVerRx();
 
-    public static string ServiceNotRunning(Client.ServiceState state, string? processPath = null)
+    public static string ServiceNotRunning(Client.ServiceState state, string? processPath = null, Architecture? osArch = null)
     {
-        var msi = Help.InstallerName(processPath);
+        var msi = Help.InstallerName(processPath, osArch);
         return state switch
         {
             Client.ServiceState.NotInstalled =>
@@ -40,9 +41,9 @@ static partial class Errors
         return char.IsAsciiDigit(clean[0]) ? $"v{clean}" : clean;
     }
 
-    public static string ServiceVersionMismatch(string serviceVersion, string cliVersion, string? processPath = null)
+    public static string ServiceVersionMismatch(string serviceVersion, string cliVersion, string? processPath = null, Architecture? osArch = null)
     {
-        var msi = Help.InstallerName(processPath);
+        var msi = Help.InstallerName(processPath, osArch);
         var svc = FormatVersion(serviceVersion);
         var cli = FormatVersion(cliVersion);
         var cmp = CompareVersions(cliVersion, serviceVersion);
@@ -135,9 +136,9 @@ static partial class Errors
         return currentUser.Contains(' ') ? $"\"{currentUser}\"" : currentUser;
     }
 
-    public static string AccessDenied(string? currentUser, string? processPath = null)
+    public static string AccessDenied(string? currentUser, string? processPath = null, Architecture? osArch = null)
     {
-        var msi = Help.InstallerName(processPath);
+        var msi = Help.InstallerName(processPath, osArch);
         var userArg = FormatSafeUser(currentUser);
         if (userArg is not null)
         {

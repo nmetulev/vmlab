@@ -62,6 +62,28 @@ public class MsiPackaging
         Assert.Contains("VMLAB_PURGE", secureProps);
         Assert.Contains("VMLAB_INSTALLER_SID", secureProps);
         Assert.Contains("VMLAB_IS_UPGRADE", secureProps);
+        Assert.Contains("VMLAB_IS_REINSTALL", secureProps);
+
+        var setInstallerSid = pkg.Elements(ns + "SetProperty").Single(e => e.Attribute("Id")?.Value == "VMLAB_INSTALLER_SID");
+        Assert.Contains("NOT VMLAB_INSTALLER_SID", setInstallerSid.Attribute("Condition")?.Value);
+
+        var setReinstall = pkg.Elements(ns + "SetProperty").Single(e => e.Attribute("Id")?.Value == "VMLAB_IS_REINSTALL");
+        Assert.Equal("REINSTALL", setReinstall.Attribute("Condition")?.Value);
+
+        // M6: Every unversioned script in src\scripts\ is bound to VmlabExe via CompanionFile="VmlabExe".
+        var scriptFilesOnDisk = Directory.GetFiles(Path.Combine(RepoRoot, "src", "scripts"))
+            .Select(Path.GetFileName)
+            .OrderBy(n => n, StringComparer.OrdinalIgnoreCase)
+            .ToArray();
+        var companionFiles = doc.Descendants(ns + "File")
+            .Where(f => f.Attribute("CompanionFile")?.Value == "VmlabExe")
+            .ToArray();
+        Assert.All(companionFiles, f => Assert.Equal("no", f.Attribute("KeyPath")?.Value));
+        var companionNames = companionFiles
+            .Select(f => Path.GetFileName(f.Attribute("Source")!.Value))
+            .OrderBy(n => n, StringComparer.OrdinalIgnoreCase)
+            .ToArray();
+        Assert.Equal(scriptFilesOnDisk, companionNames);
 
         var svcInstall = doc.Descendants(ns + "ServiceInstall").Single();
         Assert.Equal("vmlab", svcInstall.Attribute("Name")?.Value);
@@ -97,6 +119,11 @@ public class MsiPackaging
         Assert.Equal("no", moveAside.Attribute("Impersonate")?.Value);
         Assert.Equal("ignore", moveAside.Attribute("Return")?.Value);
 
+        var commitCleanup = doc.Descendants(ns + "CustomAction").Single(e => e.Attribute("Id")?.Value == "CommitCleanupOldBinaries");
+        Assert.Equal("commit", commitCleanup.Attribute("Execute")?.Value);
+        Assert.Equal("no", commitCleanup.Attribute("Impersonate")?.Value);
+        Assert.Equal("ignore", commitCleanup.Attribute("Return")?.Value);
+
         var postInstall = doc.Descendants(ns + "CustomAction").Single(e => e.Attribute("Id")?.Value == "MsiPostInstall");
         Assert.Equal("deferred", postInstall.Attribute("Execute")?.Value);
         Assert.Equal("no", postInstall.Attribute("Impersonate")?.Value);
@@ -105,6 +132,7 @@ public class MsiPackaging
         Assert.Contains("--installer-sid=[VMLAB_INSTALLER_SID]", postInstall.Attribute("ExeCommand")?.Value);
         Assert.Contains("--is-upgrade=[VMLAB_IS_UPGRADE]", postInstall.Attribute("ExeCommand")?.Value);
         Assert.Contains("--ui-level=[UILevel]", postInstall.Attribute("ExeCommand")?.Value);
+        Assert.Contains("--is-reinstall=[VMLAB_IS_REINSTALL]", postInstall.Attribute("ExeCommand")?.Value);
 
         var uninstallCleanup = doc.Descendants(ns + "CustomAction").Single(e => e.Attribute("Id")?.Value == "MsiUninstallCleanup");
         Assert.Equal("deferred", uninstallCleanup.Attribute("Execute")?.Value);
@@ -128,6 +156,10 @@ public class MsiPackaging
         var seqInstall = seq.Elements(ns + "Custom").Single(e => e.Attribute("Action")?.Value == "MsiPostInstall");
         Assert.Equal("InstallServices", seqInstall.Attribute("After")?.Value);
         Assert.Equal("NOT REMOVE=\"ALL\"", seqInstall.Attribute("Condition")?.Value);
+
+        var seqCommit = seq.Elements(ns + "Custom").Single(e => e.Attribute("Action")?.Value == "CommitCleanupOldBinaries");
+        Assert.Equal("MsiPostInstall", seqCommit.Attribute("After")?.Value);
+        Assert.Equal("NOT REMOVE=\"ALL\"", seqCommit.Attribute("Condition")?.Value);
 
         var seqReboot = seq.Element(ns + "ScheduleReboot")!;
         Assert.Equal("MsiPostInstall", seqReboot.Attribute("After")?.Value);
@@ -355,6 +387,7 @@ function Query-Map([string]$sql) {{
   envNames = @(Query-Col 'SELECT Name FROM Environment')
   caTargets = Query-Map 'SELECT Action, Target FROM CustomAction'
   execSeq = Query-Map 'SELECT Action, Sequence FROM InstallExecuteSequence'
+  fileVersions = Query-Map 'SELECT File, Version FROM File'
   files = @(Query-Col 'SELECT FileName FROM File')
 }} | ConvertTo-Json -Depth 4 -Compress");
                 var info = JsonNode.Parse(json)!.AsObject();
@@ -365,13 +398,20 @@ function Query-Map([string]$sql) {{
                 Assert.Contains(info["launchConditions"]!.AsArray().Select(n => n!.GetValue<string>()), c => c.Contains("WIN_EDITION_ID"));
                 Assert.Contains("=-*PATH", info["envNames"]!.AsArray().Select(n => n!.GetValue<string>()));
 
+                var fileVersions = info["fileVersions"]!.AsObject();
+                Assert.Equal("VmlabExe", fileVersions["ScriptVmlabCore"]!.GetValue<string>());
+                Assert.Equal("VmlabExe", fileVersions["ScriptUnattend"]!.GetValue<string>());
+
                 var caTargets = info["caTargets"]!.AsObject();
                 Assert.Contains("--msi-postinstall", caTargets["MsiPostInstall"]!.GetValue<string>());
                 Assert.Contains("--is-upgrade=[VMLAB_IS_UPGRADE]", caTargets["MsiPostInstall"]!.GetValue<string>());
+                Assert.Contains("--is-reinstall=[VMLAB_IS_REINSTALL]", caTargets["MsiPostInstall"]!.GetValue<string>());
                 Assert.Equal("setup --msi-uninstall \"--purge=[VMLAB_PURGE]\"", caTargets["MsiUninstallCleanup"]!.GetValue<string>());
                 Assert.Contains("vmlab.exe", caTargets["MoveAsideExistingBinaries"]!.GetValue<string>());
-                Assert.Contains("scripts", caTargets["MoveAsideExistingBinaries"]!.GetValue<string>());
+                Assert.Contains(@"scripts\vmlab-ui.exe", caTargets["MoveAsideExistingBinaries"]!.GetValue<string>());
                 Assert.Contains("vmlab.exe.[ProductCode].old", caTargets["RollbackMoveAsideExistingBinaries"]!.GetValue<string>());
+                Assert.Contains(@"scripts\vmlab-ui.exe.[ProductCode].old", caTargets["RollbackMoveAsideExistingBinaries"]!.GetValue<string>());
+                Assert.Contains("vmlab.exe.*.old", caTargets["CommitCleanupOldBinaries"]!.GetValue<string>());
 
                 var seq = info["execSeq"]!.AsObject();
                 int SeqOf(string name) => int.Parse(seq[name]!.GetValue<string>());
@@ -379,10 +419,11 @@ function Query-Map([string]$sql) {{
                 Assert.True(SeqOf("RollbackMoveAsideExistingBinaries") < SeqOf("MoveAsideExistingBinaries"));
                 Assert.True(SeqOf("MoveAsideExistingBinaries") < SeqOf("InstallFiles"));
                 Assert.True(SeqOf("InstallServices") < SeqOf("MsiPostInstall"));
+                Assert.True(SeqOf("MsiPostInstall") < SeqOf("CommitCleanupOldBinaries"));
                 Assert.True(SeqOf("MsiPostInstall") < SeqOf("ScheduleReboot"));
 
-                // C1 + H1 + M6: Execute the exact MoveAsideExistingBinaries and RollbackMoveAsideExistingBinaries
-                // commands against a spaced temp directory with modified unversioned scripts and verify full move + restore.
+                // C1 + M5 + M6: Execute MoveAsideExistingBinaries, RollbackMoveAsideExistingBinaries, and
+                // CommitCleanupOldBinaries against a spaced temp directory with an open handle inside scripts\.
                 if (expectedArchPrefix == "x64;")
                 {
                     var spacedInstall = Path.Combine(tmp, "Program Files Test", "vmlab") + "\\";
@@ -406,23 +447,36 @@ function Query-Map([string]$sql) {{
                         Assert.Equal(0, p.ExitCode);
                     }
 
-                    RunCmd(ExpandCmd(caTargets["MoveAsideExistingBinaries"]!.GetValue<string>()));
-                    Assert.False(File.Exists(Path.Combine(spacedInstall, "vmlab.exe")));
-                    Assert.False(Directory.Exists(Path.Combine(spacedInstall, "scripts")));
-                    Assert.Equal("old-exe", File.ReadAllText(Path.Combine(spacedInstall, $"vmlab.exe.{fakeProductCode}.old")));
-                    Assert.Equal("old-modified-script", File.ReadAllText(Path.Combine(spacedInstall, $"scripts.{fakeProductCode}.old", "vmlab-core.ps1")));
+                    // Keep an open file handle inside scripts\ while MoveAsideExistingBinaries runs (M6).
+                    using (var openScript = File.Open(Path.Combine(spacedInstall, "scripts", "vmlab-core.ps1"), FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                    {
+                        RunCmd(ExpandCmd(caTargets["MoveAsideExistingBinaries"]!.GetValue<string>()));
+                        Assert.False(File.Exists(Path.Combine(spacedInstall, "vmlab.exe")));
+                        Assert.False(File.Exists(Path.Combine(spacedInstall, "scripts", "vmlab-ui.exe")));
+                        Assert.True(File.Exists(Path.Combine(spacedInstall, "scripts", "vmlab-core.ps1")));
+                        Assert.Equal("old-exe", File.ReadAllText(Path.Combine(spacedInstall, $"vmlab.exe.{fakeProductCode}.old")));
+                        Assert.Equal("old-ui", File.ReadAllText(Path.Combine(spacedInstall, "scripts", $"vmlab-ui.exe.{fakeProductCode}.old")));
 
-                    // Simulate partial InstallFiles before rollback, then execute RollbackMoveAsideExistingBinaries.
-                    Directory.CreateDirectory(Path.Combine(spacedInstall, "scripts"));
-                    File.WriteAllText(Path.Combine(spacedInstall, "vmlab.exe"), "partial-new-exe");
-                    File.WriteAllText(Path.Combine(spacedInstall, "scripts", "vmlab-core.ps1"), "partial-new-script");
+                        // Simulate partial InstallFiles before rollback, then execute RollbackMoveAsideExistingBinaries.
+                        File.WriteAllText(Path.Combine(spacedInstall, "vmlab.exe"), "partial-new-exe");
+                        File.WriteAllText(Path.Combine(spacedInstall, "scripts", "vmlab-ui.exe"), "partial-new-ui");
 
-                    RunCmd(ExpandCmd(caTargets["RollbackMoveAsideExistingBinaries"]!.GetValue<string>()));
-                    Assert.Equal("old-exe", File.ReadAllText(Path.Combine(spacedInstall, "vmlab.exe")));
-                    Assert.Equal("old-modified-script", File.ReadAllText(Path.Combine(spacedInstall, "scripts", "vmlab-core.ps1")));
-                    Assert.Equal("old-ui", File.ReadAllText(Path.Combine(spacedInstall, "scripts", "vmlab-ui.exe")));
-                    Assert.False(File.Exists(Path.Combine(spacedInstall, $"vmlab.exe.{fakeProductCode}.old")));
-                    Assert.False(Directory.Exists(Path.Combine(spacedInstall, $"scripts.{fakeProductCode}.old")));
+                        RunCmd(ExpandCmd(caTargets["RollbackMoveAsideExistingBinaries"]!.GetValue<string>()));
+                        Assert.Equal("old-exe", File.ReadAllText(Path.Combine(spacedInstall, "vmlab.exe")));
+                        Assert.Equal("old-ui", File.ReadAllText(Path.Combine(spacedInstall, "scripts", "vmlab-ui.exe")));
+                        Assert.False(File.Exists(Path.Combine(spacedInstall, $"vmlab.exe.{fakeProductCode}.old")));
+                        Assert.False(File.Exists(Path.Combine(spacedInstall, "scripts", $"vmlab-ui.exe.{fakeProductCode}.old")));
+
+                        // Move aside again, write new files, and verify CommitCleanupOldBinaries deletes *.old backups (M5).
+                        RunCmd(ExpandCmd(caTargets["MoveAsideExistingBinaries"]!.GetValue<string>()));
+                        File.WriteAllText(Path.Combine(spacedInstall, "vmlab.exe"), "new-exe");
+                        File.WriteAllText(Path.Combine(spacedInstall, "scripts", "vmlab-ui.exe"), "new-ui");
+                        RunCmd(ExpandCmd(caTargets["CommitCleanupOldBinaries"]!.GetValue<string>()));
+                        Assert.Equal("new-exe", File.ReadAllText(Path.Combine(spacedInstall, "vmlab.exe")));
+                        Assert.Equal("new-ui", File.ReadAllText(Path.Combine(spacedInstall, "scripts", "vmlab-ui.exe")));
+                        Assert.False(File.Exists(Path.Combine(spacedInstall, $"vmlab.exe.{fakeProductCode}.old")));
+                        Assert.False(File.Exists(Path.Combine(spacedInstall, "scripts", $"vmlab-ui.exe.{fakeProductCode}.old")));
+                    }
                 }
 
                 var files = info["files"]!.AsArray().Select(n => n!.GetValue<string>()).ToArray();
@@ -449,6 +503,7 @@ function Query-Map([string]$sql) {{
             "--installer-sid=S-1-5-21-9-8-7-1002",
             "--is-upgrade=1",
             "--ui-level=2",
+            "--is-reinstall=1",
         ]);
         Assert.True(post.MsiPostInstall);
         Assert.False(post.MsiUninstall);
@@ -458,10 +513,11 @@ function Query-Map([string]$sql) {{
         Assert.Equal("S-1-5-21-9-8-7-1002", post.MsiInstallerSid);
         Assert.True(post.MsiIsUpgrade);
         Assert.Equal(2, post.MsiUiLevel);
+        Assert.True(post.MsiIsReinstall);
 
         var postEmpty = Setup.ParseMsiArgs([
             "--msi-postinstall", "--user-sid=", "--user=", "--standby=",
-            "--installer-sid=", "--is-upgrade=", "--ui-level=",
+            "--installer-sid=", "--is-upgrade=", "--ui-level=", "--is-reinstall=",
         ]);
         Assert.True(postEmpty.MsiPostInstall);
         Assert.Null(postEmpty.UserSid);
@@ -470,14 +526,16 @@ function Query-Map([string]$sql) {{
         Assert.Null(postEmpty.MsiInstallerSid);
         Assert.False(postEmpty.MsiIsUpgrade);
         Assert.Null(postEmpty.MsiUiLevel);
+        Assert.False(postEmpty.MsiIsReinstall);
 
         var postSpacedUser = Setup.ParseMsiArgs([
             "--msi-postinstall", "--user-sid=", "--user=CONTOSO\\Jane Doe", "--standby=on",
-            "--installer-sid=", "--is-upgrade=0", "--ui-level=5",
+            "--installer-sid=", "--is-upgrade=0", "--ui-level=5", "--is-reinstall=0",
         ]);
         Assert.Equal(@"CONTOSO\Jane Doe", postSpacedUser.User);
         Assert.True(postSpacedUser.Standby);
         Assert.Equal(5, postSpacedUser.MsiUiLevel);
+        Assert.False(postSpacedUser.MsiIsReinstall);
 
         var uninstDefault = Setup.ParseMsiArgs(["--msi-uninstall", "--purge="]);
         Assert.True(uninstDefault.MsiUninstall);
@@ -492,20 +550,21 @@ function Query-Map([string]$sql) {{
         Assert.True(Program.IsMsiSetupAction(["setup", "--msi-uninstall", "--purge=1"]));
         Assert.False(Program.IsMsiSetupAction(["setup", "--help"]));
 
-        // M1/M8: Reject extra args, missing args, embedded quotes, control chars, trailing backslashes, invalid standby/upgrade/ui-level/purge.
+        // M1/M8: Reject extra args, missing args, embedded quotes, control chars, trailing backslashes, invalid standby/upgrade/ui-level/reinstall/purge.
         Assert.Throws<ArgumentException>(() => Setup.ParseMsiArgs([]));
         Assert.Throws<ArgumentException>(() => Setup.ParseMsiArgs(["--msi-postinstall", "--msi-uninstall"]));
         Assert.Throws<ArgumentException>(() => Setup.ParseMsiArgs(["--msi-uninstall"]));
         Assert.Throws<ArgumentException>(() => Setup.ParseMsiArgs(["--msi-uninstall", "--purge=maybe"]));
         Assert.Throws<ArgumentException>(() => Setup.ParseMsiArgs(["--msi-uninstall", "--purge=1", "--extra"]));
-        Assert.Throws<ArgumentException>(() => Setup.ParseMsiArgs(["--msi-postinstall", "--user-sid=", "--user=alice", "--help", "--standby=", "--installer-sid=", "--is-upgrade=", "--ui-level="]));
-        Assert.Throws<ArgumentException>(() => Setup.ParseMsiArgs(["--msi-postinstall", "--user-sid=", "--user=CORP\\alice\\", "--standby=", "--installer-sid=", "--is-upgrade=", "--ui-level="]));
-        Assert.Throws<ArgumentException>(() => Setup.ParseMsiArgs(["--msi-postinstall", "--user-sid=", "--user=CORP\\a\"b", "--standby=", "--installer-sid=", "--is-upgrade=", "--ui-level="]));
-        Assert.Throws<ArgumentException>(() => Setup.ParseMsiArgs(["--msi-postinstall", "--user-sid=", "--user=-flag", "--standby=", "--installer-sid=", "--is-upgrade=", "--ui-level="]));
-        Assert.Throws<ArgumentException>(() => Setup.ParseMsiArgs(["--msi-postinstall", "--user-sid=", "--user=a\nb", "--standby=", "--installer-sid=", "--is-upgrade=", "--ui-level="]));
-        Assert.Throws<ArgumentException>(() => Setup.ParseMsiArgs(["--msi-postinstall", "--user-sid=", "--user=", "--standby=maybe", "--installer-sid=", "--is-upgrade=", "--ui-level="]));
-        Assert.Throws<ArgumentException>(() => Setup.ParseMsiArgs(["--msi-postinstall", "--user-sid=", "--user=", "--standby=", "--installer-sid=", "--is-upgrade=yes", "--ui-level="]));
-        Assert.Throws<ArgumentException>(() => Setup.ParseMsiArgs(["--msi-postinstall", "--user-sid=", "--user=", "--standby=", "--installer-sid=", "--is-upgrade=", "--ui-level=abc"]));
+        Assert.Throws<ArgumentException>(() => Setup.ParseMsiArgs(["--msi-postinstall", "--user-sid=", "--user=alice", "--help", "--standby=", "--installer-sid=", "--is-upgrade=", "--ui-level=", "--is-reinstall="]));
+        Assert.Throws<ArgumentException>(() => Setup.ParseMsiArgs(["--msi-postinstall", "--user-sid=", "--user=CORP\\alice\\", "--standby=", "--installer-sid=", "--is-upgrade=", "--ui-level=", "--is-reinstall="]));
+        Assert.Throws<ArgumentException>(() => Setup.ParseMsiArgs(["--msi-postinstall", "--user-sid=", "--user=CORP\\a\"b", "--standby=", "--installer-sid=", "--is-upgrade=", "--ui-level=", "--is-reinstall="]));
+        Assert.Throws<ArgumentException>(() => Setup.ParseMsiArgs(["--msi-postinstall", "--user-sid=", "--user=-flag", "--standby=", "--installer-sid=", "--is-upgrade=", "--ui-level=", "--is-reinstall="]));
+        Assert.Throws<ArgumentException>(() => Setup.ParseMsiArgs(["--msi-postinstall", "--user-sid=", "--user=a\nb", "--standby=", "--installer-sid=", "--is-upgrade=", "--ui-level=", "--is-reinstall="]));
+        Assert.Throws<ArgumentException>(() => Setup.ParseMsiArgs(["--msi-postinstall", "--user-sid=", "--user=", "--standby=maybe", "--installer-sid=", "--is-upgrade=", "--ui-level=", "--is-reinstall="]));
+        Assert.Throws<ArgumentException>(() => Setup.ParseMsiArgs(["--msi-postinstall", "--user-sid=", "--user=", "--standby=", "--installer-sid=", "--is-upgrade=yes", "--ui-level=", "--is-reinstall="]));
+        Assert.Throws<ArgumentException>(() => Setup.ParseMsiArgs(["--msi-postinstall", "--user-sid=", "--user=", "--standby=", "--installer-sid=", "--is-upgrade=", "--ui-level=abc", "--is-reinstall="]));
+        Assert.Throws<ArgumentException>(() => Setup.ParseMsiArgs(["--msi-postinstall", "--user-sid=", "--user=", "--standby=", "--installer-sid=", "--is-upgrade=", "--ui-level=", "--is-reinstall=yes"]));
     }
 
     [Fact]
@@ -597,6 +656,7 @@ function Query-Map([string]$sql) {{
         RemoveStandbyVms: () => { },
         IsServiceRunning: () => false,
         StartService: () => { },
+        StopService: () => { },
         WaitForRunning: () => true,
         PingServiceVersion: () => "0.8.0",
         NotifyRunningService: (_, _, _) => { },
@@ -608,7 +668,7 @@ function Query-Map([string]$sql) {{
     {
         var baseOpts = Setup.ParseMsiArgs([
             "--msi-postinstall", "--user-sid=", "--user=", "--standby=",
-            "--installer-sid=S-1-5-21-1-2-3-1001", "--is-upgrade=0", "--ui-level=5",
+            "--installer-sid=S-1-5-21-1-2-3-1001", "--is-upgrade=0", "--ui-level=5", "--is-reinstall=0",
         ]);
 
         // 1. Happy path verifies H2 ordering: ProbeHyperVHost -> UpdateConfig -> Start/Ping -> RemoveLegacyMsix & SweepTemps.
@@ -633,7 +693,7 @@ function Query-Map([string]$sql) {{
         Assert.True(order.IndexOf("ping") < order.IndexOf("remove-msix"));
         Assert.True(order.IndexOf("ping") < order.IndexOf("sweep-temps"));
 
-        // 2. H2: Hypervisor off / missing Default Switch aborts BEFORE touching config.json, legacy MSIX, or *.old backups!
+        // 2. H2: Hypervisor off / missing Default Switch aborts BEFORE touching config.json, legacy MSIX, or temps!
         foreach (var probeRes in new[] { (false, true), (true, false) })
         {
             bool cfgTouched = false, msixTouched = false, swept = false;
@@ -649,7 +709,8 @@ function Query-Map([string]$sql) {{
             Assert.False(swept);
         }
 
-        // 3. H2: Service start / ping failure restores prior config.json and NEVER removes legacy MSIX or sweeps *.old backups!
+        // 3. H2 + M5: Service start / ping failure stops the started service (releasing vmlab.exe lock for MSI rollback),
+        // restores prior config.json, and NEVER removes legacy MSIX or sweeps temps!
         foreach (var mutate in new Func<Setup.MsiPostInstallOps, Setup.MsiPostInstallOps>[]
         {
             o => o with { WaitForRunning = () => false },
@@ -659,14 +720,16 @@ function Query-Map([string]$sql) {{
         {
             var errLogs = new List<string>();
             string? restored = null;
-            bool msixTouched = false, swept = false;
+            bool msixTouched = false, swept = false, stopped = false;
             var ops = mutate(DefaultPostInstallOps(errLogs)) with
             {
+                StopService = () => stopped = true,
                 RestoreConfig = prior => restored = prior,
                 RemoveLegacyMsix = _ => msixTouched = true,
                 SweepTemps = () => swept = true,
             };
             Assert.Throws<InvalidOperationException>(() => Setup.MsiPostInstall(baseOpts, ops));
+            Assert.True(stopped, "MsiPostInstall must stop vmlab service on catch after StartService so rollback can restore binaries");
             Assert.Equal("{\"prior\":true}", restored);
             Assert.False(msixTouched);
             Assert.False(swept);
@@ -702,11 +765,11 @@ function Query-Map([string]$sql) {{
         }));
         Assert.Equal("{\"prior\":true}", dismRestored);
 
-        // 6. Upgrade / existing AllowedSids does not enroll console bystander (H1).
+        // 6. Upgrade / existing AllowedSids does not enroll installerSid or console bystander (H1 + H4).
         string? upgradeSid = "sentinel";
         var upgOpts = Setup.ParseMsiArgs([
             "--msi-postinstall", "--user-sid=", "--user=", "--standby=",
-            "--installer-sid=", "--is-upgrade=1", "--ui-level=2",
+            "--installer-sid=S-1-5-21-9-8-7-1099", "--is-upgrade=1", "--ui-level=2", "--is-reinstall=0",
         ]);
         Assert.Equal(0, Setup.MsiPostInstall(upgOpts, DefaultPostInstallOps([]) with
         {
@@ -714,6 +777,21 @@ function Query-Map([string]$sql) {{
             UpdateConfig = (sid, _) => { upgradeSid = sid; return true; },
         }));
         Assert.Null(upgradeSid);
+
+        // 7. M4: Maintenance repair (REINSTALL) ignores VMLAB_USER, VMLAB_USER_SID, VMLAB_INSTALLER_SID, and VMLAB_STANDBY.
+        string? repairSid = "sentinel";
+        bool? repairStandby = true;
+        var repairOpts = Setup.ParseMsiArgs([
+            "--msi-postinstall", "--user-sid=S-1-5-21-1-2-3-2002", "--user=CORP\\attacker", "--standby=off",
+            "--installer-sid=S-1-5-21-1-2-3-2003", "--is-upgrade=1", "--ui-level=2", "--is-reinstall=1",
+        ]);
+        Assert.Equal(0, Setup.MsiPostInstall(repairOpts, DefaultPostInstallOps([]) with
+        {
+            LoadExistingAllowedSids = () => ["S-1-5-21-1-2-3-1001"],
+            UpdateConfig = (sid, sb) => { repairSid = sid; repairStandby = sb; return true; },
+        }));
+        Assert.Null(repairSid);
+        Assert.Null(repairStandby);
     }
 
     static Setup.MsiUninstallOps DefaultUninstallOps(List<string> calls) => new(
@@ -770,7 +848,7 @@ function Query-Map([string]$sql) {{
         Assert.DoesNotContain("standby", resetCalls);
         Assert.DoesNotContain("purge-data", resetCalls);
 
-        // 5. User VMs present or ListAttachedVhdxPaths throws (M4): preserves clones\* and aborts purge.
+        // 5. User VMs present, ListUserVms throws, or ListAttachedVhdxPaths throws (H2 + M4 + M7): preserves clones\* and aborts purge.
         var userVmCalls = new List<string>();
         Assert.Equal(0, Setup.MsiUninstallCleanup(false, DefaultUninstallOps(userVmCalls) with
         {
@@ -779,12 +857,42 @@ function Query-Map([string]$sql) {{
         Assert.Contains("standby", userVmCalls);
         Assert.DoesNotContain("clones", userVmCalls);
 
+        var listUserFailDefaultCalls = new List<string>();
+        Assert.Equal(0, Setup.MsiUninstallCleanup(false, DefaultUninstallOps(listUserFailDefaultCalls) with
+        {
+            ListUserVms = () => throw new InvalidOperationException("Get-VM failed"),
+        }));
+        Assert.DoesNotContain("clones", listUserFailDefaultCalls);
+
         var attachFailCalls = new List<string>();
         Assert.Equal(0, Setup.MsiUninstallCleanup(false, DefaultUninstallOps(attachFailCalls) with
         {
             ListAttachedVhdxPaths = () => throw new InvalidOperationException("Get-VMHardDiskDrive failed"),
         }));
         Assert.DoesNotContain("clones", attachFailCalls);
+
+        // H2 + M7: purge=true fails closed if RemoveUserVms leaves any VM behind, ListUserVms throws, or ListAttachedVhdxPaths throws.
+        var purgeLeftoverVmCalls = new List<string>();
+        Assert.Equal(0, Setup.MsiUninstallCleanup(true, DefaultUninstallOps(purgeLeftoverVmCalls) with
+        {
+            ListUserVms = () => [(Guid.NewGuid(), "still-alive-vm")],
+        }));
+        Assert.Contains("remove-user-vms", purgeLeftoverVmCalls);
+        Assert.DoesNotContain("purge-data", purgeLeftoverVmCalls);
+
+        var purgeListVmFailCalls = new List<string>();
+        Assert.Equal(0, Setup.MsiUninstallCleanup(true, DefaultUninstallOps(purgeListVmFailCalls) with
+        {
+            ListUserVms = () => throw new InvalidOperationException("WMI timeout"),
+        }));
+        Assert.DoesNotContain("purge-data", purgeListVmFailCalls);
+
+        var purgeAttachFailCalls = new List<string>();
+        Assert.Equal(0, Setup.MsiUninstallCleanup(true, DefaultUninstallOps(purgeAttachFailCalls) with
+        {
+            ListAttachedVhdxPaths = () => throw new InvalidOperationException("Get-VHD failed"),
+        }));
+        Assert.DoesNotContain("purge-data", purgeAttachFailCalls);
 
         // 6. Clean default uninstall passes attached-disk set to DeleteUnattachedCloneFiles and does NOT purge images.
         var cleanCalls = new List<string>();
@@ -803,14 +911,25 @@ function Query-Map([string]$sql) {{
         Assert.Contains("purge-data", purgeCalls);
         Assert.Contains("prog-temps", purgeCalls);
 
-        // 8. Real filesystem verification of DeleteUnattachedFilesInDir & PurgeDirectoryPreservingAttached (M4).
+        // 8. Real filesystem verification of DeleteUnattachedFilesInDir & PurgeDirectoryPreservingAttached (M4 + M7 nested junction).
         var tmp = Path.Combine(Path.GetTempPath(), $"vmlab-attach-guard-{Guid.NewGuid():N}");
+        var outsideTarget = Path.Combine(Path.GetTempPath(), $"vmlab-junc-victim-{Guid.NewGuid():N}");
+        var nestedJunction = Path.Combine(tmp, "nested-link");
         try
         {
             var clonesDir = Path.Combine(tmp, "clones");
             var imagesDir = Path.Combine(tmp, "images");
             Directory.CreateDirectory(clonesDir);
             Directory.CreateDirectory(imagesDir);
+            Directory.CreateDirectory(outsideTarget);
+            var outsideFile = Path.Combine(outsideTarget, "do-not-delete.txt");
+            File.WriteAllText(outsideFile, "victim-data");
+            using (var mk = Process.Start(new ProcessStartInfo("cmd.exe", $"/c mklink /J \"{nestedJunction}\" \"{outsideTarget}\"") { UseShellExecute = false, CreateNoWindow = true })!)
+            {
+                mk.WaitForExit(10_000);
+                Assert.Equal(0, mk.ExitCode);
+            }
+
             var attachedClone = Path.GetFullPath(Path.Combine(clonesDir, "edited-notes-vm.vhdx"));
             var orphanClone = Path.GetFullPath(Path.Combine(clonesDir, "orphan.vhdx"));
             var baseImg = Path.GetFullPath(Path.Combine(imagesDir, "default.vhdx"));
@@ -823,16 +942,24 @@ function Query-Map([string]$sql) {{
             Assert.True(File.Exists(attachedClone), "attached .vhdx must never be deleted");
             Assert.False(File.Exists(orphanClone));
 
-            // Purge with attached disk preserves ONLY the attached disk and deletes everything else.
+            // Purge skips the nested junction (never touching outsideTarget) AND preserves the attached disk.
             Assert.False(Setup.PurgeDirectoryPreservingAttached(tmp, attached));
             Assert.True(File.Exists(attachedClone));
+            Assert.True(File.Exists(outsideFile), "nested junction target must never be deleted");
             Assert.False(File.Exists(baseImg));
 
-            // Purge with no attached disks removes the entire directory cleanly.
+            // Removing the nested junction and clearing attached disks allows complete directory removal.
+            Directory.Delete(nestedJunction, false);
             Assert.True(Setup.PurgeDirectoryPreservingAttached(tmp, new HashSet<string>(StringComparer.OrdinalIgnoreCase)));
             Assert.False(Directory.Exists(tmp));
+            Assert.True(File.Exists(outsideFile));
         }
-        finally { try { if (Directory.Exists(tmp)) Directory.Delete(tmp, true); } catch { } }
+        finally
+        {
+            if (Directory.Exists(nestedJunction)) try { Directory.Delete(nestedJunction, false); } catch { }
+            try { if (Directory.Exists(tmp)) Directory.Delete(tmp, true); } catch { }
+            try { if (Directory.Exists(outsideTarget)) Directory.Delete(outsideTarget, true); } catch { }
+        }
     }
 
     [Fact]
@@ -860,10 +987,16 @@ function Query-Map([string]$sql) {{
             Setup.AppendMsiLog("hello-msi", dataDir);
             Assert.Contains("hello-msi", File.ReadAllText(Path.Combine(junctionLogs, "msi-setup.log")));
 
-            // LegacyMsixCleanupScript parses with 0 PowerShell AST errors.
-            var escaped = Setup.LegacyMsixCleanupScript.Replace("'", "''");
-            var errCount = Ps.RunCode($"$e=$null; $null=[Management.Automation.Language.Parser]::ParseInput('{escaped}',[ref]$null,[ref]$e); $e.Count").Trim();
-            Assert.Equal("0", errCount);
+            // LegacyMsixCleanupScript and ListAttachedVhdxScript (H1) parse with 0 PowerShell AST errors.
+            foreach (var script in new[] { Setup.LegacyMsixCleanupScript, Setup.ListAttachedVhdxScript })
+            {
+                var escaped = script.Replace("'", "''");
+                var errCount = Ps.RunCode($"$e=$null; $null=[Management.Automation.Language.Parser]::ParseInput('{escaped}',[ref]$null,[ref]$e); $e.Count").Trim();
+                Assert.Equal("0", errCount);
+            }
+            Assert.Contains("Get-VMSnapshot -VM $v -EA Stop", Setup.ListAttachedVhdxScript);
+            Assert.Contains("Get-VMHardDiskDrive -VMSnapshot $s -EA Stop", Setup.ListAttachedVhdxScript);
+            Assert.Contains("(Get-VHD -Path $cf -EA Stop).ParentPath", Setup.ListAttachedVhdxScript);
         }
         finally
         {

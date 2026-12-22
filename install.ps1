@@ -572,7 +572,7 @@ param(
         if ($validated['User']) {
             $list.Add("VMLAB_USER=$($validated['User'])")
         } elseif ($validated['UserSid']) {
-            $list.Add("VMLAB_USER_SID=$($validated['UserSid'])")
+            $list.Add("VMLAB_INSTALLER_SID=$($validated['UserSid'])")
         }
         if ($validated['Standby']) {
             $list.Add("VMLAB_STANDBY=$($validated['Standby'])")
@@ -609,7 +609,7 @@ param(
         try {
             $lines = @(Get-Content -LiteralPath $LogPath -ErrorAction SilentlyContinue)
             $specific = $lines | Where-Object {
-                $_ -match 'Error 1721|Error 1722|Error 1920|Windows Home does not include Hyper-V|A newer version of vmlab is already installed|LaunchConditions'
+                $_ -match 'Error 1721|Error 1722|Error 1920|Windows Home does not include Hyper-V|A newer version of vmlab is already installed'
             } | Select-Object -First 1
             $summary = if ($null -ne $specific) {
                 ([string]$specific).Trim()

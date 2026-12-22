@@ -11,9 +11,6 @@ namespace Vmlab;
 // Internal Windows Installer custom-action hooks (setup --msi-postinstall / --msi-uninstall) and shared host helpers.
 static partial class Setup
 {
-    internal const string MsiUpgradeCode = "{7E93899B-82A1-4E53-9F9E-464212C75C16}";
-    internal const int ExitRebootRequired = 3010;
-
     internal sealed record MsiOptions(
         string? User,
         string? UserSid,
@@ -23,7 +20,8 @@ static partial class Setup
         bool Purge = false,
         string? MsiInstallerSid = null,
         bool MsiIsUpgrade = false,
-        int? MsiUiLevel = null);
+        int? MsiUiLevel = null,
+        bool MsiIsReinstall = false);
 
     [GeneratedRegex(@"^S-1-5-21-[0-9]+-[0-9]+-[0-9]+-([0-9]+)$", RegexOptions.CultureInvariant)]
     private static partial Regex DomainUserSidRx();
@@ -253,9 +251,9 @@ static partial class Setup
         if (a[0] != "--msi-postinstall")
             throw new ArgumentException($"unknown MSI setup action '{a[0]}'");
 
-        // Exact 7-argument positional schema from packaging/msi/vmlab.wxs prevents quote breakout and flag injection.
-        if (a.Length != 7)
-            throw new ArgumentException($"--msi-postinstall requires 6 property arguments, got {a.Length - 1}");
+        // Exact 8-argument positional schema from packaging/msi/vmlab.wxs prevents quote breakout and flag injection.
+        if (a.Length != 8)
+            throw new ArgumentException($"--msi-postinstall requires 7 property arguments, got {a.Length - 1}");
 
         var userSid = ParseMsiEqualsArg(a[1], "--user-sid=");
         var user = ParseMsiEqualsArg(a[2], "--user=", rejectUserDelimiters: true);
@@ -263,6 +261,7 @@ static partial class Setup
         var installerSid = ParseMsiEqualsArg(a[4], "--installer-sid=");
         var isUpgradeOpt = ParseMsiEqualsArg(a[5], "--is-upgrade=");
         var uiLevelOpt = ParseMsiEqualsArg(a[6], "--ui-level=");
+        var isReinstallOpt = ParseMsiEqualsArg(a[7], "--is-reinstall=");
 
         bool? standbySetting = standbyOpt?.ToLowerInvariant() switch
         {
@@ -277,6 +276,12 @@ static partial class Setup
             "1" or "true" => true,
             _ => throw new ArgumentException($"invalid --is-upgrade value '{isUpgradeOpt}'"),
         };
+        bool isReinstall = isReinstallOpt?.ToLowerInvariant() switch
+        {
+            null or "0" or "false" => false,
+            "1" or "true" => true,
+            _ => throw new ArgumentException($"invalid --is-reinstall value '{isReinstallOpt}'"),
+        };
         int? uiLevel = null;
         if (uiLevelOpt is not null)
         {
@@ -289,7 +294,8 @@ static partial class Setup
             MsiPostInstall: true,
             MsiInstallerSid: installerSid,
             MsiIsUpgrade: isUpgrade,
-            MsiUiLevel: uiLevel);
+            MsiUiLevel: uiLevel,
+            MsiIsReinstall: isReinstall);
     }
 
     public static int RunMsiAction(string[] a)
@@ -461,6 +467,7 @@ static partial class Setup
         Action RemoveStandbyVms,
         Func<bool> IsServiceRunning,
         Action StartService,
+        Action StopService,
         Func<bool> WaitForRunning,
         Func<string?> PingServiceVersion,
         Action<string?, bool, Action<string>> NotifyRunningService,
@@ -491,7 +498,9 @@ static partial class Setup
             {
                 SweepOrphanSetupTemps(setupMutexName: "");
                 SweepOrphanImageTemps(setupMutexName: "");
-                SweepProgramTemps(Paths.Program, includeOldBackups: true);
+                // Leave *.[ProductCode].old backups intact until MSI's Execute="commit" action runs
+                // so a late rollback can still restore prior binaries.
+                SweepProgramTemps(Paths.Program, includeOldBackups: false);
             },
             UpdateConfig: (sid, standby) =>
             {
@@ -516,6 +525,14 @@ static partial class Setup
             RemoveStandbyVms: RemoveStandbyVms,
             IsServiceRunning: () => IsServiceRunning("vmlab"),
             StartService: () => Run(SysExe("sc.exe"), "start vmlab", check: false),
+            StopService: () =>
+            {
+                if (ServiceExists("vmlab"))
+                {
+                    Run(SysExe("sc.exe"), "stop vmlab", check: false);
+                    WaitFor("STOPPED");
+                }
+            },
             WaitForRunning: () => WaitFor("RUNNING"),
             PingServiceVersion: () => WaitForServicePing(PingServiceOnce, () => IsServiceRunning("vmlab"), TimeSpan.FromSeconds(15)),
             NotifyRunningService: NotifyRunningService,
@@ -531,6 +548,7 @@ static partial class Setup
 
         bool canLog = false;
         bool configMutated = false;
+        bool serviceStartAttempted = false;
         string? priorConfig = null;
         try
         {
@@ -538,11 +556,17 @@ static partial class Setup
                 throw new InvalidOperationException("Windows Home doesn't include Hyper-V. vmlab needs Windows 10 or 11 Pro, Enterprise or Education.");
 
             var existingSids = ops.LoadExistingAllowedSids();
+            // Ignore user and standby mutation properties during maintenance repair (REINSTALL) so msiexec /fa
+            // cannot alter AllowedSids or standby on hosts without repair-UAC hardening.
+            var effectiveUser = opts.MsiIsReinstall ? null : opts.User;
+            var effectiveUserSid = opts.MsiIsReinstall ? null : opts.UserSid;
+            var effectiveInstallerSid = opts.MsiIsReinstall ? null : opts.MsiInstallerSid;
+            var effectiveStandbyOpt = opts.MsiIsReinstall ? null : opts.Standby;
             var targetSid = ResolveMsiTargetSid(
-                opts.User,
-                opts.UserSid,
-                opts.MsiInstallerSid,
-                opts.MsiIsUpgrade,
+                effectiveUser,
+                effectiveUserSid,
+                effectiveInstallerSid,
+                opts.MsiIsUpgrade || opts.MsiIsReinstall,
                 hasExistingAllowedSids: existingSids.Length > 0,
                 opts.MsiUiLevel,
                 ops.TranslateAccount,
@@ -551,7 +575,7 @@ static partial class Setup
 
             bool hasVmms = ops.ServiceExists("vmms");
 
-            // Probe Hyper-V host readiness BEFORE mutating config.json, removing legacy MSIX, or sweeping *.old backups
+            // Probe Hyper-V host readiness BEFORE mutating config.json, removing legacy MSIX, or sweeping temps
             // so any failed install rolls back cleanly without damaging the prior installation.
             if (hasVmms)
             {
@@ -567,10 +591,10 @@ static partial class Setup
             ops.SecureData(MergeAllowedSids(existingSids, targetSid));
             canLog = true;
 
-            ops.Log($"MSI post-install starting (v{ops.ExpectedVersion}, targetSid={targetSid ?? "(none)"}, upgrade={opts.MsiIsUpgrade})");
+            ops.Log($"MSI post-install starting (v{ops.ExpectedVersion}, targetSid={targetSid ?? "(none)"}, upgrade={opts.MsiIsUpgrade}, reinstall={opts.MsiIsReinstall})");
 
             priorConfig = ops.SnapshotConfig();
-            bool effectiveStandby = ops.UpdateConfig(targetSid, opts.Standby);
+            bool effectiveStandby = ops.UpdateConfig(targetSid, effectiveStandbyOpt);
             configMutated = true;
 
             ops.ConfigureServiceFailureActions();
@@ -597,6 +621,7 @@ static partial class Setup
 
             if (!ops.IsServiceRunning())
             {
+                serviceStartAttempted = true;
                 ops.StartService();
                 if (!ops.WaitForRunning())
                     throw new InvalidOperationException("the vmlab service didn't start. See C:\\ProgramData\\vmlab\\logs\\service.log");
@@ -607,8 +632,8 @@ static partial class Setup
             if (!string.Equals(ver, ops.ExpectedVersion, StringComparison.Ordinal))
                 throw new InvalidOperationException($"the vmlab service responded with version '{ver}' instead of expected '{ops.ExpectedVersion}'.");
 
-            // Commit point reached: service is running and verified. Now perform irreversible cleanup.
-            ops.NotifyRunningService(targetSid, opts.Standby.HasValue || !effectiveStandby, ops.Log);
+            // Commit point reached: service is running and verified. Now perform post-verification cleanup.
+            ops.NotifyRunningService(targetSid, effectiveStandbyOpt.HasValue || !effectiveStandby, ops.Log);
             try { ops.DeduplicateMachinePath(); }
             catch (Exception ex) { ops.Log($"PATH deduplication warning: {ex.Message}"); }
             ops.RemoveLegacyMsix(ops.Log);
@@ -618,6 +643,11 @@ static partial class Setup
         }
         catch (Exception ex)
         {
+            if (serviceStartAttempted)
+            {
+                // Release the file lock on vmlab.exe before MSI rollback restores prior binaries.
+                try { ops.StopService(); } catch { }
+            }
             if (configMutated)
             {
                 try { ops.RestoreConfig(priorConfig); } catch { }
@@ -658,15 +688,32 @@ static partial class Setup
         }
     }
 
+    internal const string ListAttachedVhdxScript =
+        "$seen = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase); " +
+        "foreach ($v in @(Get-VM -EA Stop)) { " +
+        "  $seeds = @(); " +
+        "  foreach ($d in @(Get-VMHardDiskDrive -VM $v -EA Stop)) { if ($d.Path) { $seeds += $d.Path } }; " +
+        "  foreach ($s in @(Get-VMSnapshot -VM $v -EA Stop)) { " +
+        "    foreach ($d in @(Get-VMHardDiskDrive -VMSnapshot $s -EA Stop)) { if ($d.Path) { $seeds += $d.Path } } " +
+        "  }; " +
+        "  foreach ($seed in $seeds) { " +
+        "    $c = $seed; " +
+        "    for ($i = 0; $i -lt 64 -and $c; $i++) { " +
+        "      $cf = [IO.Path]::GetFullPath($c); " +
+        "      if (-not $seen.Add($cf)) { break }; " +
+        "      $c = (Get-VHD -Path $cf -EA Stop).ParentPath " +
+        "    } " +
+        "  } " +
+        "}; " +
+        "$seen";
+
     internal static HashSet<string> ListAttachedHyperVVhdxPaths()
     {
-        var raw = RunPsWithEnv(
-            "@(Get-VM -EA Stop | Get-VMHardDiskDrive -EA SilentlyContinue | % Path | ? { $_ }) | % { try { [IO.Path]::GetFullPath($_) } catch { } }",
-            []);
+        var raw = RunPsWithEnv(ListAttachedVhdxScript, []);
         var set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var line in raw.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
         {
-            try { set.Add(Path.GetFullPath(line)); } catch { }
+            set.Add(Path.GetFullPath(line));
         }
         return set;
     }
@@ -735,7 +782,14 @@ static partial class Setup
             AssertDataDirTrusted: () => AssertDataDirTrusted(),
             ServiceExists: ServiceExists,
             RepairInterruptedResetsFailClosed: () => RepairInterruptedResets(failIfUnresolved: true),
-            RemoveUserVms: () => { foreach (var vm in VmlabVms()) RemoveVmById(vm.Id, requireStandby: false); },
+            RemoveUserVms: () =>
+            {
+                foreach (var vm in VmlabVms())
+                {
+                    try { RemoveVmById(vm.Id, requireStandby: false); }
+                    catch { }
+                }
+            },
             RemoveStandbyVms: RemoveStandbyVms,
             RemoveCreatingVms: () => { foreach (var vm in CreatingVms()) RemoveVmById(vm.Id, requireStandby: false); },
             RunUninstallBuildCleanup: () => RunPsWithEnv(UninstallBuildCleanupScript, new() { ["VMLAB_DATA"] = Paths.Data }),
@@ -786,11 +840,24 @@ static partial class Setup
                         try { ops.RemoveCreatingVms(); } catch { }
                         try { ops.RunUninstallBuildCleanup(); } catch { }
                         try { ops.ClearEvalCache(); } catch { }
-                        // Fail closed: only purge C:\ProgramData\vmlab when Hyper-V disk enumeration succeeds,
-                        // skipping any .vhdx still attached to any non-vmlab Hyper-V VM.
+                        // Fail closed: only purge C:\ProgramData\vmlab when zero user VMs remain AND Hyper-V disk
+                        // enumeration succeeds, skipping any .vhdx still attached to any non-vmlab Hyper-V VM.
                         HashSet<string>? attached = null;
-                        try { attached = ops.ListAttachedVhdxPaths(); } catch { }
-                        if (attached is not null)
+                        bool allUserVmsGone = false;
+                        try
+                        {
+                            if (ops.ListUserVms().Length == 0)
+                            {
+                                allUserVmsGone = true;
+                                attached = ops.ListAttachedVhdxPaths();
+                            }
+                        }
+                        catch
+                        {
+                            allUserVmsGone = false;
+                            attached = null;
+                        }
+                        if (allUserVmsGone && attached is not null)
                         {
                             try { ops.PurgeDataDirPreservingAttached(attached); } catch { }
                         }
@@ -1493,17 +1560,6 @@ static partial class Setup
         if (!hasWithSlash) return path;
         return string.Join(";", parts.Where(raw =>
             !raw.Trim().Trim('"').Trim().Replace('/', '\\').Equals(noSlash, StringComparison.OrdinalIgnoreCase)));
-    }
-
-    internal static string WithDir(string path, string dir) =>
-        PathContainsDir(path, dir) ? path : path.TrimEnd(';') + ";" + dir;
-
-    internal static string WithoutDir(string? path, string dir, bool expandEnv = false, bool requireFullyQualified = false)
-    {
-        if (string.IsNullOrWhiteSpace(path) || string.IsNullOrWhiteSpace(dir))
-            return path ?? "";
-        var expected = NormalizeExpectedDir(dir, requireFullyQualified);
-        return string.Join(";", path.Split(';').Where(raw => !PathEntryMatchesDir(raw, expected, expandEnv, requireFullyQualified)));
     }
 
     [LibraryImport("kernel32.dll")]

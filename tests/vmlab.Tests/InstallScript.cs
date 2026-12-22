@@ -1012,7 +1012,7 @@ $tagUnparseable = Test-VmlabReparsePointIsLink -Path '{escaped}' -Attributes $rp
         Assert.Contains("conflicting hashes", res["conflictErr"]!.GetValue<string>());
         Assert.Contains("does not contain a valid SHA-256 entry", res["missErr"]!.GetValue<string>());
         Assert.Equal(
-            new[] { "/i", @"C:\Temp\vmlab-x64.msi", "/qn", "/norestart", "/l*v", @"C:\Temp\msi.log", "VMLAB_USER_SID=S-1-5-21-1-2-3-1001", "VMLAB_STANDBY=off" },
+            new[] { "/i", @"C:\Temp\vmlab-x64.msi", "/qn", "/norestart", "/l*v", @"C:\Temp\msi.log", "VMLAB_INSTALLER_SID=S-1-5-21-1-2-3-1001", "VMLAB_STANDBY=off" },
             res["argsSid"]!.AsArray().Select(n => n!.GetValue<string>()));
         Assert.Equal(
             new[] { "/i", "\"C:\\My Temp\\vmlab-x64.msi\"", "/qn", "/norestart", "VMLAB_USER=\"CORP\\Jane Doe\"", "VMLAB_STANDBY=on" },
@@ -1115,10 +1115,11 @@ $scOk = Run-Scenario -MockExit 0 -MockVmms $true -MockSid 'S-1-5-21-1-2-3-1001' 
 $scSys = Run-Scenario -MockExit 0 -MockVmms $true -MockSid 'S-1-5-18' -Params @{{}} -WriteInstalledExe $true
 $sc3010Hv = Run-Scenario -MockExit 3010 -MockVmms $false -MockSid 'S-1-5-21-1-2-3-1001' -Params @{{}} -WriteInstalledExe $true
 $sc3010Lock = Run-Scenario -MockExit 3010 -MockVmms $true -MockSid 'S-1-5-21-1-2-3-1001' -Params @{{}} -WriteInstalledExe $true
-$sc1603 = Run-Scenario -MockExit 1603 -MockVmms $true -MockSid 'S-1-5-21-1-2-3-1001' -Params @{{}} -WriteInstalledExe $false -MockLogLine (""Error 1722. There is a problem with this Windows Installer package. MsiPostInstall failed.`r`nAction ended 12:00:01: MsiPostInstall. Return value 3.`r`nAction ended 12:00:02: InstallFinalize. Return value 3.`r`nAction ended 12:00:02: INSTALL. Return value 3."")
-$sc1603Rv3 = Run-Scenario -MockExit 1603 -MockVmms $true -MockSid 'S-1-5-21-1-2-3-1001' -Params @{{}} -WriteInstalledExe $false -MockLogLine (""Action ended 12:00:01: MsiPostInstall. Return value 3.`r`nAction ended 12:00:02: INSTALL. Return value 3."")
+$sc1603 = Run-Scenario -MockExit 1603 -MockVmms $true -MockSid 'S-1-5-21-1-2-3-1001' -Params @{{}} -WriteInstalledExe $false -MockLogLine (""MSI (s) (00:00) [12:00:00:000]: Doing action: LaunchConditions`r`nAction ended 12:00:00: LaunchConditions. Return value 1.`r`nError 1722. There is a problem with this Windows Installer package. MsiPostInstall failed.`r`nAction ended 12:00:01: MsiPostInstall. Return value 3.`r`nAction ended 12:00:02: InstallFinalize. Return value 3.`r`nAction ended 12:00:02: INSTALL. Return value 3."")
+$sc1603Rv3 = Run-Scenario -MockExit 1603 -MockVmms $true -MockSid 'S-1-5-21-1-2-3-1001' -Params @{{}} -WriteInstalledExe $false -MockLogLine (""MSI (s) (00:00) [12:00:00:000]: Doing action: LaunchConditions`r`nAction ended 12:00:00: LaunchConditions. Return value 1.`r`nAction ended 12:00:01: MsiPostInstall. Return value 3.`r`nAction ended 12:00:02: INSTALL. Return value 3."")
+$sc1603LaunchFail = Run-Scenario -MockExit 1603 -MockVmms $true -MockSid 'S-1-5-21-1-2-3-1001' -Params @{{}} -WriteInstalledExe $false -MockLogLine (""MSI (s) (00:00) [12:00:00:000]: Doing action: LaunchConditions`r`nAction ended 12:00:00: LaunchConditions. Return value 3.`r`nAction ended 12:00:00: INSTALL. Return value 3."")
 
-@{{ ok = $scOk; sys = $scSys; hv3010 = $sc3010Hv; lock3010 = $sc3010Lock; err1603 = $sc1603; err1603Rv3 = $sc1603Rv3 }} | ConvertTo-Json -Depth 5 -Compress
+@{{ ok = $scOk; sys = $scSys; hv3010 = $sc3010Hv; lock3010 = $sc3010Lock; err1603 = $sc1603; err1603Rv3 = $sc1603Rv3; err1603LaunchFail = $sc1603LaunchFail }} | ConvertTo-Json -Depth 5 -Compress
 ", new UTF8Encoding(encoderShouldEmitUTF8Identifier: true));
 
             var res = JsonNode.Parse(RunPsFile("powershell.exe", runner))!.AsObject();
@@ -1131,14 +1132,17 @@ $sc1603Rv3 = Run-Scenario -MockExit 1603 -MockVmms $true -MockSid 'S-1-5-21-1-2-
             Assert.Contains("/l*v", ok["args"]!.AsArray().Select(n => n!.GetValue<string>()));
             Assert.Contains(installDir, ok["pathAfter"]!.GetValue<string>(), StringComparison.OrdinalIgnoreCase);
 
-            // 2. LocalSystem (S-1-5-18) omits VMLAB_USER_SID without crashing (H6).
+            // 2. LocalSystem (S-1-5-18) omits VMLAB_INSTALLER_SID and VMLAB_USER_SID without crashing (H4 + H6).
             var sys = res["sys"]!.AsObject();
             Assert.Equal("", sys["err"]!.GetValue<string>());
-            Assert.DoesNotContain(sys["args"]!.AsArray().Select(n => n!.GetValue<string>()), a => a.StartsWith("VMLAB_USER_SID=", StringComparison.Ordinal));
+            Assert.DoesNotContain(sys["args"]!.AsArray().Select(n => n!.GetValue<string>()), a => a.StartsWith("VMLAB_USER_SID=", StringComparison.Ordinal) || a.StartsWith("VMLAB_INSTALLER_SID=", StringComparison.Ordinal));
 
             // 3. Exit 3010 without vmms -> Hyper-V enabled message; exit 3010 with vmms -> in-use file message (H5).
+            //    Also verify non-admin / implicit caller SID is passed via VMLAB_INSTALLER_SID (never VMLAB_USER_SID) (H4).
             var hv3010 = res["hv3010"]!.AsObject();
             Assert.Equal("", hv3010["err"]!.GetValue<string>());
+            Assert.Contains("VMLAB_INSTALLER_SID=S-1-5-21-1-2-3-1001", hv3010["args"]!.AsArray().Select(n => n!.GetValue<string>()));
+            Assert.DoesNotContain(hv3010["args"]!.AsArray().Select(n => n!.GetValue<string>()), a => a.StartsWith("VMLAB_USER_SID=", StringComparison.Ordinal));
             Assert.Contains("Hyper-V enabled", hv3010["out"]!.GetValue<string>());
             Assert.Equal(3010, hv3010["lastExit"]!.GetValue<int>());
 
@@ -1148,17 +1152,24 @@ $sc1603Rv3 = Run-Scenario -MockExit 1603 -MockVmms $true -MockSid 'S-1-5-21-1-2-
             Assert.DoesNotContain("Hyper-V enabled", lock3010["out"]!.GetValue<string>());
             Assert.Equal(3010, lock3010["lastExit"]!.GetValue<int>());
 
-            // 4. Exit 1603 surfaces specific Error 1722 line (NOT trailing INSTALL Return value 3) + msi-setup.log hint (M3).
+            // 4. H3 + M3: Exit 1603 ignores passing 'Doing action: LaunchConditions', surfaces specific Error 1722
+            //    line (NOT trailing INSTALL Return value 3) + msi-setup.log hint, and still catches LaunchConditions Return value 3.
             var err1603 = res["err1603"]!.AsObject();
             Assert.Contains("exit code 1603", err1603["err"]!.GetValue<string>());
             Assert.Contains("Error 1722", err1603["err"]!.GetValue<string>());
             Assert.Contains("msi-setup.log", err1603["err"]!.GetValue<string>());
+            Assert.DoesNotContain("Doing action: LaunchConditions", err1603["err"]!.GetValue<string>());
             Assert.DoesNotContain("INSTALL. Return value 3", err1603["err"]!.GetValue<string>());
 
             var err1603Rv3 = res["err1603Rv3"]!.AsObject();
             Assert.Contains("MsiPostInstall. Return value 3", err1603Rv3["err"]!.GetValue<string>());
             Assert.Contains("msi-setup.log", err1603Rv3["err"]!.GetValue<string>());
+            Assert.DoesNotContain("Doing action: LaunchConditions", err1603Rv3["err"]!.GetValue<string>());
             Assert.DoesNotContain("INSTALL. Return value 3", err1603Rv3["err"]!.GetValue<string>());
+
+            var err1603LaunchFail = res["err1603LaunchFail"]!.AsObject();
+            Assert.Contains("LaunchConditions. Return value 3", err1603LaunchFail["err"]!.GetValue<string>());
+            Assert.DoesNotContain("msi-setup.log", err1603LaunchFail["err"]!.GetValue<string>());
         }
         finally
         {

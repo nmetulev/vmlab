@@ -1,7 +1,7 @@
 # How vmlab works
 
 vmlab is one exe with three jobs: the command line (`vmlab new`, `exec`, …), the MCP server for agents (`vmlab mcp`),
-and a Windows service that does the Hyper-V work. Host install (`vmlab setup`) and building from a local `--source`
+and a Windows service that does the Hyper-V work. Installing vmlab (via the `.msi` installer or `install.ps1`) and building from a local `--source`
 ISO/VHDX run elevated; after setup, `vmlab image add --eval` (single-user x64 PCs) and all day-to-day VM commands run
 without admin through the service's fixed set of commands.
 
@@ -95,7 +95,7 @@ second:
   `vmlab reset` preserves it. Passing `--static-memory` (MCP `static_memory: true`) pins the full `MemGB` up front and
   bypasses standby. `vmlab list` reports accurate configured max RAM (`MemoryMaximum` for Dynamic Memory, `MemoryStartup`
   for static) and currently assigned RAM (`MemoryAssigned`) rather than `MemoryStartup`. When standby is enabled
-  (default on single-user PCs, default off on multi-user/shared hosts; toggle with `vmlab setup --standby on|off`), the
+  (default on single-user PCs, default off on multi-user/shared hosts; toggle with `vmlab standby on|off`), the
   service keeps at most one **saved-state standby VM** (0 GB idle RAM, hidden from `vmlab list` and `list --json`, keyed
   on the default image's name, file identity, current gateway, helper version, and memory mode, replenished only after
   60 s of real idleness; on hosts with `<= 16 GB` total physical RAM, replenishment also skips while any user VM is
@@ -214,9 +214,9 @@ Release builds use Native AOT and WiX Toolset v5 (pinned in `.config\dotnet-tool
 x64 and ARM64 build tools. `dotnet build` alone does not need them. To build a single-architecture `.msi` locally on an
 x64-only dev machine, run `.\packaging\msi\Build-Msi.ps1 -X64Exe <path-to-vmlab.exe> -X64UiExe <path-to-vmlab-ui.exe>`.
 
-To release, set the version in `src/Program.cs` and `src/vmlab.csproj`, optionally write release notes in
+To release, set the version in `src/Program.cs`, `src/vmlab.csproj`, and `ui/vmlab-ui.csproj`, optionally write release notes in
 `docs/releases/<tag>.md`, and push a tag (`git tag v0.9.0; git push origin v0.9.0`; a tag with a `-`, such as
 `v0.9.0-rc1`, is published as a prerelease). The [release workflow](../.github/workflows/release.yml) tests and builds
-both `.msi` installers, waits for approval on the `release` environment, signs `vmlab-ui.exe` before embedding, signs
-`vmlab.exe` before packing, signs both `.msi` installers with Azure Artifact Signing, and publishes the release with
+both `.msi` installers, waits for approval on the `release` environment, signs `vmlab-ui.exe` and `vmlab.exe` before
+packing into the `.msi` packages, signs both `.msi` installers with Azure Artifact Signing, and publishes the release with
 `SHA256SUMS.txt`.

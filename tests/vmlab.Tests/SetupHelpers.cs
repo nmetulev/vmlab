@@ -32,13 +32,6 @@ public class SetupHelpers
         Assert.Equal([arg, "next"], Parse(Setup.Quote(arg) + " next"));
     }
 
-    [Fact]
-    public void WithoutDirRemovesMatchingFolder()
-    {
-        const string dir = @"C:\Program Files\vmlab";
-        Assert.Equal(@"%SystemRoot%;C:\x", Setup.WithoutDir(@"%SystemRoot%;C:\Program Files\vmlab;C:\x", dir));
-    }
-
     [Theory]
     [InlineData(0, true)]
     [InlineData(3010, true)]

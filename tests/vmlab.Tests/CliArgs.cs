@@ -556,7 +556,8 @@ public class CliArgs
         Assert.DoesNotContain("[Y/n]", stdout.ToString());
         Assert.Equal("", stderr.ToString());
 
-        // Removed 'setup' and 'uninstall' write concise migration hints to stderr and exit 1.
+        // Removed 'setup' and 'uninstall' write concise migration hints to stderr and exit 1,
+        // while internal MSI hooks (IsMsiSetupAction) take precedence over both hints and ShouldShowHelp (L4).
         var setupHintErr = new StringWriter();
         Assert.Equal(1, Program.WriteRemovedCommandHint(setupHintErr, Program.RemovedSetupHint));
         Assert.Contains("vmlab standby on|off", setupHintErr.ToString());
@@ -566,6 +567,50 @@ public class CliArgs
         Assert.Equal(1, Program.WriteRemovedCommandHint(uninstHintErr, Program.RemovedUninstallHint));
         Assert.Contains("Installed apps", uninstHintErr.ToString());
         Assert.Contains("winget uninstall nmetulev.vmlab", uninstHintErr.ToString());
+
+        string[]? msiReceived = null;
+        var dispOut = new StringWriter();
+        var dispErr = new StringWriter();
+        Assert.Equal(0, await Program.DispatchArgsAsync(
+            ["setup", "--msi-postinstall", "--help"],
+            dispOut, dispErr,
+            runMsiAction: a => { msiReceived = a; return 0; },
+            runCli: _ => throw new Exception("CLI must not run for MSI hook")));
+        Assert.NotNull(msiReceived);
+        Assert.Equal(["--msi-postinstall", "--help"], msiReceived!);
+
+        var setupHelpOut = new StringWriter();
+        var setupHelpErr = new StringWriter();
+        Assert.Equal(1, await Program.DispatchArgsAsync(
+            ["setup", "--help"],
+            setupHelpOut, setupHelpErr,
+            runMsiAction: _ => throw new Exception("MSI hook must not run for 'setup --help'"),
+            runCli: _ => throw new Exception("CLI must not run for 'setup --help'")));
+        Assert.Equal("", setupHelpOut.ToString());
+        Assert.Contains("vmlab standby on|off", setupHelpErr.ToString());
+
+        var uninstHelpOut = new StringWriter();
+        var uninstHelpErr = new StringWriter();
+        Assert.Equal(1, await Program.DispatchArgsAsync(
+            ["uninstall", "--help"],
+            uninstHelpOut, uninstHelpErr,
+            runCli: _ => throw new Exception("CLI must not run for 'uninstall --help'")));
+        Assert.Equal("", uninstHelpOut.ToString());
+        Assert.Contains("winget uninstall nmetulev.vmlab", uninstHelpErr.ToString());
+
+        var helpOut = new StringWriter();
+        var helpErr = new StringWriter();
+        Assert.Equal(0, await Program.DispatchArgsAsync(["standby", "--help"], helpOut, helpErr));
+        Assert.Contains("vmlab standby [on|off]", helpOut.ToString());
+        Assert.Equal("", helpErr.ToString());
+
+        string[]? cliReceived = null;
+        Assert.Equal(0, await Program.DispatchArgsAsync(
+            ["standby", "off"],
+            new StringWriter(), new StringWriter(),
+            runCli: a => { cliReceived = a; return Task.FromResult(0); }));
+        Assert.NotNull(cliReceived);
+        Assert.Equal(["standby", "off"], cliReceived!);
     }
 
     [Theory]
@@ -876,7 +921,7 @@ public class CliArgs
             }));
         Assert.Equal(1, psAttempts);
 
-        // Setup.PathContainsDir, Setup.WithoutDir, and EnsureProgramDirOnPath handle quoted, padded, forward-slash,
+        // Setup.PathContainsDir and EnsureProgramDirOnPath handle quoted, padded, forward-slash,
         // multi-trailing-slash, drive-root, %ProgramFiles%, relative '.', and empty PATH.
         Assert.Equal(@"C:\", Setup.TrimTrailingSeparators(@"C:\"));
         Assert.Equal(@"C:\", Setup.TrimTrailingSeparators(@"C:\\\"));
@@ -890,10 +935,6 @@ public class CliArgs
         Assert.True(Setup.PathContainsDir(paddedPath, progDir));
         Assert.True(Setup.PathContainsDir(multiSlashPath, progDir));
         Assert.True(Setup.PathContainsDir(forwardSlashPath, progDir));
-        Assert.Equal(@"C:\Windows\System32", Setup.WithoutDir(quotedPath, progDir));
-        Assert.Equal(@"C:\Windows\System32", Setup.WithoutDir(paddedPath, progDir));
-        Assert.Equal(@"C:\Windows\System32", Setup.WithoutDir(multiSlashPath, progDir));
-        Assert.Equal(@"C:\Windows\System32", Setup.WithoutDir(forwardSlashPath, progDir));
 
         var cwd = Environment.CurrentDirectory;
         Assert.Equal($"{cwd};.;C:\\Windows\\System32", Program.EnsureProgramDirOnPath(@".;C:\Windows\System32", cwd));
@@ -1423,22 +1464,80 @@ public class CliHelpAndFormatting
         Assert.True(parsed["enabled"]!.GetValue<bool>());
         Assert.Equal("ready", parsed["state"]!.GetValue<string>());
 
-        // Single-user PC allows non-admin standby toggle; shared PC (>1 AllowedSids) requires Administrator.
+        // M1: Single-user PC allows non-admin standby toggle ONLY when AllowedSids is solely the caller's SID;
+        // shared PC, empty AllowedSids, or mismatched single SID requires Administrator.
+        const string aliceSid = "S-1-5-21-1-2-3-1001";
+        const string bobSid = "S-1-5-21-1-2-3-1002";
         var tmp = Path.Combine(Path.GetTempPath(), $"vmlab-sb-cfg-{Guid.NewGuid():N}");
         Directory.CreateDirectory(tmp);
         try
         {
             var cfgFile = Path.Combine(tmp, "config.json");
-            File.WriteAllText(cfgFile, """{"allowedSids":["S-1-5-21-1-2-3-1001"],"defaultImage":"default","images":{}}""");
-            var singleOff = PipeServer.ApplyStandbySetting(cfgFile, enable: false, admin: false, mutexName: null);
+            File.WriteAllText(cfgFile, $"{{\"allowedSids\":[\"{aliceSid}\"],\"defaultImage\":\"default\",\"images\":{{}}}}");
+            var singleOff = PipeServer.ApplyStandbySetting(cfgFile, enable: false, owner: aliceSid, admin: false, mutexName: null);
             Assert.False(singleOff.EffectiveStandby);
-            var singleOn = PipeServer.ApplyStandbySetting(cfgFile, enable: true, admin: false, mutexName: null);
+            var singleOn = PipeServer.ApplyStandbySetting(cfgFile, enable: true, owner: aliceSid, admin: false, mutexName: null);
             Assert.True(singleOn.EffectiveStandby);
+            Assert.Throws<UnauthorizedAccessException>(() => PipeServer.ApplyStandbySetting(cfgFile, enable: false, owner: bobSid, admin: false, mutexName: null));
 
-            File.WriteAllText(cfgFile, """{"allowedSids":["S-1-5-21-1-2-3-1001","S-1-5-21-1-2-3-1002"],"defaultImage":"default","images":{}}""");
-            Assert.Throws<UnauthorizedAccessException>(() => PipeServer.ApplyStandbySetting(cfgFile, enable: true, admin: false, mutexName: null));
-            var sharedAdmin = PipeServer.ApplyStandbySetting(cfgFile, enable: true, admin: true, mutexName: null);
+            File.WriteAllText(cfgFile, $"{{\"allowedSids\":[\"{aliceSid}\",\"{bobSid}\"],\"defaultImage\":\"default\",\"images\":{{}}}}");
+            Assert.Throws<UnauthorizedAccessException>(() => PipeServer.ApplyStandbySetting(cfgFile, enable: true, owner: aliceSid, admin: false, mutexName: null));
+            var sharedAdmin = PipeServer.ApplyStandbySetting(cfgFile, enable: true, owner: aliceSid, admin: true, mutexName: null);
             Assert.True(sharedAdmin.EffectiveStandby);
+
+            // M2 + M7: Behavioral ExecuteStandbyAsync tests (actual live state on 'on', stop token for cancel+prune on 'off' even if caller 'gone' disconnects).
+            File.WriteAllText(cfgFile, $"{{\"allowedSids\":[\"{aliceSid}\"],\"defaultImage\":\"default\",\"images\":{{\"default\":{{\"file\":\"default.vhdx\",\"password\":\"p\"}}}}}}");
+            using var toggleLock = new SemaphoreSlim(1, 1);
+            bool cancelSawStop = false, pruneSawStop = false, scheduledReplenish = false;
+            using var goneCts = new CancellationTokenSource();
+            using var stopCts = new CancellationTokenSource();
+
+            var ops = new PipeServer.StandbyOps(
+                ToggleLock: toggleLock,
+                LoadConfig: () => Config.Load(cfgFile),
+                ApplySetting: (en, own, adm) => PipeServer.ApplyStandbySetting(cfgFile, en, own, adm, mutexName: null),
+                QueryLiveStateAsync: (_, _, _) => Task.FromResult<string?>("paused-low-ram"),
+                CancelStandbyPrepAsync: ct =>
+                {
+                    cancelSawStop = ct == stopCts.Token && !ct.IsCancellationRequested;
+                    return Task.CompletedTask;
+                },
+                PruneStandbyAsync: ct =>
+                {
+                    pruneSawStop = ct == stopCts.Token && !ct.IsCancellationRequested;
+                    return Task.CompletedTask;
+                },
+                ScheduleReplenish: (ct, startupMs, idleMs) =>
+                {
+                    scheduledReplenish = ct == stopCts.Token && startupMs == 0 && idleMs == 0;
+                },
+                Log: _ => { });
+
+            // 'standby on' schedules replenish and reports actual live state ('paused-low-ram'), not hardcoded 'preparing'.
+            var onRes = await PipeServer.ExecuteStandbyAsync(
+                new JsonObject { ["verb"] = "standby", ["state"] = "on" },
+                aliceSid, admin: false, goneCts.Token, stopCts.Token, ops);
+            Assert.True(scheduledReplenish);
+            Assert.True(onRes["enabled"]!.GetValue<bool>());
+            Assert.Equal("paused-low-ram", onRes["state"]!.GetValue<string>());
+
+            // 'standby off' cancels prep and prunes using 'stop' even if caller 'gone' disconnects mid-call.
+            var offOps = ops with
+            {
+                ApplySetting = (en, own, adm) =>
+                {
+                    var res = PipeServer.ApplyStandbySetting(cfgFile, en, own, adm, mutexName: null);
+                    goneCts.Cancel(); // simulate client disconnect right after config persist
+                    return res;
+                },
+            };
+            var offRes = await PipeServer.ExecuteStandbyAsync(
+                new JsonObject { ["verb"] = "standby", ["state"] = "off" },
+                aliceSid, admin: false, goneCts.Token, stopCts.Token, offOps);
+            Assert.True(cancelSawStop);
+            Assert.True(pruneSawStop);
+            Assert.False(offRes["enabled"]!.GetValue<bool>());
+            Assert.Equal("off", offRes["state"]!.GetValue<string>());
         }
         finally { Directory.Delete(tmp, true); }
     }

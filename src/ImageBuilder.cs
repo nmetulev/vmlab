@@ -596,7 +596,7 @@ static partial class ImageBuilder
 
         var scriptPath = Path.Combine(Paths.Scripts, "build-image.ps1");
         if (!File.Exists(scriptPath))
-            throw new InvalidOperationException($"build-image.ps1 is missing from {Paths.Scripts}. Run 'vmlab setup' to repair the installation.");
+            throw new InvalidOperationException($"build-image.ps1 is missing from {Paths.Scripts}. Reinstall vmlab using the MSI installer or install.ps1 to repair the installation.");
 
         var work = Path.Combine(Paths.Data, "tmp", "imgbuild-" + Guid.NewGuid().ToString("N"));
         string? stagedProvision = null, stagedSource = null, buildInput = null, newImage = null, buildVmName = null, hiveSuffix = null;

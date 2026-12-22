@@ -37,39 +37,53 @@ static partial class Program
         if (ShouldPromptInteractiveInstall(args, Console.IsInputRedirected, Console.IsOutputRedirected, ConsoleProcessCount))
             return await RunInteractiveInstallAsync(Console.In, Console.Out, Console.Error);
 
+        return await DispatchArgsAsync(args, Console.Out, Console.Error);
+    }
+
+    internal static async Task<int> DispatchArgsAsync(
+        string[] args,
+        TextWriter stdout,
+        TextWriter stderr,
+        Func<string[], int>? runMsiAction = null,
+        Func<string[], Task<int>>? runCli = null,
+        Func<string[], int>? runService = null,
+        Func<string[], Task<int>>? runMcp = null)
+    {
         if (IsMsiSetupAction(args))
         {
-            try { return Setup.RunMsiAction(args[1..]); }
+            try { return (runMsiAction ?? Setup.RunMsiAction)(args[1..]); }
             catch (Exception e)
             {
-                OutputSanitizer.WriteLineSafe(Console.Error, $"vmlab: {e.Message}");
+                OutputSanitizer.WriteLineSafe(stderr, $"vmlab: {e.Message}");
                 return 1;
             }
         }
 
         if (args.Length > 0 && args[0].Equals("setup", StringComparison.OrdinalIgnoreCase))
-            return WriteRemovedCommandHint(Console.Error, RemovedSetupHint);
+            return WriteRemovedCommandHint(stderr, RemovedSetupHint);
         if (args.Length > 0 && args[0].Equals("uninstall", StringComparison.OrdinalIgnoreCase))
-            return WriteRemovedCommandHint(Console.Error, RemovedUninstallHint);
+            return WriteRemovedCommandHint(stderr, RemovedUninstallHint);
 
         var cmd = ShouldShowHelp(args) ? "help" : args[0].ToLowerInvariant();
         try
         {
             return cmd switch
             {
-                "service" => ServiceHost.Run([]),
-                "mcp" => await Mcp.Run(args[1..]),
-                "help" or "-h" or "--help" or "/?" => Print(Help.ForArgs(args)),
-                "--version" or "version" => Print($"vmlab {Version}"),
-                _ => await Cli.Run(args),
+                "service" => (runService ?? ServiceHost.Run)([]),
+                "mcp" => await (runMcp ?? Mcp.Run)(args[1..]),
+                "help" or "-h" or "--help" or "/?" => PrintTo(stdout, Help.ForArgs(args)),
+                "--version" or "version" => PrintTo(stdout, $"vmlab {Version}"),
+                _ => await (runCli ?? Cli.Run)(args),
             };
         }
         catch (Exception e)
         {
-            OutputSanitizer.WriteLineSafe(Console.Error, $"vmlab: {e.Message}");
+            OutputSanitizer.WriteLineSafe(stderr, $"vmlab: {e.Message}");
             return 1;
         }
     }
+
+    static int PrintTo(TextWriter stdout, string s) { stdout.WriteLine(s); return 0; }
 
     internal const string RemovedSetupHint =
         "'vmlab setup' was removed. Install or configure vmlab with the MSI installer (vmlab-<arch>.msi or install.ps1), or toggle standby with 'vmlab standby on|off'.";
@@ -458,12 +472,6 @@ static partial class Program
         output.Flush();
         input.ReadLine();
     }
-
-    static bool IsAffirmativeReply(string? reply) =>
-        reply is not null &&
-        (reply.Trim().Length == 0 ||
-         reply.Trim().Equals("y", StringComparison.OrdinalIgnoreCase) ||
-         reply.Trim().Equals("yes", StringComparison.OrdinalIgnoreCase));
 
     static bool IsPathUnder(string candidate, string? root)
     {

@@ -1834,7 +1834,7 @@ try {
       }
 
       if (-not $claimedStandby) {
-        if ($diskGB -lt 20) { throw ('not enough free disk space for a VM ({0:N1} GB free, 20 GB needed). Delete VMs (vmlab rm) or disable standby (vmlab setup --standby off) to free space.' -f $diskGB) }
+        if ($diskGB -lt 20) { throw ('not enough free disk space for a VM ({0:N1} GB free, 20 GB needed). Delete VMs (vmlab rm) or disable standby (vmlab standby off) to free space.' -f $diskGB) }
         $reg = @{ name = $Name; vhd = ''; createdVhd = $false; vm = $null; vmId = $null }
         try {
           # Serialize name selection + off-VM setup (including network isolation) under Invoke-WithStandbyLock.

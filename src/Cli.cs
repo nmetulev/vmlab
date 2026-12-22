@@ -203,20 +203,17 @@ static partial class Cli
     internal static string FormatStandbyOutput(JsonObject r)
     {
         bool enabled = r["enabled"]?.GetValue<bool>() == true;
-        var state = r["state"]?.GetValue<string>() ?? (enabled ? "idle" : "off");
-        var defaultImage = r["defaultImage"]?.GetValue<string>();
-        bool hasImages = r["hasImages"]?.GetValue<bool>() ?? true;
         if (!enabled)
             return "standby: off";
-        var detail = state switch
-        {
-            "ready" => !string.IsNullOrWhiteSpace(defaultImage) ? $"ready ({OutputSanitizer.SanitizeSingleLine(defaultImage)})" : "ready",
-            "preparing" => !string.IsNullOrWhiteSpace(defaultImage) ? $"preparing ({OutputSanitizer.SanitizeSingleLine(defaultImage)})" : "preparing",
-            "paused-low-ram" => "paused (<=16 GB RAM; resumes when no VMs are running)",
-            "idle" => hasImages ? "prepares when idle" : "waiting for first image",
-            _ => OutputSanitizer.SanitizeSingleLine(state),
-        };
-        return $"standby: on ({detail})";
+        var state = r["state"]?.GetValue<string>() ?? "idle";
+        var defaultImage = r["defaultImage"]?.GetValue<string>();
+        bool hasImages = r["hasImages"]?.GetValue<bool>() ?? true;
+        var detail = state is "ready" or "preparing" or "paused-low-ram" or "idle"
+            ? StandbyDetail(state, defaultImage, hasImages)
+            : OutputSanitizer.SanitizeSingleLine(state);
+        return detail.StartsWith("on (", StringComparison.Ordinal)
+            ? $"standby: {detail}"
+            : $"standby: on ({detail})";
     }
 
     internal static async Task<int> RunStandby(
@@ -1370,8 +1367,8 @@ static partial class Cli
 
     internal static string StandbyDetail(string sbState, string? defaultImage, bool hasImages = true) => sbState switch
     {
-        "ready" => $"ready ({defaultImage})",
-        "preparing" => $"preparing ({defaultImage})",
+        "ready" => !string.IsNullOrWhiteSpace(defaultImage) ? $"ready ({OutputSanitizer.SanitizeSingleLine(defaultImage)})" : "ready",
+        "preparing" => !string.IsNullOrWhiteSpace(defaultImage) ? $"preparing ({OutputSanitizer.SanitizeSingleLine(defaultImage)})" : "preparing",
         "paused-low-ram" => "paused (<=16 GB RAM; resumes when no VMs are running)",
         "idle" => hasImages ? "on (prepares when idle)" : "on (waiting for first image)",
         _ => "off",
