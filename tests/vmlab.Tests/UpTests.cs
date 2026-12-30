@@ -378,24 +378,29 @@ public class UpTests : IDisposable
     }
 
     [Fact]
-    public void GenerateWinGetDscYamlProducesValidConfigurationThatStagesThroughImageBuilder()
+    public void GenerateWinGetProvisionScriptProducesMachineScopeScriptThatStagesThroughImageBuilder()
     {
-        var yaml = Up.GenerateWinGetDscYaml(["Microsoft.DotNet.SDK.10", "OpenJS.NodeJS.LTS"]);
-        Assert.Contains("configurationVersion: 0.2.0", yaml);
-        Assert.Contains("resource: Microsoft.WinGet.DSC/WinGetPackage", yaml);
-        Assert.Contains("id: pkg-1", yaml);
-        Assert.Contains("id: \"Microsoft.DotNet.SDK.10\"", yaml);
-        Assert.Contains("id: pkg-2", yaml);
-        Assert.Contains("id: \"OpenJS.NodeJS.LTS\"", yaml);
-        Assert.Contains("source: winget", yaml);
-        Assert.Contains("allowPrerelease: true", yaml);
+        var script = Up.GenerateWinGetProvisionScript(["Microsoft.DotNet.SDK.10", "OpenJS.NodeJS.LTS"]);
+        Assert.Contains("Resolve-VmlabWingetExe", script);
+        Assert.Contains("Microsoft.DesktopAppInstaller", script);
+        Assert.Contains("--scope machine", script);
+        Assert.Contains("--exact", script);
+        Assert.Contains("--source winget", script);
+        Assert.Contains("--silent", script);
+        Assert.Contains("--accept-package-agreements", script);
+        Assert.Contains("--accept-source-agreements", script);
+        Assert.Contains("--disable-interactivity", script);
+        Assert.Contains("-1978335189", script);
+        Assert.Contains("'Microsoft.DotNet.SDK.10'", script);
+        Assert.Contains("'OpenJS.NodeJS.LTS'", script);
+        Assert.Contains("postCreateCommand", script);
 
         var cfg = Up.ParseConfig("""{"name": "dev1", "winget": ["Microsoft.DotNet.SDK.10", "OpenJS.NodeJS.LTS"]}""", @"C:\work\demo\vmlab.json");
         var req = Up.BuildNewRequest(cfg);
         Assert.Equal("new", req["verb"]?.GetValue<string>());
         Assert.Equal("dev1", req["name"]?.GetValue<string>());
-        Assert.Equal("winget.dsc.yaml", req["provisionName"]?.GetValue<string>());
-        Assert.Equal(".dsc.yaml", req["provisionExt"]?.GetValue<string>());
+        Assert.Equal("winget.ps1", req["provisionName"]?.GetValue<string>());
+        Assert.Equal(".ps1", req["provisionExt"]?.GetValue<string>());
 
         var stageDir = MakeProjectDir("stage-check");
         var stagedPath = ImageBuilder.StageProvisionPayload(
@@ -403,8 +408,8 @@ public class UpTests : IDisposable
             req["provisionExt"]!.GetValue<string>(),
             req["provisionContentBase64"]!.GetValue<string>(),
             stageDir);
-        Assert.Equal(Path.Combine(stageDir, "provision.dsc.yaml"), stagedPath);
-        Assert.Equal(yaml, File.ReadAllText(stagedPath, Encoding.UTF8));
+        Assert.Equal(Path.Combine(stageDir, "provision.ps1"), stagedPath);
+        Assert.Equal(script, File.ReadAllText(stagedPath, Encoding.UTF8));
     }
 
     [Fact]
@@ -445,7 +450,7 @@ public class UpTests : IDisposable
                 return Task.FromResult(new JsonObject { ["ok"] = true, ["vms"] = new JsonArray() });
             if (verb == "new")
             {
-                progress?.Invoke("Provisioning web-dev with winget.dsc.yaml");
+                progress?.Invoke("Provisioning web-dev with winget.ps1");
                 return Task.FromResult(new JsonObject
                 {
                     ["ok"] = true,
@@ -455,7 +460,7 @@ public class UpTests : IDisposable
                     ["cpu"] = 4,
                     ["memGB"] = 8,
                     ["sec"] = 42,
-                    ["provision"] = "winget.dsc.yaml",
+                    ["provision"] = "winget.ps1",
                 });
             }
             if (verb == "exec")
@@ -478,7 +483,7 @@ public class UpTests : IDisposable
         Assert.Null(newCall.Req["image"]);
         Assert.Equal(4, newCall.Req["cpu"]?.GetValue<int>());
         Assert.Equal(8, newCall.Req["memGB"]?.GetValue<int>());
-        Assert.Equal("winget.dsc.yaml", newCall.Req["provisionName"]?.GetValue<string>());
+        Assert.Equal("winget.ps1", newCall.Req["provisionName"]?.GetValue<string>());
 
         var execCall = calls[2];
         Assert.Equal("exec", execCall.Req["verb"]?.GetValue<string>());
@@ -487,8 +492,8 @@ public class UpTests : IDisposable
 
         Assert.Contains(".NET SDK 10.0.100", stdout.ToString());
         Assert.Contains("web-dev is ready (42 s)", stdout.ToString());
-        Assert.Contains("provisioned with 'winget.dsc.yaml'", stdout.ToString());
-        Assert.Contains("Provisioning web-dev with winget.dsc.yaml...", stderr.ToString());
+        Assert.Contains("provisioned with 'winget.ps1'", stdout.ToString());
+        Assert.Contains("Provisioning web-dev with winget.ps1...", stderr.ToString());
     }
 
     [Fact]
@@ -1227,6 +1232,375 @@ public class UpTests : IDisposable
             Assert.Equal("started", json["action"]?.GetValue<string>());
             Assert.Null(json["postCreateExit"]);
         }
+    }
+
+    [Fact]
+    public async Task RunPostCreateCancellationTriggersSingleGuidRollbackAndSingleJsonObject()
+    {
+        // H4 + M4: Cancellation during postCreateCommand triggers atomic GUID-targeted rm cleanup
+        // and emits exactly one JSON object with exit 130 (and cleans up in plain mode too).
+        var proj = MakeProjectDir("cancel-proj");
+        File.WriteAllText(Path.Combine(proj, "vmlab.json"), """{"name": "cancel-vm", "postCreateCommand": "Start-Sleep 60"}""");
+        var vmGuid = Guid.NewGuid().ToString("D");
+
+        // JSON mode
+        {
+            using var cts = new CancellationTokenSource();
+            var rmRequests = new List<JsonObject>();
+            var stdout = new StringWriter();
+            var stderr = new StringWriter();
+            int exit = await Up.Run(
+                ["up", "--json"],
+                proj,
+                stdout,
+                stderr,
+                callCancellable: (req, _, _, ct) =>
+                {
+                    var v = req["verb"]!.GetValue<string>();
+                    if (v == "list")
+                        return Task.FromResult(new JsonObject { ["ok"] = true, ["vms"] = new JsonArray() });
+                    if (v == "new")
+                        return Task.FromResult(new JsonObject { ["ok"] = true, ["name"] = "cancel-vm", ["vmId"] = vmGuid, ["image"] = "default", ["cpu"] = 4, ["memGB"] = 4, ["sec"] = 5 });
+                    if (v == "exec")
+                    {
+                        cts.Cancel();
+                        ct.ThrowIfCancellationRequested();
+                    }
+                    if (v == "rm")
+                    {
+                        Assert.False(ct.IsCancellationRequested);
+                        rmRequests.Add(req.DeepClone().AsObject());
+                        return Task.FromResult(new JsonObject { ["ok"] = true });
+                    }
+                    throw new InvalidOperationException($"unexpected verb {v}");
+                },
+                cancel: cts.Token);
+
+            Assert.Equal(130, exit);
+            Assert.Equal("", stderr.ToString());
+            var rmReq = Assert.Single(rmRequests);
+            Assert.Equal("cancel-vm", rmReq["name"]?.GetValue<string>());
+            Assert.Equal(vmGuid, rmReq["vmId"]?.GetValue<string>());
+
+            var lines = stdout.ToString().Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+            var singleLine = Assert.Single(lines);
+            var json = JsonNode.Parse(singleLine)!.AsObject();
+            Assert.False(json["ok"]?.GetValue<bool>());
+            Assert.Equal("cancelled", json["postCreateError"]?.GetValue<string>());
+            Assert.True(json["removed"]?.GetValue<bool>());
+        }
+
+        // Plain mode
+        {
+            using var cts = new CancellationTokenSource();
+            var rmRequests = new List<JsonObject>();
+            var stderr = new StringWriter();
+            int exit = await Up.Run(
+                ["up"],
+                proj,
+                new StringWriter(),
+                stderr,
+                callCancellable: (req, _, _, ct) =>
+                {
+                    var v = req["verb"]!.GetValue<string>();
+                    if (v == "list")
+                        return Task.FromResult(new JsonObject { ["ok"] = true, ["vms"] = new JsonArray() });
+                    if (v == "new")
+                        return Task.FromResult(new JsonObject { ["ok"] = true, ["name"] = "cancel-vm", ["vmId"] = vmGuid, ["image"] = "default", ["cpu"] = 4, ["memGB"] = 4, ["sec"] = 5 });
+                    if (v == "exec")
+                    {
+                        cts.Cancel();
+                        ct.ThrowIfCancellationRequested();
+                    }
+                    if (v == "rm")
+                    {
+                        rmRequests.Add(req.DeepClone().AsObject());
+                        return Task.FromResult(new JsonObject { ["ok"] = true });
+                    }
+                    throw new InvalidOperationException($"unexpected verb {v}");
+                },
+                cancel: cts.Token);
+
+            Assert.Equal(130, exit);
+            var rmReq = Assert.Single(rmRequests);
+            Assert.Equal(vmGuid, rmReq["vmId"]?.GetValue<string>());
+            Assert.Contains("cancelled", stderr.ToString());
+            Assert.Contains("Removed half-initialized VM 'cancel-vm'", stderr.ToString());
+        }
+    }
+
+    [Fact]
+    public async Task RunJsonEmitsStructuredErrorForOperationalFailuresAndLockContention()
+    {
+        // M2 + M3: Operational errors under --json emit single structured JSON with ok:false and exit 1.
+        var proj = MakeProjectDir("json-err-proj");
+        var cfgPath = Path.Combine(proj, "vmlab.json");
+        File.WriteAllText(cfgPath, """{"name": "ops-vm", "offline": true}""");
+
+        // 1) Transitional state
+        {
+            var stdout = new StringWriter();
+            int exit = await Up.Run(["up", "--json"], proj, stdout, new StringWriter(), call: (_, _, _) =>
+                Task.FromResult(new JsonObject { ["ok"] = true, ["vms"] = new JsonArray(new JsonObject { ["name"] = "ops-vm", ["state"] = "Provisioning" }) }));
+            Assert.Equal(1, exit);
+            var j = JsonNode.Parse(stdout.ToString().Trim())!.AsObject();
+            Assert.False(j["ok"]?.GetValue<bool>());
+            Assert.Equal("ops-vm", j["name"]?.GetValue<string>());
+            Assert.Equal(cfgPath, j["config"]?.GetValue<string>());
+            Assert.Contains("Provisioning", j["error"]?.GetValue<string>());
+        }
+
+        // 2) offline: true conflict
+        {
+            var stdout = new StringWriter();
+            int exit = await Up.Run(["up", "--json"], proj, stdout, new StringWriter(), call: (req, _, _) =>
+            {
+                var v = req["verb"]!.GetValue<string>();
+                if (v == "list")
+                    return Task.FromResult(new JsonObject { ["ok"] = true, ["vms"] = new JsonArray(new JsonObject { ["name"] = "ops-vm", ["state"] = "Running" }) });
+                return Task.FromResult(new JsonObject { ["ok"] = true, ["name"] = "ops-vm", ["state"] = "on" });
+            });
+            Assert.Equal(1, exit);
+            var j = JsonNode.Parse(stdout.ToString().Trim())!.AsObject();
+            Assert.False(j["ok"]?.GetValue<bool>());
+            Assert.Contains("offline", j["error"]?.GetValue<string>());
+        }
+
+        // 3) Transport exception
+        {
+            var stdout = new StringWriter();
+            int exit = await Up.Run(["up", "--json"], proj, stdout, new StringWriter(), call: (_, _, _) => throw new IOException("pipe unreachable"));
+            Assert.Equal(1, exit);
+            var j = JsonNode.Parse(stdout.ToString().Trim())!.AsObject();
+            Assert.False(j["ok"]?.GetValue<bool>());
+            Assert.Equal("pipe unreachable", j["error"]?.GetValue<string>());
+        }
+
+        // 4) Per-VM mutex contention (M3) - both injected and real OS mutex
+        {
+            var stdout = new StringWriter();
+            int exit = await Up.Run(["up", "--json"], proj, stdout, new StringWriter(), tryAcquireVmLock: _ => null);
+            Assert.Equal(1, exit);
+            var j = JsonNode.Parse(stdout.ToString().Trim())!.AsObject();
+            Assert.False(j["ok"]?.GetValue<bool>());
+            Assert.Contains("already running", j["error"]?.GetValue<string>());
+
+            var uniqueVm = $"lock-test-{Guid.NewGuid():N}"[..24];
+            using var first = Up.TryAcquireVmLock(uniqueVm);
+            Assert.NotNull(first);
+            Assert.Null(Up.TryAcquireVmLock(uniqueVm.ToUpperInvariant()));
+            first!.Dispose();
+            using var afterRelease = Up.TryAcquireVmLock(uniqueVm);
+            Assert.NotNull(afterRelease);
+        }
+    }
+
+    [Fact]
+    public void DriveRootConfigAndValidateTargetImageExistsAndStatusLoadWorkCleanly()
+    {
+        // L3: Drive-root vmlab.json preserves drive root (C:\) cleanly
+        Assert.Equal(@"C:\", Up.GetProjectRoot(@"C:\vmlab.json"));
+        Assert.Equal(@"C:\", Up.GetProjectRoot(@"C:\.vmlab\vmlab.json"));
+        var rootCfg = Up.ParseConfig("""{"name": "root-vm", "provision": "setup.ps1"}""", @"C:\vmlab.json");
+        Assert.Equal(@"C:\setup.ps1", rootCfg.ProvisionPath);
+        Assert.Contains("Set \"name\"", Assert.Throws<ArgumentException>(() => Up.DeriveVmName(@"C:\vmlab.json")).Message);
+
+        // L4: ValidateTargetImageExists edge cases
+        Assert.Throws<InvalidOperationException>(() =>
+            Up.ValidateTargetImageExists(new JsonObject { ["images"] = new JsonArray() }, null, isArm64: false));
+
+        // Resolves default: true when requestedImage is null
+        Up.ValidateTargetImageExists(new JsonObject
+        {
+            ["images"] = new JsonArray(
+                new JsonObject { ["name"] = "win10", ["default"] = false, ["exists"] = true },
+                new JsonObject { ["name"] = "win11", ["default"] = true, ["exists"] = true }),
+        }, null, isArm64: false);
+
+        // Falls back to name == "default" when no image has default: true
+        Up.ValidateTargetImageExists(new JsonObject
+        {
+            ["images"] = new JsonArray(new JsonObject { ["name"] = "default", ["exists"] = true }),
+        }, null, isArm64: false);
+
+        // Fails on exists: false for default image
+        var missingDefEx = Assert.Throws<InvalidOperationException>(() =>
+            Up.ValidateTargetImageExists(new JsonObject
+            {
+                ["images"] = new JsonArray(new JsonObject { ["name"] = "win11", ["default"] = true, ["exists"] = false }),
+            }, null, isArm64: false));
+        Assert.Contains("win11", missingDefEx.Message);
+        Assert.Contains("missing its disk file", missingDefEx.Message);
+
+        // L1: Cli.StatusLoad reports Provisioning VMs
+        Assert.Equal("No VMs running (1 provisioning).", Cli.StatusLoad(new JsonArray(
+            new JsonObject { ["name"] = "p1", ["state"] = "Provisioning", ["cpu"] = 4, ["memGB"] = 4 })));
+        Assert.Equal("1 VM running (4 cores, 4 GB) (1 provisioning, 1 sleeping).", Cli.StatusLoad(new JsonArray(
+            new JsonObject { ["name"] = "r1", ["state"] = "Running", ["cpu"] = 4, ["memGB"] = 4 },
+            new JsonObject { ["name"] = "p1", ["state"] = "Provisioning", ["cpu"] = 4, ["memGB"] = 4 },
+            new JsonObject { ["name"] = "s1", ["state"] = "Saved", ["cpu"] = 4, ["memGB"] = 4 })));
+    }
+
+    [Fact]
+    public void ProvisioningVmEnforcesOwnershipIsolationImageDependenciesLowRamAndStrictPromotion()
+    {
+        // H5 + H6 + M5 + M7 + L5 behavioral PowerShell test on vmlab-core.ps1
+        var corePath = Path.Combine(Ps.Scripts, "vmlab-core.ps1").Replace("'", "''");
+        var dir = MakeProjectDir("r2-core-behavior");
+        var imgDir = Path.Combine(dir, "images");
+        var cloneDir = Path.Combine(dir, "clones");
+        Directory.CreateDirectory(imgDir);
+        Directory.CreateDirectory(cloneDir);
+        File.WriteAllText(Path.Combine(imgDir, "default.vhdx"), "base");
+        var dscPath = Path.Combine(dir, "winget.ps1");
+        File.WriteAllText(dscPath, "Write-Output ok");
+        static string Q(string s) => s.Replace("'", "''");
+
+        var rBobRmName = Path.Combine(dir, "bob-rm-name.json");
+        var rBobRmGuid = Path.Combine(dir, "bob-rm-guid.json");
+        var rAliceStart = Path.Combine(dir, "alice-start.json");
+        var rAliceStop = Path.Combine(dir, "alice-stop.json");
+        var rAliceExec = Path.Combine(dir, "alice-exec.json");
+        var rBobList = Path.Combine(dir, "bob-list.json");
+        var rImages = Path.Combine(dir, "images.json");
+        var rImgRmBob = Path.Combine(dir, "img-rm-bob.json");
+        var rImgRmAlice = Path.Combine(dir, "img-rm-alice.json");
+        var rAliceRm = Path.Combine(dir, "alice-rm.json");
+        var rAdminRm = Path.Combine(dir, "admin-rm.json");
+        var rH6Replaced = Path.Combine(dir, "h6-replaced.json");
+
+        var code = $$"""
+            $ErrorActionPreference = 'Stop'
+            $ast = [Management.Automation.Language.Parser]::ParseFile('{{corePath}}', [ref]$null, [ref]$null)
+            foreach ($fn in 'Clear-VmCache','Test-Owner','Test-UserVmlabVm','Test-CreatingVm','Test-ProvisioningVm','Test-StandbyEnabled','Get-VmMemoryConfig','Set-VmMemoryMode','Get-VmMemoryInfo','Get-HostTotalMemoryGB','Test-StandbyBlockedByLowRam','New-AdminMutexSecurity','New-StandbyMutex','Invoke-WithStandbyLock','Done','Progress','Invoke-Request') {
+              . ([scriptblock]::Create($ast.Find({ param($a) $a -is [Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq $fn }, $true).Extent.Text))
+            }
+            $images = '{{Q(imgDir)}}'; $clones = '{{Q(cloneDir)}}'; $data = '{{Q(dir)}}'
+            $script:standbyMutexName = 'Local\vmlab-r2-{{Guid.NewGuid():N}}'
+            $sessions = @{}; $vmSessionMeta = @{}; $vssds = @{}; $uiDeployed = @{}; $gsiEnabled = @{}; $helperReady = @{}; $noWinRe = @{}; $vmGens = @{}
+            $alice = 'S-1-5-21-ALICE'; $bob = 'S-1-5-21-BOB'
+            $vm1Id = [guid]::NewGuid()
+            $vm2Id = [guid]::NewGuid()
+            $script:vms = New-Object 'System.Collections.Generic.List[object]'
+            $script:vms.Add([pscustomobject]@{ Id = $vm1Id; Name = 'alice-prov'; Notes = "vmlab-provisioning;$alice"; State = 'Running'; Uptime = [TimeSpan]::Zero; ProcessorCount = 4; DynamicMemoryEnabled = $true; MemoryStartup = 2GB; MemoryMaximum = 4GB; MemoryAssigned = 2GB })
+            $script:vms.Add([pscustomobject]@{ Id = $vm2Id; Name = 'alice-prov2'; Notes = "vmlab-provisioning;$alice"; State = 'Running'; Uptime = [TimeSpan]::Zero; ProcessorCount = 4; DynamicMemoryEnabled = $true; MemoryStartup = 2GB; MemoryMaximum = 4GB; MemoryAssigned = 2GB })
+            $script:vms.Add([pscustomobject]@{ Id = [guid]::NewGuid(); Name = 'custom-prov'; Notes = 'vmlab-provisioning-custom'; State = 'Running'; Uptime = [TimeSpan]::Zero; ProcessorCount = 4; DynamicMemoryEnabled = $true; MemoryStartup = 2GB; MemoryMaximum = 4GB; MemoryAssigned = 2GB })
+
+            function Read-Images {
+              $script:cfg = [pscustomobject]@{ standby = $false }
+              $script:defaultImage = 'default'
+              $script:imageInfo = @{ default = [pscustomobject]@{ file = 'default.vhdx'; windows = 'Windows 11' } }
+            }
+            function Image-Of($n) { if ($n -like 'alice-prov*') { 'default' } else { '' } }
+            function Get-CimInstance($ClassName) { [pscustomobject]@{ FreePhysicalMemory = 16MB; TotalVisibleMemorySize = 16MB } }
+            function Get-FreeDiskGB($p) { 50.0 }
+            function Get-VM {
+              param([string]$Name, [Nullable[guid]]$Id = $null, $ErrorAction)
+              $arr = $script:vms.ToArray()
+              if ($null -ne $Id) { return @($arr | Where-Object { $_.Id -eq $Id }) }
+              if ($Name) { return @($arr | Where-Object { $_.Name -ieq $Name }) }
+              return $arr
+            }
+            function Remove-VmAndDisks {
+              param([string]$vmName, [string]$FallbackVhd = '', [switch]$IgnoreMissing, [Nullable[guid]]$VmId = $null)
+              for ($i = $script:vms.Count - 1; $i -ge 0; $i--) {
+                if (($null -ne $VmId -and $script:vms[$i].Id -eq $VmId) -or ($null -eq $VmId -and $script:vms[$i].Name -ieq $vmName)) {
+                  $script:vms.RemoveAt($i)
+                }
+              }
+            }
+
+            # H5(5): Test-ProvisioningVm rejects 'vmlab-provisioning-custom' and L5 low-RAM blocks standby while provisioning VM runs
+            $customMatch = Test-ProvisioningVm ([pscustomobject]@{ Notes = 'vmlab-provisioning-custom' })
+            $lowRamBlocked = Test-StandbyBlockedByLowRam 16.0 @([pscustomobject]@{ Notes = "vmlab-provisioning;$alice"; State = 'Running' })
+
+            # H5(1): Bob denied rm by name and by -VmId
+            Invoke-Request -Verb 'rm' -Name 'alice-prov' -Owner $bob -Admin 'false' -Result '{{Q(rBobRmName)}}'
+            Invoke-Request -Verb 'rm' -Name 'alice-prov' -VmId $vm1Id.ToString('D') -Owner $bob -Admin 'false' -Result '{{Q(rBobRmGuid)}}'
+            # H5(3): Non-rm verbs fail even for Alice
+            Invoke-Request -Verb 'start' -Name 'alice-prov' -Owner $alice -Admin 'false' -Result '{{Q(rAliceStart)}}'
+            Invoke-Request -Verb 'stop' -Name 'alice-prov' -Owner $alice -Admin 'false' -Result '{{Q(rAliceStop)}}'
+            Invoke-Request -Verb 'exec' -Name 'alice-prov' -Script '{{Q(dscPath)}}' -Owner $alice -Admin 'false' -Result '{{Q(rAliceExec)}}'
+            # H5(4): Bob's list hides Alice's provisioning VMs
+            Invoke-Request -Verb 'list' -Owner $bob -Admin 'false' -Result '{{Q(rBobList)}}'
+            # M7: images counts provisioning VMs, and image-rm blocks both Bob (other user) and Alice (own VMs)
+            Invoke-Request -Verb 'images' -Owner $alice -Admin 'false' -Result '{{Q(rImages)}}'
+            Invoke-Request -Verb 'image-rm' -Image 'default' -Owner $bob -Admin 'false' -Result '{{Q(rImgRmBob)}}'
+            Invoke-Request -Verb 'image-rm' -Image 'default' -Owner $alice -Admin 'false' -Result '{{Q(rImgRmAlice)}}'
+            # H5(2): Alice can rm alice-prov; admin can rm alice-prov2
+            Invoke-Request -Verb 'rm' -Name 'alice-prov' -Owner $alice -Admin 'false' -Result '{{Q(rAliceRm)}}'
+            Invoke-Request -Verb 'rm' -Name 'alice-prov2' -VmId $vm2Id.ToString('D') -Owner $bob -Admin 'true' -Result '{{Q(rAdminRm)}}'
+
+            # H6: Promotion after Invoke-VmProvision fails closed if the VM GUID was replaced with another VM of the same name
+            function Resolve-ProvisionFile($p) { [pscustomobject]@{ Path = $p; Extension = '.ps1'; Kind = 'ps1' } }
+            function New-VHD { param($Path, $ParentPath, [switch]$Differencing) }
+            function Set-VMMemory { param($VMName, [bool]$DynamicMemoryEnabled, $StartupBytes, $MinimumBytes, $MaximumBytes, $Buffer) }
+            function Set-VMKeyProtector { param($VMName, [switch]$NewLocalKeyProtector) }
+            function Enable-VMTPM { param($VMName) }
+            function Set-VMVideo { param($VMName, $HorizontalResolution, $VerticalResolution, $ResolutionType) }
+            function Set-InternetOnly($n) { }
+            function Enable-VMIntegrationService { param($VMName, $Name) }
+            $script:replacementId = [guid]::NewGuid()
+            function New-VM {
+              param($Name, $Generation, $MemoryStartupBytes, $VHDPath, $SwitchName)
+              $v = [pscustomobject]@{ Id = [guid]::NewGuid(); Name = $Name; Notes = ''; State = 'Off'; Uptime = [TimeSpan]::Zero; ProcessorCount = 4; DynamicMemoryEnabled = $true; MemoryStartup = 2GB; MemoryMaximum = 4GB; MemoryAssigned = 2GB }
+              $script:vms.Add($v)
+              $v
+            }
+            $script:promotedByName = $false
+            function Set-VM {
+              param($VM, $Name, $ProcessorCount, $CheckpointType, $AutomaticCheckpointsEnabled, $AutomaticStopAction, $AutomaticStartAction, $Notes)
+              if (-not $VM -and $Name -and $Notes -eq "vmlab;$alice") { $script:promotedByName = $true }
+              $t = if ($VM) { $VM } else { $script:vms | Where-Object { $_.Name -ieq $Name } | Select-Object -First 1 }
+              if ($t -and $Notes) { $t.Notes = $Notes }
+            }
+            function Start-VM { param($Name) }
+            function Wait-Desktop { param($VmId) }
+            function Invoke-VmProvision {
+              param($provInfo, $provLabel, $VmId)
+              # Replace VM with a different GUID sharing the same name (owned by Bob)
+              Remove-VmAndDisks 'h6-vm' -VmId $VmId
+              $script:vms.Add([pscustomobject]@{ Id = $script:replacementId; Name = 'h6-vm'; Notes = "vmlab;$bob"; State = 'Running' })
+            }
+            $null = @(Invoke-Request -Verb 'new' -Name 'h6-vm' -Owner $alice -Admin 'false' -AllowStandby 'false' -Provision '{{Q(dscPath)}}' -ProvisionName 'winget.ps1' -Result '{{Q(rH6Replaced)}}')
+            $bobReplacementNotes = ($script:vms | Where-Object { $_.Id -eq $script:replacementId }).Notes
+
+            @{
+              customMatch = $customMatch
+              lowRamBlocked = $lowRamBlocked
+              promotedByName = $script:promotedByName
+              bobReplacementNotes = $bobReplacementNotes
+            } | ConvertTo-Json -Compress
+            """;
+
+        var summary = JsonNode.Parse(Ps.RunCode(code))!.AsObject();
+        Assert.False(summary["customMatch"]!.GetValue<bool>());
+        Assert.True(summary["lowRamBlocked"]!.GetValue<bool>());
+        Assert.False(summary["promotedByName"]!.GetValue<bool>());
+        Assert.Equal("vmlab;S-1-5-21-BOB", summary["bobReplacementNotes"]!.GetValue<string>());
+
+        Assert.False(JsonNode.Parse(File.ReadAllText(rBobRmName))!["ok"]!.GetValue<bool>());
+        Assert.False(JsonNode.Parse(File.ReadAllText(rBobRmGuid))!["ok"]!.GetValue<bool>());
+        Assert.False(JsonNode.Parse(File.ReadAllText(rAliceStart))!["ok"]!.GetValue<bool>());
+        Assert.False(JsonNode.Parse(File.ReadAllText(rAliceStop))!["ok"]!.GetValue<bool>());
+        Assert.False(JsonNode.Parse(File.ReadAllText(rAliceExec))!["ok"]!.GetValue<bool>());
+        Assert.Empty(JsonNode.Parse(File.ReadAllText(rBobList))!["vms"]!.AsArray());
+
+        var imgEntry = Assert.Single(JsonNode.Parse(File.ReadAllText(rImages))!["images"]!.AsArray())!.AsObject();
+        Assert.Equal(2, imgEntry["vms"]!.GetValue<int>());
+        var bobImgRm = JsonNode.Parse(File.ReadAllText(rImgRmBob))!.AsObject();
+        Assert.False(bobImgRm["ok"]!.GetValue<bool>());
+        Assert.Contains("another user", bobImgRm["error"]!.GetValue<string>());
+        var aliceImgRm = JsonNode.Parse(File.ReadAllText(rImgRmAlice))!.AsObject();
+        Assert.False(aliceImgRm["ok"]!.GetValue<bool>());
+        Assert.Contains("alice-prov", aliceImgRm["error"]!.GetValue<string>());
+
+        Assert.True(JsonNode.Parse(File.ReadAllText(rAliceRm))!["ok"]!.GetValue<bool>());
+        Assert.True(JsonNode.Parse(File.ReadAllText(rAdminRm))!["ok"]!.GetValue<bool>());
+
+        var h6Res = JsonNode.Parse(File.ReadAllText(rH6Replaced))!.AsObject();
+        Assert.False(h6Res["ok"]!.GetValue<bool>());
+        Assert.Contains("replaced or removed during provisioning", h6Res["error"]!.GetValue<string>());
     }
 
     [Fact]

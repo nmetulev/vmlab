@@ -654,13 +654,23 @@ public class Images
         ImageBuilder.AuthorizeVmDeletionForReplace("alice-img", [mixedVms[0]], force: true, alice, isAdmin: false);
         ImageBuilder.AuthorizeVmDeletionForReplace("alice-img", mixedVms, force: true, alice, isAdmin: true);
 
-        // ParseVmOwnerLines extracts SIDs from Notes cleanly.
+        // ParseVmOwnerLines extracts SIDs from Notes cleanly (including vmlab-provisioning;<SID>, fail-closed when missing).
         var id1 = Guid.NewGuid();
         var id2 = Guid.NewGuid();
-        var parsedVms = ImageBuilder.ParseVmOwnerLines([$"{id1:D}|vm-a|vmlab;{alice}", $"{id2:D}|vm-legacy|vmlab", "bad-line"]);
-        Assert.Equal(2, parsedVms.Length);
+        var id3 = Guid.NewGuid();
+        var id4 = Guid.NewGuid();
+        var parsedVms = ImageBuilder.ParseVmOwnerLines([
+            $"{id1:D}|vm-a|vmlab;{alice}",
+            $"{id2:D}|vm-legacy|vmlab",
+            $"{id3:D}|vm-prov|vmlab-provisioning;{alice}",
+            $"{id4:D}|vm-prov-no-sid|vmlab-provisioning",
+            "bad-line",
+        ]);
+        Assert.Equal(4, parsedVms.Length);
         Assert.Equal((id1, "vm-a", alice), (parsedVms[0].Id, parsedVms[0].Name, parsedVms[0].OwnerSid));
         Assert.Equal((id2, "vm-legacy", (string?)null), (parsedVms[1].Id, parsedVms[1].Name, parsedVms[1].OwnerSid));
+        Assert.Equal((id3, "vm-prov", alice), (parsedVms[2].Id, parsedVms[2].Name, parsedVms[2].OwnerSid));
+        Assert.Equal((id4, "vm-prov-no-sid", (string?)null), (parsedVms[3].Id, parsedVms[3].Name, parsedVms[3].OwnerSid));
     }
 
     [Fact]
@@ -1457,9 +1467,11 @@ public class Images
             var orphanLeaf = Path.Combine(clonesDir, "orphan.vhdx");
             var id1 = Guid.NewGuid();
             var id2 = Guid.NewGuid();
+            var idProv = Guid.NewGuid();
             var idStandby = Guid.NewGuid();
             var idCreating = Guid.NewGuid();
             var idStranded = Guid.NewGuid();
+            var idStrandedProv = Guid.NewGuid();
             var idOrphan = Guid.NewGuid();
 
             string RunHarness(bool includeOrphan)
@@ -1483,21 +1495,25 @@ public class Images
                     $script:diskMap = @{
                       'vm1' = '{{qLeaf}}'
                       'vm2' = '{{qOtherLeaf}}'
+                      'vm-prov' = '{{qLeaf}}'
                       'vmlab-standby-1' = '{{qLeaf}}'
                       'vmlab-creating-1' = '{{qLeaf}}'
                       'vmlab-standby-stranded' = '{{qLeaf}}'
+                      'vmlab-standby-stranded-prov' = '{{qLeaf}}'
                       'orphan-vm' = '{{qOrphan}}'
                     }
                     function Get-VM {
                       @(
                         [pscustomobject]@{ Id = [guid]'{{id1:D}}'; Name = 'vm1'; Notes = 'vmlab;S-1-5-21-1-1001'; State = 'Off' },
                         [pscustomobject]@{ Id = [guid]'{{id2:D}}'; Name = 'vm2'; Notes = 'vmlab;S-1-5-21-1-1002'; State = 'Off' },
+                        [pscustomobject]@{ Id = [guid]'{{idProv:D}}'; Name = 'vm-prov'; Notes = 'vmlab-provisioning;S-1-5-21-1-1002'; State = 'Running' },
                         [pscustomobject]@{ Id = [guid]'{{idStandby:D}}'; Name = 'vmlab-standby-1'; Notes = 'vmlab-standby'; State = 'Saved' },
                         [pscustomobject]@{ Id = [guid]'{{idCreating:D}}'; Name = 'vmlab-creating-1'; Notes = 'vmlab-creating;S-1-5-21-1-1001'; State = 'Off' },
-                        [pscustomobject]@{ Id = [guid]'{{idStranded:D}}'; Name = 'vmlab-standby-stranded'; Notes = 'vmlab;S-1-5-21-1-1001'; State = 'Saved' }{{orphanEntry}}
+                        [pscustomobject]@{ Id = [guid]'{{idStranded:D}}'; Name = 'vmlab-standby-stranded'; Notes = 'vmlab;S-1-5-21-1-1001'; State = 'Saved' },
+                        [pscustomobject]@{ Id = [guid]'{{idStrandedProv:D}}'; Name = 'vmlab-standby-stranded-prov'; Notes = 'vmlab-provisioning;S-1-5-21-1-1001'; State = 'Saved' }{{orphanEntry}}
                       )
                     }
-                    function Get-VMSnapshot { [CmdletBinding()] param($VM, [string]$Name) if ($VM.Name -eq 'vmlab-standby-stranded' -and $Name -eq 'vmlab-clean') { [pscustomobject]@{ Name = 'vmlab-clean' } } }
+                    function Get-VMSnapshot { [CmdletBinding()] param($VM, [string]$Name) if ($VM.Name -like 'vmlab-standby-stranded*' -and $Name -eq 'vmlab-clean') { [pscustomobject]@{ Name = 'vmlab-clean' } } }
                     function Get-VMHardDiskDrive { [CmdletBinding()] param($VM) @([pscustomobject]@{ Path = $script:diskMap[$VM.Name] }) }
                     function Get-VHD { [CmdletBinding()] param([string]$Path) [pscustomobject]@{ ParentPath = $script:vhdMap[$Path] } }
                     """ + "\n" + ImageBuilder.VmlabVmsWithOwnersScript;
@@ -1505,8 +1521,9 @@ public class Images
             }
 
             var matched = ImageBuilder.VmlabVmsWithOwners("default.vhdx", imgDir, (_, env) => Setup.RunPsWithEnv(RunHarness(false), env));
-            var vm = Assert.Single(matched);
-            Assert.Equal((id1, "vm1", "S-1-5-21-1-1001"), (vm.Id, vm.Name, vm.OwnerSid));
+            Assert.Equal(2, matched.Length);
+            Assert.Contains(matched, vm => (vm.Id, vm.Name, vm.OwnerSid) == (id1, "vm1", "S-1-5-21-1-1001"));
+            Assert.Contains(matched, vm => (vm.Id, vm.Name, vm.OwnerSid) == (idProv, "vm-prov", "S-1-5-21-1-1002"));
 
             var ex = Assert.Throws<InvalidOperationException>(() =>
                 ImageBuilder.VmlabVmsWithOwners("default.vhdx", imgDir, (_, env) => Setup.RunPsWithEnv(RunHarness(true), env)));

@@ -478,9 +478,11 @@ static partial class ImageBuilder
             int second = line.IndexOf('|', first + 1);
             string name = second > first ? line[(first + 1)..second] : line[(first + 1)..];
             string notes = second > first ? line[(second + 1)..] : "";
-            string? ownerSid = notes.StartsWith("vmlab;", StringComparison.OrdinalIgnoreCase) && notes.Length > 6
-                ? notes[6..].Trim()
-                : null;
+            string? ownerSid = null;
+            if (notes.StartsWith("vmlab;", StringComparison.OrdinalIgnoreCase) && notes.Length > 6)
+                ownerSid = notes[6..].Trim();
+            else if (notes.StartsWith("vmlab-provisioning;", StringComparison.OrdinalIgnoreCase) && notes.Length > 19)
+                ownerSid = notes[19..].Trim();
             if (string.IsNullOrEmpty(ownerSid)) ownerSid = null;
             list.Add(new VmOwnerInfo(id, name, ownerSid));
         }
@@ -488,7 +490,7 @@ static partial class ImageBuilder
     }
 
     internal const string VmlabVmsWithOwnersScript =
-        "$t=$env:VMLAB_TARGET; $imgDir=$env:VMLAB_IMGDIR; Get-VM | ? { " + Setup.UserVmFilter + " } | % { " +
+        "$t=$env:VMLAB_TARGET; $imgDir=$env:VMLAB_IMGDIR; Get-VM | ? { ((" + Setup.UserVmFilter + ") -or ((" + Setup.ProvisioningVmFilter + ") -and -not (" + Setup.StrandedClaimPred + "))) } | % { " +
         "$c=(@(Get-VMHardDiskDrive -VM $_)[0]).Path; $m=$false; $r=$false; " +
         "for ($i=0; $i -lt 64 -and $c; $i++) { $p=(Get-VHD -Path $c -EA SilentlyContinue).ParentPath; if (-not $p) { break }; $pf=[IO.Path]::GetFullPath($p); if ($pf -ieq $t) { $m=$true; $r=$true; break }; if ($pf.StartsWith($imgDir,'OrdinalIgnoreCase')) { $r=$true; break }; $c=$p }; " +
         "if ($m) { \"M:$($_.Id)|$($_.Name)|$($_.Notes)\" } elseif (-not $r) { \"U:$($_.Name)\" } }";

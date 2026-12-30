@@ -50,7 +50,8 @@ static partial class Client
         int timeoutSec = DefaultTimeoutSec,
         Action<string>? progress = null,
         bool resetTimeoutOnProgress = false,
-        bool checkVersion = true) =>
+        bool checkVersion = true,
+        CancellationToken cancel = default) =>
         CallAsync(
             req,
             timeoutSec,
@@ -59,7 +60,7 @@ static partial class Client
             checkVersion,
             Program.Version,
             () => ServicePid("vmlab"),
-            SendOnceAsync);
+            (r, t, p, reset, expectedPid) => SendOnceAsync(r, t, p, reset, expectedPid, cancel));
 
     internal static bool ShouldCheckVersion(JsonObject req, bool checkVersion) =>
         checkVersion && !string.Equals(req["verb"]?.GetValue<string>(), "ping", StringComparison.Ordinal);
@@ -129,12 +130,14 @@ static partial class Client
         string jsonLine,
         int timeoutSec,
         Action<string>? progress,
-        bool resetTimeoutOnProgress)
+        bool resetTimeoutOnProgress,
+        CancellationToken cancel = default)
     {
-        await pipe.WriteAsync(Encoding.UTF8.GetBytes(jsonLine + "\n"));
-        await pipe.FlushAsync();
+        await pipe.WriteAsync(Encoding.UTF8.GetBytes(jsonLine + "\n"), cancel);
+        await pipe.FlushAsync(cancel);
         var timeout = TimeSpan.FromSeconds(timeoutSec);
-        using var cts = new CancellationTokenSource(timeout);
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancel);
+        cts.CancelAfter(timeout);
         using var reader = new StreamReader(pipe, Encoding.UTF8);
         return await ReadResponseAsync(reader, timeout, progress, resetTimeoutOnProgress, cts);
     }
@@ -144,17 +147,18 @@ static partial class Client
         int timeoutSec,
         Action<string>? progress,
         bool resetTimeoutOnProgress,
-        uint? expectedServerPid)
+        uint? expectedServerPid,
+        CancellationToken cancel = default)
     {
         using var pipe = new NamedPipeClientStream(".", PipeName, PipeDirection.InOut, PipeOptions.Asynchronous, TokenImpersonationLevel.Impersonation);
-        try { await pipe.ConnectAsync(3000); }
+        try { await pipe.ConnectAsync(3000, cancel); }
         catch (TimeoutException) { throw new InvalidOperationException(Errors.ServiceNotRunning(QueryServiceState("vmlab"))); }
         catch (UnauthorizedAccessException) { throw new InvalidOperationException(Errors.AccessDenied(CurrentUserName())); }
         var serverPid = CheckAndGetServerPid(pipe, "vmlab");
         if (expectedServerPid is { } expected && expected != 0 && serverPid != expected)
             return (null, serverPid);
 
-        var res = await SendAndReadAsync(pipe, req.ToJsonString(), timeoutSec, progress, resetTimeoutOnProgress);
+        var res = await SendAndReadAsync(pipe, req.ToJsonString(), timeoutSec, progress, resetTimeoutOnProgress, cancel);
         return (res, serverPid);
     }
 

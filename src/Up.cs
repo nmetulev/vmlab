@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -7,13 +8,13 @@ using System.Text.RegularExpressions;
 namespace Vmlab;
 
 // Project-level 'vmlab up' command: discovers and validates vmlab.json, generates an in-memory
-// WinGet DSC configuration when 'winget' is listed, and drives existing pipe verbs idempotently.
+// machine-scoped WinGet provisioning script when 'winget' is listed, and drives existing pipe verbs idempotently.
 static partial class Up
 {
     public const int MaxConfigBytes = 256 * 1024;
     public const int PostCreateTimeoutSec = 600;
-    public const string GeneratedWinGetFileName = "winget.dsc.yaml";
-    public const string GeneratedWinGetExtension = ".dsc.yaml";
+    public const string GeneratedWinGetFileName = "winget.ps1";
+    public const string GeneratedWinGetExtension = ".ps1";
 
     const string Usage = "usage: vmlab up [-f|--file <path>] [--recreate] [--json]";
     const string SupportedPropertiesList = "name, image, cpu, memoryGB, staticMemory, offline, noSecureBoot, winget, provision, postCreateCommand";
@@ -127,16 +128,19 @@ static partial class Up
         if (string.IsNullOrWhiteSpace(configDir))
             throw new ArgumentException("could not determine project folder for vmlab.json. Set \"name\" explicitly in vmlab.json.");
 
-        var trimmedConfigDir = configDir.TrimEnd('\\', '/');
-        return Path.GetFileName(trimmedConfigDir).Equals(".vmlab", StringComparison.OrdinalIgnoreCase)
-            ? (Directory.GetParent(trimmedConfigDir)?.FullName ?? trimmedConfigDir).TrimEnd('\\', '/')
-            : trimmedConfigDir;
+        var trimmedConfigDir = Path.TrimEndingDirectorySeparator(configDir);
+        if (Path.GetFileName(trimmedConfigDir).Equals(".vmlab", StringComparison.OrdinalIgnoreCase))
+        {
+            var parent = Directory.GetParent(trimmedConfigDir)?.FullName;
+            return parent is not null ? Path.TrimEndingDirectorySeparator(parent) : trimmedConfigDir;
+        }
+        return trimmedConfigDir;
     }
 
     internal static string DeriveVmName(string fullConfigPath)
     {
         var projectRoot = GetProjectRoot(fullConfigPath);
-        var raw = Path.GetFileName(projectRoot.TrimEnd('\\', '/'));
+        var raw = Path.GetFileName(Path.TrimEndingDirectorySeparator(projectRoot));
         if (string.IsNullOrWhiteSpace(raw))
             throw new ArgumentException("could not derive a valid VM name from this folder. Set \"name\" in vmlab.json (2-40 letters, digits, '.', '_' or '-').");
 
@@ -176,30 +180,79 @@ static partial class Up
             throw new ArgumentException($"invalid WinGet package ID '{OutputSanitizer.SanitizeSingleLine(id)}'. Package IDs may only contain ASCII letters, digits, '.', '-', '_', and '+' (no spaces, quotes, colons, or newlines).");
     }
 
-    internal static string GenerateWinGetDscYaml(IReadOnlyList<string> packages)
+    internal static string GenerateWinGetProvisionScript(IReadOnlyList<string> packages)
     {
         if (packages.Count == 0)
-            throw new ArgumentException("winget package list cannot be empty when generating a WinGet configuration.");
+            throw new ArgumentException("winget package list cannot be empty when generating a WinGet provisioning script.");
 
         var sb = new StringBuilder();
-        sb.Append("# yaml-language-server: $schema=https://aka.ms/configuration-dsc-schema/0.2\n");
-        sb.Append("properties:\n");
-        sb.Append("  configurationVersion: 0.2.0\n");
-        sb.Append("  resources:\n");
-        for (int i = 0; i < packages.Count; i++)
+        sb.Append("""
+            $ErrorActionPreference = 'Stop'
+
+            function Resolve-VmlabWingetExe {
+              $cmd = Get-Command winget.exe -ErrorAction SilentlyContinue
+              if ($cmd) { return $(if ($cmd.Source) { $cmd.Source } else { $cmd.Name }) }
+              $alias = if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA 'Microsoft\WindowsApps\winget.exe' } else { $null }
+              if ($alias -and (Test-Path -LiteralPath $alias -PathType Leaf)) { return $alias }
+              $pkg = $null
+              try {
+                $pkg = Get-AppxPackage -AllUsers -Name 'Microsoft.DesktopAppInstaller' -ErrorAction SilentlyContinue |
+                  Sort-Object { try { [version]$_.Version } catch { [version]'0.0.0.0' } } -Descending |
+                  Select-Object -First 1
+              } catch { }
+              if ($pkg) {
+                try {
+                  if ($pkg.PackageFamilyName) {
+                    Add-AppxPackage -RegisterByFamilyName -MainPackage $pkg.PackageFamilyName -ErrorAction SilentlyContinue
+                  } elseif ($pkg.InstallLocation) {
+                    $manifest = Join-Path $pkg.InstallLocation 'AppxManifest.xml'
+                    if (Test-Path -LiteralPath $manifest -PathType Leaf) {
+                      Add-AppxPackage -Register $manifest -DisableDevelopmentMode -ErrorAction SilentlyContinue
+                    }
+                  }
+                } catch { }
+                $cmd = Get-Command winget.exe -ErrorAction SilentlyContinue
+                if ($cmd) { return $(if ($cmd.Source) { $cmd.Source } else { $cmd.Name }) }
+                if ($alias -and (Test-Path -LiteralPath $alias -PathType Leaf)) { return $alias }
+                if ($pkg.InstallLocation) {
+                  $direct = Join-Path $pkg.InstallLocation 'winget.exe'
+                  if (Test-Path -LiteralPath $direct -PathType Leaf) { return $direct }
+                }
+              }
+              return $null
+            }
+
+            $winget = Resolve-VmlabWingetExe
+            if (-not $winget) {
+              [Console]::Error.WriteLine('winget.exe is not installed or not available on this Windows image (for example, Windows LTSC or an image without App Installer). Use a .ps1 provision file or an image with winget installed.')
+              exit 1
+            }
+
+            $packages = @(
+            """);
+        sb.Append('\n');
+        foreach (var id in packages)
         {
-            var id = packages[i];
             ValidateWinGetPackageId(id);
-            sb.Append("    - resource: Microsoft.WinGet.DSC/WinGetPackage\n");
-            sb.Append($"      id: pkg-{i + 1}\n");
-            sb.Append("      directives:\n");
-            sb.Append($"        description: \"Install {id}\"\n");
-            sb.Append("        allowPrerelease: true\n");
-            sb.Append("      settings:\n");
-            sb.Append($"        id: \"{id}\"\n");
-            sb.Append("        source: winget\n");
+            sb.Append("  '").Append(id).Append("'\n");
         }
-        return sb.ToString();
+        sb.Append("""
+            )
+
+            foreach ($id in $packages) {
+              Write-Output "Installing $id (machine scope)..."
+              $global:LASTEXITCODE = 0
+              & $winget install --id $id --exact --source winget --scope machine --silent --accept-package-agreements --accept-source-agreements --disable-interactivity
+              $code = $global:LASTEXITCODE
+              # -1978335189 (0x8A15002B) / -1978335135 (0x8A150061): already installed with no upgrade needed.
+              if ($code -ne 0 -and $code -ne -1978335189 -and $code -ne -1978335135) {
+                [Console]::Error.WriteLine("WinGet machine-scope install failed for '$id' (exit code $code). If '$id' only supports user scope, install it in 'postCreateCommand' (which runs as desktop user 'vmlab') instead of 'winget'.")
+                exit $(if ($code -gt 0) { $code } else { 1 })
+              }
+            }
+            """);
+        sb.Append('\n');
+        return sb.ToString().Replace("\r\n", "\n");
     }
 
     internal static UpConfig LoadConfig(string fullConfigPath, int maxBytes = MaxConfigBytes)
@@ -412,10 +465,10 @@ static partial class Up
         }
         else if (config.Winget.Count > 0)
         {
-            var yaml = GenerateWinGetDscYaml(config.Winget);
-            var bytes = Encoding.UTF8.GetBytes(yaml);
+            var script = GenerateWinGetProvisionScript(config.Winget);
+            var bytes = Encoding.UTF8.GetBytes(script);
             if (bytes.Length > ImageBuilder.MaxProvisionBytes)
-                throw new ArgumentException($"generated WinGet configuration exceeds the {ImageBuilder.MaxProvisionBytes / 1024} KB provisioning limit.");
+                throw new ArgumentException($"generated WinGet provisioning script exceeds the {ImageBuilder.MaxProvisionBytes / 1024} KB provisioning limit.");
             req["provisionName"] = GeneratedWinGetFileName;
             req["provisionExt"] = GeneratedWinGetExtension;
             req["provisionContentBase64"] = Convert.ToBase64String(bytes);
@@ -494,241 +547,305 @@ static partial class Up
         }
     }
 
+    sealed class UpFileLockLease(FileStream stream) : IDisposable
+    {
+        public void Dispose() => stream.Dispose();
+    }
+
+    // Per-user/per-VM exclusive OS file lock (no thread affinity across async/await, and automatically
+    // released by Windows if the CLI process terminates unexpectedly).
+    internal static IDisposable? TryAcquireVmLock(string vmName)
+    {
+        var hash = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(vmName.ToLowerInvariant())))[..16];
+        var lockPath = Path.Combine(Path.GetTempPath(), $"vmlab-up-{hash}.lock");
+        try
+        {
+            var fs = new FileStream(lockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+            return new UpFileLockLease(fs);
+        }
+        catch (IOException)
+        {
+            return null;
+        }
+    }
+
     internal static async Task<int> Run(
         string[] a,
         string? currentDirectory = null,
         TextWriter? stdout = null,
         TextWriter? stderr = null,
         Func<JsonObject, int, Action<string>?, Task<JsonObject>>? call = null,
-        Func<string, ImageBuilder.ProvisionPayload>? readProvision = null)
+        Func<string, ImageBuilder.ProvisionPayload>? readProvision = null,
+        Func<JsonObject, int, Action<string>?, CancellationToken, Task<JsonObject>>? callCancellable = null,
+        Func<string, IDisposable?>? tryAcquireVmLock = null,
+        CancellationToken cancel = default)
     {
         var args = ParseArgs(a);
         var cwd = currentDirectory ?? Environment.CurrentDirectory;
-        var configPath = ResolveConfigPath(args.File, cwd);
-        var config = LoadConfig(configPath);
-
         var outWriter = stdout ?? Console.Out;
         var errWriter = stderr ?? Console.Error;
-        var invoke = call ?? ((req, timeoutSec, progress) => Client.Call(req, timeoutSec, progress));
-        Action<string>? progress = args.Json ? null : m => OutputSanitizer.WriteLineSafe(errWriter, m + "...");
-        var upCmd = FormatUpCommand(args.File, recreate: false);
-        var recreateCmd = FormatUpCommand(args.File, recreate: true);
+        string? configPath = null;
+        UpConfig? config = null;
 
-        var listRes = Client.Check(await invoke(new JsonObject { ["verb"] = "list" }, Client.DefaultTimeoutSec, null));
-        var vms = listRes["vms"]?.AsArray() ?? [];
-        var existing = vms
-            .Select(n => n?.AsObject())
-            .FirstOrDefault(v => v is not null && string.Equals(v["name"]?.GetValue<string>(), config.Name, StringComparison.OrdinalIgnoreCase));
-
-        if (existing is not null && !args.Recreate)
+        try
         {
-            var vmName = existing["name"]?.GetValue<string>() ?? config.Name;
-            var state = existing["state"]?.GetValue<string>() ?? "";
-            bool isRunning = state.Equals("Running", StringComparison.OrdinalIgnoreCase);
-            bool isStoppedOrSaved = state.Equals("Off", StringComparison.OrdinalIgnoreCase) || state.Equals("Saved", StringComparison.OrdinalIgnoreCase);
-            if (!isRunning && !isStoppedOrSaved)
-                throw new InvalidOperationException($"VM '{vmName}' is in state '{OutputSanitizer.SanitizeSingleLine(state)}'. Wait for it to finish, or run '{recreateCmd}' to rebuild it.");
+            configPath = ResolveConfigPath(args.File, cwd);
+            config = LoadConfig(configPath);
 
-            if (config.Offline)
+            using var vmLock = (tryAcquireVmLock ?? TryAcquireVmLock)(config.Name)
+                ?? throw new InvalidOperationException($"another 'vmlab up' is already running for VM '{config.Name}'. Wait for it to finish and try again.");
+
+            Func<JsonObject, int, Action<string>?, CancellationToken, Task<JsonObject>> invoke =
+                callCancellable
+                ?? (call is not null
+                    ? (req, timeoutSec, prog, _) => call(req, timeoutSec, prog)
+                    : (req, timeoutSec, prog, ct) => Client.Call(req, timeoutSec, prog, cancel: ct));
+            Action<string>? progress = args.Json ? null : m => OutputSanitizer.WriteLineSafe(errWriter, m + "...");
+            var upCmd = FormatUpCommand(args.File, recreate: false);
+            var recreateCmd = FormatUpCommand(args.File, recreate: true);
+
+            var listRes = Client.Check(await invoke(new JsonObject { ["verb"] = "list" }, Client.DefaultTimeoutSec, null, cancel));
+            var vms = listRes["vms"]?.AsArray() ?? [];
+            var existing = vms
+                .Select(n => n?.AsObject())
+                .FirstOrDefault(v => v is not null && string.Equals(v["name"]?.GetValue<string>(), config.Name, StringComparison.OrdinalIgnoreCase));
+
+            if (existing is not null && !args.Recreate)
             {
-                var netRes = Client.Check(await invoke(new JsonObject { ["verb"] = "net", ["name"] = vmName }, Client.DefaultTimeoutSec, null));
-                if (string.Equals(netRes["state"]?.GetValue<string>(), "on", StringComparison.OrdinalIgnoreCase))
-                    throw new InvalidOperationException($"VM '{vmName}' has network access enabled, but vmlab.json sets \"offline\": true. Run '{recreateCmd}' to rebuild it offline, or disconnect it with 'vmlab net {vmName} off'.");
-            }
+                var vmName = existing["name"]?.GetValue<string>() ?? config.Name;
+                var state = existing["state"]?.GetValue<string>() ?? "";
+                bool isRunning = state.Equals("Running", StringComparison.OrdinalIgnoreCase);
+                bool isStoppedOrSaved = state.Equals("Off", StringComparison.OrdinalIgnoreCase) || state.Equals("Saved", StringComparison.OrdinalIgnoreCase);
+                if (!isRunning && !isStoppedOrSaved)
+                    throw new InvalidOperationException($"VM '{vmName}' is in state '{OutputSanitizer.SanitizeSingleLine(state)}'. Wait for it to finish, or run '{recreateCmd}' to rebuild it.");
 
-            var warnings = DetectConfigDrift(config, existing, vmName);
-
-            if (isStoppedOrSaved)
-                Client.Check(await invoke(new JsonObject { ["verb"] = "start", ["name"] = vmName }, Client.DefaultTimeoutSec, progress));
-
-            var reuseAction = isRunning ? "running" : "started";
-            if (args.Json)
-            {
-                var resJson = BuildResultJson(vmName, reuseAction, config, existing, ok: true);
-                if (warnings.Count > 0)
-                    resJson["warnings"] = new JsonArray(warnings.Select(w => (JsonNode)w).ToArray());
-                outWriter.WriteLine(resJson.ToJsonString());
-            }
-            else
-            {
-                foreach (var w in warnings)
-                    OutputSanitizer.WriteLineSafe(errWriter, $"vmlab: warning: {w} Run '{recreateCmd}' to apply vmlab.json changes.");
-                OutputSanitizer.WriteLineSafe(
-                    outWriter,
-                    isRunning
-                        ? $"{vmName} is already running (use '{recreateCmd}' to rebuild it)"
-                        : $"{vmName} is ready (started existing VM; use '{recreateCmd}' to apply vmlab.json changes)");
-            }
-            return 0;
-        }
-
-        // Build and validate the 'new' request (including reading any local provision file) before removing an existing VM.
-        var newReq = BuildNewRequest(config, readProvision);
-        string action = existing is not null ? "recreated" : "created";
-
-        if (existing is not null)
-        {
-            // Verify the target (or default) image exists on disk before deleting the working VM.
-            var imagesRes = Client.Check(await invoke(new JsonObject { ["verb"] = "images" }, Client.DefaultTimeoutSec, null));
-            ValidateTargetImageExists(imagesRes, config.Image);
-
-            var existingName = existing["name"]?.GetValue<string>() ?? config.Name;
-            if (!args.Json)
-                OutputSanitizer.WriteLineSafe(errWriter, $"Removing existing VM {existingName}...");
-            Client.Check(await invoke(new JsonObject { ["verb"] = "rm", ["name"] = existingName }, Client.DefaultTimeoutSec, progress));
-        }
-
-        bool hasProvision = newReq["provisionName"] is not null;
-        int newTimeout = hasProvision ? Client.ProvisionNewTimeoutSec : Client.DefaultTimeoutSec;
-        var newRes = await invoke(newReq, newTimeout, progress);
-        if (newRes["ok"]?.GetValue<bool>() != true)
-        {
-            if (args.Json)
-            {
-                var errObj = new JsonObject
+                if (config.Offline)
                 {
-                    ["ok"] = false,
-                    ["name"] = config.Name,
-                    ["action"] = action,
-                    ["image"] = config.Image ?? Config.DefaultName,
-                    ["config"] = config.ConfigPath,
-                    ["error"] = newRes["error"]?.GetValue<string>() ?? "request failed",
+                    var netRes = Client.Check(await invoke(new JsonObject { ["verb"] = "net", ["name"] = vmName }, Client.DefaultTimeoutSec, null, cancel));
+                    if (string.Equals(netRes["state"]?.GetValue<string>(), "on", StringComparison.OrdinalIgnoreCase))
+                        throw new InvalidOperationException($"VM '{vmName}' has network access enabled, but vmlab.json sets \"offline\": true. Run '{recreateCmd}' to rebuild it offline, or disconnect it with 'vmlab net {vmName} off'.");
+                }
+
+                var warnings = DetectConfigDrift(config, existing, vmName);
+
+                if (isStoppedOrSaved)
+                    Client.Check(await invoke(new JsonObject { ["verb"] = "start", ["name"] = vmName }, Client.DefaultTimeoutSec, progress, cancel));
+
+                var reuseAction = isRunning ? "running" : "started";
+                if (args.Json)
+                {
+                    var resJson = BuildResultJson(vmName, reuseAction, config, existing, ok: true);
+                    if (warnings.Count > 0)
+                        resJson["warnings"] = new JsonArray(warnings.Select(w => (JsonNode)w).ToArray());
+                    outWriter.WriteLine(resJson.ToJsonString());
+                }
+                else
+                {
+                    foreach (var w in warnings)
+                        OutputSanitizer.WriteLineSafe(errWriter, $"vmlab: warning: {w} Run '{recreateCmd}' to apply vmlab.json changes.");
+                    OutputSanitizer.WriteLineSafe(
+                        outWriter,
+                        isRunning
+                            ? $"{vmName} is already running (use '{recreateCmd}' to rebuild it)"
+                            : $"{vmName} is ready (started existing VM; use '{recreateCmd}' to apply vmlab.json changes)");
+                }
+                return 0;
+            }
+
+            // Build and validate the 'new' request (including reading any local provision file) before removing an existing VM.
+            var newReq = BuildNewRequest(config, readProvision);
+            string action = existing is not null ? "recreated" : "created";
+
+            if (existing is not null)
+            {
+                // Verify the target (or default) image exists on disk before deleting the working VM.
+                var imagesRes = Client.Check(await invoke(new JsonObject { ["verb"] = "images" }, Client.DefaultTimeoutSec, null, cancel));
+                ValidateTargetImageExists(imagesRes, config.Image);
+
+                var existingName = existing["name"]?.GetValue<string>() ?? config.Name;
+                if (!args.Json)
+                    OutputSanitizer.WriteLineSafe(errWriter, $"Removing existing VM {existingName}...");
+                Client.Check(await invoke(new JsonObject { ["verb"] = "rm", ["name"] = existingName }, Client.DefaultTimeoutSec, progress, cancel));
+            }
+
+            bool hasProvision = newReq["provisionName"] is not null;
+            int newTimeout = hasProvision ? Client.ProvisionNewTimeoutSec : Client.DefaultTimeoutSec;
+            var newRes = await invoke(newReq, newTimeout, progress, cancel);
+            if (newRes["ok"]?.GetValue<bool>() != true)
+            {
+                if (args.Json)
+                {
+                    var errObj = new JsonObject
+                    {
+                        ["ok"] = false,
+                        ["name"] = config.Name,
+                        ["action"] = action,
+                        ["image"] = config.Image ?? Config.DefaultName,
+                        ["config"] = config.ConfigPath,
+                        ["error"] = newRes["error"]?.GetValue<string>() ?? "request failed",
+                    };
+                    if (newRes["provisionOutput"]?.GetValue<string>() is { Length: > 0 } provOut)
+                        errObj["provisionOutput"] = provOut;
+                    outWriter.WriteLine(errObj.ToJsonString());
+                    return 1;
+                }
+                Cli.WriteProvisionFailureOutput(newRes, errWriter);
+                Client.Check(newRes);
+            }
+
+            var createdName = newRes["name"]?.GetValue<string>() ?? config.Name;
+            var createdVmId = newRes["vmId"]?.GetValue<string>();
+
+            if (config.PostCreateCommand is null)
+            {
+                if (args.Json)
+                    outWriter.WriteLine(BuildResultJson(createdName, action, config, newRes, ok: true).ToJsonString());
+                else
+                    OutputSanitizer.WriteLineSafe(outWriter, Cli.NewReadyMessage(newRes));
+                return 0;
+            }
+
+            if (!args.Json)
+                OutputSanitizer.WriteLineSafe(errWriter, $"Running postCreateCommand in {createdName}...");
+
+            var sw = Stopwatch.StartNew();
+            JsonObject? execRes = null;
+            string? execError = null;
+            using var execCts = CancellationTokenSource.CreateLinkedTokenSource(cancel);
+            ConsoleCancelEventHandler? cancelHandler = null;
+            if (stdout is null)
+            {
+                cancelHandler = (_, e) =>
+                {
+                    e.Cancel = true;
+                    try { execCts.Cancel(); } catch { }
                 };
-                if (newRes["provisionOutput"]?.GetValue<string>() is { Length: > 0 } provOut)
-                    errObj["provisionOutput"] = provOut;
-                outWriter.WriteLine(errObj.ToJsonString());
-                return 1;
+                Console.CancelKeyPress += cancelHandler;
             }
-            Cli.WriteProvisionFailureOutput(newRes, errWriter);
-            Client.Check(newRes);
-        }
-
-        var createdName = newRes["name"]?.GetValue<string>() ?? config.Name;
-
-        if (config.PostCreateCommand is null)
-        {
-            if (args.Json)
-                outWriter.WriteLine(BuildResultJson(createdName, action, config, newRes, ok: true).ToJsonString());
-            else
-                OutputSanitizer.WriteLineSafe(outWriter, Cli.NewReadyMessage(newRes));
-            return 0;
-        }
-
-        if (!args.Json)
-            OutputSanitizer.WriteLineSafe(errWriter, $"Running postCreateCommand in {createdName}...");
-
-        var sw = Stopwatch.StartNew();
-        JsonObject? execRes = null;
-        string? execError = null;
-        ConsoleCancelEventHandler? cancelHandler = null;
-        if (args.Json && stdout is null)
-        {
-            cancelHandler = (_, _) =>
+            try
             {
-                var cancelled = BuildResultJson(createdName, action, config, newRes, ok: false);
-                cancelled["postCreateExit"] = null;
-                cancelled["postCreateOutput"] = "";
-                cancelled["postCreateError"] = "cancelled";
-                outWriter.WriteLine(cancelled.ToJsonString());
-                outWriter.Flush();
-                Environment.Exit(130);
-            };
-            Console.CancelKeyPress += cancelHandler;
-        }
-        try
-        {
-            var execReq = new JsonObject
+                var execReq = new JsonObject
+                {
+                    ["verb"] = "exec",
+                    ["name"] = createdName,
+                    ["script"] = config.PostCreateCommand,
+                    ["timeout"] = PostCreateTimeoutSec,
+                };
+                Action<string>? execProgress = args.Json ? null : m => OutputSanitizer.WriteLineSafe(errWriter, m);
+                execRes = await invoke(execReq, PostCreateTimeoutSec + 180, execProgress, execCts.Token);
+            }
+            catch (OperationCanceledException) when (execCts.IsCancellationRequested)
             {
-                ["verb"] = "exec",
-                ["name"] = createdName,
-                ["script"] = config.PostCreateCommand,
-                ["timeout"] = PostCreateTimeoutSec,
-            };
-            Action<string>? execProgress = args.Json ? null : m => OutputSanitizer.WriteLineSafe(errWriter, m);
-            execRes = await invoke(execReq, PostCreateTimeoutSec + 180, execProgress);
-        }
-        catch (Exception e)
-        {
-            execError = e.Message;
-        }
-        finally
-        {
-            if (cancelHandler is not null)
-                Console.CancelKeyPress -= cancelHandler;
-        }
+                execError = "cancelled";
+            }
+            catch (Exception e)
+            {
+                execError = execCts.IsCancellationRequested ? "cancelled" : e.Message;
+            }
+            finally
+            {
+                if (cancelHandler is not null)
+                    Console.CancelKeyPress -= cancelHandler;
+            }
 
-        var outcome = Outcome.From(createdName, execRes, execError, PostCreateTimeoutSec, sw.Elapsed.TotalSeconds);
-        int exitCode = Outcome.ExitCode(outcome);
-        var outcomeKind = outcome["outcome"]!.GetValue<string>();
-        var postStdout = outcome["stdout"]?.GetValue<string>() ?? "";
-        var postStderr = outcome["stderr"]?.GetValue<string>() ?? "";
-        var combinedOutput = CombineOutput(postStdout, postStderr);
+            var outcome = Outcome.From(createdName, execRes, execError, PostCreateTimeoutSec, sw.Elapsed.TotalSeconds);
+            int exitCode = Outcome.ExitCode(outcome);
+            var outcomeKind = outcome["outcome"]!.GetValue<string>();
+            var postStdout = outcome["stdout"]?.GetValue<string>() ?? "";
+            var postStderr = outcome["stderr"]?.GetValue<string>() ?? "";
+            var combinedOutput = CombineOutput(postStdout, postStderr);
 
-        if (outcomeKind == "ok")
-        {
+            if (outcomeKind == "ok")
+            {
+                if (args.Json)
+                {
+                    var okResult = BuildResultJson(createdName, action, config, newRes, ok: true);
+                    okResult["postCreateExit"] = outcome["exit"]?.DeepClone();
+                    okResult["postCreateOutput"] = combinedOutput;
+                    outWriter.WriteLine(okResult.ToJsonString());
+                }
+                else
+                {
+                    WriteWithTrailingNewline(outWriter, postStdout);
+                    WriteWithTrailingNewline(errWriter, postStderr);
+                    OutputSanitizer.WriteLineSafe(outWriter, Cli.NewReadyMessage(newRes));
+                }
+                return 0;
+            }
+
+            // Atomic cleanup on postCreateCommand failure or cancellation (matching 'vmlab new --provision')
+            // using the created VM GUID when available so rollback never touches a replacement VM.
+            string? cleanupError = null;
+            try
+            {
+                var rmReq = new JsonObject { ["verb"] = "rm", ["name"] = createdName };
+                if (!string.IsNullOrWhiteSpace(createdVmId))
+                    rmReq["vmId"] = createdVmId;
+                var rmRes = await invoke(rmReq, Client.DefaultTimeoutSec, null, CancellationToken.None);
+                if (rmRes["ok"]?.GetValue<bool>() != true)
+                    cleanupError = rmRes["error"]?.GetValue<string>() ?? "failed to remove VM";
+            }
+            catch (Exception e)
+            {
+                cleanupError = e.Message;
+            }
+
             if (args.Json)
             {
-                var okResult = BuildResultJson(createdName, action, config, newRes, ok: true);
-                okResult["postCreateExit"] = outcome["exit"]?.DeepClone();
-                okResult["postCreateOutput"] = combinedOutput;
-                outWriter.WriteLine(okResult.ToJsonString());
+                var failResult = BuildResultJson(createdName, action, config, newRes, ok: false);
+                failResult["postCreateExit"] = outcome["exit"]?.DeepClone();
+                failResult["postCreateOutput"] = combinedOutput;
+                failResult["removed"] = cleanupError is null;
+                if (outcome["error"]?.GetValue<string>() is { Length: > 0 } err)
+                    failResult["postCreateError"] = err;
+                if (cleanupError is not null)
+                    failResult["cleanupError"] = cleanupError;
+                outWriter.WriteLine(failResult.ToJsonString());
+                return exitCode;
+            }
+
+            WriteWithTrailingNewline(outWriter, postStdout);
+            WriteWithTrailingNewline(errWriter, postStderr);
+
+            var detail = outcomeKind switch
+            {
+                "script_failed" => $"postCreateCommand failed with exit code {exitCode}",
+                "cancelled" => "postCreateCommand was cancelled",
+                _ => $"postCreateCommand failed ({OutputSanitizer.SanitizeSingleLine(outcome["error"]?.GetValue<string>() ?? outcomeKind)})",
+            };
+            if (cleanupError is null)
+            {
+                OutputSanitizer.WriteLineSafe(
+                    errWriter,
+                    $"vmlab: {detail}. Removed half-initialized VM '{createdName}'. Fix postCreateCommand and run '{upCmd}' again.");
             }
             else
             {
-                WriteWithTrailingNewline(outWriter, postStdout);
-                WriteWithTrailingNewline(errWriter, postStderr);
-                OutputSanitizer.WriteLineSafe(outWriter, Cli.NewReadyMessage(newRes));
+                OutputSanitizer.WriteLineSafe(
+                    errWriter,
+                    $"vmlab: {detail}. Could not remove VM '{createdName}' ({OutputSanitizer.SanitizeSingleLine(cleanupError)}); delete it with 'vmlab rm {createdName}' or rebuild with '{recreateCmd}'.");
             }
-            return 0;
-        }
-
-        // Atomic cleanup on postCreateCommand failure (matching 'vmlab new --provision') so a retry never
-        // silently succeeds against a half-initialized VM.
-        string? cleanupError = null;
-        try
-        {
-            var rmRes = await invoke(new JsonObject { ["verb"] = "rm", ["name"] = createdName }, Client.DefaultTimeoutSec, null);
-            if (rmRes["ok"]?.GetValue<bool>() != true)
-                cleanupError = rmRes["error"]?.GetValue<string>() ?? "failed to remove VM";
-        }
-        catch (Exception e)
-        {
-            cleanupError = e.Message;
-        }
-
-        if (args.Json)
-        {
-            var failResult = BuildResultJson(createdName, action, config, newRes, ok: false);
-            failResult["postCreateExit"] = outcome["exit"]?.DeepClone();
-            failResult["postCreateOutput"] = combinedOutput;
-            failResult["removed"] = cleanupError is null;
-            if (outcome["error"]?.GetValue<string>() is { Length: > 0 } err)
-                failResult["postCreateError"] = err;
-            if (cleanupError is not null)
-                failResult["cleanupError"] = cleanupError;
-            outWriter.WriteLine(failResult.ToJsonString());
             return exitCode;
         }
-
-        WriteWithTrailingNewline(outWriter, postStdout);
-        WriteWithTrailingNewline(errWriter, postStderr);
-
-        var detail = outcomeKind == "script_failed"
-            ? $"postCreateCommand failed with exit code {exitCode}"
-            : $"postCreateCommand failed ({OutputSanitizer.SanitizeSingleLine(outcome["error"]?.GetValue<string>() ?? outcomeKind)})";
-        if (cleanupError is null)
+        catch (Exception e) when (args.Json)
         {
-            OutputSanitizer.WriteLineSafe(
-                errWriter,
-                $"vmlab: {detail}. Removed half-initialized VM '{createdName}'. Fix postCreateCommand and run '{upCmd}' again.");
+            var errObj = new JsonObject
+            {
+                ["ok"] = false,
+                ["error"] = e.Message,
+            };
+            if (config is not null)
+            {
+                errObj["name"] = config.Name;
+                errObj["config"] = config.ConfigPath;
+            }
+            else if (configPath is not null)
+            {
+                errObj["config"] = configPath;
+            }
+            outWriter.WriteLine(errObj.ToJsonString());
+            return 1;
         }
-        else
-        {
-            OutputSanitizer.WriteLineSafe(
-                errWriter,
-                $"vmlab: {detail}. Could not remove VM '{createdName}' ({OutputSanitizer.SanitizeSingleLine(cleanupError)}); delete it with 'vmlab rm {createdName}' or rebuild with '{recreateCmd}'.");
-        }
-        return exitCode;
     }
 
     static JsonObject BuildResultJson(string name, string action, UpConfig config, JsonObject vmInfo, bool ok)

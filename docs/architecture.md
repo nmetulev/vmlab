@@ -87,7 +87,7 @@ The service hands each request to **vmlab-core.ps1**, which does the Hyper-V wor
 workers, with the Hyper-V module loaded and a PowerShell Direct session open per VM, so most commands take well under a
 second:
 
-- Each VM records who created it, and only that user (or an elevated admin) can use it.
+- Each VM records who created it, and only that user (or an elevated admin) can use it. While a provisioned VM is booting or running `--provision` / `vmlab up`, it holds `vmlab-provisioning;<Owner>` Notes and reports `Provisioning` in `vmlab list` until provisioning succeeds and promotes it to `vmlab;<Owner>`.
 - A new VM gets a **copy-on-write disk** on top of a read-only base image (its parent disk chain is also how vmlab knows,
   later, which image and password a VM has). `vmlab image save` merges a stopped VM's disk with its image into a new
   image. New VMs and the standby VM use **Hyper-V Dynamic Memory** by default (min `min(1 GB, MemGB)`, startup

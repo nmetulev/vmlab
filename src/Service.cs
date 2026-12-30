@@ -99,8 +99,6 @@ sealed partial class PipeServer : BackgroundService
     readonly List<Worker> _idle = [];
     static volatile bool _preferPwsh = true;
 
-    [GeneratedRegex(@"^[A-Za-z0-9][A-Za-z0-9_.-]{1,39}\z")] private static partial Regex NameRx();
-
     protected override async Task ExecuteAsync(CancellationToken stop)
     {
         // Hold the admin-ACL Global\vmlab-standby-claim mutex open for the service lifetime so a non-admin user
@@ -412,6 +410,14 @@ sealed partial class PipeServer : BackgroundService
                     break;
                 case "console":
                     AppendConsoleArgs(req, args);
+                    break;
+                case "rm":
+                    if (req["vmId"] is JsonValue rmIdVal && rmIdVal.TryGetValue<string>(out var rawRmId) && !string.IsNullOrWhiteSpace(rawRmId))
+                    {
+                        if (!Guid.TryParse(rawRmId, out var parsedRmId) || parsedRmId == Guid.Empty)
+                            throw new ArgumentException($"invalid vmId '{rawRmId}'");
+                        args.AddRange(["-VmId", parsedRmId.ToString("D")]);
+                    }
                     break;
             }
             string? jobId = verb is "exec" or "exec-admin" or "ui" ? "job-" + Guid.NewGuid().ToString("N")[..8] : null;
@@ -1055,7 +1061,7 @@ sealed partial class PipeServer : BackgroundService
             var parts = text.Split(';');
             if (parts.Length != 2) return null;
             var vmName = parts[0].Trim();
-            if (!NameRx().IsMatch(vmName) || Config.IsReservedVmName(vmName))
+            if (!Config.ValidName(vmName) || Config.IsReservedVmName(vmName))
                 return null;
             if (!Guid.TryParse(parts[1].Trim(), out var vmId) || vmId == Guid.Empty)
                 return null;

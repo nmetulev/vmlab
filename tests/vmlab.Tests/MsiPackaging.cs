@@ -845,8 +845,10 @@ foreach ($act in 'CostInitialize', 'FileCost', 'CostFinalize') {{
         RemoveUserVms: () => calls.Add("remove-user-vms"),
         RemoveStandbyVms: () => calls.Add("standby"),
         RemoveCreatingVms: () => calls.Add("creating"),
+        RemoveProvisioningVms: () => calls.Add("provisioning"),
         RunUninstallBuildCleanup: () => calls.Add("build-cleanup"),
         ListUserVms: () => [],
+        ListProvisioningVms: () => [],
         ListAttachedVhdxPaths: () => new HashSet<string>(StringComparer.OrdinalIgnoreCase),
         DeleteUnattachedCloneFiles: _ => calls.Add("clones"),
         PurgeDataDirPreservingAttached: _ => calls.Add("purge-data"),
@@ -918,6 +920,28 @@ foreach ($act in 'CostInitialize', 'FileCost', 'CostFinalize') {{
         {
             ListUserVms = () => [(Guid.NewGuid(), "still-alive-vm")],
         }));
+        Assert.Contains("provisioning", purgeLeftoverVmCalls);
+        Assert.DoesNotContain("purge-data", purgeLeftoverVmCalls);
+
+        // Round-2 H2: provisioning VMs are removed in both branches, and leftover/failing ListProvisioningVms blocks purge & clone deletion.
+        var purgeLeftoverProvCalls = new List<string>();
+        Assert.Equal(0, Setup.MsiUninstallCleanup(true, DefaultUninstallOps(purgeLeftoverProvCalls) with
+        {
+            ListProvisioningVms = () => [(Guid.NewGuid(), "stuck-prov")],
+        }));
+        Assert.Contains("provisioning", purgeLeftoverProvCalls);
+        Assert.DoesNotContain("purge-data", purgeLeftoverProvCalls);
+
+        var nonPurgeLeftoverProvCalls = new List<string>();
+        Assert.Equal(0, Setup.MsiUninstallCleanup(false, DefaultUninstallOps(nonPurgeLeftoverProvCalls) with
+        {
+            ListProvisioningVms = () => [(Guid.NewGuid(), "stuck-prov")],
+        }));
+        Assert.Contains("provisioning", nonPurgeLeftoverProvCalls);
+        Assert.DoesNotContain("clones", nonPurgeLeftoverProvCalls);
+
+        Assert.Contains("^vmlab-provisioning(;|$)", Setup.ProvisioningVmFilter);
+        Assert.Contains("^vmlab(-provisioning)?(;|$)", Setup.StrandedClaimPred);
         Assert.Contains("remove-user-vms", purgeLeftoverVmCalls);
         Assert.DoesNotContain("purge-data", purgeLeftoverVmCalls);
 

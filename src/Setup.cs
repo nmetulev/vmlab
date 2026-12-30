@@ -667,8 +667,10 @@ static partial class Setup
         Action RemoveUserVms,
         Action RemoveStandbyVms,
         Action RemoveCreatingVms,
+        Action RemoveProvisioningVms,
         Action RunUninstallBuildCleanup,
         Func<(Guid Id, string Name)[]> ListUserVms,
+        Func<(Guid Id, string Name)[]> ListProvisioningVms,
         Func<HashSet<string>> ListAttachedVhdxPaths,
         Action<HashSet<string>> DeleteUnattachedCloneFiles,
         Action<HashSet<string>> PurgeDataDirPreservingAttached,
@@ -793,8 +795,10 @@ static partial class Setup
             },
             RemoveStandbyVms: RemoveStandbyVms,
             RemoveCreatingVms: () => { foreach (var vm in CreatingVms()) RemoveVmById(vm.Id, requireStandby: false); },
+            RemoveProvisioningVms: () => { foreach (var vm in ProvisioningVms()) RemoveVmById(vm.Id, requireStandby: false); },
             RunUninstallBuildCleanup: () => RunPsWithEnv(UninstallBuildCleanupScript, new() { ["VMLAB_DATA"] = Paths.Data }),
             ListUserVms: VmlabVms,
+            ListProvisioningVms: () => ProvisioningVms(),
             ListAttachedVhdxPaths: ListAttachedHyperVVhdxPaths,
             DeleteUnattachedCloneFiles: attached => DeleteUnattachedFilesInDir(Path.Combine(Paths.Data, "clones"), attached),
             PurgeDataDirPreservingAttached: attached => PurgeDirectoryPreservingAttached(Paths.Data, attached),
@@ -839,15 +843,16 @@ static partial class Setup
                         try { ops.RemoveUserVms(); } catch { }
                         try { ops.RemoveStandbyVms(); } catch { }
                         try { ops.RemoveCreatingVms(); } catch { }
+                        try { ops.RemoveProvisioningVms(); } catch { }
                         try { ops.RunUninstallBuildCleanup(); } catch { }
                         try { ops.ClearEvalCache(); } catch { }
-                        // Fail closed: only purge C:\ProgramData\vmlab when zero user VMs remain AND Hyper-V disk
-                        // enumeration succeeds, skipping any .vhdx still attached to any non-vmlab Hyper-V VM.
+                        // Fail closed: only purge C:\ProgramData\vmlab when zero user/provisioning VMs remain AND
+                        // Hyper-V disk enumeration succeeds, skipping any .vhdx still attached to any non-vmlab Hyper-V VM.
                         HashSet<string>? attached = null;
                         bool allUserVmsGone = false;
                         try
                         {
-                            if (ops.ListUserVms().Length == 0)
+                            if (ops.ListUserVms().Length == 0 && ops.ListProvisioningVms().Length == 0)
                             {
                                 allUserVmsGone = true;
                                 attached = ops.ListAttachedVhdxPaths();
@@ -868,13 +873,14 @@ static partial class Setup
 
                     try { ops.RemoveStandbyVms(); } catch { }
                     try { ops.RemoveCreatingVms(); } catch { }
+                    try { ops.RemoveProvisioningVms(); } catch { }
                     try { ops.RunUninstallBuildCleanup(); } catch { }
 
                     bool hasUserVms = true;
                     HashSet<string>? attachedPaths = null;
                     try
                     {
-                        hasUserVms = ops.ListUserVms().Length > 0;
+                        hasUserVms = ops.ListUserVms().Length > 0 || ops.ListProvisioningVms().Length > 0;
                         if (!hasUserVms)
                             attachedPaths = ops.ListAttachedVhdxPaths();
                     }
@@ -1241,10 +1247,11 @@ static partial class Setup
         return o;
     }
 
-    internal const string StrandedClaimPred = "$_.Name -like 'vmlab-standby-*' -and $_.Notes -match '^vmlab(;|$)' -and $_.State -eq 'Saved' -and [bool](Get-VMSnapshot -VM $_ -Name 'vmlab-clean' -EA SilentlyContinue)";
+    internal const string StrandedClaimPred = "$_.Name -like 'vmlab-standby-*' -and $_.Notes -match '^vmlab(-provisioning)?(;|$)' -and $_.State -eq 'Saved' -and [bool](Get-VMSnapshot -VM $_ -Name 'vmlab-clean' -EA SilentlyContinue)";
     internal const string UserVmFilter = "$_.Notes -match '^vmlab(;|$)' -and -not (" + StrandedClaimPred + ")";
     internal const string StandbyVmFilter = "$_.Name -like 'vmlab-standby-*' -and ($_.Notes -like 'vmlab-standby*' -or (" + StrandedClaimPred + "))";
     internal const string CreatingVmFilter = "$_.Notes -match '^vmlab-creating(;|$)'";
+    internal const string ProvisioningVmFilter = "$_.Notes -match '^vmlab-provisioning(;|$)'";
 
     internal const string RepairResetScript =
         "$data=$env:VMLAB_DATA; $mName=$env:VMLAB_MUTEX; $skipMtx=$env:VMLAB_SKIP_MUTEX -eq '1'; $mtx=$null; $locked=$false; " +
@@ -1324,13 +1331,19 @@ static partial class Setup
         foreach (var vm in StandbyVms()) RemoveVmById(vm.Id, requireStandby: true);
     }
 
-    internal static (Guid Id, string Name)[] CreatingVms(string? imageFile = null)
+    internal static (Guid Id, string Name)[] CreatingVms(string? imageFile = null) =>
+        VmsByFilter(CreatingVmFilter, imageFile);
+
+    internal static (Guid Id, string Name)[] ProvisioningVms(string? imageFile = null) =>
+        VmsByFilter(ProvisioningVmFilter, imageFile);
+
+    static (Guid Id, string Name)[] VmsByFilter(string filter, string? imageFile)
     {
         if (imageFile is null)
-            return ParseVmLines(RunPsWithEnv($"Get-VM | ? {{ {CreatingVmFilter} }} | % {{ \"$($_.Id)|$($_.Name)\" }}", [])
+            return ParseVmLines(RunPsWithEnv($"Get-VM | ? {{ {filter} }} | % {{ \"$($_.Id)|$($_.Name)\" }}", [])
                 .Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries));
         return ParseVmLines(RunPsWithEnv(
-            $"$t=$env:VMLAB_TARGET; Get-VM | ? {{ {CreatingVmFilter} }} | ? {{ $c=(@(Get-VMHardDiskDrive -VM $_)[0]).Path; $ok=$false; for ($i=0; $i -lt 64 -and $c; $i++) {{ $p=(Get-VHD -Path $c -EA SilentlyContinue).ParentPath; if (-not $p) {{ break }}; if ([IO.Path]::GetFullPath($p) -ieq $t) {{ $ok=$true; break }}; $c=$p }}; $ok }} | % {{ \"$($_.Id)|$($_.Name)\" }}",
+            $"$t=$env:VMLAB_TARGET; Get-VM | ? {{ {filter} }} | ? {{ $c=(@(Get-VMHardDiskDrive -VM $_)[0]).Path; $ok=$false; for ($i=0; $i -lt 64 -and $c; $i++) {{ $p=(Get-VHD -Path $c -EA SilentlyContinue).ParentPath; if (-not $p) {{ break }}; if ([IO.Path]::GetFullPath($p) -ieq $t) {{ $ok=$true; break }}; $c=$p }}; $ok }} | % {{ \"$($_.Id)|$($_.Name)\" }}",
             new() { ["VMLAB_TARGET"] = Path.GetFullPath(Path.Combine(Paths.Images, imageFile)) })
             .Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries));
     }
@@ -1341,7 +1354,7 @@ static partial class Setup
         "try { " +
         "if ($reqSb -and -not $skipSbLock) { if ($mName -like 'Global\\*') { $ms=New-Object System.Security.AccessControl.MutexSecurity; $ms.AddAccessRule((New-Object System.Security.AccessControl.MutexAccessRule((New-Object System.Security.Principal.SecurityIdentifier 'S-1-5-18'),[System.Security.AccessControl.MutexRights]::FullControl,[System.Security.AccessControl.AccessControlType]::Allow))); $ms.AddAccessRule((New-Object System.Security.AccessControl.MutexAccessRule((New-Object System.Security.Principal.SecurityIdentifier 'S-1-5-32-544'),[System.Security.AccessControl.MutexRights]::FullControl,[System.Security.AccessControl.AccessControlType]::Allow))); $cn=$false; $mtx=New-Object System.Threading.Mutex($false,$mName,[ref]$cn,$ms) } else { $mtx=New-Object System.Threading.Mutex($false,$mName) }; try { $locked=$mtx.WaitOne(30000) } catch [System.Threading.AbandonedMutexException] { $locked=$true }; if (-not $locked) { return } }; " +
         "$v=Get-VM -Id $id -EA SilentlyContinue; if (-not $v) { return }; " +
-        "$isSb=$v.Name -like 'vmlab-standby-*' -and ($v.Notes -like 'vmlab-standby*' -or ($v.Notes -match '^vmlab(;|$)' -and $v.State -eq 'Saved' -and [bool](Get-VMSnapshot -VM $v -Name 'vmlab-clean' -EA SilentlyContinue))); " +
+        "$isSb=$v.Name -like 'vmlab-standby-*' -and ($v.Notes -like 'vmlab-standby*' -or ($v.Notes -match '^vmlab(-provisioning)?(;|$)' -and $v.State -eq 'Saved' -and [bool](Get-VMSnapshot -VM $v -Name 'vmlab-clean' -EA SilentlyContinue))); " +
         "if ($reqSb -and -not $isSb) { return }; " +
         "$files=@(); $seeds=@(@(Get-VMHardDiskDrive -VM $v -EA SilentlyContinue | % Path) + @(Get-VMSnapshot -VM $v -EA SilentlyContinue | % { Get-VMHardDiskDrive -VMSnapshot $_ -EA SilentlyContinue | % Path })); " +
         "foreach ($c in $seeds) { for ($i=0; $i -lt 64 -and $c; $i++) { $cf=try{[IO.Path]::GetFullPath($c)}catch{$null}; if (-not $cf -or -not $cf.StartsWith($cl,'OrdinalIgnoreCase')) { break }; $files += $cf; $files += [IO.Path]::ChangeExtension($cf,'.mrt'); $files += [IO.Path]::ChangeExtension($cf,'.rct'); $c=(Get-VHD -Path $cf -EA SilentlyContinue).ParentPath } }; " +

@@ -107,7 +107,7 @@ Supported `vmlab.json` fields (unknown properties are rejected to catch typos):
 - `staticMemory` (optional boolean): pin full RAM up front instead of Dynamic Memory.
 - `offline` (optional boolean): disable all network access (cannot be combined with `winget`).
 - `noSecureBoot` (optional boolean): disable UEFI Secure Boot.
-- `winget` (optional string array): WinGet package IDs. `vmlab` generates an in-memory WinGet DSC `.dsc.yaml` configuration and runs it elevated as `vmlab-admin` during VM creation. Use `winget` for machine-scoped packages (such as SDKs, runtimes, and build tools). For user-scoped packages that install into `%LOCALAPPDATA%`, install them in `postCreateCommand` so they are installed under the desktop user `vmlab`.
+- `winget` (optional string array): WinGet package IDs. `vmlab` generates an in-memory PowerShell provisioning script (`winget.ps1`) that runs elevated as `vmlab-admin` and installs each package with `--scope machine` so dual-scope tools (such as VS Code, Python, .NET SDK, Node.js, and 7-Zip) are available to desktop user `vmlab`. User-only packages fail loudly instead of silently installing under `vmlab-admin`; install user-scoped packages in `postCreateCommand` so they install under desktop user `vmlab`.
 - `provision` (optional string): relative path inside the project folder to a `.dsc.yaml`, `.winget`, `.yaml`, or `.ps1` file, resolved relative to the `vmlab.json` folder (rooted paths and escapes above the project root are rejected). Cannot be combined with `winget`.
 - `postCreateCommand` (optional string): PowerShell command run inside the VM as Standard User `vmlab` right after creation or `--recreate`. It does not re-run when `vmlab up` starts an existing VM.
 
