@@ -99,7 +99,7 @@ sealed partial class PipeServer : BackgroundService
     readonly List<Worker> _idle = [];
     static volatile bool _preferPwsh = true;
 
-    [GeneratedRegex(@"^[A-Za-z0-9][A-Za-z0-9_.-]{1,39}$")] private static partial Regex NameRx();
+    [GeneratedRegex(@"^[A-Za-z0-9][A-Za-z0-9_.-]{1,39}\z")] private static partial Regex NameRx();
 
     protected override async Task ExecuteAsync(CancellationToken stop)
     {
@@ -253,9 +253,7 @@ sealed partial class PipeServer : BackgroundService
         }
 
         var name = req["name"]?.GetValue<string>();
-        if (name is not null && !NameRx().IsMatch(name)) throw new ArgumentException("VM names are 2-40 letters, digits, '.', '_' or '-'");
-        if (name is not null && name.StartsWith("vmlab-standby", StringComparison.OrdinalIgnoreCase))
-            throw new ArgumentException("VM names starting with 'vmlab-standby' are reserved for internal standby VMs");
+        if (name is not null) Config.ValidateVmName(name);
         if (name is null && verb is not ("new" or "list" or "images" or "image-add" or "image-rm" or "image-default" or "standby" or "standby-reconcile" or "refresh-access")) throw new ArgumentException("missing VM name");
         var image = req["image"]?.GetValue<string>();
         if (image is not null && !Config.ValidName(image)) throw new ArgumentException("image names are 2-40 letters, digits, '.', '_' or '-'");
@@ -1057,7 +1055,7 @@ sealed partial class PipeServer : BackgroundService
             var parts = text.Split(';');
             if (parts.Length != 2) return null;
             var vmName = parts[0].Trim();
-            if (!NameRx().IsMatch(vmName) || vmName.StartsWith("vmlab-standby", StringComparison.OrdinalIgnoreCase))
+            if (!NameRx().IsMatch(vmName) || Config.IsReservedVmName(vmName))
                 return null;
             if (!Guid.TryParse(parts[1].Trim(), out var vmId) || vmId == Guid.Empty)
                 return null;

@@ -170,8 +170,13 @@ static class Help
               --json              Print one JSON result object to stdout
 
             Reads .vmlab\vmlab.json or vmlab.json in the current folder when --file is
-            omitted. If the VM already exists, starts it (or reports it is running)
-            without re-running postCreateCommand.
+            omitted. Reuses an existing VM without re-running postCreateCommand; edits
+            to vmlab.json apply on --recreate. If postCreateCommand fails, the new VM
+            is deleted so retrying starts clean.
+
+            'winget' installs run elevated as vmlab-admin (for machine-scoped tools
+            and SDKs); install user-scoped apps in postCreateCommand (desktop user
+            vmlab).
 
             Supported vmlab.json fields:
               name, image, cpu (1-16), memoryGB (2-32), staticMemory, offline,

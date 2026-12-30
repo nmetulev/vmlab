@@ -1089,13 +1089,7 @@ static partial class Cli
         }
     }
 
-    internal static void ValidateVmName(string name)
-    {
-        if (string.IsNullOrWhiteSpace(name) || !Config.ValidName(name))
-            throw new ArgumentException("VM names are 2-40 letters, digits, '.', '_' or '-'");
-        if (name.StartsWith("vmlab-standby", StringComparison.OrdinalIgnoreCase))
-            throw new ArgumentException("VM names starting with 'vmlab-standby' are reserved for internal standby VMs");
-    }
+    internal static void ValidateVmName(string name) => Config.ValidateVmName(name);
 
     internal static JsonObject ParseNewArgs(string[] a, Func<string, ImageBuilder.ProvisionPayload>? readProvision = null)
     {

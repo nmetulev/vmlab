@@ -18,7 +18,7 @@ static partial class Up
     const string Usage = "usage: vmlab up [-f|--file <path>] [--recreate] [--json]";
     const string SupportedPropertiesList = "name, image, cpu, memoryGB, staticMemory, offline, noSecureBoot, winget, provision, postCreateCommand";
 
-    [GeneratedRegex(@"^[A-Za-z0-9][A-Za-z0-9._+-]{0,127}$")]
+    [GeneratedRegex(@"^[A-Za-z0-9][A-Za-z0-9._+-]{0,127}\z")]
     private static partial Regex WinGetIdRx();
 
     internal sealed record UpArgs(string? File, bool Recreate, bool Json);
@@ -35,6 +35,19 @@ static partial class Up
         IReadOnlyList<string> Winget,
         string? ProvisionPath,
         string? PostCreateCommand);
+
+    internal static string FormatUpCommand(string? explicitFile, bool recreate)
+    {
+        var sb = new StringBuilder("vmlab up");
+        if (!string.IsNullOrEmpty(explicitFile))
+        {
+            var formatted = explicitFile.Any(char.IsWhiteSpace) ? $"\"{explicitFile}\"" : explicitFile;
+            sb.Append(" --file ").Append(formatted);
+        }
+        if (recreate)
+            sb.Append(" --recreate");
+        return sb.ToString();
+    }
 
     internal static UpArgs ParseArgs(string[] a)
     {
@@ -61,22 +74,37 @@ static partial class Up
         return new UpArgs(file, recreate, json);
     }
 
+    static bool IsUncOrDevicePath(string path) =>
+        path.StartsWith(@"\\", StringComparison.Ordinal) || path.StartsWith("//", StringComparison.Ordinal);
+
+    static bool FileExistsOrIsLink(string path)
+    {
+        if (File.Exists(path)) return true;
+        try { return new FileInfo(path).LinkTarget is not null; }
+        catch { return false; }
+    }
+
     internal static string ResolveConfigPath(string? explicitFile, string currentDirectory)
     {
         if (explicitFile is not null)
         {
-            var full = Path.GetFullPath(explicitFile, currentDirectory);
-            if (Directory.Exists(full))
-                throw new ArgumentException($"vmlab config path must be a file, not a directory: {explicitFile}");
-            if (!File.Exists(full))
-                throw new FileNotFoundException($"vmlab config file not found: {explicitFile}");
-            return full;
+            if (IsUncOrDevicePath(explicitFile))
+                throw new ArgumentException($"--file must be a local file path (UNC and device paths are not supported): {explicitFile}");
+            var candidate = Path.GetFullPath(explicitFile, currentDirectory);
+            return ImageBuilder.ValidateLocalFile(candidate, "--file");
         }
 
-        var dotPath = Path.GetFullPath(Path.Combine(currentDirectory, ".vmlab", "vmlab.json"));
+        if (IsUncOrDevicePath(currentDirectory))
+            throw new ArgumentException($"current directory must be a local path (UNC and device paths are not supported): {currentDirectory}");
+
+        var dotDir = Path.GetFullPath(Path.Combine(currentDirectory, ".vmlab"));
+        if (Directory.Exists(dotDir) && new DirectoryInfo(dotDir).LinkTarget is not null)
+            throw new ArgumentException("'.vmlab' cannot be a symlink or junction.");
+
+        var dotPath = Path.GetFullPath(Path.Combine(dotDir, "vmlab.json"));
         var rootPath = Path.GetFullPath(Path.Combine(currentDirectory, "vmlab.json"));
-        bool hasDot = File.Exists(dotPath);
-        bool hasRoot = File.Exists(rootPath);
+        bool hasDot = FileExistsOrIsLink(dotPath);
+        bool hasRoot = FileExistsOrIsLink(rootPath);
 
         if (hasDot && hasRoot)
             throw new ArgumentException("found both '.vmlab\\vmlab.json' and 'vmlab.json' in this folder. Remove one or pass --file <path> to choose which one to use.");
@@ -89,20 +117,25 @@ static partial class Up
                 "  \"winget\": [\"Microsoft.DotNet.SDK.10\"]\n" +
                 "}");
 
-        return hasDot ? dotPath : rootPath;
+        var selected = hasDot ? dotPath : rootPath;
+        return ImageBuilder.ValidateLocalFile(selected, "vmlab config");
     }
 
-    internal static string DeriveVmName(string fullConfigPath)
+    internal static string GetProjectRoot(string fullConfigPath)
     {
         var configDir = Path.GetDirectoryName(fullConfigPath);
         if (string.IsNullOrWhiteSpace(configDir))
             throw new ArgumentException("could not determine project folder for vmlab.json. Set \"name\" explicitly in vmlab.json.");
 
         var trimmedConfigDir = configDir.TrimEnd('\\', '/');
-        var projectRoot = Path.GetFileName(trimmedConfigDir).Equals(".vmlab", StringComparison.OrdinalIgnoreCase)
-            ? Directory.GetParent(trimmedConfigDir)?.FullName ?? trimmedConfigDir
+        return Path.GetFileName(trimmedConfigDir).Equals(".vmlab", StringComparison.OrdinalIgnoreCase)
+            ? (Directory.GetParent(trimmedConfigDir)?.FullName ?? trimmedConfigDir).TrimEnd('\\', '/')
             : trimmedConfigDir;
+    }
 
+    internal static string DeriveVmName(string fullConfigPath)
+    {
+        var projectRoot = GetProjectRoot(fullConfigPath);
         var raw = Path.GetFileName(projectRoot.TrimEnd('\\', '/'));
         if (string.IsNullOrWhiteSpace(raw))
             throw new ArgumentException("could not derive a valid VM name from this folder. Set \"name\" in vmlab.json (2-40 letters, digits, '.', '_' or '-').");
@@ -131,10 +164,9 @@ static partial class Up
         if (candidate.Length > 40)
             candidate = candidate[..40].TrimEnd('-', '.', '_');
 
-        if (!Config.ValidName(candidate) || candidate.StartsWith("vmlab-standby", StringComparison.OrdinalIgnoreCase))
+        if (!Config.ValidName(candidate) || Config.IsReservedVmName(candidate))
             throw new ArgumentException($"could not derive a valid VM name from folder '{raw}'. Set \"name\" in vmlab.json (2-40 letters, digits, '.', '_' or '-').");
 
-        Cli.ValidateVmName(candidate);
         return candidate;
     }
 
@@ -172,24 +204,22 @@ static partial class Up
 
     internal static UpConfig LoadConfig(string fullConfigPath, int maxBytes = MaxConfigBytes)
     {
-        using var fs = new FileStream(fullConfigPath, FileMode.Open, FileAccess.Read, FileShare.Read);
-        if (fs.Length > maxBytes)
-            throw new ArgumentException($"vmlab.json is too large ({fs.Length / 1024} KB; max {maxBytes / 1024} KB): {fullConfigPath}");
-        using var ms = new MemoryStream((int)Math.Min(fs.Length, maxBytes));
-        var buf = new byte[16384];
-        int n;
-        while ((n = fs.Read(buf, 0, buf.Length)) > 0)
-        {
-            if (ms.Length + n > maxBytes)
-                throw new ArgumentException($"vmlab.json is too large (max {maxBytes / 1024} KB): {fullConfigPath}");
-            ms.Write(buf, 0, n);
-        }
-        var text = Encoding.UTF8.GetString(ms.ToArray());
-        return ParseConfig(text, fullConfigPath);
+        var full = ImageBuilder.ValidateLocalFile(fullConfigPath, "vmlab.json");
+        using var handle = ImageBuilder.OpenVerifiedHandle(fullConfigPath, full, "vmlab.json");
+        using var fs = new FileStream(handle, FileAccess.Read);
+        var bytes = ImageBuilder.ReadBoundedBytes(fs, fullConfigPath, "vmlab.json", maxBytes);
+        ReadOnlySpan<byte> span = bytes;
+        if (span.Length >= 3 && span[0] == 0xEF && span[1] == 0xBB && span[2] == 0xBF)
+            span = span[3..];
+        var text = Encoding.UTF8.GetString(span);
+        return ParseConfig(text, full);
     }
 
     internal static UpConfig ParseConfig(string json, string fullConfigPath)
     {
+        if (json.Length > 0 && json[0] == '\uFEFF')
+            json = json[1..];
+
         JsonDocument doc;
         try
         {
@@ -229,7 +259,7 @@ static partial class Up
                     case "name":
                         if (val.ValueKind == JsonValueKind.Null) break;
                         name = ReadRequiredString(val, "name");
-                        Cli.ValidateVmName(name);
+                        Config.ValidateVmName(name);
                         break;
 
                     case "image":
@@ -304,10 +334,17 @@ static partial class Up
             string? resolvedProvision = null;
             if (provision is not null)
             {
-                var configDir = Path.GetDirectoryName(fullConfigPath) ?? Environment.CurrentDirectory;
-                resolvedProvision = provision.StartsWith(@"\\", StringComparison.Ordinal) || provision.StartsWith("//", StringComparison.Ordinal)
-                    ? provision
-                    : Path.GetFullPath(provision, configDir);
+                if (IsUncOrDevicePath(provision))
+                    throw new ArgumentException("'provision' in vmlab.json must be a relative path inside the project folder (UNC and device paths are not allowed).");
+                if (Path.IsPathRooted(provision) || (provision.Length >= 2 && provision[1] == ':'))
+                    throw new ArgumentException("'provision' in vmlab.json must be a relative path inside the project folder (rooted paths are not allowed).");
+
+                var configDir = Path.GetFullPath(Path.GetDirectoryName(fullConfigPath) ?? Environment.CurrentDirectory);
+                var projectRoot = Path.GetFullPath(GetProjectRoot(fullConfigPath));
+                var rootPrefix = projectRoot.EndsWith('\\') ? projectRoot : projectRoot + "\\";
+                resolvedProvision = Path.GetFullPath(provision, configDir);
+                if (!resolvedProvision.StartsWith(rootPrefix, StringComparison.OrdinalIgnoreCase))
+                    throw new ArgumentException($"'provision' path '{OutputSanitizer.SanitizeSingleLine(provision)}' must stay inside the project folder ({projectRoot}).");
             }
 
             var resolvedName = name ?? DeriveVmName(fullConfigPath);
@@ -371,7 +408,7 @@ static partial class Up
 
         if (config.ProvisionPath is not null)
         {
-            ImageBuilder.AttachProvision(req, config.ProvisionPath, readProvision);
+            ImageBuilder.AttachProvision(req, config.ProvisionPath, readProvision, flag: "'provision'");
         }
         else if (config.Winget.Count > 0)
         {
@@ -385,6 +422,76 @@ static partial class Up
         }
 
         return req;
+    }
+
+    internal static List<string> DetectConfigDrift(UpConfig config, JsonObject existing, string vmName)
+    {
+        var warnings = new List<string>();
+        if (config.Image is not null
+            && existing["image"]?.GetValue<string>() is { Length: > 0 } existingImg
+            && !existingImg.Equals(config.Image, StringComparison.OrdinalIgnoreCase))
+        {
+            warnings.Add($"existing VM '{vmName}' uses image '{OutputSanitizer.SanitizeSingleLine(existingImg)}' (vmlab.json requests '{config.Image}').");
+        }
+        if (config.Cpu is { } cfgCpu
+            && existing["cpu"] is JsonValue cpuVal && cpuVal.TryGetValue<int>(out var existingCpu)
+            && existingCpu != cfgCpu)
+        {
+            warnings.Add($"existing VM '{vmName}' has {existingCpu} CPU(s) (vmlab.json requests {cfgCpu}).");
+        }
+        if (config.MemoryGB is { } cfgMem
+            && existing["memGB"] is JsonValue memVal && memVal.TryGetValue<int>(out var existingMem)
+            && existingMem != cfgMem)
+        {
+            warnings.Add($"existing VM '{vmName}' has {existingMem} GB memory (vmlab.json requests {cfgMem} GB).");
+        }
+        if (config.StaticMemory
+            && existing["dynamicMemory"] is JsonValue dynVal && dynVal.TryGetValue<bool>(out var isDynamic)
+            && isDynamic)
+        {
+            warnings.Add($"existing VM '{vmName}' uses dynamic memory (vmlab.json requests staticMemory: true).");
+        }
+        return warnings;
+    }
+
+    internal static void ValidateTargetImageExists(JsonObject imagesRes, string? requestedImage, bool? isArm64 = null)
+    {
+        bool arm64 = isArm64 ?? Help.IsArm64();
+        var images = imagesRes["images"]?.AsArray() ?? [];
+        if (images.Count == 0)
+            throw new InvalidOperationException(Errors.NoBaseImages(arm64));
+
+        JsonObject? target = null;
+        if (requestedImage is not null)
+        {
+            target = images
+                .Select(i => i?.AsObject())
+                .FirstOrDefault(i => i is not null && string.Equals(i["name"]?.GetValue<string>(), requestedImage, StringComparison.OrdinalIgnoreCase));
+        }
+        else
+        {
+            target = images
+                .Select(i => i?.AsObject())
+                .FirstOrDefault(i => i is not null && i["default"]?.GetValue<bool>() == true)
+                ?? images
+                    .Select(i => i?.AsObject())
+                    .FirstOrDefault(i => i is not null && string.Equals(i["name"]?.GetValue<string>(), Config.DefaultName, StringComparison.OrdinalIgnoreCase));
+        }
+
+        if (target is null)
+        {
+            var available = images
+                .Select(i => i?["name"]?.GetValue<string>())
+                .Where(n => !string.IsNullOrWhiteSpace(n))
+                .Select(n => n!);
+            throw new InvalidOperationException(Errors.UnknownImage(requestedImage ?? Config.DefaultName, available, arm64));
+        }
+
+        if (target["exists"]?.GetValue<bool>() == false)
+        {
+            var targetName = target["name"]?.GetValue<string>() ?? requestedImage ?? Config.DefaultName;
+            throw new InvalidOperationException($"base image '{targetName}' is missing its disk file. Rebuild it before running --recreate.");
+        }
     }
 
     internal static async Task<int> Run(
@@ -404,6 +511,8 @@ static partial class Up
         var errWriter = stderr ?? Console.Error;
         var invoke = call ?? ((req, timeoutSec, progress) => Client.Call(req, timeoutSec, progress));
         Action<string>? progress = args.Json ? null : m => OutputSanitizer.WriteLineSafe(errWriter, m + "...");
+        var upCmd = FormatUpCommand(args.File, recreate: false);
+        var recreateCmd = FormatUpCommand(args.File, recreate: true);
 
         var listRes = Client.Check(await invoke(new JsonObject { ["verb"] = "list" }, Client.DefaultTimeoutSec, null));
         var vms = listRes["vms"]?.AsArray() ?? [];
@@ -415,24 +524,42 @@ static partial class Up
         {
             var vmName = existing["name"]?.GetValue<string>() ?? config.Name;
             var state = existing["state"]?.GetValue<string>() ?? "";
-            if (state.Equals("Running", StringComparison.OrdinalIgnoreCase))
+            bool isRunning = state.Equals("Running", StringComparison.OrdinalIgnoreCase);
+            bool isStoppedOrSaved = state.Equals("Off", StringComparison.OrdinalIgnoreCase) || state.Equals("Saved", StringComparison.OrdinalIgnoreCase);
+            if (!isRunning && !isStoppedOrSaved)
+                throw new InvalidOperationException($"VM '{vmName}' is in state '{OutputSanitizer.SanitizeSingleLine(state)}'. Wait for it to finish, or run '{recreateCmd}' to rebuild it.");
+
+            if (config.Offline)
             {
-                if (args.Json)
-                    outWriter.WriteLine(BuildResultJson(vmName, "running", config, existing).ToJsonString());
-                else
-                    OutputSanitizer.WriteLineSafe(outWriter, $"{vmName} is already running (use 'vmlab up --recreate' to rebuild it)");
-                return 0;
+                var netRes = Client.Check(await invoke(new JsonObject { ["verb"] = "net", ["name"] = vmName }, Client.DefaultTimeoutSec, null));
+                if (string.Equals(netRes["state"]?.GetValue<string>(), "on", StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidOperationException($"VM '{vmName}' has network access enabled, but vmlab.json sets \"offline\": true. Run '{recreateCmd}' to rebuild it offline, or disconnect it with 'vmlab net {vmName} off'.");
             }
-            if (state.Equals("Off", StringComparison.OrdinalIgnoreCase) || state.Equals("Saved", StringComparison.OrdinalIgnoreCase))
-            {
+
+            var warnings = DetectConfigDrift(config, existing, vmName);
+
+            if (isStoppedOrSaved)
                 Client.Check(await invoke(new JsonObject { ["verb"] = "start", ["name"] = vmName }, Client.DefaultTimeoutSec, progress));
-                if (args.Json)
-                    outWriter.WriteLine(BuildResultJson(vmName, "started", config, existing).ToJsonString());
-                else
-                    OutputSanitizer.WriteLineSafe(outWriter, $"{vmName} is ready (started existing VM)");
-                return 0;
+
+            var reuseAction = isRunning ? "running" : "started";
+            if (args.Json)
+            {
+                var resJson = BuildResultJson(vmName, reuseAction, config, existing, ok: true);
+                if (warnings.Count > 0)
+                    resJson["warnings"] = new JsonArray(warnings.Select(w => (JsonNode)w).ToArray());
+                outWriter.WriteLine(resJson.ToJsonString());
             }
-            throw new InvalidOperationException($"VM '{vmName}' is in state '{OutputSanitizer.SanitizeSingleLine(state)}'. Wait for it to finish, or run 'vmlab up --recreate' to rebuild it.");
+            else
+            {
+                foreach (var w in warnings)
+                    OutputSanitizer.WriteLineSafe(errWriter, $"vmlab: warning: {w} Run '{recreateCmd}' to apply vmlab.json changes.");
+                OutputSanitizer.WriteLineSafe(
+                    outWriter,
+                    isRunning
+                        ? $"{vmName} is already running (use '{recreateCmd}' to rebuild it)"
+                        : $"{vmName} is ready (started existing VM; use '{recreateCmd}' to apply vmlab.json changes)");
+            }
+            return 0;
         }
 
         // Build and validate the 'new' request (including reading any local provision file) before removing an existing VM.
@@ -441,6 +568,10 @@ static partial class Up
 
         if (existing is not null)
         {
+            // Verify the target (or default) image exists on disk before deleting the working VM.
+            var imagesRes = Client.Check(await invoke(new JsonObject { ["verb"] = "images" }, Client.DefaultTimeoutSec, null));
+            ValidateTargetImageExists(imagesRes, config.Image);
+
             var existingName = existing["name"]?.GetValue<string>() ?? config.Name;
             if (!args.Json)
                 OutputSanitizer.WriteLineSafe(errWriter, $"Removing existing VM {existingName}...");
@@ -450,16 +581,34 @@ static partial class Up
         bool hasProvision = newReq["provisionName"] is not null;
         int newTimeout = hasProvision ? Client.ProvisionNewTimeoutSec : Client.DefaultTimeoutSec;
         var newRes = await invoke(newReq, newTimeout, progress);
-        if (!args.Json)
+        if (newRes["ok"]?.GetValue<bool>() != true)
+        {
+            if (args.Json)
+            {
+                var errObj = new JsonObject
+                {
+                    ["ok"] = false,
+                    ["name"] = config.Name,
+                    ["action"] = action,
+                    ["image"] = config.Image ?? Config.DefaultName,
+                    ["config"] = config.ConfigPath,
+                    ["error"] = newRes["error"]?.GetValue<string>() ?? "request failed",
+                };
+                if (newRes["provisionOutput"]?.GetValue<string>() is { Length: > 0 } provOut)
+                    errObj["provisionOutput"] = provOut;
+                outWriter.WriteLine(errObj.ToJsonString());
+                return 1;
+            }
             Cli.WriteProvisionFailureOutput(newRes, errWriter);
-        Client.Check(newRes);
+            Client.Check(newRes);
+        }
 
         var createdName = newRes["name"]?.GetValue<string>() ?? config.Name;
 
         if (config.PostCreateCommand is null)
         {
             if (args.Json)
-                outWriter.WriteLine(BuildResultJson(createdName, action, config, newRes).ToJsonString());
+                outWriter.WriteLine(BuildResultJson(createdName, action, config, newRes, ok: true).ToJsonString());
             else
                 OutputSanitizer.WriteLineSafe(outWriter, Cli.NewReadyMessage(newRes));
             return 0;
@@ -471,6 +620,21 @@ static partial class Up
         var sw = Stopwatch.StartNew();
         JsonObject? execRes = null;
         string? execError = null;
+        ConsoleCancelEventHandler? cancelHandler = null;
+        if (args.Json && stdout is null)
+        {
+            cancelHandler = (_, _) =>
+            {
+                var cancelled = BuildResultJson(createdName, action, config, newRes, ok: false);
+                cancelled["postCreateExit"] = null;
+                cancelled["postCreateOutput"] = "";
+                cancelled["postCreateError"] = "cancelled";
+                outWriter.WriteLine(cancelled.ToJsonString());
+                outWriter.Flush();
+                Environment.Exit(130);
+            };
+            Console.CancelKeyPress += cancelHandler;
+        }
         try
         {
             var execReq = new JsonObject
@@ -487,6 +651,11 @@ static partial class Up
         {
             execError = e.Message;
         }
+        finally
+        {
+            if (cancelHandler is not null)
+                Console.CancelKeyPress -= cancelHandler;
+        }
 
         var outcome = Outcome.From(createdName, execRes, execError, PostCreateTimeoutSec, sw.Elapsed.TotalSeconds);
         int exitCode = Outcome.ExitCode(outcome);
@@ -495,39 +664,78 @@ static partial class Up
         var postStderr = outcome["stderr"]?.GetValue<string>() ?? "";
         var combinedOutput = CombineOutput(postStdout, postStderr);
 
+        if (outcomeKind == "ok")
+        {
+            if (args.Json)
+            {
+                var okResult = BuildResultJson(createdName, action, config, newRes, ok: true);
+                okResult["postCreateExit"] = outcome["exit"]?.DeepClone();
+                okResult["postCreateOutput"] = combinedOutput;
+                outWriter.WriteLine(okResult.ToJsonString());
+            }
+            else
+            {
+                WriteWithTrailingNewline(outWriter, postStdout);
+                WriteWithTrailingNewline(errWriter, postStderr);
+                OutputSanitizer.WriteLineSafe(outWriter, Cli.NewReadyMessage(newRes));
+            }
+            return 0;
+        }
+
+        // Atomic cleanup on postCreateCommand failure (matching 'vmlab new --provision') so a retry never
+        // silently succeeds against a half-initialized VM.
+        string? cleanupError = null;
+        try
+        {
+            var rmRes = await invoke(new JsonObject { ["verb"] = "rm", ["name"] = createdName }, Client.DefaultTimeoutSec, null);
+            if (rmRes["ok"]?.GetValue<bool>() != true)
+                cleanupError = rmRes["error"]?.GetValue<string>() ?? "failed to remove VM";
+        }
+        catch (Exception e)
+        {
+            cleanupError = e.Message;
+        }
+
         if (args.Json)
         {
-            var result = BuildResultJson(createdName, action, config, newRes);
-            result["postCreateExit"] = outcome["exit"]?.DeepClone();
-            result["postCreateOutput"] = combinedOutput;
+            var failResult = BuildResultJson(createdName, action, config, newRes, ok: false);
+            failResult["postCreateExit"] = outcome["exit"]?.DeepClone();
+            failResult["postCreateOutput"] = combinedOutput;
+            failResult["removed"] = cleanupError is null;
             if (outcome["error"]?.GetValue<string>() is { Length: > 0 } err)
-                result["postCreateError"] = err;
-            outWriter.WriteLine(result.ToJsonString());
+                failResult["postCreateError"] = err;
+            if (cleanupError is not null)
+                failResult["cleanupError"] = cleanupError;
+            outWriter.WriteLine(failResult.ToJsonString());
             return exitCode;
         }
 
         WriteWithTrailingNewline(outWriter, postStdout);
         WriteWithTrailingNewline(errWriter, postStderr);
 
-        if (outcomeKind == "ok")
-        {
-            OutputSanitizer.WriteLineSafe(outWriter, Cli.NewReadyMessage(newRes));
-            return 0;
-        }
-
         var detail = outcomeKind == "script_failed"
             ? $"postCreateCommand failed with exit code {exitCode}"
             : $"postCreateCommand failed ({OutputSanitizer.SanitizeSingleLine(outcome["error"]?.GetValue<string>() ?? outcomeKind)})";
-        OutputSanitizer.WriteLineSafe(
-            errWriter,
-            $"vmlab: {detail}. VM '{createdName}' was created; inspect it with 'vmlab exec {createdName} -- <command>' or rebuild it with 'vmlab up --recreate'.");
+        if (cleanupError is null)
+        {
+            OutputSanitizer.WriteLineSafe(
+                errWriter,
+                $"vmlab: {detail}. Removed half-initialized VM '{createdName}'. Fix postCreateCommand and run '{upCmd}' again.");
+        }
+        else
+        {
+            OutputSanitizer.WriteLineSafe(
+                errWriter,
+                $"vmlab: {detail}. Could not remove VM '{createdName}' ({OutputSanitizer.SanitizeSingleLine(cleanupError)}); delete it with 'vmlab rm {createdName}' or rebuild with '{recreateCmd}'.");
+        }
         return exitCode;
     }
 
-    static JsonObject BuildResultJson(string name, string action, UpConfig config, JsonObject vmInfo)
+    static JsonObject BuildResultJson(string name, string action, UpConfig config, JsonObject vmInfo, bool ok)
     {
         var obj = new JsonObject
         {
+            ["ok"] = ok,
             ["name"] = name,
             ["action"] = action,
             ["image"] = vmInfo["image"]?.GetValue<string>() ?? config.Image ?? Config.DefaultName,

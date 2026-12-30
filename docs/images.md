@@ -107,13 +107,14 @@ Supported `vmlab.json` fields (unknown properties are rejected to catch typos):
 - `staticMemory` (optional boolean): pin full RAM up front instead of Dynamic Memory.
 - `offline` (optional boolean): disable all network access (cannot be combined with `winget`).
 - `noSecureBoot` (optional boolean): disable UEFI Secure Boot.
-- `winget` (optional string array): WinGet package IDs. `vmlab` generates an in-memory WinGet DSC `.dsc.yaml` configuration and applies it elevated as `vmlab-admin` during VM creation.
-- `provision` (optional string): path to a `.dsc.yaml`, `.winget`, `.yaml`, or `.ps1` file, resolved relative to the `vmlab.json` folder. Cannot be combined with `winget`.
+- `winget` (optional string array): WinGet package IDs. `vmlab` generates an in-memory WinGet DSC `.dsc.yaml` configuration and runs it elevated as `vmlab-admin` during VM creation. Use `winget` for machine-scoped packages (such as SDKs, runtimes, and build tools). For user-scoped packages that install into `%LOCALAPPDATA%`, install them in `postCreateCommand` so they are installed under the desktop user `vmlab`.
+- `provision` (optional string): relative path inside the project folder to a `.dsc.yaml`, `.winget`, `.yaml`, or `.ps1` file, resolved relative to the `vmlab.json` folder (rooted paths and escapes above the project root are rejected). Cannot be combined with `winget`.
 - `postCreateCommand` (optional string): PowerShell command run inside the VM as Standard User `vmlab` right after creation or `--recreate`. It does not re-run when `vmlab up` starts an existing VM.
 
 Notes:
-- When `--file` is omitted, `vmlab up` checks `.vmlab\vmlab.json` and `vmlab.json` in the current folder. If both exist, pass `--file <path>` to choose one.
-- If `postCreateCommand` exits non-zero, `vmlab up` returns that exit code and keeps the created VM so you can inspect it with `vmlab exec` or rebuild it with `vmlab up --recreate`.
+- When `--file` is omitted, `vmlab up` checks `.vmlab\vmlab.json` and `vmlab.json` in the current folder (local disk files only; symlinks, junctions, and UNC paths are rejected). If both exist, pass `--file <path>` to choose one.
+- Edits to `vmlab.json` (such as `image`, `cpu`, `memoryGB`, or `staticMemory`) only apply when you recreate the VM with `vmlab up --recreate`. When reusing an existing VM, `vmlab up` warns on drift and fails if `vmlab.json` sets `"offline": true` while the existing VM still has network access enabled.
+- If `postCreateCommand` fails, `vmlab up` prints its output, deletes the half-initialized VM (matching `vmlab new --provision`), and returns the command's non-zero exit code so retrying `vmlab up` starts clean.
 
 ### Switch default or remove an image
 
