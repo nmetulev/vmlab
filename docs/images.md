@@ -75,6 +75,46 @@ vmlab new --image dev-box
 - `vmlab reset` returns the VM to its base image, not the provisioned state. Use `vmlab stop` and `vmlab image save` to keep provisioned changes across new VMs and resets.
 - Default `vmlab new --provision` requests still claim a standby VM when available and run provisioning after wake.
 
+### Project environments with `vmlab up` (`vmlab.json`)
+
+Check in a `.vmlab/vmlab.json` (or root `vmlab.json`) file so teammates can clone a repository and bring up a consistent Windows VM with one command:
+```json
+{
+  "name": "web-dev",
+  "image": "default",
+  "cpu": 4,
+  "memoryGB": 8,
+  "winget": [
+    "Microsoft.DotNet.SDK.10",
+    "OpenJS.NodeJS.LTS"
+  ],
+  "postCreateCommand": "dotnet --info"
+}
+```
+```powershell
+vmlab up                             # create the VM, install WinGet packages, run postCreateCommand
+vmlab up                             # idempotent: starts an off/sleeping VM or reports it is running
+vmlab up --recreate                  # delete the existing VM and rebuild it from vmlab.json
+vmlab up --file .\ci\vmlab.json      # use a specific config file
+vmlab up --json                      # print one JSON result object to stdout
+```
+
+Supported `vmlab.json` fields (unknown properties are rejected to catch typos):
+- `name` (optional string): VM name (2 to 40 letters, digits, `.`, `_`, or `-`). If omitted, `vmlab` derives a sanitized name from the project folder.
+- `image` (optional string): base image name. Omit or set `"default"` to use the default image.
+- `cpu` (optional integer, `1` to `16`): virtual CPUs.
+- `memoryGB` (optional integer, `2` to `32`): maximum RAM in GB.
+- `staticMemory` (optional boolean): pin full RAM up front instead of Dynamic Memory.
+- `offline` (optional boolean): disable all network access (cannot be combined with `winget`).
+- `noSecureBoot` (optional boolean): disable UEFI Secure Boot.
+- `winget` (optional string array): WinGet package IDs. `vmlab` generates an in-memory WinGet DSC `.dsc.yaml` configuration and applies it elevated as `vmlab-admin` during VM creation.
+- `provision` (optional string): path to a `.dsc.yaml`, `.winget`, `.yaml`, or `.ps1` file, resolved relative to the `vmlab.json` folder. Cannot be combined with `winget`.
+- `postCreateCommand` (optional string): PowerShell command run inside the VM as Standard User `vmlab` right after creation or `--recreate`. It does not re-run when `vmlab up` starts an existing VM.
+
+Notes:
+- When `--file` is omitted, `vmlab up` checks `.vmlab\vmlab.json` and `vmlab.json` in the current folder. If both exist, pass `--file <path>` to choose one.
+- If `postCreateCommand` exits non-zero, `vmlab up` returns that exit code and keeps the created VM so you can inspect it with `vmlab exec` or rebuild it with `vmlab up --recreate`.
+
 ### Switch default or remove an image
 
 ```powershell

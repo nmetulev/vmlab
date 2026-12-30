@@ -44,6 +44,7 @@ Requires Windows 10 or 11 Pro, Enterprise, or Education (x64 or Arm64) with Hype
 | Command | What it does |
 |---|---|
 | `vmlab new [name]` | Create a fresh VM (`--image`, `--cpu`, `--memory`, `--static-memory`, `--offline`, `--no-secure-boot`, `--provision`) |
+| `vmlab up` | Create or start a project VM from `.vmlab\vmlab.json` or `vmlab.json` (`--file`, `--recreate`, `--json`) |
 | `vmlab exec <vm> -- '<cmd>'` | Run PowerShell on the VM desktop (`--admin`, `--file`, `--timeout`, `--json`) |
 | `vmlab cp <src> <dst>` | Copy files or folders between this PC and `<vm>:<path>` (`--json`) |
 | `vmlab ui <vm> <cmd> ...` | Drive app UI (`inspect`, `click`, `set-value`, `invoke`, `wait-for`, `send-keys`) |

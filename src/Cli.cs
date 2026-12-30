@@ -33,6 +33,8 @@ static partial class Cli
                     Console.WriteLine(r["name"]);
                     return 0;
                 }
+            case "up":
+                return await Up.Run(a);
             case "stop":
                 {
                     var vm = ParseSingleVmArgs(a, "usage: vmlab stop <vm>");
@@ -1085,6 +1087,14 @@ static partial class Cli
         {
             OutputSanitizer.WriteLineSafe(stderr, provOut);
         }
+    }
+
+    internal static void ValidateVmName(string name)
+    {
+        if (string.IsNullOrWhiteSpace(name) || !Config.ValidName(name))
+            throw new ArgumentException("VM names are 2-40 letters, digits, '.', '_' or '-'");
+        if (name.StartsWith("vmlab-standby", StringComparison.OrdinalIgnoreCase))
+            throw new ArgumentException("VM names starting with 'vmlab-standby' are reserved for internal standby VMs");
     }
 
     internal static JsonObject ParseNewArgs(string[] a, Func<string, ImageBuilder.ProvisionPayload>? readProvision = null)

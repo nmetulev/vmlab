@@ -107,6 +107,7 @@ Supported file extensions: `.ps1`, `.dsc.yaml`, `.winget`, and `.yaml` (must be 
 - Because `vmlab-admin` has a separate user profile from the interactive Standard User `vmlab`, use `--provision` for machine-wide changes (`HKLM`, machine-scope installs). For per-user `vmlab` desktop settings or per-user MSIX apps, customize a VM with `vmlab exec` and save it with `vmlab image save` (see [Images & VM lifecycle](images.md#save-a-prepared-vm-as-an-image)).
 - If the script or `winget configure` exits non-zero, or if `winget.exe` is not installed on that Windows image (such as Windows LTSC), the build aborts, deletes the build VM and temporary disk, and leaves existing images untouched.
 - To apply a `.dsc.yaml`, `.winget`, `.yaml`, or `.ps1` file to an individual VM without rebuilding a base image, pass `--provision <file>` to `vmlab new` (see [Provision a new VM](images.md#provision-a-new-vm---provision)). Because `vmlab new --provision` modifies only your own throwaway VM, it requires no host administrator rights.
+- For shared repository setups with WinGet package lists and a `postCreateCommand`, check in `.vmlab/vmlab.json` and run `vmlab up` (see [Project environments with `vmlab up`](images.md#project-environments-with-vmlab-up-vmlabjson)).
 
 ## Multi-user PCs (`VMLAB_USER`)
 
