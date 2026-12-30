@@ -466,7 +466,8 @@ public class OpenEnhancedTests
                 if ($p1 -cnotmatch '[A-Z]' -or $p1 -cnotmatch '[a-z]' -or $p1 -cnotmatch '[2-9]') { throw "missing complexity class: $p1" }
                 if ($p1 -ceq $p2) { throw "duplicate passwords generated" }
 
-                # 2) Use REAL Admin-User against mocked Image-Of and $imageInfo (C1 regression guard)
+                # 2) Use REAL Admin-User and execute the REAL guest ScriptBlock on modern, legacy, and error runs (C1, H2, H3, H4, M4, M6)
+                Add-Type -TypeDefinition 'public static class VmlabLsa { public static int Calls = 0; public static string LastPw = ""; public static void SetDefaultPassword(string p) { Calls++; LastPw = p; } }'
                 $sessions = @{}; $vmSessionMeta = @{}; $vssds = @{}; $uiDeployed = @{}; $gsiEnabled = @{}; $helperReady = @{}; $noWinRe = @{}; $vmGens = @{}
                 $vmGuid = [guid]'12345678-1234-1234-1234-123456789abc'
                 $script:vmObj = [pscustomobject]@{ Id = $vmGuid; Name = 'vm1'; Notes = 'vmlab;S-1-5-21-1'; State = 'Running'; Uptime = [TimeSpan]::FromMinutes(2) }
@@ -474,7 +475,7 @@ public class OpenEnhancedTests
                 $script:setHostCalled = $false
                 $script:vmImageName = 'modern-img'
                 $script:lastGuestArgs = $null
-                $script:runGuestBlock = $false
+                $script:events = @()
                 $script:mockServices = @{}
 
                 function Read-Images {
@@ -492,7 +493,24 @@ public class OpenEnhancedTests
                 function Invoke-Vm {
                   param([scriptblock]$ScriptBlock, [object[]]$ArgumentList, [switch]$AllowRetry)
                   $script:lastGuestArgs = $ArgumentList
-                  if ($script:runGuestBlock) { & $ScriptBlock @ArgumentList }
+                  & $ScriptBlock @ArgumentList
+                }
+                function Test-Path { param([string]$LiteralPath) return $true }
+                function Get-ItemProperty {
+                  [CmdletBinding()]
+                  param([string]$LiteralPath)
+                  if ($LiteralPath -like '*Policies*') { return [pscustomobject]@{ fDisableCam = 1; fDisableAudioCapture = 1 } }
+                  return [pscustomobject]@{}
+                }
+                function Set-ItemProperty {
+                  param([string]$LiteralPath, [string]$Name, [string]$Type, $Value)
+                  $tag = if ($LiteralPath -like '*Policies*') { 'pol' } else { 'reg' }
+                  $script:events += "${tag}:${Name}=${Value}"
+                }
+                function Remove-ItemProperty {
+                  [CmdletBinding()]
+                  param([string]$LiteralPath, [string]$Name)
+                  $script:events += "rmReg:${Name}"
                 }
                 function Get-Service {
                   [CmdletBinding()]
@@ -500,22 +518,43 @@ public class OpenEnhancedTests
                   if ($script:mockServices.ContainsKey($Name)) { return $script:mockServices[$Name] }
                   return $null
                 }
+                function Set-Service { [CmdletBinding()] param([string]$Name, [string]$StartupType) $script:events += "setSvc:${Name}:${StartupType}" }
+                function Start-Service { [CmdletBinding()] param([string]$Name) $script:events += "startSvc:${Name}" }
+                function Get-LocalUser { [CmdletBinding()] param([string]$Name) [pscustomobject]@{ Name = $Name; SID = [pscustomobject]@{ Value = 'S-1-5-21-1-1000' } } }
+                function Add-LocalGroupMember {
+                  [CmdletBinding()]
+                  param([System.Security.Principal.SecurityIdentifier]$SID, [string]$Member)
+                  $script:events += "addRdu:$($SID.Value):$Member"
+                }
+                function Set-LocalUser { [CmdletBinding()] param([string]$Name, [securestring]$Password) $script:events += "setUser:${Name}" }
 
                 # Host ESM disabled fails fast without calling Set-VMHost (H2)
                 Invoke-Request -Verb 'console' -Name 'vm1' -Enhanced 'true' -Owner 'S-1-5-21-1' -Admin 'false' -Result '{{Esc(rHostOff)}}'
 
-                # Enable host ESM; modern two-account image generates per-VM password (C1)
+                # Enable host ESM; modern two-account image runs full guest ScriptBlock: registry BEFORE Start-Service, RDU, Set-LocalUser, VmlabLsa (C1, H3, H4, M2)
                 $script:hostEnhanced = $true
                 $script:vmImageName = 'modern-img'
+                $script:events = @()
+                $script:mockServices = @{
+                  TermService          = [pscustomobject]@{ Name = 'TermService'; StartType = 'Disabled'; Status = 'Stopped' }
+                  vmicrdv              = [pscustomobject]@{ Name = 'vmicrdv'; StartType = 'Disabled'; Status = 'Stopped' }
+                  AudioEndpointBuilder = [pscustomobject]@{ Name = 'AudioEndpointBuilder'; StartType = 'Automatic'; Status = 'Running' }
+                  Audiosrv             = [pscustomobject]@{ Name = 'Audiosrv'; StartType = 'Automatic'; Status = 'Running' }
+                }
                 Invoke-Request -Verb 'console' -Name 'vm1' -Enhanced 'true' -Owner 'S-1-5-21-1' -Admin 'false' -Result '{{Esc(rModern)}}'
                 $modernPwLen = if ($script:lastGuestArgs[0]) { $script:lastGuestArgs[0].Length } else { 0 }
                 $modernLegacy = $script:lastGuestArgs[1]
+                $modernEv = $script:events -join ','
+                $lsaCallsAfterModern = [VmlabLsa]::Calls
 
-                # Legacy single-account image skips password generation (C1)
+                # Legacy single-account image runs full guest ScriptBlock: applies registry & RDU, skips Set-LocalUser and VmlabLsa (C1)
                 $script:vmImageName = 'legacy-img'
+                $script:events = @()
                 Invoke-Request -Verb 'console' -Name 'vm1' -Enhanced 'true' -Owner 'S-1-5-21-1' -Admin 'false' -Result '{{Esc(rLegacy)}}'
                 $legacyPwNull = ($null -eq $script:lastGuestArgs[0])
                 $legacyFlag = $script:lastGuestArgs[1]
+                $legacyEv = $script:events -join ','
+                $lsaCallsAfterLegacy = [VmlabLsa]::Calls
 
                 # Unknown VM image fails cleanly (C1)
                 $script:vmImageName = $null
@@ -523,18 +562,23 @@ public class OpenEnhancedTests
 
                 # Missing TermService inside the real guest ScriptBlock fails cleanly
                 $script:vmImageName = 'modern-img'
-                $script:runGuestBlock = $true
                 $script:mockServices = @{}
                 Invoke-Request -Verb 'console' -Name 'vm1' -Enhanced 'true' -Owner 'S-1-5-21-1' -Admin 'false' -Result '{{Esc(rMissingTs)}}'
 
-                "setHost=$($script:setHostCalled);modernPwLen=$modernPwLen;modernLegacy=$modernLegacy;legacyPwNull=$legacyPwNull;legacyFlag=$legacyFlag"
+                "setHost=$($script:setHostCalled)|modernPwLen=$modernPwLen|modernLegacy=$modernLegacy|lsa1=$lsaCallsAfterModern|legacyPwNull=$legacyPwNull|legacyFlag=$legacyFlag|lsa2=$lsaCallsAfterLegacy|modernEv=$modernEv|legacyEv=$legacyEv"
                 """;
 
             var output = Ps.Run(
                 "vmlab-core.ps1",
                 ["Clear-VmCache", "Assert-VmRunning", "Test-UserVmlabVm", "Test-Owner", "Admin-User", "Done", "Progress", "New-VmlabSessionPassword", "Invoke-Request"],
                 call);
-            Assert.Equal("setHost=False;modernPwLen=19;modernLegacy=False;legacyPwNull=True;legacyFlag=True", output);
+            Assert.Contains("setHost=False|modernPwLen=19|modernLegacy=False|lsa1=1|legacyPwNull=True|legacyFlag=True|lsa2=1|", output);
+            Assert.Contains(
+                "|modernEv=reg:fDenyTSConnections=1,reg:fDisableCam=0,reg:fDisableAudioCapture=0,pol:fDisableCam=0,pol:fDisableAudioCapture=0,setSvc:TermService:Manual,startSvc:TermService,setSvc:vmicrdv:Manual,startSvc:vmicrdv,addRdu:S-1-5-32-555:S-1-5-21-1-1000,setUser:vmlab,rmReg:DefaultPassword|",
+                output);
+            Assert.EndsWith(
+                "|legacyEv=reg:fDenyTSConnections=1,reg:fDisableCam=0,reg:fDisableAudioCapture=0,pol:fDisableCam=0,pol:fDisableAudioCapture=0,setSvc:TermService:Manual,startSvc:TermService,setSvc:vmicrdv:Manual,startSvc:vmicrdv,addRdu:S-1-5-32-555:S-1-5-21-1-1000",
+                output);
 
             var jHostOff = JsonNode.Parse(File.ReadAllText(rHostOff))!.AsObject();
             Assert.False(jHostOff["ok"]!.GetValue<bool>());
@@ -576,6 +620,7 @@ public class OpenEnhancedTests
             var rBasicFalse = Path.Combine(dir, "basic-false.json");
             var rBasicOmitted = Path.Combine(dir, "basic-omitted.json");
             var rRecoverFail = Path.Combine(dir, "recover-fail.json");
+            var rRecoverTimeout = Path.Combine(dir, "recover-timeout.json");
 
             var call = $$"""
                 # Pre-define controlled VmlabWts stub so the real Basic Session guest ScriptBlock runs end-to-end.
@@ -592,7 +637,7 @@ public class OpenEnhancedTests
                 function Get-VM { param([string]$Name, $ErrorAction) if (-not $Name -or $Name -eq 'vm1') { $script:vmObj } }
                 function Get-VMHost { $script:hostTouched = $true; throw 'Get-VMHost must not be called in Basic mode' }
                 function Set-VMHost { $script:hostTouched = $true; throw 'Set-VMHost must not be called in Basic mode' }
-                function Invoke-Vm { param([scriptblock]$ScriptBlock, [object[]]$ArgumentList, [switch]$AllowRetry) & $ScriptBlock }
+                function Invoke-Vm { param([scriptblock]$ScriptBlock, [object[]]$ArgumentList, [switch]$AllowRetry) & $ScriptBlock @ArgumentList }
 
                 function Test-Path { param([string]$LiteralPath) return ($LiteralPath -eq 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server') }
                 function Set-ItemProperty {
@@ -669,7 +714,13 @@ public class OpenEnhancedTests
                 Invoke-Request -Verb 'console' -Name 'vm1' -Owner 'S-1-5-21-1' -Admin 'false' -Result '{{Esc(rRecoverFail)}}'
                 $ev3 = $script:events -join ','
 
-                "hostTouched=$($script:hostTouched)|uid1=$uid1|ev1=$ev1|find2=$findCalls2|ev2=$ev2|ev3=$ev3"
+                # 4) Recovery timeout interpolates the real VM name (L4), unregisters task, and does NOT disable TermService (H5).
+                [VmlabWts]::FakeUserSid = 1; [VmlabWts]::FakeConsoleSid = 2
+                $script:events = @(); $script:simulateStartResult = 'noop'
+                Invoke-Request -Verb 'console' -Name 'vm1' -Owner 'S-1-5-21-1' -Admin 'false' -Result '{{Esc(rRecoverTimeout)}}'
+                $ev4 = $script:events -join ','
+
+                "hostTouched=$($script:hostTouched)|uid1=$uid1|ev1=$ev1|find2=$findCalls2|ev2=$ev2|ev3=$ev3|ev4=$ev4"
                 """;
 
             var output = Ps.Run(
@@ -682,8 +733,8 @@ public class OpenEnhancedTests
             Assert.Contains("|ev1=reg:fDenyTSConnections=1,regTask:vmlab-tscon-recover:1 /dest:console,startTask:vmlab-tscon-recover,unregTask:vmlab-tscon-recover,rmRdu:S-1-5-32-555:S-1-5-21-1-1000,set:TermService:Disabled,stop:TermService,set:vmicrdv:Disabled,stop:vmicrdv|", output);
             Assert.Contains("|find2=0|", output);
             Assert.Contains("|ev2=rmRdu:S-1-5-32-555:S-1-5-21-1-1000|", output);
-            Assert.Contains("|ev3=reg:fDenyTSConnections=1,regTask:vmlab-tscon-recover:1 /dest:console,startTask:vmlab-tscon-recover,unregTask:vmlab-tscon-recover", output);
-            Assert.DoesNotContain("ev3=reg:fDenyTSConnections=1,regTask:vmlab-tscon-recover:1 /dest:console,startTask:vmlab-tscon-recover,unregTask:vmlab-tscon-recover,set:TermService", output);
+            Assert.Contains("|ev3=reg:fDenyTSConnections=1,regTask:vmlab-tscon-recover:1 /dest:console,startTask:vmlab-tscon-recover,unregTask:vmlab-tscon-recover|", output);
+            Assert.EndsWith("|ev4=reg:fDenyTSConnections=1,regTask:vmlab-tscon-recover:1 /dest:console,startTask:vmlab-tscon-recover,unregTask:vmlab-tscon-recover", output);
 
             var j1 = JsonNode.Parse(File.ReadAllText(rBasicFalse))!.AsObject();
             Assert.True(j1["ok"]!.GetValue<bool>());
@@ -696,6 +747,12 @@ public class OpenEnhancedTests
             var j3 = JsonNode.Parse(File.ReadAllText(rRecoverFail))!.AsObject();
             Assert.False(j3["ok"]!.GetValue<bool>());
             Assert.Contains("task launch failed", j3["error"]!.GetValue<string>());
+
+            var j4 = JsonNode.Parse(File.ReadAllText(rRecoverTimeout))!.AsObject();
+            Assert.False(j4["ok"]!.GetValue<bool>());
+            Assert.Contains("vmlab open vm1", j4["error"]!.GetValue<string>());
+            Assert.Contains("vmlab reset vm1", j4["error"]!.GetValue<string>());
+            Assert.DoesNotContain("<vm>", j4["error"]!.GetValue<string>());
         }
         finally
         {

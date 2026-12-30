@@ -2523,8 +2523,8 @@ try {
         $adminUser = Admin-User $imageInfo[$img]
         $isLegacy = ($adminUser -ieq 'vmlab')
         $sessionPassword = if (-not $isLegacy) { New-VmlabSessionPassword } else { $null }
-        Invoke-Vm -AllowRetry -ArgumentList @($sessionPassword, $isLegacy) -ScriptBlock {
-          param([string]$pw, [bool]$legacy)
+        Invoke-Vm -AllowRetry -ArgumentList @($sessionPassword, $isLegacy, $Name) -ScriptBlock {
+          param([string]$pw, [bool]$legacy, [string]$vmName = '<vm>')
           $ErrorActionPreference = 'Stop'
 
           # 1. Verify TermService is installed before mutating guest registry/groups/credentials.
@@ -2573,7 +2573,7 @@ try {
           # 4. Grant the Standard User 'vmlab' Remote Desktop access by SID (S-1-5-32-555, locale-independent).
           #    Add directly and treat MemberExists as success to avoid PS 5.1 Get-LocalGroupMember failures on unresolved SIDs.
           $rduSid = New-Object System.Security.Principal.SecurityIdentifier 'S-1-5-32-555'
-          $vmlabSid = (New-Object System.Security.Principal.NTAccount($env:COMPUTERNAME, 'vmlab')).Translate([System.Security.Principal.SecurityIdentifier])
+          $vmlabSid = (Get-LocalUser -Name 'vmlab' -ErrorAction Stop).SID
           try {
             Add-LocalGroupMember -SID $rduSid -Member $vmlabSid.Value -ErrorAction Stop
           } catch {
@@ -2649,7 +2649,7 @@ public static class VmlabLsa {
             try {
               [VmlabLsa]::SetDefaultPassword($pw)
             } catch {
-              throw "Updated the 'vmlab' password, but failed to sync AutoAdminLogon (LSA DefaultPassword): $($_.Exception.Message). Re-run 'vmlab open <vm> --enhanced' or reset the VM with 'vmlab reset <vm>'."
+              throw "Updated the 'vmlab' password, but failed to sync AutoAdminLogon (LSA DefaultPassword): $($_.Exception.Message). Re-run 'vmlab open $vmName --enhanced' or reset the VM with 'vmlab reset $vmName'."
             }
             Remove-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon' -Name 'DefaultPassword' -ErrorAction SilentlyContinue
           }
@@ -2659,7 +2659,9 @@ public static class VmlabLsa {
         if ($isLegacy) { $out.legacyImage = $true }
         Done $out
       } else {
-        Invoke-Vm -AllowRetry -ScriptBlock {
+        Invoke-Vm -AllowRetry -ArgumentList @($Name) -ScriptBlock {
+          param([string]$vmName = '<vm>')
+          $ErrorActionPreference = 'Stop'
           # Skip WTS Add-Type and tscon recovery when both TermService and vmicrdv are already disabled and stopped.
           $ts = Get-Service -Name 'TermService' -ErrorAction SilentlyContinue
           $rdv = Get-Service -Name 'vmicrdv' -ErrorAction SilentlyContinue
@@ -2736,7 +2738,7 @@ public static class VmlabWts {
                 Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue
               }
               if ([VmlabWts]::WTSGetActiveConsoleSessionId() -ne $vmlabSid) {
-                throw "Failed to reconnect the 'vmlab' desktop session ($vmlabSid) to the local console. Retry 'vmlab open <vm>' or reset the VM with 'vmlab reset <vm>'."
+                throw "Failed to reconnect the 'vmlab' desktop session ($vmlabSid) to the local console. Retry 'vmlab open $vmName' or reset the VM with 'vmlab reset $vmName'."
               }
             }
           }
