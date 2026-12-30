@@ -1687,10 +1687,52 @@ function New-RandomVmName([int]$MaxAttempts = 20) {
   }
 }
 
+function New-VmlabSessionPassword {
+  # 16 unambiguous characters in 4 groups of 4 (92 bits entropy) with guaranteed upper, lower, digit, and '-' symbol.
+  $upper = 'ABCDEFGHJKLMNPQRSTUVWXYZ'
+  $lower = 'abcdefghjkmnpqrstuvwxyz'
+  $digit = '23456789'
+  $all   = $upper + $lower + $digit
+  $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+  try {
+    $pick = {
+      param([string]$alphabet)
+      $b = New-Object byte[] 4
+      $limit = [uint32]([Math]::Floor([uint32]::MaxValue / $alphabet.Length) * $alphabet.Length)
+      do {
+        $rng.GetBytes($b)
+        $v = [BitConverter]::ToUInt32($b, 0)
+      } while ($v -ge $limit)
+      return $alphabet[[int]($v % [uint32]$alphabet.Length)]
+    }
+    $chars = New-Object char[] 16
+    $chars[0] = & $pick $upper
+    $chars[1] = & $pick $lower
+    $chars[2] = & $pick $digit
+    for ($i = 3; $i -lt 16; $i++) { $chars[$i] = & $pick $all }
+    # Fisher-Yates shuffle
+    for ($i = 15; $i -gt 0; $i--) {
+      $b = New-Object byte[] 4
+      $span = [uint32]($i + 1)
+      $limit = [uint32]([Math]::Floor([uint32]::MaxValue / $span) * $span)
+      do {
+        $rng.GetBytes($b)
+        $v = [BitConverter]::ToUInt32($b, 0)
+      } while ($v -ge $limit)
+      $j = [int]($v % $span)
+      $tmp = $chars[$i]; $chars[$i] = $chars[$j]; $chars[$j] = $tmp
+    }
+    $s = -join $chars
+    return "$($s.Substring(0,4))-$($s.Substring(4,4))-$($s.Substring(8,4))-$($s.Substring(12,4))"
+  } finally {
+    $rng.Dispose()
+  }
+}
+
 function Invoke-Request([string]$Verb, [string]$Name, [string]$Script, [string]$Src, [string]$Dst,
                         [int]$Timeout = 600, [int]$Cpu = 4, [int]$MemGB = 4, [string]$Offline, [string]$StaticMemory, [string]$NoSecureBoot, [string]$Owner, [string]$Admin, [string]$UiArgs,
                         [int]$Fps = 15, [int]$MaxEdge, [string]$Cursor, [int]$Duration, [string]$Image, [string]$NewImage,
-                        [string]$JobId, [string]$JobKind = '', [string]$RecordingId = '', [int]$VmGen = 0, [string]$AllowStandby = 'true', [string]$BuildingOnly = 'false', [string]$ExpectMissing = 'false', [string]$NetState = '', [string]$Provision = '', [string]$ProvisionName = '', [string]$VmNameFile = '', [string]$VmId = '', [string]$Result) {
+                        [string]$JobId, [string]$JobKind = '', [string]$RecordingId = '', [int]$VmGen = 0, [string]$AllowStandby = 'true', [string]$BuildingOnly = 'false', [string]$ExpectMissing = 'false', [string]$NetState = '', [string]$Enhanced = 'false', [string]$Provision = '', [string]$ProvisionName = '', [string]$VmNameFile = '', [string]$VmId = '', [string]$Result) {
 $sw = [Diagnostics.Stopwatch]::StartNew()
 $script:lastProvisionOutput = ''
 try {
@@ -2468,16 +2510,260 @@ try {
         while ($t.Elapsed.TotalSeconds -lt 15 -and (Get-VM -Name $Name).State.ToString() -eq 'Stopping') { Start-Sleep -Milliseconds 200 }
       }
       $null = Assert-VmRunning $Name
-      Invoke-Vm -AllowRetry -ScriptBlock {
-        foreach ($svc in 'TermService', 'vmicrdv') {
-          $s = Get-Service -Name $svc -ErrorAction SilentlyContinue
-          if ($s -and $s.StartType -ne 'Disabled') {
-            Set-Service -Name $svc -StartupType Disabled -ErrorAction SilentlyContinue
-            Stop-Service -Name $svc -Force -ErrorAction SilentlyContinue
+      $liveVm = Get-VM -Name $Name
+      if ($Enhanced -eq 'true') {
+        $vmHost = Get-VMHost -ErrorAction Stop
+        if (-not $vmHost.EnableEnhancedSessionMode) {
+          throw "Hyper-V Enhanced Session Mode is disabled on this PC. Enable it from an Administrator PowerShell terminal and try again:`n  Set-VMHost -EnableEnhancedSessionMode `$true"
+        }
+        $img = Image-Of $Name
+        if (-not $img -or -not $imageInfo.ContainsKey($img)) {
+          throw "can't tell which image $Name was made from"
+        }
+        $adminUser = Admin-User $imageInfo[$img]
+        $isLegacy = ($adminUser -ieq 'vmlab')
+        $sessionPassword = if (-not $isLegacy) { New-VmlabSessionPassword } else { $null }
+        Invoke-Vm -AllowRetry -ArgumentList @($sessionPassword, $isLegacy, $Name) -ScriptBlock {
+          param([string]$pw, [bool]$legacy, [string]$vmName = '<vm>')
+          $ErrorActionPreference = 'Stop'
+
+          # 1. Verify TermService is installed before mutating guest registry/groups/credentials.
+          $ts = Get-Service -Name 'TermService' -ErrorAction SilentlyContinue
+          if (-not $ts) { throw 'Remote Desktop Services (TermService) is not installed in this VM; Enhanced Session Mode is unavailable.' }
+
+          # 2. Enforce fDenyTSConnections = 1 and enable audio playback (fDisableCam = 0) and microphone capture
+          #    (fDisableAudioCapture = 0) BEFORE starting TermService so TCP 3389 stays closed even on custom images.
+          $tsKey = 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server'
+          if (Test-Path -LiteralPath $tsKey) {
+            Set-ItemProperty -LiteralPath $tsKey -Name 'fDenyTSConnections' -Type DWord -Value 1
+          }
+          $rdpTcp = 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp'
+          if (Test-Path -LiteralPath $rdpTcp) {
+            Set-ItemProperty -LiteralPath $rdpTcp -Name 'fDisableCam' -Type DWord -Value 0
+            Set-ItemProperty -LiteralPath $rdpTcp -Name 'fDisableAudioCapture' -Type DWord -Value 0
+          }
+          $tsPolicy = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services'
+          if (Test-Path -LiteralPath $tsPolicy) {
+            $pol = Get-ItemProperty -LiteralPath $tsPolicy -ErrorAction SilentlyContinue
+            foreach ($prop in 'fDisableCam', 'fDisableAudioCapture') {
+              if ($pol -and $pol.PSObject.Properties[$prop] -and $pol.$prop -ne 0) {
+                Set-ItemProperty -LiteralPath $tsPolicy -Name $prop -Type DWord -Value 0
+              }
+            }
+          }
+
+          # 3. Ensure TermService, vmicrdv (when present), and Windows audio services are enabled and running.
+          if ($ts.StartType -eq 'Disabled') { Set-Service -Name 'TermService' -StartupType Manual -ErrorAction Stop }
+          if ($ts.Status -ne 'Running') { Start-Service -Name 'TermService' -ErrorAction Stop }
+
+          $rdv = Get-Service -Name 'vmicrdv' -ErrorAction SilentlyContinue
+          if ($rdv) {
+            if ($rdv.StartType -eq 'Disabled') { Set-Service -Name 'vmicrdv' -StartupType Manual -ErrorAction Stop }
+            if ($rdv.Status -ne 'Running') { Start-Service -Name 'vmicrdv' -ErrorAction Stop }
+          }
+
+          foreach ($audioSvc in 'AudioEndpointBuilder', 'Audiosrv') {
+            $as = Get-Service -Name $audioSvc -ErrorAction SilentlyContinue
+            if ($as) {
+              if ($as.StartType -eq 'Disabled') { Set-Service -Name $audioSvc -StartupType Automatic -ErrorAction SilentlyContinue }
+              if ($as.Status -ne 'Running') { Start-Service -Name $audioSvc -ErrorAction SilentlyContinue }
+            }
+          }
+
+          # 4. Grant the Standard User 'vmlab' Remote Desktop access by SID (S-1-5-32-555, locale-independent).
+          #    Add directly and treat MemberExists as success to avoid PS 5.1 Get-LocalGroupMember failures on unresolved SIDs.
+          $rduSid = New-Object System.Security.Principal.SecurityIdentifier 'S-1-5-32-555'
+          $vmlabSid = (Get-LocalUser -Name 'vmlab' -ErrorAction Stop).SID
+          try {
+            Add-LocalGroupMember -SID $rduSid -Member $vmlabSid.Value -ErrorAction Stop
+          } catch {
+            if ($_.FullyQualifiedErrorId -notlike 'MemberExists*' -and $_.Exception.GetType().Name -ne 'MemberExistsException') { throw }
+          }
+
+          # 5. On modern two-account images, compile VmlabLsa BEFORE rotating 'vmlab' password and syncing LSA DefaultPassword.
+          if (-not $legacy -and $pw) {
+            if (-not ('VmlabLsa' -as [type])) {
+              Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+
+public static class VmlabLsa {
+    [StructLayout(LayoutKind.Sequential)]
+    struct LSA_UNICODE_STRING {
+        public ushort Length;
+        public ushort MaximumLength;
+        public IntPtr Buffer;
+    }
+    [StructLayout(LayoutKind.Sequential)]
+    struct LSA_OBJECT_ATTRIBUTES {
+        public int Length;
+        public IntPtr RootDirectory;
+        public IntPtr ObjectName;
+        public uint Attributes;
+        public IntPtr SecurityDescriptor;
+        public IntPtr SecurityQualityOfService;
+    }
+    [DllImport("advapi32.dll", SetLastError = true)]
+    static extern uint LsaOpenPolicy(IntPtr SystemName, ref LSA_OBJECT_ATTRIBUTES ObjectAttributes, uint DesiredAccess, out IntPtr PolicyHandle);
+    [DllImport("advapi32.dll", SetLastError = true)]
+    static extern uint LsaStorePrivateData(IntPtr PolicyHandle, ref LSA_UNICODE_STRING KeyName, ref LSA_UNICODE_STRING PrivateData);
+    [DllImport("advapi32.dll", SetLastError = true)]
+    static extern uint LsaClose(IntPtr ObjectHandle);
+    [DllImport("advapi32.dll")]
+    static extern uint LsaNtStatusToWinError(uint status);
+
+    static LSA_UNICODE_STRING MakeString(string s) {
+        var u = new LSA_UNICODE_STRING();
+        u.Buffer = Marshal.StringToHGlobalUni(s);
+        u.Length = (ushort)(s.Length * 2);
+        u.MaximumLength = (ushort)((s.Length + 1) * 2);
+        return u;
+    }
+
+    static void ZeroAndFree(LSA_UNICODE_STRING u) {
+        if (u.Buffer == IntPtr.Zero) return;
+        for (int i = 0; i < u.MaximumLength; i++) Marshal.WriteByte(u.Buffer, i, 0);
+        Marshal.FreeHGlobal(u.Buffer);
+    }
+
+    public static void SetDefaultPassword(string password) {
+        var oa = new LSA_OBJECT_ATTRIBUTES { Length = Marshal.SizeOf(typeof(LSA_OBJECT_ATTRIBUTES)) };
+        IntPtr hPolicy;
+        uint st = LsaOpenPolicy(IntPtr.Zero, ref oa, 0x00000020u, out hPolicy);
+        if (st != 0) throw new System.ComponentModel.Win32Exception((int)LsaNtStatusToWinError(st), "LsaOpenPolicy failed");
+        var key = MakeString("DefaultPassword");
+        var val = MakeString(password);
+        try {
+            st = LsaStorePrivateData(hPolicy, ref key, ref val);
+            if (st != 0) throw new System.ComponentModel.Win32Exception((int)LsaNtStatusToWinError(st), "LsaStorePrivateData failed");
+        } finally {
+            ZeroAndFree(val);
+            Marshal.FreeHGlobal(key.Buffer);
+            LsaClose(hPolicy);
+        }
+    }
+}
+"@
+            }
+            Set-LocalUser -Name 'vmlab' -Password (ConvertTo-SecureString $pw -AsPlainText -Force) -ErrorAction Stop
+            try {
+              [VmlabLsa]::SetDefaultPassword($pw)
+            } catch {
+              throw "Updated the 'vmlab' password, but failed to sync AutoAdminLogon (LSA DefaultPassword): $($_.Exception.Message). Re-run 'vmlab open $vmName --enhanced' or reset the VM with 'vmlab reset $vmName'."
+            }
+            Remove-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon' -Name 'DefaultPassword' -ErrorAction SilentlyContinue
           }
         }
+        $out = @{ enhanced = $true; user = 'vmlab'; vmId = "$($liveVm.Id.ToString('D'))" }
+        if ($sessionPassword) { $out.password = $sessionPassword }
+        if ($isLegacy) { $out.legacyImage = $true }
+        Done $out
+      } else {
+        Invoke-Vm -AllowRetry -ArgumentList @($Name) -ScriptBlock {
+          param([string]$vmName = '<vm>')
+          $ErrorActionPreference = 'Stop'
+          # Skip WTS Add-Type and tscon recovery when both TermService and vmicrdv are already disabled and stopped.
+          $ts = Get-Service -Name 'TermService' -ErrorAction SilentlyContinue
+          $rdv = Get-Service -Name 'vmicrdv' -ErrorAction SilentlyContinue
+          $needsConsoleCheck = ($ts -and ($ts.StartType -ne 'Disabled' -or ($ts.Status -and $ts.Status -ne 'Stopped'))) -or ($rdv -and ($rdv.StartType -ne 'Disabled' -or ($rdv.Status -and $rdv.Status -ne 'Stopped')))
+          if ($needsConsoleCheck) {
+            if (-not ('VmlabWts' -as [type])) {
+              Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+
+public static class VmlabWts {
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    struct WTS_SESSION_INFOW {
+        public uint SessionId;
+        public IntPtr pWinStationName;
+        public int State;
+    }
+    [DllImport("wtsapi32.dll", SetLastError = true)]
+    static extern bool WTSEnumerateSessionsW(IntPtr hServer, uint Reserved, uint Version, out IntPtr ppSessionInfo, out uint pCount);
+    [DllImport("wtsapi32.dll", SetLastError = true)]
+    static extern bool WTSQuerySessionInformationW(IntPtr hServer, uint SessionId, int WTSInfoClass, out IntPtr ppBuffer, out uint pBytesReturned);
+    [DllImport("wtsapi32.dll")]
+    static extern void WTSFreeMemory(IntPtr pMemory);
+    [DllImport("kernel32.dll")]
+    public static extern uint WTSGetActiveConsoleSessionId();
+
+    public static int FindUserSession(string targetUser) {
+        IntPtr pInfo;
+        uint count;
+        if (!WTSEnumerateSessionsW(IntPtr.Zero, 0, 1, out pInfo, out count)) return -1;
+        try {
+            int sz = Marshal.SizeOf(typeof(WTS_SESSION_INFOW));
+            for (uint i = 0; i < count; i++) {
+                var si = (WTS_SESSION_INFOW)Marshal.PtrToStructure(IntPtr.Add(pInfo, (int)(i * sz)), typeof(WTS_SESSION_INFOW));
+                if (si.SessionId == 0 || si.SessionId >= 65536) continue;
+                IntPtr pUser; uint bytes;
+                if (WTSQuerySessionInformationW(IntPtr.Zero, si.SessionId, 5, out pUser, out bytes) && pUser != IntPtr.Zero) {
+                    try {
+                        string user = Marshal.PtrToStringUni(pUser) ?? "";
+                        if (string.Equals(user, targetUser, StringComparison.OrdinalIgnoreCase))
+                            return (int)si.SessionId;
+                    } finally { WTSFreeMemory(pUser); }
+                }
+            }
+        } finally { WTSFreeMemory(pInfo); }
+        return -1;
+    }
+}
+"@
+            }
+            $vmlabSid = [VmlabWts]::FindUserSession('vmlab')
+            $consoleSid = [VmlabWts]::WTSGetActiveConsoleSessionId()
+            if ($vmlabSid -gt 0 -and $vmlabSid -ne $consoleSid) {
+              $tsKey = 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server'
+              if (Test-Path -LiteralPath $tsKey) {
+                Set-ItemProperty -LiteralPath $tsKey -Name 'fDenyTSConnections' -Type DWord -Value 1
+              }
+              if ($ts -and $ts.Status -ne 'Running') {
+                if ($ts.StartType -eq 'Disabled') { Set-Service -Name 'TermService' -StartupType Manual -ErrorAction Stop }
+                Start-Service -Name 'TermService' -ErrorAction Stop
+              }
+              $taskName = 'vmlab-tscon-recover'
+              $act = New-ScheduledTaskAction -Execute 'C:\Windows\System32\tscon.exe' -Argument "$vmlabSid /dest:console"
+              $pri = New-ScheduledTaskPrincipal -UserId 'S-1-5-18' -LogonType ServiceAccount -RunLevel Highest
+              Register-ScheduledTask -TaskName $taskName -Action $act -Principal $pri -Force | Out-Null
+              try {
+                Start-ScheduledTask -TaskName $taskName
+                $sw = [Diagnostics.Stopwatch]::StartNew()
+                while ($sw.Elapsed.TotalSeconds -lt 10) {
+                  if ([VmlabWts]::WTSGetActiveConsoleSessionId() -eq $vmlabSid) { break }
+                  Start-Sleep -Milliseconds 150
+                }
+              } finally {
+                Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue
+              }
+              if ([VmlabWts]::WTSGetActiveConsoleSessionId() -ne $vmlabSid) {
+                throw "Failed to reconnect the 'vmlab' desktop session ($vmlabSid) to the local console. Retry 'vmlab open $vmName' or reset the VM with 'vmlab reset $vmName'."
+              }
+            }
+          }
+
+          # Remove 'vmlab' from Remote Desktop Users (S-1-5-32-555) so Basic Session and image-save stay clean.
+          $vmlabLocalUser = Get-LocalUser -Name 'vmlab' -ErrorAction SilentlyContinue
+          if ($vmlabLocalUser -and $vmlabLocalUser.SID) {
+            $rduSid = New-Object System.Security.Principal.SecurityIdentifier 'S-1-5-32-555'
+            try {
+              Remove-LocalGroupMember -SID $rduSid -Member $vmlabLocalUser.SID.Value -ErrorAction Stop
+            } catch {
+              if ($_.FullyQualifiedErrorId -notlike 'MemberNotFound*' -and $_.Exception.GetType().Name -ne 'MemberNotFoundException') { throw }
+            }
+          }
+
+          foreach ($svc in 'TermService', 'vmicrdv') {
+            $s = Get-Service -Name $svc -ErrorAction SilentlyContinue
+            if ($s -and $s.StartType -ne 'Disabled') {
+              Set-Service -Name $svc -StartupType Disabled -ErrorAction SilentlyContinue
+              Stop-Service -Name $svc -Force -ErrorAction SilentlyContinue
+            }
+          }
+        }
+        Done @{}
       }
-      Done @{}
     }
     'start' {
       Clear-VmCache $Name
