@@ -6,6 +6,8 @@ using System.Security.Principal;
 using System.Text;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
+using System.Xml;
+using System.Xml.Linq;
 using Microsoft.Win32.SafeHandles;
 
 namespace Vmlab;
@@ -78,17 +80,7 @@ static partial class Cli
                     return 0;
                 }
             case "open":
-                {
-                    var vm = ParseSingleVmArgs(a, "usage: vmlab open <vm>");
-                    // vmconnect talks to Hyper-V directly, so it needs Hyper-V rights that vmlab itself doesn't.
-                    var me = new WindowsPrincipal(WindowsIdentity.GetCurrent());
-                    if (!me.IsInRole(new SecurityIdentifier("S-1-5-32-578")) && !me.IsInRole(WindowsBuiltInRole.Administrator))
-                        throw new InvalidOperationException("opening a VM's window needs Hyper-V access. An admin can add you: net localgroup \"Hyper-V Administrators\" %USERNAME% /add (then sign out and in)");
-                    Client.Check(await Client.Call(new JsonObject { ["verb"] = "console", ["name"] = vm }));
-                    Process.Start(new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "vmconnect.exe"), ["localhost", vm]) { UseShellExecute = false });
-                    Console.WriteLine($"Opened {vm}'s window. It is signed in as 'vmlab'; closing the window leaves the VM running.");
-                    return 0;
-                }
+                return await RunOpen(a);
             case "exec":
                 return await RunExec(a);
             case "cp":
@@ -180,6 +172,203 @@ static partial class Cli
             default:
                 throw new ArgumentException(Help.UnknownCommandMessage(a[0]));
         }
+    }
+
+    internal sealed record OpenArgs(string Vm, bool Enhanced);
+
+    internal static OpenArgs ParseOpenArgs(string[] a)
+    {
+        const string usage = "usage: vmlab open <vm> [--enhanced]";
+        string? vm = null;
+        bool enhanced = false;
+        for (int i = 1; i < a.Length; i++)
+        {
+            var tok = a[i];
+            if (tok == "--enhanced") { enhanced = true; continue; }
+            if (tok.StartsWith('-')) throw new ArgumentException($"unknown option '{tok}'. {usage}");
+            if (vm is not null) throw new ArgumentException($"unexpected argument '{tok}'. {usage}");
+            vm = tok;
+        }
+        if (vm is null) throw new ArgumentException(usage);
+        return new OpenArgs(vm, enhanced);
+    }
+
+    internal static string VmConnectConfigPath(Guid vmId, string? appDataDir = null) =>
+        Path.Combine(
+            appDataDir ?? Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+            "Microsoft", "Windows", "Hyper-V", "Client", "1.0",
+            $"vmconnect.rdp.{vmId:D}.config");
+
+    internal static string UpdateVmConnectAudioConfigXml(string? existingXml)
+    {
+        XDocument doc;
+        if (string.IsNullOrWhiteSpace(existingXml))
+        {
+            doc = new XDocument(new XDeclaration("1.0", "utf-8", null), new XElement("configuration"));
+        }
+        else
+        {
+            using var reader = XmlReader.Create(new StringReader(existingXml), new XmlReaderSettings { DtdProcessing = DtdProcessing.Prohibit });
+            doc = XDocument.Load(reader);
+            doc.Declaration ??= new XDeclaration("1.0", "utf-8", null);
+            if (doc.Root is null || doc.Root.Name.LocalName != "configuration")
+                doc = new XDocument(new XDeclaration("1.0", "utf-8", null), new XElement("configuration"));
+        }
+
+        const string groupName = "Microsoft.Virtualization.Client.RdpOptions";
+        var group = doc.Root!.Element(groupName);
+        if (group is null)
+        {
+            group = new XElement(groupName);
+            doc.Root.Add(group);
+        }
+
+        UpsertRdpSetting(group, "AudioPlaybackRedirectionMode", "Microsoft.Virtualization.Client.RdpOptions+AudioPlaybackRedirectionType", "AUDIO_MODE_REDIRECT");
+        UpsertRdpSetting(group, "AudioCaptureRedirectionMode", "System.Boolean", "True");
+
+        using var ms = new MemoryStream();
+        using (var writer = XmlWriter.Create(ms, new XmlWriterSettings { Indent = true, Encoding = new UTF8Encoding(false) }))
+            doc.Save(writer);
+        return Encoding.UTF8.GetString(ms.ToArray());
+    }
+
+    static void UpsertRdpSetting(XElement group, string name, string typeName, string value)
+    {
+        var setting = group.Elements("setting").FirstOrDefault(e => string.Equals((string?)e.Attribute("name"), name, StringComparison.Ordinal));
+        if (setting is null)
+        {
+            group.Add(new XElement("setting",
+                new XAttribute("name", name),
+                new XAttribute("type", typeName),
+                new XElement("value", value)));
+            return;
+        }
+        setting.SetAttributeValue("type", typeName);
+        var valEl = setting.Element("value");
+        if (valEl is null) setting.Add(new XElement("value", value));
+        else valEl.Value = value;
+    }
+
+    static void AssertNoReparsePointUnder(string rootDir, string[] segments)
+    {
+        var cur = rootDir;
+        foreach (var seg in segments)
+        {
+            cur = Path.Combine(cur, seg);
+            if (!Directory.Exists(cur) && !File.Exists(cur)) break;
+            if ((File.GetAttributes(cur) & FileAttributes.ReparsePoint) != 0)
+                throw new IOException($"refusing to follow reparse point at {cur}");
+        }
+    }
+
+    internal static void EnsureVmConnectEnhancedAudioConfig(Guid vmId, string? appDataDir = null)
+    {
+        var root = appDataDir ?? Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
+        if (string.IsNullOrWhiteSpace(root))
+            throw new InvalidOperationException("ApplicationData folder is not set");
+        string[] dirSegments = ["Microsoft", "Windows", "Hyper-V", "Client", "1.0"];
+        AssertNoReparsePointUnder(root, dirSegments);
+        var cfgPath = VmConnectConfigPath(vmId, root);
+        var cfgDir = Path.GetDirectoryName(cfgPath)!;
+        Directory.CreateDirectory(cfgDir);
+        AssertNoReparsePointUnder(root, [.. dirSegments, Path.GetFileName(cfgPath)]);
+
+        string? existing = null;
+        if (File.Exists(cfgPath))
+        {
+            try { existing = File.ReadAllText(cfgPath, Encoding.UTF8); }
+            catch { existing = null; }
+        }
+        string updated;
+        try { updated = UpdateVmConnectAudioConfigXml(existing); }
+        catch { updated = UpdateVmConnectAudioConfigXml(null); }
+
+        var tmp = Path.Combine(cfgDir, $".{Path.GetFileName(cfgPath)}.{Guid.NewGuid():N}.tmp");
+        try
+        {
+            File.WriteAllText(tmp, updated, new UTF8Encoding(false));
+            File.Move(tmp, cfgPath, overwrite: true);
+        }
+        finally
+        {
+            try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
+        }
+    }
+
+    internal static string FormatOpenOutput(string vm, bool enhanced, JsonObject? res)
+    {
+        if (!enhanced)
+            return $"Opened {vm}'s window. It is signed in as 'vmlab'; closing the window leaves the VM running.";
+
+        var user = res?["user"]?.GetValue<string>() is { Length: > 0 } u ? OutputSanitizer.SanitizeSingleLine(u) : "vmlab";
+        var password = res?["password"]?.GetValue<string>();
+        var lines = new List<string>
+        {
+            $"Opened {vm} in Enhanced Session Mode (audio and microphone enabled).",
+        };
+        if (!string.IsNullOrEmpty(password))
+        {
+            lines.Add($"  User:     {user}");
+            lines.Add($"  Password: {OutputSanitizer.SanitizeSingleLine(password)}");
+            lines.Add($"Click Connect in Virtual Machine Connection, then sign in as '{user}'.");
+        }
+        else
+        {
+            lines.Add($"This VM uses a legacy single-account image. Sign in as '{user}' with the image password from C:\\ProgramData\\vmlab\\config.json, or rebuild the image to get per-VM session passwords.");
+        }
+        lines.Add($"Run 'vmlab open {vm}' later to return to Basic Session for headless UI automation.");
+        return string.Join(Environment.NewLine, lines);
+    }
+
+    internal static async Task<int> RunOpen(
+        string[] a,
+        TextWriter? stdout = null,
+        TextWriter? stderr = null,
+        Func<bool>? isHyperVAuthorized = null,
+        Func<JsonObject, Action<string>?, Task<JsonObject>>? call = null,
+        Action<Guid>? configureVmConnect = null,
+        Action<string>? launchVmConnect = null)
+    {
+        var p = ParseOpenArgs(a);
+        // vmconnect talks to Hyper-V directly, so it needs Hyper-V rights that vmlab itself doesn't.
+        bool authorized = isHyperVAuthorized is not null
+            ? isHyperVAuthorized()
+            : CheckCurrentUserHyperVAccess();
+        if (!authorized)
+            throw new InvalidOperationException("opening a VM's window needs Hyper-V access. An admin can add you: net localgroup \"Hyper-V Administrators\" %USERNAME% /add (then sign out and in)");
+
+        var outWriter = stdout ?? Console.Out;
+        var errWriter = stderr ?? Console.Error;
+        var req = new JsonObject { ["verb"] = "console", ["name"] = p.Vm };
+        if (p.Enhanced) req["enhanced"] = true;
+        var invoke = call ?? ((r, prog) => Client.Call(r, progress: prog));
+        var res = Client.Check(await invoke(req, m => OutputSanitizer.WriteLineSafe(errWriter, m + "...")));
+
+        if (p.Enhanced && res["vmId"]?.GetValue<string>() is { Length: > 0 } rawId && Guid.TryParse(rawId, out var vmGuid) && vmGuid != Guid.Empty)
+        {
+            try
+            {
+                (configureVmConnect ?? (id => EnsureVmConnectEnhancedAudioConfig(id)))(vmGuid);
+            }
+            catch (Exception e)
+            {
+                OutputSanitizer.WriteLineSafe(errWriter, $"vmlab: warning: could not pre-configure vmconnect audio settings ({e.Message}). Enable microphone in Show Options > Local Resources > Audio Settings.");
+            }
+        }
+
+        if (launchVmConnect is not null)
+            launchVmConnect(p.Vm);
+        else
+            Process.Start(new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "vmconnect.exe"), ["localhost", p.Vm]) { UseShellExecute = false });
+
+        OutputSanitizer.WriteLineSafe(outWriter, FormatOpenOutput(p.Vm, p.Enhanced, res));
+        return 0;
+    }
+
+    static bool CheckCurrentUserHyperVAccess()
+    {
+        var me = new WindowsPrincipal(WindowsIdentity.GetCurrent());
+        return me.IsInRole(new SecurityIdentifier("S-1-5-32-578")) || me.IsInRole(WindowsBuiltInRole.Administrator);
     }
 
     internal static (string? State, bool Json) ParseStandbyArgs(string[] a)

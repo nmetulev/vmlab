@@ -161,8 +161,13 @@ running VM's memory to disk (`Save-VM`, 0 MB RAM / 0% CPU), and evicts cached ho
 their full desktop state and wake in ~8–10 s via `vmlab start` (commands like `exec`/`ui`/`cp`/`screenshot` fail fast on
 a sleeping VM with a wake hint). `vmlab stop` shuts Windows
 down cleanly and keeps the disk, so `vmlab start` brings it back with everything copied into it. `vmlab open` starts
-Hyper-V's Virtual Machine Connection on your desktop (that needs Hyper-V rights); vmlab first turns Remote Desktop off
-in the VM, so the window shows the signed-in desktop instead of asking for a password.
+Hyper-V's Virtual Machine Connection on your desktop (that needs Hyper-V rights); by default, vmlab reconnects any
+detached `vmlab` session to the local console and turns Remote Desktop services off in the VM so the window opens
+directly to the signed-in Basic Session desktop. Passing `--enhanced` enables VMBus Enhanced Session Mode (keeping
+TCP 3389 closed with `fDenyTSConnections = 1`), enables guest audio and microphone redirection, grants `vmlab`
+`Remote Desktop Users` access by SID (`S-1-5-32-555`), sets a per-VM random `vmlab` password synced with LSA
+`DefaultPassword`, and pre-configures the user's `vmconnect.rdp.<vm-guid>.config` for speaker and microphone
+redirection.
 ## 3. What happens on `vmlab exec`
 
 ```mermaid

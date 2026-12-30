@@ -107,18 +107,25 @@ static class Help
               vmlab record myvm --start --max-edge 1280 --duration-sec 60
             """),
 
-        new("Work in a VM", "open", "Open the VM desktop window in Hyper-V", (_, _) => """
+        new("Work in a VM", "open", "Open the VM desktop window in Hyper-V (or --enhanced for audio/mic)", (_, _) => """
             Open the VM desktop window in Hyper-V (needs Hyper-V Administrators).
 
             Usage:
-              vmlab open <vm>
+              vmlab open <vm> [--enhanced]
 
             Options:
-              <vm>   Name of the VM to open (closing the window leaves it running)
+              <vm>         Name of the VM to open (closing the window leaves it running)
+              --enhanced   Use Hyper-V Enhanced Session Mode for audio and microphone
+
+            Default Basic Session opens directly into the auto-signed-in 'vmlab'
+            desktop. --enhanced enables VMBus Enhanced Session Mode (keeping TCP
+            3389 closed), configures speaker and microphone redirection, and prints
+            a per-VM sign-in password for 'vmlab'. Run 'vmlab open <vm>' without
+            --enhanced later to return to Basic Session for headless UI automation.
 
             Examples:
               vmlab open myvm
-              vmlab open demo
+              vmlab open myvm --enhanced
             """),
 
         // Manage VMs

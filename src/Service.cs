@@ -198,7 +198,7 @@ sealed partial class PipeServer : BackgroundService
                 pw.CancelAfter(5_000);
                 try { await Send(new JsonObject { ["progress"] = m }, pw.Token); } catch { }
             }, gone.Token, stop);
-            Log($"{caller} {req["verb"]} {req["name"] ?? req["image"]} ok={res["ok"]} {sw.Elapsed.TotalSeconds:F1}s{(gone.IsCancellationRequested ? " (caller left)" : "")}{(res["error"] is { } err ? $" error: {err}" : "")}");
+            Log(FormatRequestLog(caller, req, res, sw.Elapsed.TotalSeconds, gone.IsCancellationRequested));
         }
         catch (Exception e)
         {
@@ -399,6 +399,10 @@ sealed partial class PipeServer : BackgroundService
                 case "net":
                     if (ValidateNetState(req) is { } netState)
                         args.AddRange(["-NetState", netState]);
+                    break;
+                case "console":
+                    if (req["enhanced"]?.GetValue<bool>() == true)
+                        args.AddRange(["-Enhanced", "true"]);
                     break;
             }
             string? jobId = verb is "exec" or "exec-admin" or "ui" ? "job-" + Guid.NewGuid().ToString("N")[..8] : null;
@@ -1597,6 +1601,15 @@ sealed partial class PipeServer : BackgroundService
 
         public string Errors() => string.Join("\n", _err);
         public void Stop() { try { P.Kill(true); } catch { } P.Dispose(); }
+    }
+
+    internal static string FormatRequestLog(string caller, JsonObject req, JsonObject res, double elapsedSeconds, bool callerLeft)
+    {
+        // Only log high-level request metadata and error status; never log response payload fields such as session passwords.
+        var verb = req["verb"]?.GetValue<string>();
+        var mode = verb == "console" && req["enhanced"]?.GetValue<bool>() == true ? " --enhanced" : "";
+        var target = req["name"] ?? req["image"];
+        return $"{caller} {verb}{mode} {target} ok={res["ok"]} {elapsedSeconds:F1}s{(callerLeft ? " (caller left)" : "")}{(res["error"] is { } err ? $" error: {err}" : "")}";
     }
 
     internal static string FormatLogLine(DateTime timestamp, string m) =>

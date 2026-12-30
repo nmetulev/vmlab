@@ -101,12 +101,30 @@ Notes:
 `vmlab open <vm>` opens the VM in Hyper-V's Virtual Machine Connection (`vmconnect.exe`), already signed in as `vmlab`, so you can inspect or debug interactively. Closing the window leaves the VM running.
 
 - Requires Hyper-V access (membership in the `Hyper-V Administrators` group, or an elevated admin terminal).
-- `vmlab` disables Remote Desktop in the VM so the window opens directly to the signed-in basic desktop session instead of asking for a password.
+- By default, `vmlab open <vm>` disables Remote Desktop services in the VM so the window opens directly to the signed-in Basic Session desktop without asking for a password.
 - If you open a VM from Hyper-V Manager and it asks for a password, turn off **View > Enhanced session**.
-- If you need guest administrator credentials (for a UAC prompt inside the VM or Enhanced session), the admin account is `vmlab-admin` (`vmlab` on legacy single-account images). Its random per-image password is stored in `C:\ProgramData\vmlab\config.json` (readable by administrators only):
+- If you need guest administrator credentials (for a UAC prompt inside the VM), the admin account is `vmlab-admin` (`vmlab` on legacy single-account images). Its random per-image password is stored in `C:\ProgramData\vmlab\config.json` (readable by administrators only):
   ```powershell
   (Get-Content C:\ProgramData\vmlab\config.json | ConvertFrom-Json).images.default.password   # run in an admin terminal
   ```
+
+### Enhanced Session Mode for audio and microphone (`--enhanced`)
+
+Pass `--enhanced` when you need speaker playback or microphone recording inside the VM:
+
+```powershell
+vmlab open myvm --enhanced
+```
+
+When you pass `--enhanced`, `vmlab`:
+
+- Enables Hyper-V Enhanced Session Mode on the host if it is off.
+- Enables `TermService`, `vmicrdv` (when present), and Windows audio services inside the VM while leaving `fDenyTSConnections = 1` so TCP port 3389 stays closed (Enhanced Session runs over VMBus only).
+- Ensures `fDisableAudio = 0` and `fDisableAudioCapture = 0` in the guest RDP settings, and adds `vmlab` to the local `Remote Desktop Users` group (`S-1-5-32-555`).
+- Generates a fresh per-VM random password for `vmlab`, syncs Windows `AutoAdminLogon` (LSA `DefaultPassword`, with no plaintext registry password), and prints the sign-in password to your terminal (never written to `service.log`).
+- Pre-configures `%APPDATA%\Microsoft\Windows\Hyper-V\Client\1.0\vmconnect.rdp.<vm-guid>.config` to enable audio playback and microphone capture while preserving your existing display and consent settings.
+
+To return the VM to Basic Session afterward (for example before running `vmlab ui` or `vmlab screenshot`), run `vmlab open <vm>` without `--enhanced`. `vmlab` reconnects `vmlab`'s desktop session to the local console and disables Remote Desktop services again. Running `vmlab reset <vm>` reverts all guest changes back to the clean base image.
 
 ## Dynamic Memory and `--static-memory`
 
