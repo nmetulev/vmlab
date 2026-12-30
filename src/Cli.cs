@@ -234,8 +234,10 @@ static partial class Cli
 
     static void UpsertRdpSetting(XElement group, string name, string typeName, string value)
     {
-        var setting = group.Elements("setting").FirstOrDefault(e => string.Equals((string?)e.Attribute("name"), name, StringComparison.Ordinal));
-        if (setting is null)
+        var matches = group.Elements("setting")
+            .Where(e => string.Equals((string?)e.Attribute("name"), name, StringComparison.Ordinal))
+            .ToList();
+        if (matches.Count == 0)
         {
             group.Add(new XElement("setting",
                 new XAttribute("name", name),
@@ -243,6 +245,8 @@ static partial class Cli
                 new XElement("value", value)));
             return;
         }
+        var setting = matches[0];
+        for (int i = 1; i < matches.Count; i++) matches[i].Remove();
         setting.SetAttributeValue("type", typeName);
         var valEl = setting.Element("value");
         if (valEl is null) setting.Add(new XElement("value", value));
@@ -255,9 +259,14 @@ static partial class Cli
         foreach (var seg in segments)
         {
             cur = Path.Combine(cur, seg);
-            if (!Directory.Exists(cur) && !File.Exists(cur)) break;
-            if ((File.GetAttributes(cur) & FileAttributes.ReparsePoint) != 0)
-                throw new IOException($"refusing to follow reparse point at {cur}");
+            // Check LinkTarget rather than raw FileAttributes.ReparsePoint so OneDrive and CompactOS files work while
+            // symlinks and NTFS directory junctions are rejected.
+            FileSystemInfo? info = Directory.Exists(cur)
+                ? new DirectoryInfo(cur)
+                : File.Exists(cur) ? new FileInfo(cur) : null;
+            if (info is null) break;
+            if (info.LinkTarget is not null)
+                throw new IOException($"refusing to follow link at {cur}");
         }
     }
 
@@ -273,15 +282,11 @@ static partial class Cli
         Directory.CreateDirectory(cfgDir);
         AssertNoReparsePointUnder(root, [.. dirSegments, Path.GetFileName(cfgPath)]);
 
-        string? existing = null;
-        if (File.Exists(cfgPath))
-        {
-            try { existing = File.ReadAllText(cfgPath, Encoding.UTF8); }
-            catch { existing = null; }
-        }
+        // Let transient read/lock errors propagate rather than overwriting existing user display or consent settings.
+        string? existing = File.Exists(cfgPath) ? File.ReadAllText(cfgPath, Encoding.UTF8) : null;
         string updated;
         try { updated = UpdateVmConnectAudioConfigXml(existing); }
-        catch { updated = UpdateVmConnectAudioConfigXml(null); }
+        catch (XmlException) { updated = UpdateVmConnectAudioConfigXml(null); }
 
         var tmp = Path.Combine(cfgDir, $".{Path.GetFileName(cfgPath)}.{Guid.NewGuid():N}.tmp");
         try
@@ -295,17 +300,17 @@ static partial class Cli
         }
     }
 
-    internal static string FormatOpenOutput(string vm, bool enhanced, JsonObject? res)
+    internal static string FormatOpenOutput(string vm, bool enhanced, JsonObject? res, bool audioConfigured = true)
     {
         if (!enhanced)
             return $"Opened {vm}'s window. It is signed in as 'vmlab'; closing the window leaves the VM running.";
 
         var user = res?["user"]?.GetValue<string>() is { Length: > 0 } u ? OutputSanitizer.SanitizeSingleLine(u) : "vmlab";
         var password = res?["password"]?.GetValue<string>();
-        var lines = new List<string>
-        {
-            $"Opened {vm} in Enhanced Session Mode (audio and microphone enabled).",
-        };
+        var heading = audioConfigured
+            ? $"Opened {vm} in Enhanced Session Mode (audio and microphone enabled)."
+            : $"Opened {vm} in Enhanced Session Mode.";
+        var lines = new List<string> { heading };
         if (!string.IsNullOrEmpty(password))
         {
             lines.Add($"  User:     {user}");
@@ -314,7 +319,7 @@ static partial class Cli
         }
         else
         {
-            lines.Add($"This VM uses a legacy single-account image. Sign in as '{user}' with the image password from C:\\ProgramData\\vmlab\\config.json, or rebuild the image to get per-VM session passwords.");
+            lines.Add($"This VM uses a legacy single-account image. Sign in as '{user}' with the image password from C:\\ProgramData\\vmlab\\config.json (from an Administrator terminal), or rebuild the image to get per-VM session passwords.");
         }
         lines.Add($"Run 'vmlab open {vm}' later to return to Basic Session for headless UI automation.");
         return string.Join(Environment.NewLine, lines);
@@ -327,7 +332,8 @@ static partial class Cli
         Func<bool>? isHyperVAuthorized = null,
         Func<JsonObject, Action<string>?, Task<JsonObject>>? call = null,
         Action<Guid>? configureVmConnect = null,
-        Action<string>? launchVmConnect = null)
+        Action<string>? launchVmConnect = null,
+        Func<string, bool>? vmConnectExists = null)
     {
         var p = ParseOpenArgs(a);
         // vmconnect talks to Hyper-V directly, so it needs Hyper-V rights that vmlab itself doesn't.
@@ -337,6 +343,10 @@ static partial class Cli
         if (!authorized)
             throw new InvalidOperationException("opening a VM's window needs Hyper-V access. An admin can add you: net localgroup \"Hyper-V Administrators\" %USERNAME% /add (then sign out and in)");
 
+        var vmConnectPath = Path.Combine(Environment.SystemDirectory, "vmconnect.exe");
+        if (launchVmConnect is null && !(vmConnectExists ?? File.Exists)(vmConnectPath))
+            throw new InvalidOperationException("Virtual Machine Connection (vmconnect.exe) is not installed on this PC. Install the Hyper-V management tools from an Administrator terminal and try again:\n  dism /online /enable-feature /featurename:Microsoft-Hyper-V-Management-Clients /all");
+
         var outWriter = stdout ?? Console.Out;
         var errWriter = stderr ?? Console.Error;
         var req = new JsonObject { ["verb"] = "console", ["name"] = p.Vm };
@@ -344,24 +354,26 @@ static partial class Cli
         var invoke = call ?? ((r, prog) => Client.Call(r, progress: prog));
         var res = Client.Check(await invoke(req, m => OutputSanitizer.WriteLineSafe(errWriter, m + "...")));
 
+        bool audioConfigured = false;
         if (p.Enhanced && res["vmId"]?.GetValue<string>() is { Length: > 0 } rawId && Guid.TryParse(rawId, out var vmGuid) && vmGuid != Guid.Empty)
         {
             try
             {
                 (configureVmConnect ?? (id => EnsureVmConnectEnhancedAudioConfig(id)))(vmGuid);
+                audioConfigured = true;
             }
             catch (Exception e)
             {
-                OutputSanitizer.WriteLineSafe(errWriter, $"vmlab: warning: could not pre-configure vmconnect audio settings ({e.Message}). Enable microphone in Show Options > Local Resources > Audio Settings.");
+                OutputSanitizer.WriteLineSafe(errWriter, $"vmlab: warning: could not pre-configure vmconnect audio settings ({e.Message}). Enable microphone in Show Options > Local Resources > Remote audio > Settings...");
             }
         }
 
         if (launchVmConnect is not null)
             launchVmConnect(p.Vm);
         else
-            Process.Start(new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "vmconnect.exe"), ["localhost", p.Vm]) { UseShellExecute = false });
+            Process.Start(new ProcessStartInfo(vmConnectPath, ["localhost", p.Vm]) { UseShellExecute = false });
 
-        OutputSanitizer.WriteLineSafe(outWriter, FormatOpenOutput(p.Vm, p.Enhanced, res));
+        OutputSanitizer.WriteLineSafe(outWriter, FormatOpenOutput(p.Vm, p.Enhanced, res, audioConfigured));
         return 0;
     }
 

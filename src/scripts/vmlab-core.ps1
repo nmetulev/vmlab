@@ -2514,20 +2514,45 @@ try {
       if ($Enhanced -eq 'true') {
         $vmHost = Get-VMHost -ErrorAction Stop
         if (-not $vmHost.EnableEnhancedSessionMode) {
-          Progress 'Enabling Hyper-V Enhanced Session Mode on host'
-          Set-VMHost -EnableEnhancedSessionMode $true -ErrorAction Stop
+          throw "Hyper-V Enhanced Session Mode is disabled on this PC. Enable it from an Administrator PowerShell terminal and try again:`n  Set-VMHost -EnableEnhancedSessionMode `$true"
         }
-        $adminUser = Admin-User $Name
+        $img = Image-Of $Name
+        if (-not $img -or -not $imageInfo.ContainsKey($img)) {
+          throw "can't tell which image $Name was made from"
+        }
+        $adminUser = Admin-User $imageInfo[$img]
         $isLegacy = ($adminUser -ieq 'vmlab')
         $sessionPassword = if (-not $isLegacy) { New-VmlabSessionPassword } else { $null }
         Invoke-Vm -AllowRetry -ArgumentList @($sessionPassword, $isLegacy) -ScriptBlock {
           param([string]$pw, [bool]$legacy)
           $ErrorActionPreference = 'Stop'
 
-          # 1. Ensure TermService (required) and vmicrdv (when present) are enabled and running.
-          # Keep fDenyTSConnections = 1 so VMBus Enhanced Session works while TCP 3389 stays closed.
+          # 1. Verify TermService is installed before mutating guest registry/groups/credentials.
           $ts = Get-Service -Name 'TermService' -ErrorAction SilentlyContinue
           if (-not $ts) { throw 'Remote Desktop Services (TermService) is not installed in this VM; Enhanced Session Mode is unavailable.' }
+
+          # 2. Enforce fDenyTSConnections = 1 and enable audio playback (fDisableCam = 0) and microphone capture
+          #    (fDisableAudioCapture = 0) BEFORE starting TermService so TCP 3389 stays closed even on custom images.
+          $tsKey = 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server'
+          if (Test-Path -LiteralPath $tsKey) {
+            Set-ItemProperty -LiteralPath $tsKey -Name 'fDenyTSConnections' -Type DWord -Value 1
+          }
+          $rdpTcp = 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp'
+          if (Test-Path -LiteralPath $rdpTcp) {
+            Set-ItemProperty -LiteralPath $rdpTcp -Name 'fDisableCam' -Type DWord -Value 0
+            Set-ItemProperty -LiteralPath $rdpTcp -Name 'fDisableAudioCapture' -Type DWord -Value 0
+          }
+          $tsPolicy = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services'
+          if (Test-Path -LiteralPath $tsPolicy) {
+            $pol = Get-ItemProperty -LiteralPath $tsPolicy -ErrorAction SilentlyContinue
+            foreach ($prop in 'fDisableCam', 'fDisableAudioCapture') {
+              if ($pol -and $pol.PSObject.Properties[$prop] -and $pol.$prop -ne 0) {
+                Set-ItemProperty -LiteralPath $tsPolicy -Name $prop -Type DWord -Value 0
+              }
+            }
+          }
+
+          # 3. Ensure TermService, vmicrdv (when present), and Windows audio services are enabled and running.
           if ($ts.StartType -eq 'Disabled') { Set-Service -Name 'TermService' -StartupType Manual -ErrorAction Stop }
           if ($ts.Status -ne 'Running') { Start-Service -Name 'TermService' -ErrorAction Stop }
 
@@ -2545,34 +2570,18 @@ try {
             }
           }
 
-          # 2. Ensure speaker playback and microphone capture are allowed in RDP-Tcp (and not blocked by policy).
-          $rdpTcp = 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp'
-          if (Test-Path -LiteralPath $rdpTcp) {
-            Set-ItemProperty -LiteralPath $rdpTcp -Name 'fDisableAudio' -Type DWord -Value 0
-            Set-ItemProperty -LiteralPath $rdpTcp -Name 'fDisableAudioCapture' -Type DWord -Value 0
-          }
-          $tsPolicy = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services'
-          if (Test-Path -LiteralPath $tsPolicy) {
-            $pol = Get-ItemProperty -LiteralPath $tsPolicy -ErrorAction SilentlyContinue
-            foreach ($prop in 'fDisableAudio', 'fDisableAudioCapture') {
-              if ($pol -and $pol.PSObject.Properties[$prop] -and $pol.$prop -ne 0) {
-                Set-ItemProperty -LiteralPath $tsPolicy -Name $prop -Type DWord -Value 0
-              }
-            }
-          }
-
-          # 3. Grant the Standard User 'vmlab' Remote Desktop access by SID (S-1-5-32-555, locale-independent).
+          # 4. Grant the Standard User 'vmlab' Remote Desktop access by SID (S-1-5-32-555, locale-independent).
+          #    Add directly and treat MemberExists as success to avoid PS 5.1 Get-LocalGroupMember failures on unresolved SIDs.
           $rduSid = New-Object System.Security.Principal.SecurityIdentifier 'S-1-5-32-555'
-          $rduName = $rduSid.Translate([System.Security.Principal.NTAccount]).Value.Split('\')[-1]
           $vmlabSid = (New-Object System.Security.Principal.NTAccount($env:COMPUTERNAME, 'vmlab')).Translate([System.Security.Principal.SecurityIdentifier])
-          $alreadyInRdu = @(Get-LocalGroupMember -Name $rduName -ErrorAction SilentlyContinue | Where-Object { $_.SID -eq $vmlabSid }).Count -gt 0
-          if (-not $alreadyInRdu) {
-            Add-LocalGroupMember -Name $rduName -Member $vmlabSid.Value -ErrorAction Stop
+          try {
+            Add-LocalGroupMember -SID $rduSid -Member $vmlabSid.Value -ErrorAction Stop
+          } catch {
+            if ($_.FullyQualifiedErrorId -notlike 'MemberExists*' -and $_.Exception.GetType().Name -ne 'MemberExistsException') { throw }
           }
 
-          # 4. On modern two-account images, set a fresh per-VM password for 'vmlab' and keep AutoAdminLogon LSA DefaultPassword in sync.
+          # 5. On modern two-account images, compile VmlabLsa BEFORE rotating 'vmlab' password and syncing LSA DefaultPassword.
           if (-not $legacy -and $pw) {
-            Set-LocalUser -Name 'vmlab' -Password (ConvertTo-SecureString $pw -AsPlainText -Force) -ErrorAction Stop
             if (-not ('VmlabLsa' -as [type])) {
               Add-Type -TypeDefinition @"
 using System;
@@ -2636,7 +2645,12 @@ public static class VmlabLsa {
 }
 "@
             }
-            [VmlabLsa]::SetDefaultPassword($pw)
+            Set-LocalUser -Name 'vmlab' -Password (ConvertTo-SecureString $pw -AsPlainText -Force) -ErrorAction Stop
+            try {
+              [VmlabLsa]::SetDefaultPassword($pw)
+            } catch {
+              throw "Updated the 'vmlab' password, but failed to sync AutoAdminLogon (LSA DefaultPassword): $($_.Exception.Message). Re-run 'vmlab open <vm> --enhanced' or reset the VM with 'vmlab reset <vm>'."
+            }
             Remove-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon' -Name 'DefaultPassword' -ErrorAction SilentlyContinue
           }
         }
@@ -2646,9 +2660,11 @@ public static class VmlabLsa {
         Done $out
       } else {
         Invoke-Vm -AllowRetry -ScriptBlock {
-          # If vmlab's desktop session was detached from the console (for example after an Enhanced Session disconnected),
-          # reconnect it back to console as SYSTEM before disabling Remote Desktop Services so Basic Session and UI automation work.
-          try {
+          # Skip WTS Add-Type and tscon recovery when both TermService and vmicrdv are already disabled and stopped.
+          $ts = Get-Service -Name 'TermService' -ErrorAction SilentlyContinue
+          $rdv = Get-Service -Name 'vmicrdv' -ErrorAction SilentlyContinue
+          $needsConsoleCheck = ($ts -and ($ts.StartType -ne 'Disabled' -or ($ts.Status -and $ts.Status -ne 'Stopped'))) -or ($rdv -and ($rdv.StartType -ne 'Disabled' -or ($rdv.Status -and $rdv.Status -ne 'Stopped')))
+          if ($needsConsoleCheck) {
             if (-not ('VmlabWts' -as [type])) {
               Add-Type -TypeDefinition @"
 using System;
@@ -2697,14 +2713,17 @@ public static class VmlabWts {
             $vmlabSid = [VmlabWts]::FindUserSession('vmlab')
             $consoleSid = [VmlabWts]::WTSGetActiveConsoleSessionId()
             if ($vmlabSid -gt 0 -and $vmlabSid -ne $consoleSid) {
-              $ts = Get-Service -Name 'TermService' -ErrorAction SilentlyContinue
+              $tsKey = 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server'
+              if (Test-Path -LiteralPath $tsKey) {
+                Set-ItemProperty -LiteralPath $tsKey -Name 'fDenyTSConnections' -Type DWord -Value 1
+              }
               if ($ts -and $ts.Status -ne 'Running') {
-                if ($ts.StartType -eq 'Disabled') { Set-Service -Name 'TermService' -StartupType Manual -ErrorAction SilentlyContinue }
-                Start-Service -Name 'TermService' -ErrorAction SilentlyContinue
+                if ($ts.StartType -eq 'Disabled') { Set-Service -Name 'TermService' -StartupType Manual -ErrorAction Stop }
+                Start-Service -Name 'TermService' -ErrorAction Stop
               }
               $taskName = 'vmlab-tscon-recover'
               $act = New-ScheduledTaskAction -Execute 'C:\Windows\System32\tscon.exe' -Argument "$vmlabSid /dest:console"
-              $pri = New-ScheduledTaskPrincipal -UserId 'NT AUTHORITY\SYSTEM' -LogonType ServiceAccount -RunLevel Highest
+              $pri = New-ScheduledTaskPrincipal -UserId 'S-1-5-18' -LogonType ServiceAccount -RunLevel Highest
               Register-ScheduledTask -TaskName $taskName -Action $act -Principal $pri -Force | Out-Null
               try {
                 Start-ScheduledTask -TaskName $taskName
@@ -2716,8 +2735,22 @@ public static class VmlabWts {
               } finally {
                 Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue
               }
+              if ([VmlabWts]::WTSGetActiveConsoleSessionId() -ne $vmlabSid) {
+                throw "Failed to reconnect the 'vmlab' desktop session ($vmlabSid) to the local console. Retry 'vmlab open <vm>' or reset the VM with 'vmlab reset <vm>'."
+              }
             }
-          } catch { }
+          }
+
+          # Remove 'vmlab' from Remote Desktop Users (S-1-5-32-555) so Basic Session and image-save stay clean.
+          $vmlabLocalUser = Get-LocalUser -Name 'vmlab' -ErrorAction SilentlyContinue
+          if ($vmlabLocalUser -and $vmlabLocalUser.SID) {
+            $rduSid = New-Object System.Security.Principal.SecurityIdentifier 'S-1-5-32-555'
+            try {
+              Remove-LocalGroupMember -SID $rduSid -Member $vmlabLocalUser.SID.Value -ErrorAction Stop
+            } catch {
+              if ($_.FullyQualifiedErrorId -notlike 'MemberNotFound*' -and $_.Exception.GetType().Name -ne 'MemberNotFoundException') { throw }
+            }
+          }
 
           foreach ($svc in 'TermService', 'vmicrdv') {
             $s = Get-Service -Name $svc -ErrorAction SilentlyContinue

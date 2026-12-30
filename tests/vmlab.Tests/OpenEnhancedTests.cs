@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Text.Json.Nodes;
+using System.Xml;
 using System.Xml.Linq;
 using Xunit;
 
@@ -7,28 +8,7 @@ namespace Vmlab.Tests;
 
 public class OpenEnhancedTests
 {
-    static readonly string ScriptsDir = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "..", "src", "scripts"));
-
-    static string RunPs(string script)
-    {
-        var psi = new ProcessStartInfo("powershell.exe")
-        {
-            UseShellExecute = false,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            CreateNoWindow = true,
-        };
-        foreach (var a in new[] { "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script })
-            psi.ArgumentList.Add(a);
-        using var p = Process.Start(psi)!;
-        var outTask = p.StandardOutput.ReadToEndAsync();
-        var errTask = p.StandardError.ReadToEndAsync();
-        Assert.True(p.WaitForExit(30_000), "PowerShell test script timed out");
-        var stdout = outTask.GetAwaiter().GetResult().Trim();
-        var stderr = errTask.GetAwaiter().GetResult().Trim();
-        Assert.True(p.ExitCode == 0, $"PowerShell exited {p.ExitCode}: {stderr}\n{stdout}");
-        return stdout;
-    }
+    static string Esc(string path) => path.Replace("'", "''");
 
     [Fact]
     public void ParseOpenArgsHandlesDefaultEnhancedAndErrors()
@@ -50,7 +30,7 @@ public class OpenEnhancedTests
     }
 
     [Fact]
-    public async Task RunOpenDispatchesBasicAndEnhancedRequestsCorrectly()
+    public async Task RunOpenDispatchesBasicEnhancedAndEdgeCasesCorrectly()
     {
         // Default Basic Session keeps existing request shape and skips vmconnect config writes.
         {
@@ -112,14 +92,14 @@ public class OpenEnhancedTests
             Assert.Equal(expectedGuid, configuredId);
             Assert.Equal("demo", launchedVm);
             var text = stdout.ToString();
-            Assert.Contains("Enhanced Session Mode", text);
+            Assert.Contains("Enhanced Session Mode (audio and microphone enabled).", text);
             Assert.Contains("User:     vmlab", text);
             Assert.Contains("Password: Ab3k-Xm7p-Qr9w-Tz2n", text);
             Assert.Contains("vmlab open demo", text);
             Assert.Equal("", stderr.ToString());
         }
 
-        // Legacy single-account image prints guidance instead of a blank password.
+        // Legacy single-account image prints Administrator terminal guidance instead of a blank password.
         {
             using var stdout = new StringWriter();
             using var stderr = new StringWriter();
@@ -140,11 +120,13 @@ public class OpenEnhancedTests
                 launchVmConnect: _ => { });
 
             Assert.Equal(0, code);
-            Assert.Contains("legacy single-account image", stdout.ToString());
-            Assert.DoesNotContain("Password:", stdout.ToString());
+            var text = stdout.ToString();
+            Assert.Contains("legacy single-account image", text);
+            Assert.Contains("(from an Administrator terminal)", text);
+            Assert.DoesNotContain("Password:", text);
         }
 
-        // Config write failure warns on stderr without blocking vmconnect launch.
+        // Config write failure warns with exact Remote audio menu path, omits "(audio and microphone enabled)", and still launches vmconnect.
         {
             string? launchedVm = null;
             using var stdout = new StringWriter();
@@ -168,6 +150,38 @@ public class OpenEnhancedTests
             Assert.Equal(0, code);
             Assert.Equal("demo", launchedVm);
             Assert.Contains("could not pre-configure vmconnect audio settings", stderr.ToString());
+            Assert.Contains("Show Options > Local Resources > Remote audio > Settings...", stderr.ToString());
+            Assert.Contains("Opened demo in Enhanced Session Mode.", stdout.ToString());
+            Assert.DoesNotContain("(audio and microphone enabled)", stdout.ToString());
+        }
+
+        // Missing, invalid, or Guid.Empty vmId skips configureVmConnect and omits "(audio and microphone enabled)".
+        foreach (var badVmId in new string?[] { null, "", "not-a-guid", Guid.Empty.ToString("D") })
+        {
+            bool configured = false;
+            using var stdout = new StringWriter();
+            using var stderr = new StringWriter();
+            var payload = new JsonObject
+            {
+                ["ok"] = true,
+                ["enhanced"] = true,
+                ["user"] = "vmlab",
+                ["password"] = "Ab3k-Xm7p-Qr9w-Tz2n",
+            };
+            if (badVmId is not null) payload["vmId"] = badVmId;
+
+            int code = await Cli.RunOpen(
+                ["open", "demo", "--enhanced"],
+                stdout, stderr,
+                isHyperVAuthorized: () => true,
+                call: (_, _) => Task.FromResult(payload),
+                configureVmConnect: _ => configured = true,
+                launchVmConnect: _ => { });
+
+            Assert.Equal(0, code);
+            Assert.False(configured);
+            Assert.DoesNotContain("(audio and microphone enabled)", stdout.ToString());
+            Assert.Equal("", stderr.ToString());
         }
 
         // Missing Hyper-V access fails before calling the service.
@@ -181,20 +195,91 @@ public class OpenEnhancedTests
             Assert.False(called);
             Assert.Contains("Hyper-V Administrators", ex.Message);
         }
+
+        // Missing vmconnect.exe fails before calling the service with actionable DISM guidance.
+        {
+            bool called = false;
+            var ex = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                Cli.RunOpen(
+                    ["open", "demo", "--enhanced"],
+                    isHyperVAuthorized: () => true,
+                    call: (_, _) => { called = true; return Task.FromResult(new JsonObject { ["ok"] = true }); },
+                    vmConnectExists: _ => false));
+            Assert.False(called);
+            Assert.Contains("vmconnect.exe", ex.Message);
+            Assert.Contains("Microsoft-Hyper-V-Management-Clients", ex.Message);
+        }
+
+        // Failed service response propagates without configuring or launching vmconnect.
+        {
+            bool configured = false, launched = false;
+            var ex = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                Cli.RunOpen(
+                    ["open", "demo", "--enhanced"],
+                    isHyperVAuthorized: () => true,
+                    call: (_, _) => Task.FromResult(new JsonObject { ["ok"] = false, ["error"] = "no VM named demo" }),
+                    configureVmConnect: _ => configured = true,
+                    launchVmConnect: _ => launched = true));
+            Assert.Contains("no VM named demo", ex.Message);
+            Assert.False(configured);
+            Assert.False(launched);
+        }
+
+        // Throwing launchVmConnect propagates cleanly without printing success output.
+        {
+            using var stdout = new StringWriter();
+            await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                Cli.RunOpen(
+                    ["open", "demo", "--enhanced"],
+                    stdout: stdout,
+                    isHyperVAuthorized: () => true,
+                    call: (_, _) => Task.FromResult(new JsonObject
+                    {
+                        ["ok"] = true,
+                        ["enhanced"] = true,
+                        ["user"] = "vmlab",
+                        ["password"] = "Ab3k-Xm7p-Qr9w-Tz2n",
+                        ["vmId"] = Guid.NewGuid().ToString("D"),
+                    }),
+                    configureVmConnect: _ => { },
+                    launchVmConnect: _ => throw new InvalidOperationException("spawn failed")));
+            Assert.Equal("", stdout.ToString());
+        }
     }
 
     [Fact]
-    public void VmConnectAudioConfigCreatesMergesAndRecoversXml()
+    public void FormatOpenOutputSanitizesControlAnsiAndBidiSequences()
+    {
+        var dirty = new JsonObject
+        {
+            ["user"] = "vmlab\x1b[31m\r\n\u202Eevil",
+            ["password"] = "Ab3k\x1b[2J-Xm7p\r\n-Qr9w\u202E-Tz2n",
+        };
+        var formatted = Cli.FormatOpenOutput("demo", enhanced: true, dirty, audioConfigured: true);
+        Assert.DoesNotContain("\x1b", formatted, StringComparison.Ordinal);
+        Assert.DoesNotContain("\u202E", formatted, StringComparison.Ordinal);
+        Assert.Contains("User:     vmlab evil", formatted, StringComparison.Ordinal);
+        Assert.Contains("Password: Ab3k-Xm7p -Qr9w-Tz2n", formatted, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void VmConnectAudioConfigCreatesMergesHandlesEdgeCasesAndRejectsJunctions()
     {
         var dir = Directory.CreateTempSubdirectory("vmlab-vmc-cfg-").FullName;
+        var outside = Directory.CreateTempSubdirectory("vmlab-vmc-outside-").FullName;
         try
         {
             var vmId = Guid.Parse("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee");
             var cfgPath = Cli.VmConnectConfigPath(vmId, dir);
+            var cfgDir = Path.GetDirectoryName(cfgPath)!;
 
-            // 1. Creates new file with both playback and microphone redirection enabled.
+            // 1. Blank appDataDir throws InvalidOperationException.
+            Assert.Throws<InvalidOperationException>(() => Cli.EnsureVmConnectEnhancedAudioConfig(vmId, "   "));
+
+            // 2. Creates new file with both playback and microphone redirection enabled and leaves zero .tmp files.
             Cli.EnsureVmConnectEnhancedAudioConfig(vmId, dir);
             Assert.True(File.Exists(cfgPath));
+            Assert.Empty(Directory.GetFiles(cfgDir, "*.tmp"));
             var doc1 = XDocument.Load(cfgPath);
             var group1 = doc1.Root!.Element("Microsoft.Virtualization.Client.RdpOptions")!;
             var playback1 = group1.Elements("setting").Single(e => (string?)e.Attribute("name") == "AudioPlaybackRedirectionMode");
@@ -205,7 +290,7 @@ public class OpenEnhancedTests
             Assert.Equal("True", capture1.Element("value")!.Value);
             Assert.Null(group1.Elements("setting").FirstOrDefault(e => (string?)e.Attribute("name") == "SaveButtonChecked"));
 
-            // 2. Preserves user's display, save, and consent settings while updating audio settings.
+            // 3. Preserves user's display, save, and consent settings while updating audio settings, fixing missing <value>, and collapsing duplicate <setting>.
             File.WriteAllText(cfgPath, """
                 <?xml version="1.0" encoding="utf-8"?>
                 <configuration>
@@ -219,8 +304,9 @@ public class OpenEnhancedTests
                     <setting name="RedirectionConsentVersion" type="System.Int32">
                       <value>1</value>
                     </setting>
-                    <setting name="AudioPlaybackRedirectionMode" type="Microsoft.Virtualization.Client.RdpOptions+AudioPlaybackRedirectionType">
-                      <value>AUDIO_MODE_NONE</value>
+                    <setting name="AudioPlaybackRedirectionMode" type="System.String" />
+                    <setting name="AudioCaptureRedirectionMode" type="System.Boolean">
+                      <value>False</value>
                     </setting>
                     <setting name="AudioCaptureRedirectionMode" type="System.Boolean">
                       <value>False</value>
@@ -238,22 +324,101 @@ public class OpenEnhancedTests
             Assert.Equal("AUDIO_MODE_REDIRECT", group2.Elements("setting").Single(e => (string?)e.Attribute("name") == "AudioPlaybackRedirectionMode").Element("value")!.Value);
             Assert.Equal("True", group2.Elements("setting").Single(e => (string?)e.Attribute("name") == "AudioCaptureRedirectionMode").Element("value")!.Value);
 
-            // 3. Recovers cleanly from malformed XML.
+            // 4. Non-<configuration> root is replaced cleanly.
+            var replacedXml = Cli.UpdateVmConnectAudioConfigXml("<other><child/></other>");
+            var replacedDoc = XDocument.Parse(replacedXml);
+            Assert.Equal("configuration", replacedDoc.Root!.Name.LocalName);
+            Assert.Equal("True", replacedDoc.Root.Element("Microsoft.Virtualization.Client.RdpOptions")!.Elements("setting").Single(e => (string?)e.Attribute("name") == "AudioCaptureRedirectionMode").Element("value")!.Value);
+
+            // 5. DTD / XXE is prohibited by UpdateVmConnectAudioConfigXml and cleanly recovered by EnsureVmConnectEnhancedAudioConfig.
+            const string dtdXml = "<!DOCTYPE foo [<!ENTITY xxe SYSTEM \"file:///c:/windows/win.ini\">]><configuration/>";
+            Assert.Throws<XmlException>(() => Cli.UpdateVmConnectAudioConfigXml(dtdXml));
+            File.WriteAllText(cfgPath, dtdXml);
+            Cli.EnsureVmConnectEnhancedAudioConfig(vmId, dir);
+            var docDtd = XDocument.Load(cfgPath);
+            Assert.Equal("True", docDtd.Root!.Element("Microsoft.Virtualization.Client.RdpOptions")!.Elements("setting").Single(e => (string?)e.Attribute("name") == "AudioCaptureRedirectionMode").Element("value")!.Value);
+
+            // 6. Malformed XML recovers cleanly.
             File.WriteAllText(cfgPath, "<not-valid-xml");
             Cli.EnsureVmConnectEnhancedAudioConfig(vmId, dir);
             var doc3 = XDocument.Load(cfgPath);
-            var group3 = doc3.Root!.Element("Microsoft.Virtualization.Client.RdpOptions")!;
-            Assert.Equal("True", group3.Elements("setting").Single(e => (string?)e.Attribute("name") == "AudioCaptureRedirectionMode").Element("value")!.Value);
+            Assert.Equal("True", doc3.Root!.Element("Microsoft.Virtualization.Client.RdpOptions")!.Elements("setting").Single(e => (string?)e.Attribute("name") == "AudioCaptureRedirectionMode").Element("value")!.Value);
+
+            // 7. Read/lock error propagates instead of overwriting existing user settings (L3).
+            var originalContent = File.ReadAllText(cfgPath);
+            using (var lockStream = new FileStream(cfgPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+            {
+                Assert.Throws<IOException>(() => Cli.EnsureVmConnectEnhancedAudioConfig(vmId, dir));
+            }
+            Assert.Equal(originalContent, File.ReadAllText(cfgPath));
+            Assert.Empty(Directory.GetFiles(cfgDir, "*.tmp"));
+
+            // 8. NTFS directory junction (mklink /J) under AppData is rejected without writing through the junction (H6).
+            var jRoot = Directory.CreateTempSubdirectory("vmlab-vmc-junc-").FullName;
+            try
+            {
+                var clientDir = Path.Combine(jRoot, "Microsoft", "Windows", "Hyper-V", "Client");
+                Directory.CreateDirectory(clientDir);
+                var juncPath = Path.Combine(clientDir, "1.0");
+                var psi = new ProcessStartInfo("cmd.exe", $"/c mklink /J \"{juncPath}\" \"{outside}\"")
+                {
+                    UseShellExecute = false,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    CreateNoWindow = true,
+                };
+                using var p = Process.Start(psi)!;
+                Assert.True(p.WaitForExit(10_000) && p.ExitCode == 0, "mklink /J failed");
+
+                var ex = Assert.Throws<IOException>(() => Cli.EnsureVmConnectEnhancedAudioConfig(vmId, jRoot));
+                Assert.Contains("refusing to follow link", ex.Message);
+                Assert.Empty(Directory.GetFiles(outside));
+            }
+            finally
+            {
+                try
+                {
+                    var jp = Path.Combine(jRoot, "Microsoft", "Windows", "Hyper-V", "Client", "1.0");
+                    if (Directory.Exists(jp)) Directory.Delete(jp, false);
+                }
+                catch { }
+                try { Directory.Delete(jRoot, true); } catch { }
+            }
         }
         finally
         {
             try { Directory.Delete(dir, true); } catch { }
+            try { Directory.Delete(outside, true); } catch { }
         }
     }
 
     [Fact]
-    public void RequestLogNeverIncludesSessionPassword()
+    public void ServiceValidatesForwardsAndRedactsConsoleEnhancedRequests()
     {
+        // ValidateConsoleEnhanced + AppendConsoleArgs cover omitted, false, true, and invalid non-boolean values.
+        var omittedArgs = new List<string>();
+        PipeServer.AppendConsoleArgs(new JsonObject { ["verb"] = "console", ["name"] = "demo" }, omittedArgs);
+        Assert.Empty(omittedArgs);
+
+        var falseArgs = new List<string>();
+        PipeServer.AppendConsoleArgs(new JsonObject { ["verb"] = "console", ["name"] = "demo", ["enhanced"] = false }, falseArgs);
+        Assert.Empty(falseArgs);
+
+        var trueArgs = new List<string>();
+        PipeServer.AppendConsoleArgs(new JsonObject { ["verb"] = "console", ["name"] = "demo", ["enhanced"] = true }, trueArgs);
+        Assert.Equal(["-Enhanced", "true"], trueArgs);
+
+        foreach (var bad in new JsonNode[] { JsonValue.Create("true")!, JsonValue.Create(1)!, new JsonObject(), new JsonArray() })
+        {
+            var badReq = new JsonObject { ["verb"] = "console", ["name"] = "demo", ["enhanced"] = bad };
+            Assert.Throws<ArgumentException>(() => PipeServer.ValidateConsoleEnhanced(badReq));
+            // FormatRequestLog must never throw even if req["enhanced"] has an invalid type.
+            var safeLine = PipeServer.FormatRequestLog(@"PC\user", badReq, new JsonObject { ["ok"] = false, ["error"] = "enhanced must be a boolean" }, 0.1, callerLeft: false);
+            Assert.Contains("console demo", safeLine);
+            Assert.DoesNotContain("--enhanced", safeLine);
+        }
+
+        // FormatRequestLog never leaks session passwords.
         const string secret = "Ab3k-Xm7p-Qr9w-Tz2n";
         var req = new JsonObject { ["verb"] = "console", ["name"] = "demo", ["enhanced"] = true };
         var res = new JsonObject
@@ -264,7 +429,6 @@ public class OpenEnhancedTests
             ["password"] = secret,
             ["vmId"] = Guid.NewGuid().ToString("D"),
         };
-
         var line = PipeServer.FormatRequestLog(@"PC\user", req, res, 1.25, callerLeft: false);
         Assert.Contains("console --enhanced", line);
         Assert.Contains("demo", line);
@@ -283,23 +447,18 @@ public class OpenEnhancedTests
     }
 
     [Fact]
-    public void CoreSessionPasswordAndEnhancedConsoleDispatchBehaveCorrectly()
+    public void CoreEnhancedConsoleUsesRealAdminUserEnforcesHostEsmAndAppliesRegistryBeforeStart()
     {
-        var corePath = Path.Combine(ScriptsDir, "vmlab-core.ps1");
         var dir = Directory.CreateTempSubdirectory("vmlab-esm-core-").FullName;
         try
         {
+            var rHostOff = Path.Combine(dir, "host-off.json");
             var rModern = Path.Combine(dir, "modern.json");
             var rLegacy = Path.Combine(dir, "legacy.json");
+            var rUnknownImg = Path.Combine(dir, "unknown-img.json");
             var rMissingTs = Path.Combine(dir, "missing-ts.json");
 
-            var code = $$"""
-                $ErrorActionPreference = 'Stop'
-                $ast = [Management.Automation.Language.Parser]::ParseFile('{{corePath}}', [ref]$null, [ref]$null)
-                foreach ($fn in 'Clear-VmCache','Assert-VmRunning','Test-UserVmlabVm','Test-Owner','Done','Progress','New-VmlabSessionPassword','Invoke-Request') {
-                  . ([scriptblock]::Create($ast.Find({ param($a) $a -is [Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq $fn }, $true).Extent.Text))
-                }
-
+            var call = $$"""
                 # 1) Password format, complexity, unambiguous alphabet, and uniqueness
                 $p1 = New-VmlabSessionPassword
                 $p2 = New-VmlabSessionPassword
@@ -307,27 +466,33 @@ public class OpenEnhancedTests
                 if ($p1 -cnotmatch '[A-Z]' -or $p1 -cnotmatch '[a-z]' -or $p1 -cnotmatch '[2-9]') { throw "missing complexity class: $p1" }
                 if ($p1 -ceq $p2) { throw "duplicate passwords generated" }
 
-                # 2) Mocked Invoke-Request -Verb console -Enhanced true (modern vs legacy vs missing TermService)
+                # 2) Use REAL Admin-User against mocked Image-Of and $imageInfo (C1 regression guard)
                 $sessions = @{}; $vmSessionMeta = @{}; $vssds = @{}; $uiDeployed = @{}; $gsiEnabled = @{}; $helperReady = @{}; $noWinRe = @{}; $vmGens = @{}
                 $vmGuid = [guid]'12345678-1234-1234-1234-123456789abc'
                 $script:vmObj = [pscustomobject]@{ Id = $vmGuid; Name = 'vm1'; Notes = 'vmlab;S-1-5-21-1'; State = 'Running'; Uptime = [TimeSpan]::FromMinutes(2) }
                 $script:hostEnhanced = $false
-                $script:setHostCalls = 0
-                $script:adminUserVal = 'vmlab-admin'
+                $script:setHostCalled = $false
+                $script:vmImageName = 'modern-img'
                 $script:lastGuestArgs = $null
+                $script:runGuestBlock = $false
+                $script:mockServices = @{}
 
-                function Read-Images { $script:cfg = [pscustomobject]@{}; $script:defaultImage = 'default'; $script:imageInfo = @{} }
-                function Progress([string]$m) { }
-                function Admin-User($n) { $script:adminUserVal }
+                function Read-Images {
+                  $script:cfg = [pscustomobject]@{}
+                  $script:defaultImage = 'modern-img'
+                  $script:imageInfo = @{
+                    'modern-img' = [pscustomobject]@{ file = 'm.vhdx'; password = 'secret'; adminUser = 'vmlab-admin' }
+                    'legacy-img' = [pscustomobject]@{ file = 'l.vhdx'; password = 'secret' }
+                  }
+                }
+                function Image-Of($n) { $script:vmImageName }
                 function Get-VM { param([string]$Name, $ErrorAction) if (-not $Name -or $Name -eq 'vm1') { $script:vmObj } }
                 function Get-VMHost { [CmdletBinding()] param() [pscustomobject]@{ EnableEnhancedSessionMode = $script:hostEnhanced } }
-                function Set-VMHost { [CmdletBinding()] param([bool]$EnableEnhancedSessionMode) $script:setHostCalls++; $script:hostEnhanced = $EnableEnhancedSessionMode }
+                function Set-VMHost { [CmdletBinding()] param([bool]$EnableEnhancedSessionMode) $script:setHostCalled = $true; throw 'Set-VMHost must never be called' }
                 function Invoke-Vm {
                   param([scriptblock]$ScriptBlock, [object[]]$ArgumentList, [switch]$AllowRetry)
                   $script:lastGuestArgs = $ArgumentList
-                  if ($script:runGuestBlock) {
-                    & $ScriptBlock @ArgumentList
-                  }
+                  if ($script:runGuestBlock) { & $ScriptBlock @ArgumentList }
                 }
                 function Get-Service {
                   [CmdletBinding()]
@@ -336,29 +501,44 @@ public class OpenEnhancedTests
                   return $null
                 }
 
-                # Modern image: enables host ESM and returns vmId + per-VM password
-                $script:runGuestBlock = $false
-                $script:mockServices = @{}
-                Invoke-Request -Verb 'console' -Name 'vm1' -Enhanced 'true' -Owner 'S-1-5-21-1' -Admin 'false' -Result '{{rModern}}'
-                $modernPwArg = $script:lastGuestArgs[0]
-                $modernLegacyArg = $script:lastGuestArgs[1]
+                # Host ESM disabled fails fast without calling Set-VMHost (H2)
+                Invoke-Request -Verb 'console' -Name 'vm1' -Enhanced 'true' -Owner 'S-1-5-21-1' -Admin 'false' -Result '{{Esc(rHostOff)}}'
 
-                # Legacy image: host ESM already true (no second Set-VMHost), no password rotated
-                $script:adminUserVal = 'vmlab'
-                Invoke-Request -Verb 'console' -Name 'vm1' -Enhanced 'true' -Owner 'S-1-5-21-1' -Admin 'false' -Result '{{rLegacy}}'
-                $legacyPwArg = $script:lastGuestArgs[0]
-                $legacyFlagArg = $script:lastGuestArgs[1]
+                # Enable host ESM; modern two-account image generates per-VM password (C1)
+                $script:hostEnhanced = $true
+                $script:vmImageName = 'modern-img'
+                Invoke-Request -Verb 'console' -Name 'vm1' -Enhanced 'true' -Owner 'S-1-5-21-1' -Admin 'false' -Result '{{Esc(rModern)}}'
+                $modernPwLen = if ($script:lastGuestArgs[0]) { $script:lastGuestArgs[0].Length } else { 0 }
+                $modernLegacy = $script:lastGuestArgs[1]
+
+                # Legacy single-account image skips password generation (C1)
+                $script:vmImageName = 'legacy-img'
+                Invoke-Request -Verb 'console' -Name 'vm1' -Enhanced 'true' -Owner 'S-1-5-21-1' -Admin 'false' -Result '{{Esc(rLegacy)}}'
+                $legacyPwNull = ($null -eq $script:lastGuestArgs[0])
+                $legacyFlag = $script:lastGuestArgs[1]
+
+                # Unknown VM image fails cleanly (C1)
+                $script:vmImageName = $null
+                Invoke-Request -Verb 'console' -Name 'vm1' -Enhanced 'true' -Owner 'S-1-5-21-1' -Admin 'false' -Result '{{Esc(rUnknownImg)}}'
 
                 # Missing TermService inside the real guest ScriptBlock fails cleanly
-                $script:adminUserVal = 'vmlab-admin'
+                $script:vmImageName = 'modern-img'
                 $script:runGuestBlock = $true
                 $script:mockServices = @{}
-                Invoke-Request -Verb 'console' -Name 'vm1' -Enhanced 'true' -Owner 'S-1-5-21-1' -Admin 'false' -Result '{{rMissingTs}}'
+                Invoke-Request -Verb 'console' -Name 'vm1' -Enhanced 'true' -Owner 'S-1-5-21-1' -Admin 'false' -Result '{{Esc(rMissingTs)}}'
 
-                "setHost=$($script:setHostCalls);hostOn=$($script:hostEnhanced);modernPwLen=$($modernPwArg.Length);modernLegacy=$modernLegacyArg;legacyPwNull=$($null -eq $legacyPwArg);legacyFlag=$legacyFlagArg"
+                "setHost=$($script:setHostCalled);modernPwLen=$modernPwLen;modernLegacy=$modernLegacy;legacyPwNull=$legacyPwNull;legacyFlag=$legacyFlag"
                 """;
 
-            Assert.Equal("setHost=1;hostOn=True;modernPwLen=19;modernLegacy=False;legacyPwNull=True;legacyFlag=True", RunPs(code));
+            var output = Ps.Run(
+                "vmlab-core.ps1",
+                ["Clear-VmCache", "Assert-VmRunning", "Test-UserVmlabVm", "Test-Owner", "Admin-User", "Done", "Progress", "New-VmlabSessionPassword", "Invoke-Request"],
+                call);
+            Assert.Equal("setHost=False;modernPwLen=19;modernLegacy=False;legacyPwNull=True;legacyFlag=True", output);
+
+            var jHostOff = JsonNode.Parse(File.ReadAllText(rHostOff))!.AsObject();
+            Assert.False(jHostOff["ok"]!.GetValue<bool>());
+            Assert.Contains("Set-VMHost -EnableEnhancedSessionMode $true", jHostOff["error"]!.GetValue<string>());
 
             var jModern = JsonNode.Parse(File.ReadAllText(rModern))!.AsObject();
             Assert.True(jModern["ok"]!.GetValue<bool>());
@@ -373,9 +553,149 @@ public class OpenEnhancedTests
             Assert.True(jLegacy["legacyImage"]!.GetValue<bool>());
             Assert.Null(jLegacy["password"]);
 
+            var jUnknown = JsonNode.Parse(File.ReadAllText(rUnknownImg))!.AsObject();
+            Assert.False(jUnknown["ok"]!.GetValue<bool>());
+            Assert.Contains("can't tell which image", jUnknown["error"]!.GetValue<string>());
+
             var jMissing = JsonNode.Parse(File.ReadAllText(rMissingTs))!.AsObject();
             Assert.False(jMissing["ok"]!.GetValue<bool>());
             Assert.Contains("TermService", jMissing["error"]!.GetValue<string>());
+        }
+        finally
+        {
+            try { Directory.Delete(dir, true); } catch { }
+        }
+    }
+
+    [Fact]
+    public void CoreBasicConsoleRecoversDetachedSessionRemovesRduAndCleansUpTaskInFinally()
+    {
+        var dir = Directory.CreateTempSubdirectory("vmlab-basic-core-").FullName;
+        try
+        {
+            var rBasicFalse = Path.Combine(dir, "basic-false.json");
+            var rBasicOmitted = Path.Combine(dir, "basic-omitted.json");
+            var rRecoverFail = Path.Combine(dir, "recover-fail.json");
+
+            var call = $$"""
+                # Pre-define controlled VmlabWts stub so the real Basic Session guest ScriptBlock runs end-to-end.
+                Add-Type -TypeDefinition 'public static class VmlabWts { public static int FakeUserSid = 1; public static uint FakeConsoleSid = 2; public static int FindCalls = 0; public static int FindUserSession(string targetUser) { FindCalls++; return FakeUserSid; } public static uint WTSGetActiveConsoleSessionId() { return FakeConsoleSid; } }'
+                $sessions = @{}; $vmSessionMeta = @{}; $vssds = @{}; $uiDeployed = @{}; $gsiEnabled = @{}; $helperReady = @{}; $noWinRe = @{}; $vmGens = @{}
+                $vmGuid = [guid]'12345678-1234-1234-1234-123456789abc'
+                $script:vmObj = [pscustomobject]@{ Id = $vmGuid; Name = 'vm1'; Notes = 'vmlab;S-1-5-21-1'; State = 'Running'; Uptime = [TimeSpan]::FromMinutes(2) }
+                $script:hostTouched = $false
+                $script:events = @()
+                $script:taskUserId = ''
+                $script:simulateStartResult = 'succeed'
+
+                function Read-Images { $script:cfg = [pscustomobject]@{}; $script:defaultImage = 'default'; $script:imageInfo = @{} }
+                function Get-VM { param([string]$Name, $ErrorAction) if (-not $Name -or $Name -eq 'vm1') { $script:vmObj } }
+                function Get-VMHost { $script:hostTouched = $true; throw 'Get-VMHost must not be called in Basic mode' }
+                function Set-VMHost { $script:hostTouched = $true; throw 'Set-VMHost must not be called in Basic mode' }
+                function Invoke-Vm { param([scriptblock]$ScriptBlock, [object[]]$ArgumentList, [switch]$AllowRetry) & $ScriptBlock }
+
+                function Test-Path { param([string]$LiteralPath) return ($LiteralPath -eq 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server') }
+                function Set-ItemProperty {
+                  param([string]$LiteralPath, [string]$Name, [string]$Type, $Value)
+                  $script:events += "reg:${Name}=${Value}"
+                }
+                function Get-Service {
+                  [CmdletBinding()]
+                  param([string]$Name)
+                  if ($script:services.ContainsKey($Name)) { return $script:services[$Name] }
+                  return $null
+                }
+                function Set-Service {
+                  [CmdletBinding()]
+                  param([string]$Name, [string]$StartupType)
+                  $script:events += "set:${Name}:${StartupType}"
+                }
+                function Stop-Service {
+                  [CmdletBinding()]
+                  param([string]$Name, [switch]$Force)
+                  $script:events += "stop:${Name}"
+                }
+                function Start-Service {
+                  [CmdletBinding()]
+                  param([string]$Name)
+                  $script:events += "start:${Name}"
+                }
+                function New-ScheduledTaskAction { param([string]$Execute, [string]$Argument) [pscustomobject]@{ Execute = $Execute; Argument = $Argument } }
+                function New-ScheduledTaskPrincipal { param([string]$UserId, [string]$LogonType, [string]$RunLevel) $script:taskUserId = $UserId; [pscustomobject]@{ UserId = $UserId } }
+                function Register-ScheduledTask { param([string]$TaskName, $Action, $Principal, [switch]$Force) $script:events += "regTask:${TaskName}:$($Action.Argument)" }
+                function Start-ScheduledTask {
+                  param([string]$TaskName)
+                  $script:events += "startTask:${TaskName}"
+                  if ($script:simulateStartResult -eq 'succeed') { [VmlabWts]::FakeConsoleSid = 1 }
+                  elseif ($script:simulateStartResult -eq 'throw') { throw 'task launch failed' }
+                }
+                function Unregister-ScheduledTask { [CmdletBinding()] param([string]$TaskName, [bool]$Confirm) $script:events += "unregTask:${TaskName}" }
+                function Get-LocalUser { [CmdletBinding()] param([string]$Name) [pscustomobject]@{ Name = $Name; SID = [pscustomobject]@{ Value = 'S-1-5-21-1-1000' } } }
+                function Remove-LocalGroupMember {
+                  [CmdletBinding()]
+                  param([System.Security.Principal.SecurityIdentifier]$SID, [string]$Member)
+                  $script:events += "rmRdu:$($SID.Value):$Member"
+                }
+
+                # 1) Explicit -Enhanced 'false' on detached session: enforces fDenyTSConnections=1, uses S-1-5-18, unregisters task, removes RDU, disables services.
+                $script:services = @{
+                  TermService = [pscustomobject]@{ Name = 'TermService'; StartType = 'Manual'; Status = 'Running' }
+                  vmicrdv     = [pscustomobject]@{ Name = 'vmicrdv'; StartType = 'Manual'; Status = 'Running' }
+                }
+                [VmlabWts]::FakeUserSid = 1; [VmlabWts]::FakeConsoleSid = 2; [VmlabWts]::FindCalls = 0
+                $script:events = @(); $script:simulateStartResult = 'succeed'
+                Invoke-Request -Verb 'console' -Name 'vm1' -Enhanced 'false' -Owner 'S-1-5-21-1' -Admin 'false' -Result '{{Esc(rBasicFalse)}}'
+                $ev1 = $script:events -join ','
+                $uid1 = $script:taskUserId
+
+                # 2) Omitted -Enhanced when TermService & vmicrdv are already Disabled and Stopped: skips VmlabWts completely (M7), still cleans RDU.
+                $script:services = @{
+                  TermService = [pscustomobject]@{ Name = 'TermService'; StartType = 'Disabled'; Status = 'Stopped' }
+                  vmicrdv     = [pscustomobject]@{ Name = 'vmicrdv'; StartType = 'Disabled'; Status = 'Stopped' }
+                }
+                [VmlabWts]::FindCalls = 0
+                $script:events = @()
+                Invoke-Request -Verb 'console' -Name 'vm1' -Owner 'S-1-5-21-1' -Admin 'false' -Result '{{Esc(rBasicOmitted)}}'
+                $ev2 = $script:events -join ','
+                $findCalls2 = [VmlabWts]::FindCalls
+
+                # 3) Recovery failure throws error, still unregisters vmlab-tscon-recover in finally, and does NOT disable TermService (H5).
+                $script:services = @{
+                  TermService = [pscustomobject]@{ Name = 'TermService'; StartType = 'Manual'; Status = 'Running' }
+                  vmicrdv     = [pscustomobject]@{ Name = 'vmicrdv'; StartType = 'Manual'; Status = 'Running' }
+                }
+                [VmlabWts]::FakeUserSid = 1; [VmlabWts]::FakeConsoleSid = 2
+                $script:events = @(); $script:simulateStartResult = 'throw'
+                Invoke-Request -Verb 'console' -Name 'vm1' -Owner 'S-1-5-21-1' -Admin 'false' -Result '{{Esc(rRecoverFail)}}'
+                $ev3 = $script:events -join ','
+
+                "hostTouched=$($script:hostTouched)|uid1=$uid1|ev1=$ev1|find2=$findCalls2|ev2=$ev2|ev3=$ev3"
+                """;
+
+            var output = Ps.Run(
+                "vmlab-core.ps1",
+                ["Clear-VmCache", "Assert-VmRunning", "Test-UserVmlabVm", "Test-Owner", "Done", "Invoke-Request"],
+                call);
+
+            Assert.Contains("hostTouched=False|", output);
+            Assert.Contains("|uid1=S-1-5-18|", output);
+            Assert.Contains("|ev1=reg:fDenyTSConnections=1,regTask:vmlab-tscon-recover:1 /dest:console,startTask:vmlab-tscon-recover,unregTask:vmlab-tscon-recover,rmRdu:S-1-5-32-555:S-1-5-21-1-1000,set:TermService:Disabled,stop:TermService,set:vmicrdv:Disabled,stop:vmicrdv|", output);
+            Assert.Contains("|find2=0|", output);
+            Assert.Contains("|ev2=rmRdu:S-1-5-32-555:S-1-5-21-1-1000|", output);
+            Assert.Contains("|ev3=reg:fDenyTSConnections=1,regTask:vmlab-tscon-recover:1 /dest:console,startTask:vmlab-tscon-recover,unregTask:vmlab-tscon-recover", output);
+            Assert.DoesNotContain("ev3=reg:fDenyTSConnections=1,regTask:vmlab-tscon-recover:1 /dest:console,startTask:vmlab-tscon-recover,unregTask:vmlab-tscon-recover,set:TermService", output);
+
+            var j1 = JsonNode.Parse(File.ReadAllText(rBasicFalse))!.AsObject();
+            Assert.True(j1["ok"]!.GetValue<bool>());
+            Assert.Null(j1["password"]);
+
+            var j2 = JsonNode.Parse(File.ReadAllText(rBasicOmitted))!.AsObject();
+            Assert.True(j2["ok"]!.GetValue<bool>());
+            Assert.Null(j2["password"]);
+
+            var j3 = JsonNode.Parse(File.ReadAllText(rRecoverFail))!.AsObject();
+            Assert.False(j3["ok"]!.GetValue<bool>());
+            Assert.Contains("task launch failed", j3["error"]!.GetValue<string>());
         }
         finally
         {

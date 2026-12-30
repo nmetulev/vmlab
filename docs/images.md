@@ -118,13 +118,13 @@ vmlab open myvm --enhanced
 
 When you pass `--enhanced`, `vmlab`:
 
-- Enables Hyper-V Enhanced Session Mode on the host if it is off.
-- Enables `TermService`, `vmicrdv` (when present), and Windows audio services inside the VM while leaving `fDenyTSConnections = 1` so TCP port 3389 stays closed (Enhanced Session runs over VMBus only).
-- Ensures `fDisableAudio = 0` and `fDisableAudioCapture = 0` in the guest RDP settings, and adds `vmlab` to the local `Remote Desktop Users` group (`S-1-5-32-555`).
-- Generates a fresh per-VM random password for `vmlab`, syncs Windows `AutoAdminLogon` (LSA `DefaultPassword`, with no plaintext registry password), and prints the sign-in password to your terminal (never written to `service.log`).
+- Verifies Hyper-V Enhanced Session Mode is enabled on the host (if it is off, an administrator must run `Set-VMHost -EnableEnhancedSessionMode $true` once).
+- Enforces `fDenyTSConnections = 1` before starting `TermService`, `vmicrdv` (when present), and Windows audio services inside the VM so TCP port 3389 stays closed (Enhanced Session runs over VMBus only).
+- Sets `fDisableCam = 0` (audio playback) and `fDisableAudioCapture = 0` (microphone capture) in the guest RDP settings, and adds `vmlab` to the local `Remote Desktop Users` group (`S-1-5-32-555`).
+- On modern two-account images (`vmlab-admin` + `vmlab`), generates a fresh per-VM random password for `vmlab`, syncs Windows `AutoAdminLogon` (LSA `DefaultPassword`, with no plaintext registry password), and prints the sign-in password to your terminal (never written to `service.log`). Each `--enhanced` call rotates `vmlab`'s local password, which can reset local DPAPI secrets on that throwaway VM. On legacy single-account images, no per-VM password is generated; sign in with the image password from `C:\ProgramData\vmlab\config.json` (from an Administrator terminal) or rebuild the image.
 - Pre-configures `%APPDATA%\Microsoft\Windows\Hyper-V\Client\1.0\vmconnect.rdp.<vm-guid>.config` to enable audio playback and microphone capture while preserving your existing display and consent settings.
 
-To return the VM to Basic Session afterward (for example before running `vmlab ui` or `vmlab screenshot`), run `vmlab open <vm>` without `--enhanced`. `vmlab` reconnects `vmlab`'s desktop session to the local console and disables Remote Desktop services again. Running `vmlab reset <vm>` reverts all guest changes back to the clean base image.
+To return the VM to Basic Session afterward (for example before running `vmlab ui`, `vmlab screenshot`, or `vmlab image save`), run `vmlab open <vm>` without `--enhanced`. `vmlab` reconnects `vmlab`'s desktop session to the local console, removes `vmlab` from `Remote Desktop Users`, and disables Remote Desktop services again. Run `vmlab open <vm>` or `vmlab reset <vm>` before `vmlab image save` so `--enhanced` state is not baked into saved base images. Running `vmlab reset <vm>` reverts all guest changes back to the clean base image.
 
 ## Dynamic Memory and `--static-memory`
 

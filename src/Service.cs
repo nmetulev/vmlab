@@ -53,6 +53,18 @@ sealed partial class PipeServer : BackgroundService
             throw new ArgumentException("state must be 'on' or 'off'");
         return state;
     }
+    internal static bool ValidateConsoleEnhanced(JsonObject req)
+    {
+        if (req["enhanced"] is null) return false;
+        if (req["enhanced"] is not JsonValue v || !v.TryGetValue<bool>(out var enhanced))
+            throw new ArgumentException("enhanced must be a boolean");
+        return enhanced;
+    }
+    internal static void AppendConsoleArgs(JsonObject req, List<string> args)
+    {
+        if (ValidateConsoleEnhanced(req))
+            args.AddRange(["-Enhanced", "true"]);
+    }
     internal static string? WorkerAffinityVm(string verb, string? vmName) => verb == "screenshot" ? null : vmName;
     internal static bool ShouldDropWorkerAffinity(string verb) => verb is "sleep" or "stop" or "rm";
     internal static void UpdateWorkerAffinity(HashSet<string> knownVms, string? vmName, bool dropAffinity)
@@ -401,8 +413,7 @@ sealed partial class PipeServer : BackgroundService
                         args.AddRange(["-NetState", netState]);
                     break;
                 case "console":
-                    if (req["enhanced"]?.GetValue<bool>() == true)
-                        args.AddRange(["-Enhanced", "true"]);
+                    AppendConsoleArgs(req, args);
                     break;
             }
             string? jobId = verb is "exec" or "exec-admin" or "ui" ? "job-" + Guid.NewGuid().ToString("N")[..8] : null;
@@ -1452,44 +1463,48 @@ sealed partial class PipeServer : BackgroundService
 
         Worker? w = null;
         bool done = false;
-        for (int attempt = 0; attempt < 2; attempt++)
-        {
-            var pooled = attempt == 0 ? TakeIdleWorker(vmName) : null;
-            w = pooled ?? await Worker.StartAsync(cancel);
-            using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancel); cts.CancelAfter(TimeSpan.FromSeconds(timeoutSec));
-            bool wrote = false;
-            try
-            {
-                await w.P.StandardInput.WriteLineAsync(reqJson); await w.P.StandardInput.FlushAsync();
-                wrote = true;
-                while (await w.P.StandardOutput.ReadLineAsync(cts.Token) is { } l)
-                {
-                    if (l == "@done") { done = true; break; }
-                    if (progress is not null && l.StartsWith("@progress ")) await progress(l["@progress ".Length..]);
-                }
-                break;
-            }
-            catch (OperationCanceledException)
-            {
-                w.Stop();
-                return new JsonObject { ["ok"] = false, ["error"] = cancel.IsCancellationRequested ? "cancelled" : $"timed out after {timeoutSec}s" };
-            }
-            catch (Exception e) when (e is IOException or ObjectDisposedException)
-            {
-                w.Stop();
-                // If an idle pooled worker died before accepting input, transparently start a fresh worker once.
-                if (pooled is not null && !wrote && attempt == 0) continue;
-                return new JsonObject { ["ok"] = false, ["error"] = "vmlab-core failed: " + (w.Errors() is { Length: > 0 } errs ? errs : e.Message) };
-            }
-        }
         JsonObject? parsed = null;
         try
         {
+            for (int attempt = 0; attempt < 2; attempt++)
+            {
+                var pooled = attempt == 0 ? TakeIdleWorker(vmName) : null;
+                w = pooled ?? await Worker.StartAsync(cancel);
+                using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancel); cts.CancelAfter(TimeSpan.FromSeconds(timeoutSec));
+                bool wrote = false;
+                try
+                {
+                    await w.P.StandardInput.WriteLineAsync(reqJson); await w.P.StandardInput.FlushAsync();
+                    wrote = true;
+                    while (await w.P.StandardOutput.ReadLineAsync(cts.Token) is { } l)
+                    {
+                        if (l == "@done") { done = true; break; }
+                        if (progress is not null && l.StartsWith("@progress ")) await progress(l["@progress ".Length..]);
+                    }
+                    break;
+                }
+                catch (OperationCanceledException)
+                {
+                    w.Stop();
+                    return new JsonObject { ["ok"] = false, ["error"] = cancel.IsCancellationRequested ? "cancelled" : $"timed out after {timeoutSec}s" };
+                }
+                catch (Exception e) when (e is IOException or ObjectDisposedException)
+                {
+                    w.Stop();
+                    // If an idle pooled worker died before accepting input, transparently start a fresh worker once.
+                    if (pooled is not null && !wrote && attempt == 0) continue;
+                    return new JsonObject { ["ok"] = false, ["error"] = "vmlab-core failed: " + (w.Errors() is { Length: > 0 } errs ? errs : e.Message) };
+                }
+            }
             if (File.Exists(result)) parsed = JsonNode.Parse(File.ReadAllText(result).TrimStart('\uFEFF'))!.AsObject();
         }
-        finally { try { File.Delete(result); } catch { } }
+        finally
+        {
+            if (!done) w?.Stop();
+            try { File.Delete(result); } catch { }
+        }
         var affinityVm = vmName ?? parsed?["name"]?.GetValue<string>();
-        if (done && w is not null) ReturnWorker(w, affinityVm, dropAffinity); else w?.Stop();
+        if (done && w is not null) ReturnWorker(w, affinityVm, dropAffinity);
         if (parsed is not null) return parsed;
         return new JsonObject { ["ok"] = false, ["error"] = "vmlab-core failed: " + (w?.Errors() ?? "worker exited") };
     }
@@ -1607,7 +1622,8 @@ sealed partial class PipeServer : BackgroundService
     {
         // Only log high-level request metadata and error status; never log response payload fields such as session passwords.
         var verb = req["verb"]?.GetValue<string>();
-        var mode = verb == "console" && req["enhanced"]?.GetValue<bool>() == true ? " --enhanced" : "";
+        var isEnhanced = verb == "console" && req["enhanced"] is JsonValue ev && ev.TryGetValue<bool>(out var enh) && enh;
+        var mode = isEnhanced ? " --enhanced" : "";
         var target = req["name"] ?? req["image"];
         return $"{caller} {verb}{mode} {target} ok={res["ok"]} {elapsedSeconds:F1}s{(callerLeft ? " (caller left)" : "")}{(res["error"] is { } err ? $" error: {err}" : "")}";
     }
