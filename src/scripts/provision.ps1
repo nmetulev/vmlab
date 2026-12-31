@@ -44,6 +44,7 @@ function Resolve-ProvisionFile([string]$Path) {
   }
 }
 
+# region guest-winget-helpers
 function Resolve-WingetExe {
   $cmd = Get-Command winget.exe -ErrorAction SilentlyContinue
   if ($cmd) { return $(if ($cmd.Source) { $cmd.Source } else { $cmd.Name }) }
@@ -78,6 +79,42 @@ function Resolve-WingetExe {
   }
   return $null
 }
+
+function Ensure-WingetSource {
+  param(
+    [string]$SourceUrl = 'https://cdn.winget.microsoft.com/cache/source.msix'
+  )
+  # Older App Installer releases (such as WinGet 1.6 on Windows 11 Eval) deploy the default winget index
+  # as the Microsoft.Winget.Source AppX package. Non-interactive PowerShell Direct sessions (vmlab-admin)
+  # fail user-scoped AddPackage with 0x80073D19 / 0x8A15000F; staging machine-wide first works cleanly.
+  $family = 'Microsoft.Winget.Source_8wekyb3d8bbwe'
+  try {
+    if (Get-AppxPackage -Name 'Microsoft.Winget.Source' -ErrorAction SilentlyContinue) { return }
+  } catch { }
+  try {
+    Add-AppxPackage -RegisterByFamilyName -MainPackage $family -ErrorAction SilentlyContinue
+    if (Get-AppxPackage -Name 'Microsoft.Winget.Source' -ErrorAction SilentlyContinue) { return }
+  } catch { }
+  $tmp = Join-Path ([IO.Path]::GetTempPath()) ("vmlab-winget-source-" + [guid]::NewGuid().ToString('N') + '.msix')
+  try {
+    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+    $wc = New-Object System.Net.WebClient
+    try {
+      $wc.DownloadFile($SourceUrl, $tmp)
+    } finally {
+      $wc.Dispose()
+    }
+    Add-AppxPackage -Path $tmp -Stage -ErrorAction Stop
+    Add-AppxPackage -RegisterByFamilyName -MainPackage $family -ErrorAction Stop
+  } catch {
+    # Best-effort: offline images, custom sources, or newer WinGet builds that do not use source.msix still proceed.
+  } finally {
+    if (Test-Path -LiteralPath $tmp) {
+      Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+    }
+  }
+}
+# endregion guest-winget-helpers
 
 function Invoke-GuestProvision {
   param(
@@ -122,6 +159,7 @@ function Invoke-GuestProvision {
         $failMsg = 'winget.exe is not installed or not available on this Windows image (for example, Windows LTSC or an offline image without App Installer). Use a .ps1 provisioning script or an image with winget installed.'
         if (-not $ReturnResult) { throw $failMsg }
       } else {
+        Ensure-WingetSource
         $prevEap = $ErrorActionPreference
         $ErrorActionPreference = 'Continue'
         try {

@@ -180,53 +180,44 @@ static partial class Up
             throw new ArgumentException($"invalid WinGet package ID '{OutputSanitizer.SanitizeSingleLine(id)}'. Package IDs may only contain ASCII letters, digits, '.', '-', '_', and '+' (no spaces, quotes, colons, or newlines).");
     }
 
+    static readonly string GuestWinGetHelpers = LoadGuestWinGetHelpers();
+
+    internal static string LoadGuestWinGetHelpers()
+    {
+        using var stream = typeof(Up).Assembly.GetManifestResourceStream("Vmlab.provision.ps1")
+            ?? throw new InvalidOperationException("Embedded resource 'Vmlab.provision.ps1' was not found.");
+        using var reader = new StreamReader(stream, Encoding.UTF8);
+        var text = reader.ReadToEnd().Replace("\r\n", "\n");
+        const string startMarker = "# region guest-winget-helpers\n";
+        const string endMarker = "\n# endregion guest-winget-helpers";
+        var start = text.IndexOf(startMarker, StringComparison.Ordinal);
+        if (start < 0)
+            throw new InvalidOperationException("Missing '# region guest-winget-helpers' marker in provision.ps1.");
+        start += startMarker.Length;
+        var end = text.IndexOf(endMarker, start, StringComparison.Ordinal);
+        if (end < 0)
+            throw new InvalidOperationException("Missing '# endregion guest-winget-helpers' marker in provision.ps1.");
+        return text[start..end].Trim();
+    }
+
     internal static string GenerateWinGetProvisionScript(IReadOnlyList<string> packages)
     {
         if (packages.Count == 0)
             throw new ArgumentException("winget package list cannot be empty when generating a WinGet provisioning script.");
 
         var sb = new StringBuilder();
+        sb.Append("$ErrorActionPreference = 'Stop'\n\n");
+        sb.Append(GuestWinGetHelpers);
         sb.Append("""
-            $ErrorActionPreference = 'Stop'
 
-            function Resolve-VmlabWingetExe {
-              $cmd = Get-Command winget.exe -ErrorAction SilentlyContinue
-              if ($cmd) { return $(if ($cmd.Source) { $cmd.Source } else { $cmd.Name }) }
-              $alias = if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA 'Microsoft\WindowsApps\winget.exe' } else { $null }
-              if ($alias -and (Test-Path -LiteralPath $alias -PathType Leaf)) { return $alias }
-              $pkg = $null
-              try {
-                $pkg = Get-AppxPackage -AllUsers -Name 'Microsoft.DesktopAppInstaller' -ErrorAction SilentlyContinue |
-                  Sort-Object { try { [version]$_.Version } catch { [version]'0.0.0.0' } } -Descending |
-                  Select-Object -First 1
-              } catch { }
-              if ($pkg) {
-                try {
-                  if ($pkg.PackageFamilyName) {
-                    Add-AppxPackage -RegisterByFamilyName -MainPackage $pkg.PackageFamilyName -ErrorAction SilentlyContinue
-                  } elseif ($pkg.InstallLocation) {
-                    $manifest = Join-Path $pkg.InstallLocation 'AppxManifest.xml'
-                    if (Test-Path -LiteralPath $manifest -PathType Leaf) {
-                      Add-AppxPackage -Register $manifest -DisableDevelopmentMode -ErrorAction SilentlyContinue
-                    }
-                  }
-                } catch { }
-                $cmd = Get-Command winget.exe -ErrorAction SilentlyContinue
-                if ($cmd) { return $(if ($cmd.Source) { $cmd.Source } else { $cmd.Name }) }
-                if ($alias -and (Test-Path -LiteralPath $alias -PathType Leaf)) { return $alias }
-                if ($pkg.InstallLocation) {
-                  $direct = Join-Path $pkg.InstallLocation 'winget.exe'
-                  if (Test-Path -LiteralPath $direct -PathType Leaf) { return $direct }
-                }
-              }
-              return $null
-            }
 
-            $winget = Resolve-VmlabWingetExe
+            $winget = Resolve-WingetExe
             if (-not $winget) {
               [Console]::Error.WriteLine('winget.exe is not installed or not available on this Windows image (for example, Windows LTSC or an image without App Installer). Use a .ps1 provision file or an image with winget installed.')
               exit 1
             }
+
+            Ensure-WingetSource
 
             $packages = @(
             """);

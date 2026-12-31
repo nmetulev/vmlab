@@ -516,6 +516,9 @@ public class NewProvisionTests
                     $remapped[3] = Join-Path $script:guestAdminDir (Split-Path $remapped[3] -Leaf)
                   }
                   $remapped[1] = "return 'mock-winget'"
+                  if ($remapped.Length -ge 7) {
+                    $remapped[6] = "`$script:events.Add('Ensure-WingetSource')"
+                  }
                   & $ScriptBlock @remapped
                 }
                 function mock-winget {

@@ -381,8 +381,14 @@ public class UpTests : IDisposable
     public void GenerateWinGetProvisionScriptProducesMachineScopeScriptThatStagesThroughImageBuilder()
     {
         var script = Up.GenerateWinGetProvisionScript(["Microsoft.DotNet.SDK.10", "OpenJS.NodeJS.LTS"]);
-        Assert.Contains("Resolve-VmlabWingetExe", script);
+        Assert.Contains(Up.LoadGuestWinGetHelpers(), script);
+        Assert.Contains("function Resolve-WingetExe", script);
+        Assert.Contains("function Ensure-WingetSource", script);
+        Assert.Contains("$winget = Resolve-WingetExe", script);
+        Assert.Contains("Ensure-WingetSource\n", script);
         Assert.Contains("Microsoft.DesktopAppInstaller", script);
+        Assert.Contains("Microsoft.Winget.Source_8wekyb3d8bbwe", script);
+        Assert.Contains("Add-AppxPackage -Path $tmp -Stage", script);
         Assert.Contains("--scope machine", script);
         Assert.Contains("--exact", script);
         Assert.Contains("--source winget", script);
@@ -394,6 +400,18 @@ public class UpTests : IDisposable
         Assert.Contains("'Microsoft.DotNet.SDK.10'", script);
         Assert.Contains("'OpenJS.NodeJS.LTS'", script);
         Assert.Contains("postCreateCommand", script);
+
+        // Generated winget.ps1 parses with zero PowerShell AST syntax errors.
+        var scriptB64 = Convert.ToBase64String(Encoding.UTF8.GetBytes(script));
+        var parseRes = JsonNode.Parse(Ps.Run("provision.ps1", "Resolve-WingetExe",
+            $"$text = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{scriptB64}')); " +
+            "$errs = $null; $ast = [Management.Automation.Language.Parser]::ParseInput($text, [ref]$null, [ref]$errs); " +
+            "$fns = @($ast.FindAll({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] }, $true) | ForEach-Object Name); " +
+            "@{ errCount = $errs.Count; fns = $fns } | ConvertTo-Json -Compress"))!.AsObject();
+        Assert.Equal(0, parseRes["errCount"]!.GetValue<int>());
+        var fns = parseRes["fns"]!.AsArray().Select(n => n!.GetValue<string>()).ToArray();
+        Assert.Contains("Resolve-WingetExe", fns);
+        Assert.Contains("Ensure-WingetSource", fns);
 
         var cfg = Up.ParseConfig("""{"name": "dev1", "winget": ["Microsoft.DotNet.SDK.10", "OpenJS.NodeJS.LTS"]}""", @"C:\work\demo\vmlab.json");
         var req = Up.BuildNewRequest(cfg);

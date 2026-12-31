@@ -570,6 +570,71 @@ public class BuildImage
     }
 
     [Fact]
+    public void EnsureWingetSourceHandlesRegisteredStagedDownloadAndCleanup()
+    {
+        var dir = Directory.CreateTempSubdirectory("vmlab-wg-src-").FullName;
+        try
+        {
+            var fakeMsix = Path.Combine(dir, "source.msix");
+            File.WriteAllText(fakeMsix, "fake-msix-payload");
+            var fakeUrl = new Uri(fakeMsix).AbsoluteUri;
+            var missingUrl = new Uri(Path.Combine(dir, "does-not-exist.msix")).AbsoluteUri;
+
+            static string Q(string s) => s.Replace("'", "''");
+            var res = JsonNode.Parse(Ps.Run("provision.ps1", "Ensure-WingetSource",
+                // 1. Already registered for current user -> no Add-AppxPackage calls.
+                "$script:calls = New-Object System.Collections.Generic.List[string]; " +
+                "function Get-AppxPackage { [CmdletBinding()] param([string]$Name) [pscustomobject]@{ Name = $Name; Version = '2026.1.1.0' } }; " +
+                "function Add-AppxPackage { [CmdletBinding()] param([switch]$RegisterByFamilyName, [string]$MainPackage, [string]$Path, [switch]$Stage) $script:calls.Add('unexpected') }; " +
+                $"Ensure-WingetSource -SourceUrl '{Q(missingUrl)}'; " +
+                "$b1Calls = @($script:calls); " +
+
+                // 2. Already staged machine-wide -> RegisterByFamilyName succeeds, no -Stage/download.
+                "$script:calls.Clear(); $script:registered = $false; " +
+                "function Get-AppxPackage { [CmdletBinding()] param([string]$Name) if ($script:registered) { [pscustomobject]@{ Name = $Name; Version = '2026.1.1.0' } } else { $null } }; " +
+                "function Add-AppxPackage { [CmdletBinding()] param([switch]$RegisterByFamilyName, [string]$MainPackage, [string]$Path, [switch]$Stage) if ($RegisterByFamilyName) { $script:calls.Add('reg:' + $MainPackage); $script:registered = $true }; if ($Stage) { $script:calls.Add('stage:' + $Path) } }; " +
+                $"Ensure-WingetSource -SourceUrl '{Q(missingUrl)}'; " +
+                "$b2Calls = @($script:calls); " +
+
+                // 3. Not registered and not staged -> downloads file, calls -Stage then -RegisterByFamilyName, deletes temp file.
+                "$script:calls.Clear(); $script:stagedPath = ''; $script:stagedContent = ''; " +
+                "function Get-AppxPackage { [CmdletBinding()] param([string]$Name) $null }; " +
+                "function Add-AppxPackage { [CmdletBinding()] param([switch]$RegisterByFamilyName, [string]$MainPackage, [string]$Path, [switch]$Stage) " +
+                "  if ($Stage) { $script:stagedPath = $Path; $script:stagedContent = [IO.File]::ReadAllText($Path); $script:calls.Add('stage') } " +
+                "  elseif ($RegisterByFamilyName) { $script:calls.Add('reg:' + $MainPackage) } }; " +
+                $"Ensure-WingetSource -SourceUrl '{Q(fakeUrl)}'; " +
+                "$b3Calls = @($script:calls); $b3Content = $script:stagedContent; $b3TempExists = Test-Path -LiteralPath $script:stagedPath; " +
+
+                // 4. Error during -Stage -> best-effort (does not throw) and deletes downloaded temp file in finally.
+                "$script:calls.Clear(); $script:errStagedPath = ''; " +
+                "function Add-AppxPackage { [CmdletBinding()] param([switch]$RegisterByFamilyName, [string]$MainPackage, [string]$Path, [switch]$Stage) " +
+                "  if ($Stage) { $script:errStagedPath = $Path; throw 'stage failed' } " +
+                "  elseif ($RegisterByFamilyName) { $script:calls.Add('reg') } }; " +
+                $"Ensure-WingetSource -SourceUrl '{Q(fakeUrl)}'; " +
+                "$b4TempExists = Test-Path -LiteralPath $script:errStagedPath; " +
+
+                // 5. Error during download -> best-effort (does not throw) and does not call -Stage.
+                "$script:calls.Clear(); $script:stageCalledOnDlErr = $false; " +
+                "function Add-AppxPackage { [CmdletBinding()] param([switch]$RegisterByFamilyName, [string]$MainPackage, [string]$Path, [switch]$Stage) " +
+                "  if ($Stage) { $script:stageCalledOnDlErr = $true } }; " +
+                $"Ensure-WingetSource -SourceUrl '{Q(missingUrl)}'; " +
+
+                "@{ b1 = $b1Calls; b2 = $b2Calls; b3 = $b3Calls; b3Content = $b3Content; b3TempExists = $b3TempExists; b4TempExists = $b4TempExists; b4PathSet = [bool]$script:errStagedPath; stageOnDlErr = $script:stageCalledOnDlErr } | ConvertTo-Json -Depth 4 -Compress"))!.AsObject();
+
+            Assert.Empty(res["b1"]!.AsArray());
+            Assert.Equal(["reg:Microsoft.Winget.Source_8wekyb3d8bbwe"], res["b2"]!.AsArray().Select(n => n!.GetValue<string>()));
+            Assert.Equal(["reg:Microsoft.Winget.Source_8wekyb3d8bbwe", "stage", "reg:Microsoft.Winget.Source_8wekyb3d8bbwe"],
+                res["b3"]!.AsArray().Select(n => n!.GetValue<string>()));
+            Assert.Equal("fake-msix-payload", res["b3Content"]!.GetValue<string>());
+            Assert.False(res["b3TempExists"]!.GetValue<bool>());
+            Assert.True(res["b4PathSet"]!.GetValue<bool>());
+            Assert.False(res["b4TempExists"]!.GetValue<bool>());
+            Assert.False(res["stageOnDlErr"]!.GetValue<bool>());
+        }
+        finally { Directory.Delete(dir, true); }
+    }
+
+    [Fact]
     public void InvokeGuestProvisionRunsWingetConfigureHandlesMissingWingetAndCleansUp()
     {
         var dir = Directory.CreateTempSubdirectory("vmlab-guest-wg-").FullName;
@@ -583,9 +648,10 @@ public class BuildImage
             File.WriteAllText(missingWgFile, "properties: {}");
 
             static string Q(string s) => s.Replace("'", "''");
-            var res = JsonNode.Parse(Ps.Run("provision.ps1", new[] { "Resolve-WingetExe", "Invoke-GuestProvision" },
-                "$script:wgArgs = @(); " +
+            var res = JsonNode.Parse(Ps.Run("provision.ps1", new[] { "Resolve-WingetExe", "Ensure-WingetSource", "Invoke-GuestProvision" },
+                "$script:wgArgs = @(); $script:ensureSrcCount = 0; " +
                 "function Resolve-WingetExe { 'winget.exe' }; " +
+                "function Ensure-WingetSource { $script:ensureSrcCount++ }; " +
                 "function winget.exe { $script:wgArgs = @($args); Write-Output 'configured'; $global:LASTEXITCODE = 0 }; " +
                 $"$okOut = @(Invoke-GuestProvision -Path '{Q(okFile)}' -Kind 'winget'); " +
                 $"$okDeleted = -not (Test-Path -LiteralPath '{Q(okFile)}'); " +
@@ -597,10 +663,11 @@ public class BuildImage
                 "$missingErr = ''; " +
                 $"try {{ $null = Invoke-GuestProvision -Path '{Q(missingWgFile)}' -Kind 'winget' }} catch {{ $missingErr = $_.Exception.Message }}; " +
                 $"$missingDeleted = -not (Test-Path -LiteralPath '{Q(missingWgFile)}'); " +
-                "@{ wgArgs = $script:wgArgs; okOut = $okOut; okDeleted = $okDeleted; failErr = $failErr; failDeleted = $failDeleted; missingErr = $missingErr; missingDeleted = $missingDeleted } | ConvertTo-Json -Depth 4 -Compress"))!.AsObject();
+                "@{ wgArgs = $script:wgArgs; ensureSrcCount = $script:ensureSrcCount; okOut = $okOut; okDeleted = $okDeleted; failErr = $failErr; failDeleted = $failDeleted; missingErr = $missingErr; missingDeleted = $missingDeleted } | ConvertTo-Json -Depth 4 -Compress"))!.AsObject();
 
             Assert.Equal(new[] { "configure", "-f", okFile, "--accept-configuration-agreements", "--disable-interactivity" },
                 res["wgArgs"]!.AsArray().Select(n => n!.GetValue<string>()));
+            Assert.Equal(2, res["ensureSrcCount"]!.GetValue<int>());
             Assert.Contains("configured", res["okOut"]!.AsArray().Select(n => n!.GetValue<string>()));
             Assert.True(res["okDeleted"]!.GetValue<bool>());
             Assert.Contains("exit code 2", res["failErr"]!.GetValue<string>());
