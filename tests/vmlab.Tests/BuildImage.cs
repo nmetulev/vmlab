@@ -614,6 +614,10 @@ public class BuildImage
             var wrongNameMsix = CreateTestMsix(Path.Combine(dir, "wrong-name.msix"), wrongNameManifest);
             var wrongPubMsix = CreateTestMsix(Path.Combine(dir, "wrong-pub.msix"), wrongPubManifest);
             var dtdMsix = CreateTestMsix(Path.Combine(dir, "dtd.msix"), dtdManifest);
+            var missingManifestMsix = CreateTestMsix(Path.Combine(dir, "missing-manifest.msix"), null);
+            var emptyManifestMsix = CreateTestMsix(Path.Combine(dir, "empty-manifest.msix"), "");
+            var oversizedManifestMsix = CreateTestMsix(Path.Combine(dir, "oversized-manifest.msix"),
+                validManifest + "<!-- " + new string('A', 270000) + " -->");
 
             static string Q(string s) => s.Replace("'", "''");
             var res = JsonNode.Parse(Ps.Run("provision.ps1", "Ensure-WingetSource",
@@ -687,22 +691,40 @@ public class BuildImage
                 $"Ensure-WingetSource -PolicyPath $noPolicy -UtcNow $now -HasNetwork $online -Diagnostics $dWrongPub -DownloadFile (New-CopyDownloader '{Q(wrongPubMsix)}'); " +
                 "$dDtd = @{}; " +
                 $"Ensure-WingetSource -PolicyPath $noPolicy -UtcNow $now -HasNetwork $online -Diagnostics $dDtd -DownloadFile (New-CopyDownloader '{Q(dtdMsix)}'); " +
+                "$dMissingMan = @{}; " +
+                $"Ensure-WingetSource -PolicyPath $noPolicy -UtcNow $now -HasNetwork $online -Diagnostics $dMissingMan -DownloadFile (New-CopyDownloader '{Q(missingManifestMsix)}'); " +
+                "$dEmptyMan = @{}; " +
+                $"Ensure-WingetSource -PolicyPath $noPolicy -UtcNow $now -HasNetwork $online -Diagnostics $dEmptyMan -DownloadFile (New-CopyDownloader '{Q(emptyManifestMsix)}'); " +
+                "$dOverMan = @{}; " +
+                $"Ensure-WingetSource -PolicyPath $noPolicy -UtcNow $now -HasNetwork $online -Diagnostics $dOverMan -DownloadFile (New-CopyDownloader '{Q(oversizedManifestMsix)}'); " +
+                "$negTempLeft = @(Get-ChildItem ([IO.Path]::GetTempPath()) -Filter 'vmlab-winget-source-*.msix' -ErrorAction SilentlyContinue).Count; " +
 
-                // 7. H2 security & reliability: non-HTTPS, non-Microsoft host, oversized file, offline VM, SystemDefault TLS preserved.
+                // 7. H2 security & reliability: non-HTTPS, non-Microsoft host, lookalike host, oversized file, offline VM, SystemDefault TLS preserved.
                 "$origTls = [Net.ServicePointManager]::SecurityProtocol; " +
                 "$dHttp = @{}; Ensure-WingetSource -PolicyPath $noPolicy -UtcNow $now -HasNetwork $online -Diagnostics $dHttp -SourceUrl 'http://cdn.winget.microsoft.com/cache/source.msix'; " +
                 "$dHost = @{}; Ensure-WingetSource -PolicyPath $noPolicy -UtcNow $now -HasNetwork $online -Diagnostics $dHost -SourceUrl 'https://evil.example.com/source.msix'; " +
+                "$dLookalike = @{}; Ensure-WingetSource -PolicyPath $noPolicy -UtcNow $now -HasNetwork $online -Diagnostics $dLookalike -SourceUrl 'https://evilmicrosoft.com/source.msix'; " +
                 "$dBig = @{}; " +
                 $"Ensure-WingetSource -PolicyPath $noPolicy -UtcNow $now -HasNetwork $online -MaxBytes 10 -Diagnostics $dBig -DownloadFile (New-CopyDownloader '{Q(validMsix)}'); " +
                 "$dOff = @{}; $script:offDl = $false; " +
                 "Ensure-WingetSource -PolicyPath $noPolicy -UtcNow $now -HasNetwork $offline -Diagnostics $dOff -DownloadFile { param($u,$d) $script:offDl = $true }; " +
                 "$tlsUnchanged = ([Net.ServicePointManager]::SecurityProtocol -eq $origTls); " +
 
-                // 8. M1 stale version (> 7 days old) attempts refresh; if download fails, existing source remains intact.
+                // 8. M1 + H1 freshness: stale December version refreshes; Jan-Sep 3-digit MDD fresh versions short-circuit and stale Jan version refreshes.
                 "$script:staleStaged = $false; $dStale = @{}; " +
                 "function Get-AppxPackage { [CmdletBinding()] param([string]$Name) [pscustomobject]@{ Name = $Name; PackageFamilyName = $fam; Version = '2026.1201.1.0' } }; " +
                 "function Add-AppxPackage { [CmdletBinding()] param([switch]$RegisterByFamilyName, [string]$MainPackage, [string]$Path, [switch]$Stage) if ($Stage) { $script:staleStaged = $true } }; " +
                 $"Ensure-WingetSource -PolicyPath $noPolicy -UtcNow $now -HasNetwork $online -Diagnostics $dStale -DownloadFile (New-CopyDownloader '{Q(validMsix)}'); " +
+                "$script:janFreshDl = $false; " +
+                "function Get-AppxPackage { [CmdletBinding()] param([string]$Name) [pscustomobject]@{ Name = $Name; PackageFamilyName = $fam; Version = '2026.105.1.0' } }; " +
+                "Ensure-WingetSource -PolicyPath $noPolicy -UtcNow ([DateTime]::new(2026, 1, 8, 12, 0, 0, [DateTimeKind]::Utc)) -HasNetwork $online -DownloadFile { param($u,$d) $script:janFreshDl = $true }; " +
+                "$script:aprFreshDl = $false; " +
+                "function Get-AppxPackage { [CmdletBinding()] param([string]$Name) [pscustomobject]@{ Name = $Name; PackageFamilyName = $fam; Version = '2026.417.1.0' } }; " +
+                "Ensure-WingetSource -PolicyPath $noPolicy -UtcNow ([DateTime]::new(2026, 4, 20, 12, 0, 0, [DateTimeKind]::Utc)) -HasNetwork $online -DownloadFile { param($u,$d) $script:aprFreshDl = $true }; " +
+                "$script:janStaleStaged = $false; " +
+                "function Get-AppxPackage { [CmdletBinding()] param([string]$Name) [pscustomobject]@{ Name = $Name; PackageFamilyName = $fam; Version = '2026.105.1.0' } }; " +
+                "function Add-AppxPackage { [CmdletBinding()] param([switch]$RegisterByFamilyName, [string]$MainPackage, [string]$Path, [switch]$Stage) if ($Stage) { $script:janStaleStaged = $true } }; " +
+                $"Ensure-WingetSource -PolicyPath $noPolicy -UtcNow ([DateTime]::new(2026, 1, 20, 12, 0, 0, [DateTimeKind]::Utc)) -HasNetwork $online -DownloadFile (New-CopyDownloader '{Q(validMsix)}'); " +
 
                 // 9. M2 policy EnableDefaultSource=0 skips AppX and network completely.
                 "$script:polCalls = 0; " +
@@ -715,9 +737,10 @@ public class BuildImage
                 "b3 = $b3Calls; b3TempExists = $b3TempExists; b3Err = $b3Err; " +
                 "b4 = $b4Calls; b4TempExists = $b4TempExists; b4PathSet = [bool]$script:errStagedPath; b4Err = $b4Err; " +
                 "b5 = $b5Calls; b5TempExists = $b5TempExists; b5Err = $b5Err; " +
-                "negStageCalls = $script:negStageCalls; dNotSigned = $dNotSigned.error; dWrongSubj = $dWrongSubj.error; dWrongName = $dWrongName.error; dWrongPub = $dWrongPub.error; dDtd = $dDtd.error; " +
-                "dHttp = $dHttp.error; dHost = $dHost.error; dBig = $dBig.error; dOff = $dOff.error; offDl = $script:offDl; tlsUnchanged = $tlsUnchanged; " +
-                "staleStaged = $script:staleStaged; dStale = $dStale.error; polCalls = $script:polCalls } | ConvertTo-Json -Depth 4 -Compress"))!.AsObject();
+                "negStageCalls = $script:negStageCalls; negTempLeft = $negTempLeft; dNotSigned = $dNotSigned.error; dWrongSubj = $dWrongSubj.error; dWrongName = $dWrongName.error; dWrongPub = $dWrongPub.error; dDtd = $dDtd.error; " +
+                "dMissingMan = $dMissingMan.error; dEmptyMan = $dEmptyMan.error; dOverMan = $dOverMan.error; " +
+                "dHttp = $dHttp.error; dHost = $dHost.error; dLookalike = $dLookalike.error; dBig = $dBig.error; dOff = $dOff.error; offDl = $script:offDl; tlsUnchanged = $tlsUnchanged; " +
+                "staleStaged = $script:staleStaged; dStale = $dStale.error; janFreshDl = $script:janFreshDl; aprFreshDl = $script:aprFreshDl; janStaleStaged = $script:janStaleStaged; polCalls = $script:polCalls } | ConvertTo-Json -Depth 4 -Compress"))!.AsObject();
 
             Assert.Empty(res["b1"]!.AsArray());
             Assert.False(res["b1Dl"]!.GetValue<bool>());
@@ -736,19 +759,130 @@ public class BuildImage
             Assert.False(res["b5TempExists"]!.GetValue<bool>());
             Assert.Contains("post-stage reg failed", res["b5Err"]!.GetValue<string>());
             Assert.Equal(0, res["negStageCalls"]!.GetValue<int>());
+            Assert.Equal(0, res["negTempLeft"]!.GetValue<int>());
             Assert.Contains("Authenticode", res["dNotSigned"]!.GetValue<string>());
             Assert.Contains("Authenticode", res["dWrongSubj"]!.GetValue<string>());
             Assert.Contains("identity mismatch", res["dWrongName"]!.GetValue<string>());
             Assert.Contains("identity mismatch", res["dWrongPub"]!.GetValue<string>());
-            Assert.NotEmpty(res["dDtd"]!.GetValue<string>());
+            Assert.Contains("DTD", res["dDtd"]!.GetValue<string>(), StringComparison.OrdinalIgnoreCase);
+            Assert.Contains("missing AppxManifest.xml", res["dMissingMan"]!.GetValue<string>());
+            Assert.Contains("invalid size", res["dEmptyMan"]!.GetValue<string>());
+            Assert.Contains("invalid size", res["dOverMan"]!.GetValue<string>());
             Assert.Contains("non-HTTPS", res["dHttp"]!.GetValue<string>());
             Assert.Contains("non-Microsoft", res["dHost"]!.GetValue<string>());
+            Assert.Contains("non-Microsoft", res["dLookalike"]!.GetValue<string>());
             Assert.Contains("maximum size", res["dBig"]!.GetValue<string>());
             Assert.Contains("no active network", res["dOff"]!.GetValue<string>());
             Assert.False(res["offDl"]!.GetValue<bool>());
             Assert.True(res["tlsUnchanged"]!.GetValue<bool>());
             Assert.True(res["staleStaged"]!.GetValue<bool>(), $"dStale={res["dStale"]}");
+            Assert.False(res["janFreshDl"]!.GetValue<bool>());
+            Assert.False(res["aprFreshDl"]!.GetValue<bool>());
+            Assert.True(res["janStaleStaged"]!.GetValue<bool>());
             Assert.Equal(0, res["polCalls"]!.GetValue<int>());
+        }
+        finally { Directory.Delete(dir, true); }
+    }
+
+    [Fact]
+    public void EnsureWingetSourceHttpWebRequestLoopEnforcesRedirectsCapsDeadlineAndTls()
+    {
+        var dir = Directory.CreateTempSubdirectory("vmlab-wg-http-").FullName;
+        try
+        {
+            const string msPublisher = "CN=Microsoft Corporation, O=Microsoft Corporation, L=Redmond, S=Washington, C=US";
+            const string validManifest =
+                "<?xml version=\"1.0\" encoding=\"utf-8\"?>" +
+                "<Package xmlns=\"http://schemas.microsoft.com/appx/manifest/foundation/windows10\">" +
+                "<Identity Name=\"Microsoft.Winget.Source\" ProcessorArchitecture=\"neutral\" Publisher=\"" + msPublisher + "\" Version=\"2026.105.1.0\" />" +
+                "</Package>";
+            var validMsix = Path.Combine(dir, "valid.msix");
+            using (var z = System.IO.Compression.ZipFile.Open(validMsix, System.IO.Compression.ZipArchiveMode.Create))
+            {
+                var e = z.CreateEntry("AppxManifest.xml");
+                using var sw = new StreamWriter(e.Open(), new System.Text.UTF8Encoding(false));
+                sw.Write(validManifest);
+            }
+
+            static string Q(string s) => s.Replace("'", "''");
+            var res = JsonNode.Parse(Ps.Run("provision.ps1", "Ensure-WingetSource",
+                $"$msPub = '{Q(msPublisher)}'; " +
+                $"$validBytes = [IO.File]::ReadAllBytes('{Q(validMsix)}'); " +
+                "$noPolicy = 'HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\VmlabNonExistentPolicy'; " +
+                "$online = { $true }; " +
+                "function Get-AppxPackage { [CmdletBinding()] param([string]$Name) $null }; " +
+                "function Get-AuthenticodeSignature { [CmdletBinding()] param([string]$LiteralPath) [pscustomobject]@{ Status = 'Valid'; SignerCertificate = [pscustomobject]@{ Subject = $msPub } } }; " +
+                "function New-FakeResp([int]$code, [string]$loc = '', [long]$len = -1, [byte[]]$body = $null) { " +
+                "  $o = [pscustomobject]@{ StatusCode = $code; Headers = @{ Location = $loc }; ContentLength = $len; _body = $body; Closed = $false }; " +
+                "  $o | Add-Member -MemberType ScriptMethod -Name GetResponseStream -Value { New-Object IO.MemoryStream (, $this._body) }; " +
+                "  $o | Add-Member -MemberType ScriptMethod -Name Close -Value { $this.Closed = $true }; " +
+                "  return $o " +
+                "}; " +
+
+                // 1. Valid .microsoft.com 302 redirect -> 200 OK -> stages + registers + preserves SystemDefault (0) TLS.
+                "$script:savedTls = [Net.ServicePointManager]::SecurityProtocol; " +
+                "try { " +
+                "  [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::SystemDefault; " +
+                "  $script:redirSeen = New-Object System.Collections.Generic.List[string]; $script:tlsInsideSysDef = $null; $script:okStages = 0; $dOk = @{}; " +
+                "  function Add-AppxPackage { [CmdletBinding()] param([switch]$RegisterByFamilyName, [string]$MainPackage, [string]$Path, [switch]$Stage) if ($Stage) { $script:okStages++ } }; " +
+                "  Ensure-WingetSource -PolicyPath $noPolicy -HasNetwork $online -Diagnostics $dOk -SendRequest { param($u, $t) " +
+                "    $script:redirSeen.Add($u.AbsoluteUri); $script:tlsInsideSysDef = [int][Net.ServicePointManager]::SecurityProtocol; " +
+                "    if ($u.Host -eq 'cdn.winget.microsoft.com') { return (New-FakeResp 302 'https://dl.microsoft.com/cache/source.msix') } " +
+                "    return (New-FakeResp 200 '' $validBytes.Length $validBytes) " +
+                "  }; " +
+                "  $sysDefAfter = [int][Net.ServicePointManager]::SecurityProtocol; " +
+
+                // 2. Legacy Tls (192) upgrades to Tls12 (3072) during request and restores Tls (192) in finally.
+                "  [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls; " +
+                "  $script:tlsInsideLegacy = $null; $dLegacy = @{}; " +
+                "  Ensure-WingetSource -PolicyPath $noPolicy -HasNetwork $online -Diagnostics $dLegacy -SendRequest { param($u, $t) " +
+                "    $script:tlsInsideLegacy = [int][Net.ServicePointManager]::SecurityProtocol; " +
+                "    return (New-FakeResp 200 '' $validBytes.Length $validBytes) " +
+                "  }; " +
+                "  $legacyAfter = [int][Net.ServicePointManager]::SecurityProtocol; " +
+
+                // 3. Failure cases inside the HttpWebRequest loop -> 0 -Stage calls and descriptive diagnostics.
+                "  [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::SystemDefault; " +
+                "  $script:errStages = 0; " +
+                "  function Add-AppxPackage { [CmdletBinding()] param([switch]$RegisterByFamilyName, [string]$MainPackage, [string]$Path, [switch]$Stage) if ($Stage) { $script:errStages++ } }; " +
+
+                "  $dRedirHttp = @{}; Ensure-WingetSource -PolicyPath $noPolicy -HasNetwork $online -Diagnostics $dRedirHttp -SendRequest { param($u,$t) New-FakeResp 302 'http://cdn.winget.microsoft.com/cache/source.msix' }; " +
+                "  $dRedirHost = @{}; Ensure-WingetSource -PolicyPath $noPolicy -HasNetwork $online -Diagnostics $dRedirHost -SendRequest { param($u,$t) New-FakeResp 302 'https://evilmicrosoft.com/source.msix' }; " +
+                "  $dTooMany = @{}; $script:hopN = 0; Ensure-WingetSource -PolicyPath $noPolicy -HasNetwork $online -Diagnostics $dTooMany -SendRequest { param($u,$t) $script:hopN++; New-FakeResp 302 ('https://h' + $script:hopN + '.microsoft.com/s.msix') }; " +
+                "  $dNoLoc = @{}; Ensure-WingetSource -PolicyPath $noPolicy -HasNetwork $online -Diagnostics $dNoLoc -SendRequest { param($u,$t) New-FakeResp 302 '' }; " +
+                "  $dHttp404 = @{}; Ensure-WingetSource -PolicyPath $noPolicy -HasNetwork $online -Diagnostics $dHttp404 -SendRequest { param($u,$t) New-FakeResp 404 }; " +
+                "  $dHdrBig = @{}; Ensure-WingetSource -PolicyPath $noPolicy -HasNetwork $online -MaxBytes 100 -Diagnostics $dHdrBig -SendRequest { param($u,$t) New-FakeResp 200 '' 999 ([byte[]]::new(10)) }; " +
+                "  $dStreamBig = @{}; Ensure-WingetSource -PolicyPath $noPolicy -HasNetwork $online -MaxBytes 100 -Diagnostics $dStreamBig -SendRequest { param($u,$t) New-FakeResp 200 '' -1 ([byte[]]::new(200)) }; " +
+                "  $dDeadline = @{}; Ensure-WingetSource -PolicyPath $noPolicy -HasNetwork $online -DeadlineSec 0 -Diagnostics $dDeadline -SendRequest { param($u,$t) New-FakeResp 200 '' $validBytes.Length $validBytes }; " +
+                "  $tempLeft = @(Get-ChildItem ([IO.Path]::GetTempPath()) -Filter 'vmlab-winget-source-*.msix' -ErrorAction SilentlyContinue).Count; " +
+                "} finally { [Net.ServicePointManager]::SecurityProtocol = $script:savedTls }; " +
+
+                "@{ redirSeen = @($script:redirSeen); okStages = $script:okStages; dOk = $dOk.error; " +
+                "tlsInsideSysDef = $script:tlsInsideSysDef; sysDefAfter = $sysDefAfter; " +
+                "tlsInsideLegacy = $script:tlsInsideLegacy; legacyAfter = $legacyAfter; dLegacy = $dLegacy.error; " +
+                "errStages = $script:errStages; tempLeft = $tempLeft; " +
+                "dRedirHttp = $dRedirHttp.error; dRedirHost = $dRedirHost.error; dTooMany = $dTooMany.error; dNoLoc = $dNoLoc.error; " +
+                "dHttp404 = $dHttp404.error; dHdrBig = $dHdrBig.error; dStreamBig = $dStreamBig.error; dDeadline = $dDeadline.error } | ConvertTo-Json -Depth 4 -Compress"))!.AsObject();
+
+            Assert.Equal(["https://cdn.winget.microsoft.com/cache/source.msix", "https://dl.microsoft.com/cache/source.msix"],
+                res["redirSeen"]!.AsArray().Select(n => n!.GetValue<string>()));
+            Assert.Equal(2, res["okStages"]!.GetValue<int>());
+            Assert.Null(res["dOk"]);
+            Assert.Equal(0, res["tlsInsideSysDef"]!.GetValue<int>());
+            Assert.Equal(0, res["sysDefAfter"]!.GetValue<int>());
+            Assert.Equal((int)System.Net.SecurityProtocolType.Tls12, res["tlsInsideLegacy"]!.GetValue<int>());
+            Assert.Equal((int)System.Net.SecurityProtocolType.Tls, res["legacyAfter"]!.GetValue<int>());
+            Assert.Null(res["dLegacy"]);
+            Assert.Equal(0, res["errStages"]!.GetValue<int>());
+            Assert.Equal(0, res["tempLeft"]!.GetValue<int>());
+            Assert.Contains("non-HTTPS", res["dRedirHttp"]!.GetValue<string>());
+            Assert.Contains("non-Microsoft", res["dRedirHost"]!.GetValue<string>());
+            Assert.Contains("maximum redirect hops", res["dTooMany"]!.GetValue<string>());
+            Assert.Contains("missing Location", res["dNoLoc"]!.GetValue<string>());
+            Assert.Contains("HTTP 404", res["dHttp404"]!.GetValue<string>());
+            Assert.Contains("maximum size", res["dHdrBig"]!.GetValue<string>());
+            Assert.Contains("maximum size", res["dStreamBig"]!.GetValue<string>());
+            Assert.Contains("deadline", res["dDeadline"]!.GetValue<string>());
         }
         finally { Directory.Delete(dir, true); }
     }
@@ -761,9 +895,11 @@ public class BuildImage
         {
             var okFile = Path.Combine(dir, "provision.dsc.yaml");
             var failFile = Path.Combine(dir, "fail.winget");
+            var failThrowFile = Path.Combine(dir, "fail-throw.winget");
             var missingWgFile = Path.Combine(dir, "missing-winget.yaml");
             File.WriteAllText(okFile, "properties: {}");
             File.WriteAllText(failFile, "properties: {}");
+            File.WriteAllText(failThrowFile, "properties: {}");
             File.WriteAllText(missingWgFile, "properties: {}");
 
             static string Q(string s) => s.Replace("'", "''");
@@ -777,15 +913,17 @@ public class BuildImage
                 "function winget.exe { $global:LASTEXITCODE = 2 }; " +
                 $"$failRes = Invoke-GuestProvision -Path '{Q(failFile)}' -Kind 'winget' -ReturnResult; " +
                 $"$failDeleted = -not (Test-Path -LiteralPath '{Q(failFile)}'); " +
+                "$throwOut = New-Object System.Collections.Generic.List[string]; $throwErr = ''; " +
+                $"try {{ Invoke-GuestProvision -Path '{Q(failThrowFile)}' -Kind 'winget' | ForEach-Object {{ $throwOut.Add(\"$_\") }} }} catch {{ $throwErr = $_.Exception.Message }}; " +
                 "function Resolve-WingetExe { $null }; " +
                 "$missingErr = ''; " +
                 $"try {{ $null = Invoke-GuestProvision -Path '{Q(missingWgFile)}' -Kind 'winget' }} catch {{ $missingErr = $_.Exception.Message }}; " +
                 $"$missingDeleted = -not (Test-Path -LiteralPath '{Q(missingWgFile)}'); " +
-                "@{ wgArgs = $script:wgArgs; ensureSrcCount = $script:ensureSrcCount; okOut = $okOut; okDeleted = $okDeleted; failErr = $failRes.error; failOut = $failRes.output; failDeleted = $failDeleted; missingErr = $missingErr; missingDeleted = $missingDeleted } | ConvertTo-Json -Depth 4 -Compress"))!.AsObject();
+                "@{ wgArgs = $script:wgArgs; ensureSrcCount = $script:ensureSrcCount; okOut = $okOut; okDeleted = $okDeleted; failErr = $failRes.error; failOut = $failRes.output; failDeleted = $failDeleted; throwOut = @($throwOut); throwErr = $throwErr; missingErr = $missingErr; missingDeleted = $missingDeleted } | ConvertTo-Json -Depth 4 -Compress"))!.AsObject();
 
             Assert.Equal(new[] { "configure", "-f", okFile, "--accept-configuration-agreements", "--disable-interactivity" },
                 res["wgArgs"]!.AsArray().Select(n => n!.GetValue<string>()));
-            Assert.Equal(2, res["ensureSrcCount"]!.GetValue<int>());
+            Assert.Equal(3, res["ensureSrcCount"]!.GetValue<int>());
             var okOutArr = res["okOut"]!.AsArray().Select(n => n!.GetValue<string>()).ToArray();
             Assert.Contains("configured", okOutArr);
             Assert.DoesNotContain(okOutArr, s => s.Contains("cdn unreachable"));
@@ -793,6 +931,8 @@ public class BuildImage
             Assert.Contains("exit code 2", res["failErr"]!.GetValue<string>());
             Assert.Contains("WinGet source bootstrap warning: cdn unreachable", res["failOut"]!.GetValue<string>());
             Assert.True(res["failDeleted"]!.GetValue<bool>());
+            Assert.Contains("WinGet source bootstrap warning: cdn unreachable", res["throwOut"]!.AsArray().Select(n => n!.GetValue<string>()));
+            Assert.Contains("exit code 2", res["throwErr"]!.GetValue<string>());
             Assert.Contains("winget.exe", res["missingErr"]!.GetValue<string>());
             Assert.True(res["missingDeleted"]!.GetValue<bool>());
         }

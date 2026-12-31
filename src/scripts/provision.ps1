@@ -84,6 +84,7 @@ function Ensure-WingetSource {
   param(
     [string]$SourceUrl = 'https://cdn.winget.microsoft.com/cache/source.msix',
     [scriptblock]$DownloadFile = $null,
+    [scriptblock]$SendRequest = $null,
     [string]$PolicyPath = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\AppInstaller',
     [int]$MaxAgeDays = 7,
     [int]$MaxBytes = 67108864,
@@ -116,7 +117,7 @@ function Ensure-WingetSource {
     if ($pkg.PackageFamilyName -cne $family) { return $false }
     if ($MaxAgeDays -le 0) { return $true }
     $verStr = "$($pkg.Version)"
-    if ($verStr -match '^(\d{4})\.(\d{2})(\d{2})\.') {
+    if ($verStr -match '^(\d{4})\.(\d{1,2})(\d{2})\.') {
       try {
         $pkgDate = [DateTime]::new([int]$Matches[1], [int]$Matches[2], [int]$Matches[3], 0, 0, 0, [DateTimeKind]::Utc)
         return (($nowUtc - $pkgDate).TotalDays -le $MaxAgeDays)
@@ -151,11 +152,7 @@ function Ensure-WingetSource {
     if ($null -ne $HasNetwork) {
       $netOnline = [bool](& $HasNetwork)
     } else {
-      $netOnline = [bool]([Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces() | Where-Object {
-        $_.OperationalStatus -eq [Net.NetworkInformation.OperationalStatus]::Up -and
-        $_.NetworkInterfaceType -ne [Net.NetworkInformation.NetworkInterfaceType]::Loopback -and
-        $_.NetworkInterfaceType -ne [Net.NetworkInformation.NetworkInterfaceType]::Tunnel
-      } | Select-Object -First 1)
+      $netOnline = [Net.NetworkInformation.NetworkInterface]::GetIsNetworkAvailable()
     }
   } catch {
     $netOnline = $true
@@ -208,21 +205,25 @@ function Ensure-WingetSource {
         $remMs = [int](($DeadlineSec * 1000) - $sw.ElapsedMilliseconds)
         if ($remMs -le 0) { throw "WinGet source download exceeded ${DeadlineSec}s deadline." }
         $hopTimeout = [Math]::Min($TimeoutMs, $remMs)
-        $req = [Net.HttpWebRequest][Net.WebRequest]::Create($curUri)
-        $req.Method = 'GET'
-        $req.AllowAutoRedirect = $false
-        $req.Timeout = $hopTimeout
-        $req.ReadWriteTimeout = $hopTimeout
-        $req.UserAgent = 'vmlab'
         $r = $null
-        try {
-          $r = [Net.HttpWebResponse]$req.GetResponse()
-        } catch [Net.WebException] {
-          $wr = $_.Exception.Response
-          if ($null -ne $wr -and $wr -is [Net.HttpWebResponse]) {
-            $r = [Net.HttpWebResponse]$wr
-          } else {
-            throw
+        if ($null -ne $SendRequest) {
+          $r = & $SendRequest $curUri $hopTimeout
+        } else {
+          $req = [Net.HttpWebRequest][Net.WebRequest]::Create($curUri)
+          $req.Method = 'GET'
+          $req.AllowAutoRedirect = $false
+          $req.Timeout = $hopTimeout
+          $req.ReadWriteTimeout = $hopTimeout
+          $req.UserAgent = 'vmlab'
+          try {
+            $r = [Net.HttpWebResponse]$req.GetResponse()
+          } catch [Net.WebException] {
+            $wr = $_.Exception.Response
+            if ($null -ne $wr -and $wr -is [Net.HttpWebResponse]) {
+              $r = [Net.HttpWebResponse]$wr
+            } else {
+              throw
+            }
           }
         }
         $sc = [int]$r.StatusCode
@@ -404,7 +405,7 @@ function Invoke-GuestProvision {
           if ($wgSrcDiag.error) {
             $diagLine = "WinGet source bootstrap warning: $($wgSrcDiag.error)"
             & $recordLine $diagLine
-            if (-not $ReturnResult) { [Console]::Error.WriteLine($diagLine) }
+            if (-not $ReturnResult) { $diagLine }
           }
           $failMsg = "winget configure failed with exit code $code."
           if (-not $ReturnResult) { throw $failMsg }

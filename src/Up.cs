@@ -244,6 +244,7 @@ static partial class Up
                 [Console]::Error.WriteLine("WinGet machine-scope install failed for '$id' (exit code $code). If '$id' only supports user scope, install it in 'postCreateCommand' (which runs as desktop user 'vmlab') instead of 'winget'.")
                 exit $(if ($code -gt 0) { $code } else { 1 })
               }
+              $global:LASTEXITCODE = 0
             }
             """);
         sb.Append('\n');
