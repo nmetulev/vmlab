@@ -411,7 +411,9 @@ function Test-CreatingVm($vm) {
 # Unlike 'vmlab-creating' (swept outside Invoke-WithStandbyLock), 'vmlab-provisioning' stays active through
 # Wait-Desktop and Invoke-VmProvision, reports 'Provisioning' in 'list', and promotes to 'vmlab;<Owner>' when ready.
 function Test-ProvisioningVm($vm) {
-  return [bool]($vm -and $vm.Notes -match '^vmlab-provisioning(;|$)')
+  if (-not $vm -or $vm.Notes -notmatch '^vmlab-provisioning(;|$)') { return $false }
+  if (Get-Command Test-StrandedStandbyClaim -ErrorAction SilentlyContinue) { return -not (Test-StrandedStandbyClaim $vm) }
+  return $vm.Name -notlike 'vmlab-standby-*'
 }
 
 # Sweeps abandoned 'vmlab-creating' VMs left behind if a worker was killed mid-creation.

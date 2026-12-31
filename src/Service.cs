@@ -53,6 +53,17 @@ sealed partial class PipeServer : BackgroundService
             throw new ArgumentException("state must be 'on' or 'off'");
         return state;
     }
+
+    internal static void AppendRmArgs(JsonObject req, List<string> args)
+    {
+        if (!req.TryGetPropertyValue("vmId", out var vmIdNode) || vmIdNode is null)
+            return;
+        if (vmIdNode is not JsonValue rmIdVal || !rmIdVal.TryGetValue<string>(out var rawRmId) || string.IsNullOrWhiteSpace(rawRmId))
+            throw new ArgumentException("vmId must be a non-empty GUID string");
+        if (!Guid.TryParse(rawRmId, out var parsedRmId) || parsedRmId == Guid.Empty)
+            throw new ArgumentException($"invalid vmId '{rawRmId}'");
+        args.AddRange(["-VmId", parsedRmId.ToString("D")]);
+    }
     internal static bool ValidateConsoleEnhanced(JsonObject req)
     {
         if (req["enhanced"] is null) return false;
@@ -412,12 +423,7 @@ sealed partial class PipeServer : BackgroundService
                     AppendConsoleArgs(req, args);
                     break;
                 case "rm":
-                    if (req["vmId"] is JsonValue rmIdVal && rmIdVal.TryGetValue<string>(out var rawRmId) && !string.IsNullOrWhiteSpace(rawRmId))
-                    {
-                        if (!Guid.TryParse(rawRmId, out var parsedRmId) || parsedRmId == Guid.Empty)
-                            throw new ArgumentException($"invalid vmId '{rawRmId}'");
-                        args.AddRange(["-VmId", parsedRmId.ToString("D")]);
-                    }
+                    AppendRmArgs(req, args);
                     break;
             }
             string? jobId = verb is "exec" or "exec-admin" or "ui" ? "job-" + Guid.NewGuid().ToString("N")[..8] : null;

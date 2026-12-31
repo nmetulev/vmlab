@@ -1510,9 +1510,10 @@ public class UpTests : IDisposable
               }
             }
 
-            # H5(5): Test-ProvisioningVm rejects 'vmlab-provisioning-custom' and L5 low-RAM blocks standby while provisioning VM runs
-            $customMatch = Test-ProvisioningVm ([pscustomobject]@{ Notes = 'vmlab-provisioning-custom' })
-            $lowRamBlocked = Test-StandbyBlockedByLowRam 16.0 @([pscustomobject]@{ Notes = "vmlab-provisioning;$alice"; State = 'Running' })
+            # H5(5): Test-ProvisioningVm rejects 'vmlab-provisioning-custom' and stranded standby claims (M4), and L5 low-RAM blocks standby while provisioning VM runs
+            $customMatch = Test-ProvisioningVm ([pscustomobject]@{ Name = 'custom-prov'; Notes = 'vmlab-provisioning-custom' })
+            $strandedProvMatch = Test-ProvisioningVm ([pscustomobject]@{ Name = 'vmlab-standby-abc123'; Notes = "vmlab-provisioning;$alice"; State = 'Saved' })
+            $lowRamBlocked = Test-StandbyBlockedByLowRam 16.0 @([pscustomobject]@{ Name = 'alice-prov'; Notes = "vmlab-provisioning;$alice"; State = 'Running' })
 
             # H5(1): Bob denied rm by name and by -VmId
             Invoke-Request -Verb 'rm' -Name 'alice-prov' -Owner $bob -Admin 'false' -Result '{{Q(rBobRmName)}}'
@@ -1567,6 +1568,7 @@ public class UpTests : IDisposable
 
             @{
               customMatch = $customMatch
+              strandedProvMatch = $strandedProvMatch
               lowRamBlocked = $lowRamBlocked
               promotedByName = $script:promotedByName
               bobReplacementNotes = $bobReplacementNotes
@@ -1575,6 +1577,7 @@ public class UpTests : IDisposable
 
         var summary = JsonNode.Parse(Ps.RunCode(code))!.AsObject();
         Assert.False(summary["customMatch"]!.GetValue<bool>());
+        Assert.False(summary["strandedProvMatch"]!.GetValue<bool>());
         Assert.True(summary["lowRamBlocked"]!.GetValue<bool>());
         Assert.False(summary["promotedByName"]!.GetValue<bool>());
         Assert.Equal("vmlab;S-1-5-21-BOB", summary["bobReplacementNotes"]!.GetValue<string>());
@@ -1601,6 +1604,34 @@ public class UpTests : IDisposable
         var h6Res = JsonNode.Parse(File.ReadAllText(rH6Replaced))!.AsObject();
         Assert.False(h6Res["ok"]!.GetValue<bool>());
         Assert.Contains("replaced or removed during provisioning", h6Res["error"]!.GetValue<string>());
+    }
+
+    [Fact]
+    public void PipeServerAppendRmArgsValidatesVmIdStrictly()
+    {
+        // Omitted or null vmId -> name-based rm (no -VmId flag added)
+        var omittedArgs = new List<string>();
+        PipeServer.AppendRmArgs(new JsonObject { ["verb"] = "rm", ["name"] = "vm1" }, omittedArgs);
+        Assert.Empty(omittedArgs);
+
+        var nullArgs = new List<string>();
+        PipeServer.AppendRmArgs(new JsonObject { ["verb"] = "rm", ["name"] = "vm1", ["vmId"] = null }, nullArgs);
+        Assert.Empty(nullArgs);
+
+        // Valid GUID -> forwards normalized -VmId
+        var id = Guid.NewGuid();
+        var validArgs = new List<string>();
+        PipeServer.AppendRmArgs(new JsonObject { ["verb"] = "rm", ["name"] = "vm1", ["vmId"] = id.ToString("N") }, validArgs);
+        Assert.Equal(["-VmId", id.ToString("D")], validArgs);
+
+        // Blank, non-string, invalid, or empty GUID rejected with ArgumentException (never silently falls back)
+        Assert.Throws<ArgumentException>(() => PipeServer.AppendRmArgs(new JsonObject { ["vmId"] = "" }, []));
+        Assert.Throws<ArgumentException>(() => PipeServer.AppendRmArgs(new JsonObject { ["vmId"] = "   " }, []));
+        Assert.Throws<ArgumentException>(() => PipeServer.AppendRmArgs(new JsonObject { ["vmId"] = 123 }, []));
+        Assert.Throws<ArgumentException>(() => PipeServer.AppendRmArgs(new JsonObject { ["vmId"] = true }, []));
+        Assert.Throws<ArgumentException>(() => PipeServer.AppendRmArgs(new JsonObject { ["vmId"] = new JsonObject() }, []));
+        Assert.Throws<ArgumentException>(() => PipeServer.AppendRmArgs(new JsonObject { ["vmId"] = "not-a-guid" }, []));
+        Assert.Throws<ArgumentException>(() => PipeServer.AppendRmArgs(new JsonObject { ["vmId"] = Guid.Empty.ToString("D") }, []));
     }
 
     [Fact]
