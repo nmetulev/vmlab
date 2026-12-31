@@ -2092,11 +2092,14 @@ try {{
 
         var pipeBreakFile = Path.Combine(workRoot, "pipe-break.json");
         var pipeBreakEsc = pipeBreakFile.Replace("'", "''");
+        var pipeClosedSignal = Path.Combine(workRoot, "pipe-closed.signal");
+        var pipeClosedSignalEsc = pipeClosedSignal.Replace("'", "''");
         string pipeBreakScriptBody =
             "param([switch]$Eval)\n" +
             "$b = (Get-Variable -Name '__vmlabBootstrap' -ErrorAction SilentlyContinue).Value\n" +
             "Write-Host 'FIRST_LINE_BEFORE_CLOSE'\n" +
-            "Start-Sleep -Milliseconds 300\n" +
+            "$sw = [Diagnostics.Stopwatch]::StartNew()\n" +
+            $"while (-not (Test-Path -LiteralPath '{pipeClosedSignalEsc}') -and $sw.Elapsed.TotalSeconds -lt 5) {{ Start-Sleep -Milliseconds 25 }}\n" +
             "Write-Host 'LINE_AFTER_CLOSE_1'\n" +
             "Write-Host 'LINE_AFTER_CLOSE_2'\n" +
             "$json = @{ PipeBroken = [bool]$b['PipeBroken'] } | ConvertTo-Json -Compress\n" +
@@ -2817,7 +2820,7 @@ try {{
 
                 // M3 + H1: Run full bootstrap payloads in inbox powershell.exe (matching production and PS 7.4 LTS)
                 // using real -NoProfile -NonInteractive -EncodedCommand with explicit PipeSecurity (C1 + H1).
-                async Task<(int ExitCode, string StdOut, string StdErr, string PipeOut)> RunBootstrapEncodedAsync(string scriptText, string loopbackPath, bool seedAmbientSid = false, string? pipeName = null, bool closeAfterFirstLine = false)
+                async Task<(int ExitCode, string StdOut, string StdErr, string PipeOut)> RunBootstrapEncodedAsync(string scriptText, string loopbackPath, bool seedAmbientSid = false, string? pipeName = null, bool closeAfterFirstLine = false, string? closedSignalPath = null)
                 {
                     var swapped = scriptText.Replace("https://raw.githubusercontent.com/nmetulev/vmlab/main/install.ps1", prefix + loopbackPath);
                     var enc = Convert.ToBase64String(Encoding.Unicode.GetBytes(swapped));
@@ -2852,7 +2855,14 @@ try {{
                                 await pipeSrv.WaitForConnectionAsync(pipeCts.Token);
                                 using var sr = new StreamReader(pipeSrv, Encoding.UTF8);
                                 if (closeAfterFirstLine)
-                                    return (await sr.ReadLineAsync()) ?? "";
+                                {
+                                    var firstLine = (await sr.ReadLineAsync()) ?? "";
+                                    sr.Dispose();
+                                    pipeSrv.Dispose();
+                                    if (!string.IsNullOrEmpty(closedSignalPath))
+                                        File.WriteAllText(closedSignalPath, "closed");
+                                    return firstLine;
+                                }
                                 return await sr.ReadToEndAsync();
                             }
                             catch (OperationCanceledException)
@@ -2885,7 +2895,7 @@ try {{
                         var outTask = p.StandardOutput.ReadToEndAsync();
                         var errTask = p.StandardError.ReadToEndAsync();
                         await p.WaitForExitAsync();
-                        if (pipeSrv is not null && !pipeSrv.IsConnected)
+                        if (pipeReadTask is not null && !pipeReadTask.IsCompleted && pipeSrv is not null && !pipeSrv.IsConnected)
                             pipeCts.Cancel();
                         var pipeOut = pipeReadTask is not null ? await pipeReadTask : "";
                         return (p.ExitCode, await outTask, await errTask, pipeOut);
@@ -3015,7 +3025,8 @@ try {{
 
                 // M1: Real closed-pipe test verifying __WriteVmlabPipeLine flips PipeBroken=$true without throwing on subsequent writes.
                 if (File.Exists(pipeBreakFile)) File.Delete(pipeBreakFile);
-                var pipeBreakRes = await RunBootstrapEncodedAsync(res["rtScriptPipeBreak"]!.GetValue<string>(), "pipe-break", pipeName: res["testBreakPipeName"]!.GetValue<string>(), closeAfterFirstLine: true);
+                if (File.Exists(pipeClosedSignal)) File.Delete(pipeClosedSignal);
+                var pipeBreakRes = await RunBootstrapEncodedAsync(res["rtScriptPipeBreak"]!.GetValue<string>(), "pipe-break", pipeName: res["testBreakPipeName"]!.GetValue<string>(), closeAfterFirstLine: true, closedSignalPath: pipeClosedSignal);
                 Assert.Equal(1, pipeBreakRes.ExitCode);
                 AssertNoStdErrErrors(pipeBreakRes.StdErr);
                 Assert.Equal("FIRST_LINE_BEFORE_CLOSE", pipeBreakRes.PipeOut);
