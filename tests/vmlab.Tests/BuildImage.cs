@@ -575,61 +575,180 @@ public class BuildImage
         var dir = Directory.CreateTempSubdirectory("vmlab-wg-src-").FullName;
         try
         {
-            var fakeMsix = Path.Combine(dir, "source.msix");
-            File.WriteAllText(fakeMsix, "fake-msix-payload");
-            var fakeUrl = new Uri(fakeMsix).AbsoluteUri;
-            var missingUrl = new Uri(Path.Combine(dir, "does-not-exist.msix")).AbsoluteUri;
+            const string msPublisher = "CN=Microsoft Corporation, O=Microsoft Corporation, L=Redmond, S=Washington, C=US";
+            const string validManifest =
+                "<?xml version=\"1.0\" encoding=\"utf-8\"?>" +
+                "<Package xmlns=\"http://schemas.microsoft.com/appx/manifest/foundation/windows10\">" +
+                "<Identity Name=\"Microsoft.Winget.Source\" ProcessorArchitecture=\"neutral\" Publisher=\"" + msPublisher + "\" Version=\"2026.1230.2434.2\" />" +
+                "</Package>";
+            const string wrongNameManifest =
+                "<?xml version=\"1.0\" encoding=\"utf-8\"?>" +
+                "<Package xmlns=\"http://schemas.microsoft.com/appx/manifest/foundation/windows10\">" +
+                "<Identity Name=\"Contoso.Other\" ProcessorArchitecture=\"neutral\" Publisher=\"" + msPublisher + "\" Version=\"1.0.0.0\" />" +
+                "</Package>";
+            const string wrongPubManifest =
+                "<?xml version=\"1.0\" encoding=\"utf-8\"?>" +
+                "<Package xmlns=\"http://schemas.microsoft.com/appx/manifest/foundation/windows10\">" +
+                "<Identity Name=\"Microsoft.Winget.Source\" ProcessorArchitecture=\"neutral\" Publisher=\"CN=Evil Corp\" Version=\"2026.1230.2434.2\" />" +
+                "</Package>";
+            const string dtdManifest =
+                "<?xml version=\"1.0\" encoding=\"utf-8\"?>" +
+                "<!DOCTYPE foo [<!ENTITY xxe \"bad\">]>" +
+                "<Package xmlns=\"http://schemas.microsoft.com/appx/manifest/foundation/windows10\">" +
+                "<Identity Name=\"Microsoft.Winget.Source\" ProcessorArchitecture=\"neutral\" Publisher=\"" + msPublisher + "\" Version=\"2026.1230.2434.2\" />" +
+                "</Package>";
+
+            static string CreateTestMsix(string path, string? manifestXml)
+            {
+                using var z = System.IO.Compression.ZipFile.Open(path, System.IO.Compression.ZipArchiveMode.Create);
+                if (manifestXml is not null)
+                {
+                    var e = z.CreateEntry("AppxManifest.xml");
+                    using var sw = new StreamWriter(e.Open(), new System.Text.UTF8Encoding(false));
+                    sw.Write(manifestXml);
+                }
+                return path;
+            }
+
+            var validMsix = CreateTestMsix(Path.Combine(dir, "valid.msix"), validManifest);
+            var wrongNameMsix = CreateTestMsix(Path.Combine(dir, "wrong-name.msix"), wrongNameManifest);
+            var wrongPubMsix = CreateTestMsix(Path.Combine(dir, "wrong-pub.msix"), wrongPubManifest);
+            var dtdMsix = CreateTestMsix(Path.Combine(dir, "dtd.msix"), dtdManifest);
 
             static string Q(string s) => s.Replace("'", "''");
             var res = JsonNode.Parse(Ps.Run("provision.ps1", "Ensure-WingetSource",
-                // 1. Already registered for current user -> no Add-AppxPackage calls.
-                "$script:calls = New-Object System.Collections.Generic.List[string]; " +
-                "function Get-AppxPackage { [CmdletBinding()] param([string]$Name) [pscustomobject]@{ Name = $Name; Version = '2026.1.1.0' } }; " +
-                "function Add-AppxPackage { [CmdletBinding()] param([switch]$RegisterByFamilyName, [string]$MainPackage, [string]$Path, [switch]$Stage) $script:calls.Add('unexpected') }; " +
-                $"Ensure-WingetSource -SourceUrl '{Q(missingUrl)}'; " +
-                "$b1Calls = @($script:calls); " +
+                "$fam = 'Microsoft.Winget.Source_8wekyb3d8bbwe'; " +
+                $"$msPub = '{Q(msPublisher)}'; " +
+                "$now = [DateTime]::new(2026, 12, 30, 12, 0, 0, [DateTimeKind]::Utc); " +
+                "$online = { $true }; $offline = { $false }; " +
+                "$noPolicy = 'HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\VmlabNonExistentPolicy'; " +
+                "function script:New-CopyDownloader([string]$src) { return { param($u, $dst) [IO.File]::Copy($src, $dst, $true) }.GetNewClosure() }; " +
+                "function Get-AuthenticodeSignature { [CmdletBinding()] param([string]$LiteralPath) [pscustomobject]@{ Status = 'Valid'; SignerCertificate = [pscustomobject]@{ Subject = $msPub } } }; " +
 
-                // 2. Already staged machine-wide -> RegisterByFamilyName succeeds, no -Stage/download.
-                "$script:calls.Clear(); $script:registered = $false; " +
-                "function Get-AppxPackage { [CmdletBinding()] param([string]$Name) if ($script:registered) { [pscustomobject]@{ Name = $Name; Version = '2026.1.1.0' } } else { $null } }; " +
+                // 1. Already registered, matching PackageFamilyName, fresh version -> no Add-AppxPackage or download.
+                "$script:calls = New-Object System.Collections.Generic.List[string]; " +
+                "function Get-AppxPackage { [CmdletBinding()] param([string]$Name) [pscustomobject]@{ Name = $Name; PackageFamilyName = $fam; Version = '2026.1228.1.0' } }; " +
+                "function Add-AppxPackage { [CmdletBinding()] param([switch]$RegisterByFamilyName, [string]$MainPackage, [string]$Path, [switch]$Stage) $script:calls.Add('unexpected') }; " +
+                "$dlCalled = $false; " +
+                "Ensure-WingetSource -PolicyPath $noPolicy -UtcNow $now -HasNetwork $online -DownloadFile { param($u,$d) $script:dlCalled = $true }; " +
+                "$b1Calls = @($script:calls); $b1Dl = $dlCalled; " +
+
+                // 1b. Wrong PackageFamilyName on registered fast path does NOT short-circuit.
+                "$script:calls.Clear(); $script:b1bStaged = $false; " +
+                "function Get-AppxPackage { [CmdletBinding()] param([string]$Name) [pscustomobject]@{ Name = $Name; PackageFamilyName = 'Microsoft.Winget.Source_evilpub'; Version = '2026.1230.1.0' } }; " +
+                "function Add-AppxPackage { [CmdletBinding()] param([switch]$RegisterByFamilyName, [string]$MainPackage, [string]$Path, [switch]$Stage) if ($Stage) { $script:b1bStaged = $true } }; " +
+                $"Ensure-WingetSource -PolicyPath $noPolicy -UtcNow $now -HasNetwork $online -DownloadFile (New-CopyDownloader '{Q(validMsix)}'); " +
+
+                // 2. Already staged machine-wide (fresh + matching family) -> RegisterByFamilyName succeeds, no -Stage/download.
+                "$script:calls.Clear(); $script:registered = $false; $script:b2Dl = $false; " +
+                "function Get-AppxPackage { [CmdletBinding()] param([string]$Name) if ($script:registered) { [pscustomobject]@{ Name = $Name; PackageFamilyName = $fam; Version = '2026.1229.1.0' } } else { $null } }; " +
                 "function Add-AppxPackage { [CmdletBinding()] param([switch]$RegisterByFamilyName, [string]$MainPackage, [string]$Path, [switch]$Stage) if ($RegisterByFamilyName) { $script:calls.Add('reg:' + $MainPackage); $script:registered = $true }; if ($Stage) { $script:calls.Add('stage:' + $Path) } }; " +
-                $"Ensure-WingetSource -SourceUrl '{Q(missingUrl)}'; " +
+                "Ensure-WingetSource -PolicyPath $noPolicy -UtcNow $now -HasNetwork $online -DownloadFile { param($u,$d) $script:b2Dl = $true }; " +
                 "$b2Calls = @($script:calls); " +
 
-                // 3. Not registered and not staged -> downloads file, calls -Stage then -RegisterByFamilyName, deletes temp file.
-                "$script:calls.Clear(); $script:stagedPath = ''; $script:stagedContent = ''; " +
+                // 3. Not registered and initial RegisterByFamilyName throws (L3) -> downloads, verifies Authenticode+Manifest, stages, registers, deletes temp file.
+                "$script:calls.Clear(); $script:stagedPath = ''; $script:regAttempt = 0; $b3Diag = @{}; " +
                 "function Get-AppxPackage { [CmdletBinding()] param([string]$Name) $null }; " +
                 "function Add-AppxPackage { [CmdletBinding()] param([switch]$RegisterByFamilyName, [string]$MainPackage, [string]$Path, [switch]$Stage) " +
-                "  if ($Stage) { $script:stagedPath = $Path; $script:stagedContent = [IO.File]::ReadAllText($Path); $script:calls.Add('stage') } " +
-                "  elseif ($RegisterByFamilyName) { $script:calls.Add('reg:' + $MainPackage) } }; " +
-                $"Ensure-WingetSource -SourceUrl '{Q(fakeUrl)}'; " +
-                "$b3Calls = @($script:calls); $b3Content = $script:stagedContent; $b3TempExists = Test-Path -LiteralPath $script:stagedPath; " +
+                "  if ($Stage) { $script:stagedPath = $Path; $script:calls.Add('stage') } " +
+                "  elseif ($RegisterByFamilyName) { $script:regAttempt++; $script:calls.Add('reg:' + $MainPackage); if ($script:regAttempt -eq 1) { throw 'not staged yet' } } }; " +
+                $"Ensure-WingetSource -PolicyPath $noPolicy -UtcNow $now -HasNetwork $online -Diagnostics $b3Diag -DownloadFile (New-CopyDownloader '{Q(validMsix)}'); " +
+                "$b3Calls = @($script:calls); $b3TempExists = Test-Path -LiteralPath $script:stagedPath; $b3Err = $b3Diag.error; " +
 
-                // 4. Error during -Stage -> best-effort (does not throw) and deletes downloaded temp file in finally.
-                "$script:calls.Clear(); $script:errStagedPath = ''; " +
+                // 4. Error during -Stage -> asserts $b4Calls (L3), captures diagnostic, deletes temp file.
+                "$script:calls.Clear(); $script:errStagedPath = ''; $b4Diag = @{}; " +
                 "function Add-AppxPackage { [CmdletBinding()] param([switch]$RegisterByFamilyName, [string]$MainPackage, [string]$Path, [switch]$Stage) " +
                 "  if ($Stage) { $script:errStagedPath = $Path; throw 'stage failed' } " +
                 "  elseif ($RegisterByFamilyName) { $script:calls.Add('reg') } }; " +
-                $"Ensure-WingetSource -SourceUrl '{Q(fakeUrl)}'; " +
-                "$b4TempExists = Test-Path -LiteralPath $script:errStagedPath; " +
+                $"Ensure-WingetSource -PolicyPath $noPolicy -UtcNow $now -HasNetwork $online -Diagnostics $b4Diag -DownloadFile (New-CopyDownloader '{Q(validMsix)}'); " +
+                "$b4Calls = @($script:calls); $b4TempExists = Test-Path -LiteralPath $script:errStagedPath; $b4Err = $b4Diag.error; " +
 
-                // 5. Error during download -> best-effort (does not throw) and does not call -Stage.
-                "$script:calls.Clear(); $script:stageCalledOnDlErr = $false; " +
+                // 5. Post-Stage RegisterByFamilyName failure (L3) -> swallowed, diagnostic captured, temp file cleaned.
+                "$script:calls.Clear(); $script:b5Path = ''; $script:b5RegCount = 0; $b5Diag = @{}; " +
                 "function Add-AppxPackage { [CmdletBinding()] param([switch]$RegisterByFamilyName, [string]$MainPackage, [string]$Path, [switch]$Stage) " +
-                "  if ($Stage) { $script:stageCalledOnDlErr = $true } }; " +
-                $"Ensure-WingetSource -SourceUrl '{Q(missingUrl)}'; " +
+                "  if ($Stage) { $script:b5Path = $Path; $script:calls.Add('stage') } " +
+                "  elseif ($RegisterByFamilyName) { $script:b5RegCount++; $script:calls.Add('reg'); if ($script:b5RegCount -eq 2) { throw 'post-stage reg failed' } } }; " +
+                $"Ensure-WingetSource -PolicyPath $noPolicy -UtcNow $now -HasNetwork $online -Diagnostics $b5Diag -DownloadFile (New-CopyDownloader '{Q(validMsix)}'); " +
+                "$b5Calls = @($script:calls); $b5TempExists = Test-Path -LiteralPath $script:b5Path; $b5Err = $b5Diag.error; " +
 
-                "@{ b1 = $b1Calls; b2 = $b2Calls; b3 = $b3Calls; b3Content = $b3Content; b3TempExists = $b3TempExists; b4TempExists = $b4TempExists; b4PathSet = [bool]$script:errStagedPath; stageOnDlErr = $script:stageCalledOnDlErr } | ConvertTo-Json -Depth 4 -Compress"))!.AsObject();
+                // 6. H1 negative tests: invalid signature, wrong signer subject, wrong Identity Name, wrong Publisher, DTD -> NEVER call -Stage.
+                "$script:negStageCalls = 0; " +
+                "function Add-AppxPackage { [CmdletBinding()] param([switch]$RegisterByFamilyName, [string]$MainPackage, [string]$Path, [switch]$Stage) if ($Stage) { $script:negStageCalls++ } }; " +
+                "function Get-AuthenticodeSignature { [CmdletBinding()] param([string]$LiteralPath) [pscustomobject]@{ Status = 'NotSigned'; SignerCertificate = $null } }; " +
+                "$dNotSigned = @{}; " +
+                $"Ensure-WingetSource -PolicyPath $noPolicy -UtcNow $now -HasNetwork $online -Diagnostics $dNotSigned -DownloadFile (New-CopyDownloader '{Q(validMsix)}'); " +
+                "function Get-AuthenticodeSignature { [CmdletBinding()] param([string]$LiteralPath) [pscustomobject]@{ Status = 'Valid'; SignerCertificate = [pscustomobject]@{ Subject = 'CN=Other Vendor' } } }; " +
+                "$dWrongSubj = @{}; " +
+                $"Ensure-WingetSource -PolicyPath $noPolicy -UtcNow $now -HasNetwork $online -Diagnostics $dWrongSubj -DownloadFile (New-CopyDownloader '{Q(validMsix)}'); " +
+                "function Get-AuthenticodeSignature { [CmdletBinding()] param([string]$LiteralPath) [pscustomobject]@{ Status = 'Valid'; SignerCertificate = [pscustomobject]@{ Subject = $msPub } } }; " +
+                "$dWrongName = @{}; " +
+                $"Ensure-WingetSource -PolicyPath $noPolicy -UtcNow $now -HasNetwork $online -Diagnostics $dWrongName -DownloadFile (New-CopyDownloader '{Q(wrongNameMsix)}'); " +
+                "$dWrongPub = @{}; " +
+                $"Ensure-WingetSource -PolicyPath $noPolicy -UtcNow $now -HasNetwork $online -Diagnostics $dWrongPub -DownloadFile (New-CopyDownloader '{Q(wrongPubMsix)}'); " +
+                "$dDtd = @{}; " +
+                $"Ensure-WingetSource -PolicyPath $noPolicy -UtcNow $now -HasNetwork $online -Diagnostics $dDtd -DownloadFile (New-CopyDownloader '{Q(dtdMsix)}'); " +
+
+                // 7. H2 security & reliability: non-HTTPS, non-Microsoft host, oversized file, offline VM, SystemDefault TLS preserved.
+                "$origTls = [Net.ServicePointManager]::SecurityProtocol; " +
+                "$dHttp = @{}; Ensure-WingetSource -PolicyPath $noPolicy -UtcNow $now -HasNetwork $online -Diagnostics $dHttp -SourceUrl 'http://cdn.winget.microsoft.com/cache/source.msix'; " +
+                "$dHost = @{}; Ensure-WingetSource -PolicyPath $noPolicy -UtcNow $now -HasNetwork $online -Diagnostics $dHost -SourceUrl 'https://evil.example.com/source.msix'; " +
+                "$dBig = @{}; " +
+                $"Ensure-WingetSource -PolicyPath $noPolicy -UtcNow $now -HasNetwork $online -MaxBytes 10 -Diagnostics $dBig -DownloadFile (New-CopyDownloader '{Q(validMsix)}'); " +
+                "$dOff = @{}; $script:offDl = $false; " +
+                "Ensure-WingetSource -PolicyPath $noPolicy -UtcNow $now -HasNetwork $offline -Diagnostics $dOff -DownloadFile { param($u,$d) $script:offDl = $true }; " +
+                "$tlsUnchanged = ([Net.ServicePointManager]::SecurityProtocol -eq $origTls); " +
+
+                // 8. M1 stale version (> 7 days old) attempts refresh; if download fails, existing source remains intact.
+                "$script:staleStaged = $false; $dStale = @{}; " +
+                "function Get-AppxPackage { [CmdletBinding()] param([string]$Name) [pscustomobject]@{ Name = $Name; PackageFamilyName = $fam; Version = '2026.1201.1.0' } }; " +
+                "function Add-AppxPackage { [CmdletBinding()] param([switch]$RegisterByFamilyName, [string]$MainPackage, [string]$Path, [switch]$Stage) if ($Stage) { $script:staleStaged = $true } }; " +
+                $"Ensure-WingetSource -PolicyPath $noPolicy -UtcNow $now -HasNetwork $online -Diagnostics $dStale -DownloadFile (New-CopyDownloader '{Q(validMsix)}'); " +
+
+                // 9. M2 policy EnableDefaultSource=0 skips AppX and network completely.
+                "$script:polCalls = 0; " +
+                "function Test-Path { [CmdletBinding()] param([string]$LiteralPath) if ($LiteralPath -eq 'HKLM:\\MockAppInstallerPolicy') { return $true }; Microsoft.PowerShell.Management\\Test-Path -LiteralPath $LiteralPath }; " +
+                "function Get-ItemProperty { [CmdletBinding()] param([string]$LiteralPath) if ($LiteralPath -eq 'HKLM:\\MockAppInstallerPolicy') { return [pscustomobject]@{ EnableDefaultSource = 0 } }; Microsoft.PowerShell.Management\\Get-ItemProperty -LiteralPath $LiteralPath }; " +
+                "function Get-AppxPackage { [CmdletBinding()] param([string]$Name) $script:polCalls++; $null }; " +
+                "Ensure-WingetSource -PolicyPath 'HKLM:\\MockAppInstallerPolicy' -UtcNow $now -HasNetwork $online -DownloadFile { param($u,$d) $script:polCalls++ }; " +
+
+                "@{ b1 = $b1Calls; b1Dl = $b1Dl; b1bStaged = $script:b1bStaged; b2 = $b2Calls; b2Dl = $script:b2Dl; " +
+                "b3 = $b3Calls; b3TempExists = $b3TempExists; b3Err = $b3Err; " +
+                "b4 = $b4Calls; b4TempExists = $b4TempExists; b4PathSet = [bool]$script:errStagedPath; b4Err = $b4Err; " +
+                "b5 = $b5Calls; b5TempExists = $b5TempExists; b5Err = $b5Err; " +
+                "negStageCalls = $script:negStageCalls; dNotSigned = $dNotSigned.error; dWrongSubj = $dWrongSubj.error; dWrongName = $dWrongName.error; dWrongPub = $dWrongPub.error; dDtd = $dDtd.error; " +
+                "dHttp = $dHttp.error; dHost = $dHost.error; dBig = $dBig.error; dOff = $dOff.error; offDl = $script:offDl; tlsUnchanged = $tlsUnchanged; " +
+                "staleStaged = $script:staleStaged; dStale = $dStale.error; polCalls = $script:polCalls } | ConvertTo-Json -Depth 4 -Compress"))!.AsObject();
 
             Assert.Empty(res["b1"]!.AsArray());
+            Assert.False(res["b1Dl"]!.GetValue<bool>());
+            Assert.True(res["b1bStaged"]!.GetValue<bool>());
             Assert.Equal(["reg:Microsoft.Winget.Source_8wekyb3d8bbwe"], res["b2"]!.AsArray().Select(n => n!.GetValue<string>()));
+            Assert.False(res["b2Dl"]!.GetValue<bool>());
             Assert.Equal(["reg:Microsoft.Winget.Source_8wekyb3d8bbwe", "stage", "reg:Microsoft.Winget.Source_8wekyb3d8bbwe"],
                 res["b3"]!.AsArray().Select(n => n!.GetValue<string>()));
-            Assert.Equal("fake-msix-payload", res["b3Content"]!.GetValue<string>());
             Assert.False(res["b3TempExists"]!.GetValue<bool>());
+            Assert.Null(res["b3Err"]);
+            Assert.Equal(["reg"], res["b4"]!.AsArray().Select(n => n!.GetValue<string>()));
             Assert.True(res["b4PathSet"]!.GetValue<bool>());
             Assert.False(res["b4TempExists"]!.GetValue<bool>());
-            Assert.False(res["stageOnDlErr"]!.GetValue<bool>());
+            Assert.Contains("stage failed", res["b4Err"]!.GetValue<string>());
+            Assert.Equal(["reg", "stage", "reg"], res["b5"]!.AsArray().Select(n => n!.GetValue<string>()));
+            Assert.False(res["b5TempExists"]!.GetValue<bool>());
+            Assert.Contains("post-stage reg failed", res["b5Err"]!.GetValue<string>());
+            Assert.Equal(0, res["negStageCalls"]!.GetValue<int>());
+            Assert.Contains("Authenticode", res["dNotSigned"]!.GetValue<string>());
+            Assert.Contains("Authenticode", res["dWrongSubj"]!.GetValue<string>());
+            Assert.Contains("identity mismatch", res["dWrongName"]!.GetValue<string>());
+            Assert.Contains("identity mismatch", res["dWrongPub"]!.GetValue<string>());
+            Assert.NotEmpty(res["dDtd"]!.GetValue<string>());
+            Assert.Contains("non-HTTPS", res["dHttp"]!.GetValue<string>());
+            Assert.Contains("non-Microsoft", res["dHost"]!.GetValue<string>());
+            Assert.Contains("maximum size", res["dBig"]!.GetValue<string>());
+            Assert.Contains("no active network", res["dOff"]!.GetValue<string>());
+            Assert.False(res["offDl"]!.GetValue<bool>());
+            Assert.True(res["tlsUnchanged"]!.GetValue<bool>());
+            Assert.True(res["staleStaged"]!.GetValue<bool>(), $"dStale={res["dStale"]}");
+            Assert.Equal(0, res["polCalls"]!.GetValue<int>());
         }
         finally { Directory.Delete(dir, true); }
     }
@@ -651,26 +770,28 @@ public class BuildImage
             var res = JsonNode.Parse(Ps.Run("provision.ps1", new[] { "Resolve-WingetExe", "Ensure-WingetSource", "Invoke-GuestProvision" },
                 "$script:wgArgs = @(); $script:ensureSrcCount = 0; " +
                 "function Resolve-WingetExe { 'winget.exe' }; " +
-                "function Ensure-WingetSource { $script:ensureSrcCount++ }; " +
+                "function Ensure-WingetSource { param([hashtable]$Diagnostics) $script:ensureSrcCount++; if ($Diagnostics) { $Diagnostics['error'] = 'cdn unreachable' } }; " +
                 "function winget.exe { $script:wgArgs = @($args); Write-Output 'configured'; $global:LASTEXITCODE = 0 }; " +
                 $"$okOut = @(Invoke-GuestProvision -Path '{Q(okFile)}' -Kind 'winget'); " +
                 $"$okDeleted = -not (Test-Path -LiteralPath '{Q(okFile)}'); " +
                 "function winget.exe { $global:LASTEXITCODE = 2 }; " +
-                "$failErr = ''; " +
-                $"try {{ $null = Invoke-GuestProvision -Path '{Q(failFile)}' -Kind 'winget' }} catch {{ $failErr = $_.Exception.Message }}; " +
+                $"$failRes = Invoke-GuestProvision -Path '{Q(failFile)}' -Kind 'winget' -ReturnResult; " +
                 $"$failDeleted = -not (Test-Path -LiteralPath '{Q(failFile)}'); " +
                 "function Resolve-WingetExe { $null }; " +
                 "$missingErr = ''; " +
                 $"try {{ $null = Invoke-GuestProvision -Path '{Q(missingWgFile)}' -Kind 'winget' }} catch {{ $missingErr = $_.Exception.Message }}; " +
                 $"$missingDeleted = -not (Test-Path -LiteralPath '{Q(missingWgFile)}'); " +
-                "@{ wgArgs = $script:wgArgs; ensureSrcCount = $script:ensureSrcCount; okOut = $okOut; okDeleted = $okDeleted; failErr = $failErr; failDeleted = $failDeleted; missingErr = $missingErr; missingDeleted = $missingDeleted } | ConvertTo-Json -Depth 4 -Compress"))!.AsObject();
+                "@{ wgArgs = $script:wgArgs; ensureSrcCount = $script:ensureSrcCount; okOut = $okOut; okDeleted = $okDeleted; failErr = $failRes.error; failOut = $failRes.output; failDeleted = $failDeleted; missingErr = $missingErr; missingDeleted = $missingDeleted } | ConvertTo-Json -Depth 4 -Compress"))!.AsObject();
 
             Assert.Equal(new[] { "configure", "-f", okFile, "--accept-configuration-agreements", "--disable-interactivity" },
                 res["wgArgs"]!.AsArray().Select(n => n!.GetValue<string>()));
             Assert.Equal(2, res["ensureSrcCount"]!.GetValue<int>());
-            Assert.Contains("configured", res["okOut"]!.AsArray().Select(n => n!.GetValue<string>()));
+            var okOutArr = res["okOut"]!.AsArray().Select(n => n!.GetValue<string>()).ToArray();
+            Assert.Contains("configured", okOutArr);
+            Assert.DoesNotContain(okOutArr, s => s.Contains("cdn unreachable"));
             Assert.True(res["okDeleted"]!.GetValue<bool>());
             Assert.Contains("exit code 2", res["failErr"]!.GetValue<string>());
+            Assert.Contains("WinGet source bootstrap warning: cdn unreachable", res["failOut"]!.GetValue<string>());
             Assert.True(res["failDeleted"]!.GetValue<bool>());
             Assert.Contains("winget.exe", res["missingErr"]!.GetValue<string>());
             Assert.True(res["missingDeleted"]!.GetValue<bool>());
@@ -685,12 +806,14 @@ public class BuildImage
         var guestAdmin = Path.Combine(dir, "guest-admin");
         Directory.CreateDirectory(guestAdmin);
         var hostProvision = Path.Combine(dir, "provision.ps1");
+        var hostDsc = Path.Combine(dir, "dev-box.dsc.yaml");
         var failedDisk = Path.Combine(dir, "failed.vhdx");
         var keptDisk = Path.Combine(dir, "kept.vhdx");
         var orphanDisk = Path.Combine(dir, "orphan.vhdx");
         try
         {
             File.WriteAllText(hostProvision, "Write-Output 'rehydrated-ok'");
+            File.WriteAllText(hostDsc, "properties: {}");
             File.WriteAllText(failedDisk, "half-built");
             File.SetAttributes(failedDisk, FileAttributes.ReadOnly);
             File.WriteAllText(keptDisk, "good-image");
@@ -700,12 +823,30 @@ public class BuildImage
             var provScript = Q(Path.Combine(Ps.Scripts, "provision.ps1"));
             var res = JsonNode.Parse(Ps.Run("build-image.ps1", new[] { "Say", "Invoke-BuildVmProvision", "Remove-BuildVmAndDisk" },
                 $". '{provScript}'; " +
-                // Execute the actual Invoke-Command ScriptBlock with ArgumentList to verify rehydration, byte write, real ps1 run, and deletion.
-                "function Invoke-Command { [CmdletBinding()] param([string]$VMName, [pscredential]$Credential, [object[]]$ArgumentList, [scriptblock]$ScriptBlock) & $ScriptBlock @ArgumentList }; " +
+                "$script:origEnsureFn = (Get-Item Function:\\Ensure-WingetSource).ScriptBlock; " +
+                "$script:expectedEnsureBody = [string]$script:origEnsureFn; " +
+                "$script:wingetOrder = New-Object System.Collections.Generic.List[string]; " +
+                "$script:argLenOk = $false; $script:ensureMatchOk = $false; " +
+                // Execute the actual Invoke-Command ScriptBlock with ArgumentList to verify rehydration, byte write, real ps1 + winget runs, and deletion.
+                "function Invoke-Command { [CmdletBinding()] param([string]$VMName, [pscredential]$Credential, [object[]]$ArgumentList, [scriptblock]$ScriptBlock) " +
+                "  $argsCopy = @($ArgumentList); " +
+                "  $script:argLenOk = ($argsCopy.Length -eq 6); " +
+                "  $script:ensureMatchOk = (-not [string]::IsNullOrWhiteSpace($argsCopy[5])) -and ($argsCopy[5] -ceq $script:expectedEnsureBody); " +
+                "  if ($argsCopy[3] -eq 'winget') { " +
+                "    $argsCopy[0] = \"return 'mock-build-winget'\"; " +
+                "    $argsCopy[5] = \"param([hashtable]`$Diagnostics) `$script:wingetOrder.Add('Ensure-WingetSource')\"; " +
+                "  }; " +
+                "  Remove-Item Function:\\Ensure-WingetSource -ErrorAction SilentlyContinue; " +
+                "  try { & $ScriptBlock @argsCopy } finally { Set-Item Function:\\global:Ensure-WingetSource -Value $script:origEnsureFn } " +
+                "}; " +
+                "function mock-build-winget { $script:wingetOrder.Add('winget:' + ($args -join ' ')); Write-Output 'dsc-rehydrated-ok'; $global:LASTEXITCODE = 0 }; " +
                 "$cred = New-Object PSCredential('vmlab-admin', (ConvertTo-SecureString 'pw' -AsPlainText -Force)); " +
                 $"$info = [pscustomobject]@{{ Path = '{Q(hostProvision)}'; Extension = '.ps1'; Kind = 'ps1' }}; " +
                 $"$provOut = @(Invoke-BuildVmProvision 'vmlab-image-build-123456' $cred $info 'clean-retail.ps1' '{Q(guestAdmin)}'); " +
                 $"$stagedLeft = Test-Path -LiteralPath '{Q(Path.Combine(guestAdmin, "provision.ps1"))}'; " +
+                $"$dscInfo = [pscustomobject]@{{ Path = '{Q(hostDsc)}'; Extension = '.dsc.yaml'; Kind = 'winget' }}; " +
+                $"$dscOut = @(Invoke-BuildVmProvision 'vmlab-image-build-123456' $cred $dscInfo 'dev-box.dsc.yaml' '{Q(guestAdmin)}'); " +
+                $"$dscStagedLeft = Test-Path -LiteralPath '{Q(Path.Combine(guestAdmin, "provision.dsc.yaml"))}'; " +
                 // Test Remove-BuildVmAndDisk for Running (Stop + Remove + DeleteDisk), Off (Remove only + keep disk), and Missing VM (still deletes disk).
                 "$script:stopped = 0; $script:removed = 0; $script:vmState = 'Running'; " +
                 "function Get-VM { [CmdletBinding()] param([guid]$Id) if ($null -eq $script:vmState) { return $null }; [pscustomobject]@{ Id = $Id; State = $script:vmState } }; " +
@@ -716,12 +857,22 @@ public class BuildImage
                 $"Remove-BuildVmAndDisk ([guid]::NewGuid()) '{Q(keptDisk)}' $false; " +
                 "$script:vmState = $null; " +
                 $"Remove-BuildVmAndDisk ([guid]::NewGuid()) '{Q(orphanDisk)}' $true; " +
-                $"@{{ provOut = $provOut; stagedLeft = $stagedLeft; stopped = $script:stopped; removed = $script:removed; failedDiskExists = (Test-Path -LiteralPath '{Q(failedDisk)}'); keptDiskExists = (Test-Path -LiteralPath '{Q(keptDisk)}'); orphanDiskExists = (Test-Path -LiteralPath '{Q(orphanDisk)}') }} | ConvertTo-Json -Depth 4 -Compress"))!.AsObject();
+                $"@{{ provOut = $provOut; stagedLeft = $stagedLeft; dscOut = $dscOut; dscStagedLeft = $dscStagedLeft; argLenOk = $script:argLenOk; ensureMatchOk = $script:ensureMatchOk; wingetOrder = @($script:wingetOrder); stopped = $script:stopped; removed = $script:removed; failedDiskExists = (Test-Path -LiteralPath '{Q(failedDisk)}'); keptDiskExists = (Test-Path -LiteralPath '{Q(keptDisk)}'); orphanDiskExists = (Test-Path -LiteralPath '{Q(orphanDisk)}') }} | ConvertTo-Json -Depth 4 -Compress"))!.AsObject();
 
             var provOut = res["provOut"]!.AsArray().Select(n => n!.GetValue<string>()).ToArray();
             Assert.Contains(provOut, s => s.Contains("Provisioning image with clean-retail.ps1"));
             Assert.Contains("rehydrated-ok", provOut);
             Assert.False(res["stagedLeft"]!.GetValue<bool>());
+            var dscOut = res["dscOut"]!.AsArray().Select(n => n!.GetValue<string>()).ToArray();
+            Assert.Contains(dscOut, s => s.Contains("Provisioning image with dev-box.dsc.yaml"));
+            Assert.Contains("dsc-rehydrated-ok", dscOut);
+            Assert.False(res["dscStagedLeft"]!.GetValue<bool>());
+            Assert.True(res["argLenOk"]!.GetValue<bool>());
+            Assert.True(res["ensureMatchOk"]!.GetValue<bool>());
+            var wingetOrder = res["wingetOrder"]!.AsArray().Select(n => n!.GetValue<string>()).ToArray();
+            Assert.Equal(2, wingetOrder.Length);
+            Assert.Equal("Ensure-WingetSource", wingetOrder[0]);
+            Assert.StartsWith("winget:configure -f ", wingetOrder[1]);
             Assert.Equal(1, res["stopped"]!.GetValue<int>());
             Assert.Equal(2, res["removed"]!.GetValue<int>());
             Assert.False(res["failedDiskExists"]!.GetValue<bool>());

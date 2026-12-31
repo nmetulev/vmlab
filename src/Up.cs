@@ -217,7 +217,8 @@ static partial class Up
               exit 1
             }
 
-            Ensure-WingetSource
+            $wgSrcDiag = @{}
+            Ensure-WingetSource -Diagnostics $wgSrcDiag
 
             $packages = @(
             """);
@@ -237,6 +238,9 @@ static partial class Up
               $code = $global:LASTEXITCODE
               # -1978335189 (0x8A15002B) / -1978335135 (0x8A150061): already installed with no upgrade needed.
               if ($code -ne 0 -and $code -ne -1978335189 -and $code -ne -1978335135) {
+                if ($wgSrcDiag.error) {
+                  [Console]::Error.WriteLine("WinGet source bootstrap warning: $($wgSrcDiag.error)")
+                }
                 [Console]::Error.WriteLine("WinGet machine-scope install failed for '$id' (exit code $code). If '$id' only supports user scope, install it in 'postCreateCommand' (which runs as desktop user 'vmlab') instead of 'winget'.")
                 exit $(if ($code -gt 0) { $code } else { 1 })
               }

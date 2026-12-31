@@ -507,19 +507,28 @@ public class NewProvisionTests
 
                 # Mock GuestClientInit to redirect C:\vmlab\admin writes into temp folder and verify Protect/Write/Protect/Delete.
                 $script:guestAdminDir = '{{Q(guestAdmin)}}'
+                $script:origEnsureFn = (Get-Item Function:\Ensure-WingetSource).ScriptBlock
+                $script:expectedEnsureBody = [string]$script:origEnsureFn
                 $script:GuestClientInit = "if (-not ('VmlabAdminNet' -as [type])) { Add-Type -TypeDefinition 'public static class VmlabAdminNet { public static bool DeleteFileNoReparse(string p) { if (System.IO.File.Exists(p)) { System.IO.File.Delete(p); return true; } return false; } }' }; function Protect-VmlabTree { `$script:events.Add('Protect-VmlabTree') }; function Write-FileFlushed([string]`$p, [byte[]]`$b) { `$script:events.Add('Write-FileFlushed:' + (Split-Path `$p -Leaf)); [IO.File]::WriteAllBytes(`$p, `$b) }; function Protect-AdminFile([string]`$p) { `$script:events.Add('Protect-AdminFile:' + (Split-Path `$p -Leaf)) }"
                 function Invoke-Vm {
                   param([scriptblock]$ScriptBlock, [object[]]$ArgumentList, [switch]$AllowRetry, [Nullable[guid]]$VmId = $null)
                   $script:events.Add("Invoke-Vm:AllowRetry=$($AllowRetry.IsPresent):VmId=$VmId")
                   $remapped = @($ArgumentList)
-                  if ($remapped.Length -ge 4 -and $remapped[3] -like 'C:\vmlab\admin\*') {
+                  if ($remapped.Length -ne 7) { throw "Expected 7 Invoke-VmProvision arguments, got $($remapped.Length)" }
+                  if ([string]::IsNullOrWhiteSpace($remapped[6]) -or $remapped[6] -cne $script:expectedEnsureBody) {
+                    throw "Invoke-VmProvision argument 6 did not match Ensure-WingetSource body"
+                  }
+                  if ($remapped[3] -like 'C:\vmlab\admin\*') {
                     $remapped[3] = Join-Path $script:guestAdminDir (Split-Path $remapped[3] -Leaf)
                   }
                   $remapped[1] = "return 'mock-winget'"
-                  if ($remapped.Length -ge 7) {
-                    $remapped[6] = "`$script:events.Add('Ensure-WingetSource')"
+                  $remapped[6] = "param([hashtable]`$Diagnostics) `$script:events.Add('Ensure-WingetSource')"
+                  Remove-Item Function:\Ensure-WingetSource -ErrorAction SilentlyContinue
+                  try {
+                    & $ScriptBlock @remapped
+                  } finally {
+                    Set-Item Function:\global:Ensure-WingetSource -Value $script:origEnsureFn
                   }
-                  & $ScriptBlock @remapped
                 }
                 function mock-winget {
                   $script:events.Add("winget:$($args -join ' ')")
@@ -623,6 +632,9 @@ public class NewProvisionTests
             Assert.Contains($"Wait-Desktop:True:{sbGuid1}", sbOkEvents);
             Assert.Contains($"Invoke-Vm:AllowRetry=False:VmId={sbGuid1}", sbOkEvents);
             Assert.Contains("Protect-VmlabTree|Write-FileFlushed:provision.dsc.yaml|Protect-AdminFile:provision.dsc.yaml", sbOkEvents);
+            var idxEnsure = sbOkEvents.IndexOf("Ensure-WingetSource", StringComparison.Ordinal);
+            var idxWgCfg = sbOkEvents.IndexOf("winget:configure ", StringComparison.Ordinal);
+            Assert.True(idxEnsure >= 0 && idxWgCfg > idxEnsure, $"Expected Ensure-WingetSource before winget:configure in: {sbOkEvents}");
             Assert.DoesNotContain("Remove-VmAndDisks", sbOkEvents);
             Assert.Equal(0, outJson["sbOkLeft"]!.GetValue<int>());
             Assert.Equal($"sb-prov-ok;{sbGuid1}", File.ReadAllText(vmNameSb).Trim());
@@ -646,6 +658,7 @@ public class NewProvisionTests
             Assert.Equal("cold-prov-ok", coldRef!.Name);
             Assert.Contains($"Wait-Desktop:False:{coldRef.VmId:D}", coldOkEvents);
             Assert.Contains($"Invoke-Vm:AllowRetry=False:VmId={coldRef.VmId:D}", coldOkEvents);
+            Assert.DoesNotContain("Ensure-WingetSource", coldOkEvents);
             Assert.DoesNotContain("Remove-VmAndDisks", coldOkEvents);
             Assert.Equal(0, outJson["coldOkLeft"]!.GetValue<int>());
 
