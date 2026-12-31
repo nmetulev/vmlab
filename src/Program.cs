@@ -8,7 +8,7 @@ namespace Vmlab;
 
 static partial class Program
 {
-    public const string Version = "0.9.0";
+    public const string Version = "0.10.0";
 
     internal enum InteractiveLaunchAction
     {
