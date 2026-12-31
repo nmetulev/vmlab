@@ -129,10 +129,11 @@ function Invoke-BuildVmProvision([string]$VmName, [pscredential]$Credential, $Pr
   $guestProvision = Join-Path $GuestAdminDir "provision$($ProvisionInfo.Extension)"
   $bytes = [IO.File]::ReadAllBytes($ProvisionInfo.Path)
   Say "Provisioning image with $label"
-  Invoke-Command -VMName $VmName -Credential $Credential -ErrorAction Stop -ArgumentList @([string]${function:Resolve-WingetExe}, [string]${function:Invoke-GuestProvision}, $guestProvision, $ProvisionInfo.Kind, $bytes) -ScriptBlock {
-    param([string]$resolveWgBody, [string]$provisionBody, [string]$file, [string]$kind, [byte[]]$content)
+  Invoke-Command -VMName $VmName -Credential $Credential -ErrorAction Stop -ArgumentList @([string]${function:Resolve-WingetExe}, [string]${function:Invoke-GuestProvision}, $guestProvision, $ProvisionInfo.Kind, $bytes, [string]${function:Ensure-WingetSource}) -ScriptBlock {
+    param([string]$resolveWgBody, [string]$provisionBody, [string]$file, [string]$kind, [byte[]]$content, [string]$ensureWgSrcBody)
     $ErrorActionPreference = 'Stop'
     . ([scriptblock]::Create("function Resolve-WingetExe { $resolveWgBody }"))
+    . ([scriptblock]::Create("function Ensure-WingetSource { $ensureWgSrcBody }"))
     . ([scriptblock]::Create("function Invoke-GuestProvision { $provisionBody }"))
     try {
       [IO.File]::WriteAllBytes($file, $content)

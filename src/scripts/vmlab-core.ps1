@@ -1542,11 +1542,12 @@ function Invoke-VmProvision($ProvisionInfo, [string]$DisplayName = '', [Nullable
   $guestProvision = "C:\vmlab\admin\provision$($ProvisionInfo.Extension)"
   $bytes = [IO.File]::ReadAllBytes($ProvisionInfo.Path)
   Progress "Provisioning $Name with $label"
-  $res = Invoke-Vm -VmId $VmId -ArgumentList @($script:GuestClientInit, [string]${function:Resolve-WingetExe}, [string]${function:Invoke-GuestProvision}, $guestProvision, $ProvisionInfo.Kind, $bytes) -ScriptBlock {
-    param([string]$init, [string]$resolveWgBody, [string]$provisionBody, [string]$file, [string]$kind, [byte[]]$content)
+  $res = Invoke-Vm -VmId $VmId -ArgumentList @($script:GuestClientInit, [string]${function:Resolve-WingetExe}, [string]${function:Invoke-GuestProvision}, $guestProvision, $ProvisionInfo.Kind, $bytes, [string]${function:Ensure-WingetSource}) -ScriptBlock {
+    param([string]$init, [string]$resolveWgBody, [string]$provisionBody, [string]$file, [string]$kind, [byte[]]$content, [string]$ensureWgSrcBody)
     $ErrorActionPreference = 'Stop'
     . ([scriptblock]::Create($init))
     . ([scriptblock]::Create("function Resolve-WingetExe { $resolveWgBody }"))
+    . ([scriptblock]::Create("function Ensure-WingetSource { $ensureWgSrcBody }"))
     . ([scriptblock]::Create("function Invoke-GuestProvision { $provisionBody }"))
     Protect-VmlabTree
     try {

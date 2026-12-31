@@ -381,8 +381,14 @@ public class UpTests : IDisposable
     public void GenerateWinGetProvisionScriptProducesMachineScopeScriptThatStagesThroughImageBuilder()
     {
         var script = Up.GenerateWinGetProvisionScript(["Microsoft.DotNet.SDK.10", "OpenJS.NodeJS.LTS"]);
-        Assert.Contains("Resolve-VmlabWingetExe", script);
+        Assert.Contains(Up.LoadGuestWinGetHelpers(), script);
+        Assert.Contains("function Resolve-WingetExe", script);
+        Assert.Contains("function Ensure-WingetSource", script);
+        Assert.Contains("$winget = Resolve-WingetExe", script);
+        Assert.Contains("Ensure-WingetSource -Diagnostics $wgSrcDiag\n", script);
         Assert.Contains("Microsoft.DesktopAppInstaller", script);
+        Assert.Contains("Microsoft.Winget.Source_8wekyb3d8bbwe", script);
+        Assert.Contains("Add-AppxPackage -Path $tmp -Stage", script);
         Assert.Contains("--scope machine", script);
         Assert.Contains("--exact", script);
         Assert.Contains("--source winget", script);
@@ -394,6 +400,101 @@ public class UpTests : IDisposable
         Assert.Contains("'Microsoft.DotNet.SDK.10'", script);
         Assert.Contains("'OpenJS.NodeJS.LTS'", script);
         Assert.Contains("postCreateCommand", script);
+
+        // Generated winget.ps1 parses with zero PowerShell AST syntax errors and exact helper set.
+        var scriptB64 = Convert.ToBase64String(Encoding.UTF8.GetBytes(script));
+        var parseRes = JsonNode.Parse(Ps.Run("provision.ps1", "Resolve-WingetExe",
+            $"$text = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{scriptB64}')); " +
+            "$errs = $null; $ast = [Management.Automation.Language.Parser]::ParseInput($text, [ref]$null, [ref]$errs); " +
+            "$fns = @($ast.FindAll({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] }, $true) | ForEach-Object Name); " +
+            "@{ errCount = $errs.Count; fns = $fns } | ConvertTo-Json -Compress"))!.AsObject();
+        Assert.Equal(0, parseRes["errCount"]!.GetValue<int>());
+        var fns = parseRes["fns"]!.AsArray().Select(n => n!.GetValue<string>()).ToArray();
+        Assert.Equal(["Resolve-WingetExe", "Ensure-WingetSource"], fns);
+
+        // Execute generated winget.ps1 in PowerShell with mocked cmdlets (M5 + M3 + H1):
+        // 1) Happy path verifies call order with unpadded MDD/MMDD version and mocked AppInstaller policy.
+        // 2) Missing winget exits 1 without calling Ensure-WingetSource.
+        // 3) Already-installed (-1978335189) suppresses bootstrap warning; install failure emits warning + postCreateCommand hint.
+        var execDir = MakeProjectDir("winget-exec");
+        var ps1Path = Path.Combine(execDir, "winget.ps1");
+        File.WriteAllText(ps1Path, script, new UTF8Encoding(false));
+        static string Q(string s) => s.Replace("'", "''");
+        var execRes = JsonNode.Parse(Ps.RunCode($$"""
+            $ErrorActionPreference = 'Stop'
+            $fam = 'Microsoft.Winget.Source_8wekyb3d8bbwe'
+            $nowUtc = [DateTime]::UtcNow
+            $freshVer = "$($nowUtc.Year).$($nowUtc.Month * 100 + $nowUtc.Day).1.0"
+
+            # 1) Happy path: Resolve-WingetExe -> Ensure-WingetSource -> winget install (mocked policy key)
+            $global:order = New-Object System.Collections.Generic.List[string]
+            function Test-Path { [CmdletBinding()] param([string]$LiteralPath, [string]$PathType) if ($LiteralPath -eq 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\AppInstaller') { return $false }; if ($PathType) { Microsoft.PowerShell.Management\Test-Path -LiteralPath $LiteralPath -PathType $PathType } else { Microsoft.PowerShell.Management\Test-Path -LiteralPath $LiteralPath } }
+            function Get-ItemProperty { [CmdletBinding()] param([string]$LiteralPath) if ($LiteralPath -eq 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\AppInstaller') { return $null }; Microsoft.PowerShell.Management\Get-ItemProperty -LiteralPath $LiteralPath }
+            function Get-Command { [CmdletBinding()] param([string]$Name) $global:order.Add('Resolve:' + $Name); [pscustomobject]@{ Name = 'mock-up-winget'; Source = 'mock-up-winget' } }
+            function Get-AppxPackage { [CmdletBinding()] param([switch]$AllUsers, [string]$Name) $global:order.Add('Appx:' + $Name); [pscustomobject]@{ Name = $Name; PackageFamilyName = $fam; Version = $freshVer } }
+            function Add-AppxPackage { [CmdletBinding()] param([switch]$RegisterByFamilyName, [string]$MainPackage, [string]$Path, [switch]$Stage) $global:order.Add('AddAppx') }
+            function mock-up-winget { $global:order.Add('Install:' + $args[2]); $global:LASTEXITCODE = 0 }
+            $null = @(& '{{Q(ps1Path)}}')
+            $okOrder = @($global:order)
+
+            # 2) Missing winget exits 1 without invoking Ensure-WingetSource (no Microsoft.Winget.Source lookup)
+            $harness = '{{Q(Path.Combine(execDir, "missing-harness.ps1"))}}'
+            @'
+            $global:seen = New-Object System.Collections.Generic.List[string]
+            $env:LOCALAPPDATA = ''
+            function Get-Command { [CmdletBinding()] param([string]$Name) $global:seen.Add('Cmd:' + $Name); $null }
+            function Get-AppxPackage { [CmdletBinding()] param([switch]$AllUsers, [string]$Name) $global:seen.Add('Appx:' + $Name); $null }
+            try {
+              & '{{Q(ps1Path)}}'
+              $rc = $LASTEXITCODE
+            } finally {
+              [IO.File]::WriteAllText('{{Q(Path.Combine(execDir, "missing-seen.txt"))}}', ($global:seen -join '|'))
+            }
+            exit $rc
+            '@ | Set-Content -LiteralPath $harness -Encoding utf8
+            $prevEap = $ErrorActionPreference
+            $ErrorActionPreference = 'Continue'
+            $missOut = & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $harness 2>&1
+            $missCode = $LASTEXITCODE
+            $missSeen = [IO.File]::ReadAllText('{{Q(Path.Combine(execDir, "missing-seen.txt"))}}')
+
+            # 3) Already-installed (-1978335189) suppresses bootstrap warning; failure emits bootstrap warning + postCreateCommand hint
+            $diagHarness = '{{Q(Path.Combine(execDir, "diag-harness.ps1"))}}'
+            @'
+            param([int]$MockExitCode)
+            function global:Get-Command { [CmdletBinding()] param([string]$Name) [pscustomobject]@{ Name = 'mock-diag-winget'; Source = 'mock-diag-winget' } }
+            function global:Mock-EnsureWingetSource { param([hashtable]$Diagnostics) if ($Diagnostics) { $Diagnostics['error'] = 'simulated cdn failure' } }
+            Set-Alias -Name Ensure-WingetSource -Value Mock-EnsureWingetSource -Scope Global
+            $global:exitToReturn = $MockExitCode
+            function global:mock-diag-winget { $global:LASTEXITCODE = $global:exitToReturn }
+            & '{{Q(ps1Path)}}'
+            exit $LASTEXITCODE
+            '@ | Set-Content -LiteralPath $diagHarness -Encoding utf8
+            $alreadyOut = & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $diagHarness -MockExitCode -1978335189 2>&1
+            $alreadyCode = $LASTEXITCODE
+            $failOut = & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $diagHarness -MockExitCode -1978335217 2>&1
+            $failCode = $LASTEXITCODE
+            $ErrorActionPreference = $prevEap
+
+            @{ okOrder = $okOrder; missCode = $missCode; missSeen = $missSeen; missErr = ($missOut -join "`n");
+               alreadyCode = $alreadyCode; alreadyOut = ($alreadyOut -join "`n");
+               failCode = $failCode; failOut = ($failOut -join "`n") } | ConvertTo-Json -Depth 4 -Compress
+            """))!.AsObject();
+
+        var okOrder = execRes["okOrder"]!.AsArray().Select(n => n!.GetValue<string>()).ToArray();
+        Assert.Equal(["Resolve:winget.exe", "Appx:Microsoft.Winget.Source", "Install:Microsoft.DotNet.SDK.10", "Install:OpenJS.NodeJS.LTS"], okOrder);
+        Assert.Equal(1, execRes["missCode"]!.GetValue<int>());
+        var missSeen = execRes["missSeen"]!.GetValue<string>();
+        Assert.Contains("Cmd:winget.exe", missSeen);
+        Assert.Contains("Appx:Microsoft.DesktopAppInstaller", missSeen);
+        Assert.DoesNotContain("Microsoft.Winget.Source", missSeen);
+        Assert.Contains("winget.exe is not installed", execRes["missErr"]!.GetValue<string>());
+        Assert.Equal(0, execRes["alreadyCode"]!.GetValue<int>());
+        Assert.DoesNotContain("WinGet source bootstrap warning:", execRes["alreadyOut"]!.GetValue<string>());
+        Assert.Equal(1, execRes["failCode"]!.GetValue<int>());
+        var failOut = execRes["failOut"]!.GetValue<string>();
+        Assert.Contains("WinGet source bootstrap warning: simulated cdn failure", failOut);
+        Assert.Contains("postCreateCommand", failOut);
 
         var cfg = Up.ParseConfig("""{"name": "dev1", "winget": ["Microsoft.DotNet.SDK.10", "OpenJS.NodeJS.LTS"]}""", @"C:\work\demo\vmlab.json");
         var req = Up.BuildNewRequest(cfg);
