@@ -1086,10 +1086,11 @@ public class CliHelpAndFormatting
     [Fact]
     public void EveryCommandHasConciseHelpAccessibleViaBothFlagsAndHelpSubcommand()
     {
-        Assert.Equal(20, Help.Commands.Count);
+        Assert.Equal(21, Help.Commands.Count);
         Assert.DoesNotContain("setup", Help.Commands);
         Assert.DoesNotContain("uninstall", Help.Commands);
         Assert.Contains("standby", Help.Commands);
+        Assert.Contains("up", Help.Commands);
         foreach (var cmd in Help.Commands)
         {
             var viaHelp = Help.ForArgs(["help", cmd], @"C:\Program Files\vmlab\vmlab.exe", Architecture.X64);

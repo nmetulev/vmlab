@@ -608,19 +608,22 @@ public class NewProvisionTests
             var sbGuid1 = outJson["sbGuid1"]!.GetValue<string>();
             var sbGuid2 = outJson["sbGuid2"]!.GetValue<string>();
 
-            // 1) Standby success: real Progress on stdout, VmNameFile written BEFORE owner Notes, GUID threaded to Wait-Desktop + Invoke-Vm, Done JSON passes Cli + Mcp!
+            // 1) Standby success: real Progress on stdout, VmNameFile written BEFORE provisioning Notes, promoted to owner Notes after provision, GUID threaded to Wait-Desktop + Invoke-Vm, Done JSON includes vmId!
             var sbOkRes = JsonNode.Parse(File.ReadAllText(rSbOk))!.AsObject();
             Assert.True(sbOkRes["ok"]!.GetValue<bool>(), sbOkRes.ToJsonString());
             var sbStdout = outJson["sbOkStdout"]!.AsArray().Select(n => n!.GetValue<string>()).ToArray();
             Assert.Contains("@progress Provisioning sb-prov-ok with dev-box.dsc.yaml", sbStdout);
             var sbOkEvents = outJson["sbOkEvents"]!.GetValue<string>();
-            Assert.Contains("Set-Notes:vmlab-standby-111111:vmlab;S-1-5-21-1:fileBefore=True", sbOkEvents);
+            Assert.Contains("Set-Notes:vmlab-standby-111111:vmlab-provisioning;S-1-5-21-1:fileBefore=True", sbOkEvents);
+            Assert.DoesNotContain("Set-Notes:vmlab-standby-111111:vmlab;S-1-5-21-1", sbOkEvents);
+            Assert.Contains("Set-Notes:sb-prov-ok:vmlab;S-1-5-21-1:fileBefore=True", sbOkEvents);
             Assert.Contains($"Wait-Desktop:True:{sbGuid1}", sbOkEvents);
             Assert.Contains($"Invoke-Vm:AllowRetry=False:VmId={sbGuid1}", sbOkEvents);
             Assert.Contains("Protect-VmlabTree|Write-FileFlushed:provision.dsc.yaml|Protect-AdminFile:provision.dsc.yaml", sbOkEvents);
             Assert.DoesNotContain("Remove-VmAndDisks", sbOkEvents);
             Assert.Equal(0, outJson["sbOkLeft"]!.GetValue<int>());
             Assert.Equal($"sb-prov-ok;{sbGuid1}", File.ReadAllText(vmNameSb).Trim());
+            Assert.Equal(sbGuid1, sbOkRes["vmId"]?.GetValue<string>());
 
             Assert.True(sbOkRes["standby"]!.GetValue<bool>());
             Assert.Equal("dev-box.dsc.yaml", sbOkRes["provision"]!.GetValue<string>());
@@ -629,10 +632,11 @@ public class NewProvisionTests
             Assert.False(mcpSbErr);
             Assert.Contains(", provisioned with 'dev-box.dsc.yaml'.", mcpSbText);
 
-            // 2) Cold success: real Progress on stdout, VmNameFile written BEFORE owner Notes, GUID threaded, Done JSON passes Cli + Mcp!
+            // 2) Cold success: real Progress on stdout, VmNameFile written BEFORE provisioning Notes, promoted to owner Notes after provision, GUID threaded, Done JSON includes vmId!
             var coldStdout = outJson["coldOkStdout"]!.AsArray().Select(n => n!.GetValue<string>()).ToArray();
             Assert.Contains("@progress Provisioning cold-prov-ok with setup.ps1", coldStdout);
             var coldOkEvents = outJson["coldOkEvents"]!.GetValue<string>();
+            Assert.Contains("Set-Notes:cold-prov-ok:vmlab-provisioning;S-1-5-21-1:fileBefore=True", coldOkEvents);
             Assert.Contains("Set-Notes:cold-prov-ok:vmlab;S-1-5-21-1:fileBefore=True", coldOkEvents);
             var coldRef = PipeServer.TryReadCreatedVmRef(vmNameCold);
             Assert.NotNull(coldRef);
@@ -644,6 +648,7 @@ public class NewProvisionTests
 
             var coldOkRes = JsonNode.Parse(File.ReadAllText(rColdOk))!.AsObject();
             Assert.True(coldOkRes["ok"]!.GetValue<bool>(), coldOkRes.ToJsonString());
+            Assert.Equal(coldRef.VmId.ToString("D"), coldOkRes["vmId"]?.GetValue<string>());
             Assert.Equal("setup.ps1", coldOkRes["provision"]!.GetValue<string>());
             Assert.Contains(", provisioned with 'setup.ps1'", Cli.NewReadyMessage(coldOkRes));
             var (mcpColdText, mcpColdErr) = Mcp.Format("vm_new", new JsonObject(), coldOkRes);

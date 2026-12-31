@@ -238,7 +238,17 @@ sealed partial class Config
                 : Errors.UnknownImage(name, Images.Keys, isArm64 ?? Help.IsArm64()));
 
     public static bool ValidName(string n) => NameRx().IsMatch(n);
-    [GeneratedRegex(@"^[A-Za-z0-9][A-Za-z0-9_.-]{1,39}$")] private static partial Regex NameRx();
+    public static bool IsReservedVmName(string n) => n.StartsWith("vmlab-standby", StringComparison.OrdinalIgnoreCase);
+
+    public static void ValidateVmName(string name)
+    {
+        if (string.IsNullOrWhiteSpace(name) || !ValidName(name))
+            throw new ArgumentException("VM names are 2-40 letters, digits, '.', '_' or '-'");
+        if (IsReservedVmName(name))
+            throw new ArgumentException("VM names starting with 'vmlab-standby' are reserved for internal standby VMs");
+    }
+
+    [GeneratedRegex(@"^[A-Za-z0-9][A-Za-z0-9_.-]{1,39}\z")] private static partial Regex NameRx();
 }
 
 

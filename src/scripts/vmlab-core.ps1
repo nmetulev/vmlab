@@ -329,7 +329,7 @@ function Remove-VmAndDisks([string]$vmName, [string]$FallbackVhd = '', [switch]$
 # Matches standby VMs left stranded mid-claim between Set-VM -Notes and Rename-VM in Try-ClaimStandby.
 # Requires Saved state + vmlab-clean checkpoint so legacy pre-standby user VMs named vmlab-standby-* are never affected.
 function Test-StrandedStandbyClaim($vm) {
-  if (-not $vm -or $vm.Name -notlike 'vmlab-standby-*' -or $vm.Notes -notmatch '^vmlab(;|$)') { return $false }
+  if (-not $vm -or $vm.Name -notlike 'vmlab-standby-*' -or $vm.Notes -notmatch '^vmlab(-provisioning)?(;|$)') { return $false }
   if ($vm.State.ToString() -ne 'Saved') { return $false }
   $snapName = if ($script:cleanCheckpoint) { $script:cleanCheckpoint } else { 'vmlab-clean' }
   return [bool](Get-VMSnapshot -VM $vm -Name $snapName -ErrorAction SilentlyContinue)
@@ -405,6 +405,15 @@ function Remove-StrandedStandbyClaims([object[]]$Vms = $null) {
 # Anchored predicate for cold-creation sentinel Notes ('vmlab-creating' or 'vmlab-creating;<Owner>').
 function Test-CreatingVm($vm) {
   return [bool]($vm -and $vm.Notes -match '^vmlab-creating(;|$)')
+}
+
+# Anchored predicate for VMs booting/provisioning during 'vmlab new --provision' or 'vmlab up'.
+# Unlike 'vmlab-creating' (swept outside Invoke-WithStandbyLock), 'vmlab-provisioning' stays active through
+# Wait-Desktop and Invoke-VmProvision, reports 'Provisioning' in 'list', and promotes to 'vmlab;<Owner>' when ready.
+function Test-ProvisioningVm($vm) {
+  if (-not $vm -or $vm.Notes -notmatch '^vmlab-provisioning(;|$)') { return $false }
+  if (Get-Command Test-StrandedStandbyClaim -ErrorAction SilentlyContinue) { return -not (Test-StrandedStandbyClaim $vm) }
+  return $vm.Name -notlike 'vmlab-standby-*'
 }
 
 # Sweeps abandoned 'vmlab-creating' VMs left behind if a worker was killed mid-creation.
@@ -535,8 +544,9 @@ function Get-HostTotalMemoryGB($osInfo = $null) {
 function Test-StandbyBlockedByLowRam([double]$totalRamGB, $allVms = $null) {
   if ($totalRamGB -le 0 -or $totalRamGB -gt 16) { return $false }
   if ($null -eq $allVms) { $allVms = @(Get-VM) }
+  $hasProvFn = [bool](Get-Command Test-ProvisioningVm -ErrorAction SilentlyContinue)
   return @($allVms | Where-Object {
-    ($_.Notes -eq 'vmlab' -or $_.Notes -like 'vmlab;*') -and
+    ($_.Notes -eq 'vmlab' -or $_.Notes -like 'vmlab;*' -or ($hasProvFn -and (Test-ProvisioningVm $_)) -or $_.Notes -match '^vmlab-provisioning(;|$)') -and
     $_.State.ToString() -notin 'Off', 'Saved'
   }).Count -gt 0
 }
@@ -1595,12 +1605,14 @@ function Sync-VmNetworkState([string]$vmName, [bool]$hadNic, [bool]$wasConnected
   }
 }
 
-function Test-Owner([string]$notes, [string]$owner, [string]$admin, [switch]$AllowAdmin) {
-  $notes -eq 'vmlab' -or ($owner -and $notes -eq "vmlab;$owner") -or ($AllowAdmin -and $admin -eq 'true' -and $notes -like 'vmlab;*')
+function Test-Owner([string]$notes, [string]$owner, [string]$admin, [switch]$AllowAdmin, [string]$Prefix = 'vmlab') {
+  if ($Prefix -eq 'vmlab' -and $notes -eq 'vmlab') { return $true }
+  ($owner -and $notes -eq "$Prefix;$owner") -or ($AllowAdmin -and $admin -eq 'true' -and $notes -like "$Prefix;*")
 }
 
 # Atomically claims a Saved-State standby VM under a machine-wide named mutex and re-verifies ownership by VM Id.
-function Try-ClaimStandby([string]$targetName, [string]$expectedNote, [string]$owner, [switch]$AlreadyLocked, [string]$VmNameFile = '') {
+function Try-ClaimStandby([string]$targetName, [string]$expectedNote, [string]$owner, [switch]$AlreadyLocked, [string]$VmNameFile = '', [string]$TargetNotes = '') {
+  $desiredNotes = if ($TargetNotes) { $TargetNotes } else { "vmlab;$owner" }
   $body = {
     if (Get-Command Remove-AbandonedCreatingVms -ErrorAction SilentlyContinue) {
       Remove-AbandonedCreatingVms -NameFilter $targetName -AlreadyLocked
@@ -1617,7 +1629,7 @@ function Try-ClaimStandby([string]$targetName, [string]$expectedNote, [string]$o
       [IO.File]::WriteAllText($VmNameFile, "$targetName;$(([guid]$sbId).ToString('D'))")
     }
     try {
-      Set-VM -VM $sb -Notes "vmlab;$owner" -ErrorAction Stop
+      Set-VM -VM $sb -Notes $desiredNotes -ErrorAction Stop
       try {
         Rename-VM -VM $sb -NewName $targetName -ErrorAction Stop
       } catch {
@@ -1626,7 +1638,7 @@ function Try-ClaimStandby([string]$targetName, [string]$expectedNote, [string]$o
         return $false
       }
       $verify = Get-VM -Id $sbId -ErrorAction Stop
-      if ($verify.Name -ne $targetName -or $verify.Notes -ne "vmlab;$owner") {
+      if ($verify.Name -ne $targetName -or $verify.Notes -ne $desiredNotes) {
         if ($verify.Name -like 'vmlab-standby-*') {
           try { Set-VM -VM $verify -Notes $expectedNote -ErrorAction SilentlyContinue } catch { }
         }
@@ -1765,7 +1777,8 @@ try {
     }
     $isUserVm = if (Get-Command Test-UserVmlabVm -ErrorAction SilentlyContinue) { Test-UserVmlabVm $vm } else { $vm.Name -notlike 'vmlab-standby-*' }
     $isCreatorCreating = (Get-Command Test-CreatingVm -ErrorAction SilentlyContinue) -and (Test-CreatingVm $vm) -and (($Admin -eq 'true') -or ($Owner -and $vm.Notes -eq "vmlab-creating;$Owner"))
-    if (-not $isCreatorCreating -and (-not $isUserVm -or -not (Test-Owner $vm.Notes $Owner $Admin -AllowAdmin))) {
+    $isCreatorProvisioning = (Get-Command Test-ProvisioningVm -ErrorAction SilentlyContinue) -and (Test-ProvisioningVm $vm) -and (Test-Owner $vm.Notes $Owner $Admin -AllowAdmin -Prefix 'vmlab-provisioning')
+    if (-not $isCreatorCreating -and -not $isCreatorProvisioning -and (-not $isUserVm -or -not (Test-Owner $vm.Notes $Owner $Admin -AllowAdmin))) {
       throw "VM '$Name' ($VmId) is not owned by caller"
     }
   }
@@ -1780,6 +1793,7 @@ try {
     }
     $isUserVm = if ($vm) { if (Get-Command Test-UserVmlabVm -ErrorAction SilentlyContinue) { Test-UserVmlabVm $vm } else { $vm.Name -notlike 'vmlab-standby-*' } } else { $false }
     $canRemoveAbandonedCreating = $false
+    $canRemoveProvisioning = ($Verb -eq 'rm') -and $vm -and (Get-Command Test-ProvisioningVm -ErrorAction SilentlyContinue) -and (Test-ProvisioningVm $vm) -and (Test-Owner $vm.Notes $Owner $Admin -AllowAdmin -Prefix 'vmlab-provisioning')
     if ($Verb -eq 'rm' -and $vm -and (Get-Command Test-CreatingVm -ErrorAction SilentlyContinue) -and (Test-CreatingVm $vm)) {
       $isCreatorOrAdmin = ($Admin -eq 'true') -or ($Owner -and $vm.Notes -eq "vmlab-creating;$Owner")
       if ($isCreatorOrAdmin) {
@@ -1789,7 +1803,7 @@ try {
         if ($vm -and (Test-CreatingVm $vm)) { $canRemoveAbandonedCreating = $true }
       }
     }
-    if (-not $vm -or (-not $canRemoveAbandonedCreating -and (-not $isUserVm -or -not (Test-Owner $vm.Notes $Owner $Admin -AllowAdmin)))) {
+    if (-not $vm -or (-not $canRemoveAbandonedCreating -and -not $canRemoveProvisioning -and (-not $isUserVm -or -not (Test-Owner $vm.Notes $Owner $Admin -AllowAdmin)))) {
       $mine = @(Get-VM | Where-Object {
         $u = if (Get-Command Test-UserVmlabVm -ErrorAction SilentlyContinue) { Test-UserVmlabVm $_ } else { $_.Name -notlike 'vmlab-standby-*' }
         $u -and (Test-Owner $_.Notes $Owner $Admin)
@@ -1844,7 +1858,8 @@ try {
         if ($expectedNote) {
           $claimRes = Invoke-WithStandbyLock {
             $cand = if ($autoNamed) { New-RandomVmName } else { $Name }
-            if (Try-ClaimStandby $cand $expectedNote $Owner -AlreadyLocked -VmNameFile $VmNameFile) {
+            $claimNotes = if ($provInfo) { "vmlab-provisioning;$Owner" } else { '' }
+            if (Try-ClaimStandby $cand $expectedNote $Owner -AlreadyLocked -VmNameFile $VmNameFile -TargetNotes $claimNotes) {
               $claimed = @(Get-VM -Name $cand -ErrorAction SilentlyContinue) | Select-Object -First 1
               $cid = if ($claimed -and $claimed.PSObject.Properties['Id'] -and $claimed.Id) { [guid]$claimed.Id } else { $null }
               if ($VmNameFile -and $null -ne $cid -and -not (Test-Path -LiteralPath $VmNameFile)) {
@@ -1864,7 +1879,15 @@ try {
               Progress "Starting $Name from image '$Image' (standby)"
               Start-VM -Name $Name
               Wait-Desktop -Resuming -VmId $claimedVmId
-              if ($provInfo) { Invoke-VmProvision $provInfo $provLabel -VmId $claimedVmId }
+              if ($provInfo) {
+                Invoke-VmProvision $provInfo $provLabel -VmId $claimedVmId
+                $provVm = if ($null -ne $claimedVmId) { Get-VM -Id $claimedVmId -ErrorAction SilentlyContinue } else { Get-VM -Name $Name -ErrorAction SilentlyContinue }
+                $isProv = $provVm -and (((Get-Command Test-ProvisioningVm -ErrorAction SilentlyContinue) -and (Test-ProvisioningVm $provVm)) -or ($provVm.Notes -match '^vmlab-provisioning(;|$)'))
+                if (-not $provVm -or -not $isProv) {
+                  throw "VM '$Name' ($claimedVmId) was replaced or removed during provisioning"
+                }
+                Set-VM -VM $provVm -Notes "vmlab;$Owner"
+              }
             } catch {
               if ($null -ne $claimedVmId) {
                 try { Remove-VmAndDisks $Name -VmId $claimedVmId -IgnoreMissing } catch { }
@@ -1920,14 +1943,23 @@ try {
             Enable-VMIntegrationService -VMName $n -Name 'Guest Service Interface'
             if ($NoSecureBoot -eq 'true') { Set-VMFirmware -VMName $n -EnableSecureBoot Off }
             if ($VmNameFile -and $null -ne $reg.vmId) { [IO.File]::WriteAllText($VmNameFile, "$n;$($reg.vmId.ToString('D'))") }
-            if ($vmObj) { Set-VM -VM $vmObj -Notes "vmlab;$Owner" } else { Set-VM -Name $n -Notes "vmlab;$Owner" }
+            $readyNotes = if ($provInfo) { "vmlab-provisioning;$Owner" } else { "vmlab;$Owner" }
+            if ($vmObj) { Set-VM -VM $vmObj -Notes $readyNotes } else { Set-VM -Name $n -Notes $readyNotes }
           }
           $Name = $reg.name
           if ($autoNamed) { Clear-VmCache $Name }
           Progress "Creating $Name from image '$Image' ($Cpu $(if ($Cpu -eq 1) { 'core' } else { 'cores' }), $MemGB GB$(if (-not $memCfg.Dynamic) { ' static' })$(if ($NoSecureBoot -eq 'true') { ', no secure boot' }))"
           Start-VM -Name $Name
           Wait-Desktop -VmId $reg.vmId
-          if ($provInfo) { Invoke-VmProvision $provInfo $provLabel -VmId $reg.vmId }
+          if ($provInfo) {
+            Invoke-VmProvision $provInfo $provLabel -VmId $reg.vmId
+            $provVm = if ($null -ne $reg.vmId) { Get-VM -Id $reg.vmId -ErrorAction SilentlyContinue } else { Get-VM -Name $Name -ErrorAction SilentlyContinue }
+            $isProv = $provVm -and (((Get-Command Test-ProvisioningVm -ErrorAction SilentlyContinue) -and (Test-ProvisioningVm $provVm)) -or ($provVm.Notes -match '^vmlab-provisioning(;|$)'))
+            if (-not $provVm -or -not $isProv) {
+              throw "VM '$Name' ($($reg.vmId)) was replaced or removed during provisioning"
+            }
+            Set-VM -VM $provVm -Notes "vmlab;$Owner"
+          }
         } catch {
           if ($null -ne $reg.vmId) {
             try { Remove-VmAndDisks $reg.name -VmId $reg.vmId -FallbackVhd $(if ($reg.createdVhd) { $reg.vhd } else { '' }) -IgnoreMissing } catch { }
@@ -1946,7 +1978,9 @@ try {
           "$((Get-CimInstance Win32_OperatingSystem).Caption -replace '^Microsoft ', ''), $($v.CurrentBuild).$($v.UBR)"
         }
       }
+      $createdVmId = if ($claimedStandby) { $claimedVmId } else { $reg.vmId }
       $doneObj = @{ name = $Name; image = $Image; cpu = $Cpu; memGB = $MemGB; dynamicMemory = [bool]$memCfg.Dynamic; secureBoot = ($NoSecureBoot -ne 'true'); windows = "$os"; standby = $claimedStandby }
+      if ($null -ne $createdVmId) { $doneObj.vmId = ([guid]$createdVmId).ToString('D') }
       if ($provLabel) { $doneObj.provision = $provLabel }
       Done $doneObj
     }
@@ -2134,7 +2168,8 @@ try {
       Done @{}
     }
     'images' {
-      $use = @{}; foreach ($v in Get-VM | Where-Object { Test-UserVmlabVm $_ }) { $i = Image-Of $v.Name; if ($i) { $use[$i]++ } }
+      $hasProvFn = [bool](Get-Command Test-ProvisioningVm -ErrorAction SilentlyContinue)
+      $use = @{}; foreach ($v in Get-VM | Where-Object { (Test-UserVmlabVm $_) -or ($hasProvFn -and (Test-ProvisioningVm $_)) }) { $i = Image-Of $v.Name; if ($i) { $use[$i]++ } }
       Done @{ images = @($imageInfo.Keys | Sort-Object | ForEach-Object {
         $p = Join-Path $images $imageInfo[$_].file
         @{ name = $_; sizeGB = [math]::Round($(if (Test-Path -LiteralPath $p) { (Get-Item -LiteralPath $p).Length } else { 0 }) / 1GB, 1); vms = [int]$use[$_]; exists = (Test-Path -LiteralPath $p) }
@@ -2157,9 +2192,10 @@ try {
         }
         $usingMine = @(); $usingOthers = 0; $unknownMine = @(); $unknownOthers = 0
         $hasCreatingFn = [bool](Get-Command Test-CreatingVm -ErrorAction SilentlyContinue)
-        foreach ($v in @(Get-VM | Where-Object { (Test-UserVmlabVm $_) -or ($hasCreatingFn -and (Test-CreatingVm $_)) })) {
+        $hasProvFn = [bool](Get-Command Test-ProvisioningVm -ErrorAction SilentlyContinue)
+        foreach ($v in @(Get-VM | Where-Object { (Test-UserVmlabVm $_) -or ($hasCreatingFn -and (Test-CreatingVm $_)) -or ($hasProvFn -and (Test-ProvisioningVm $_)) })) {
           $imgOf = Image-Of $v.Name
-          $canSee = Test-Owner $v.Notes $Owner $Admin -AllowAdmin
+          $canSee = (Test-Owner $v.Notes $Owner $Admin -AllowAdmin) -or ($hasProvFn -and (Test-ProvisioningVm $v) -and (Test-Owner $v.Notes $Owner $Admin -AllowAdmin -Prefix 'vmlab-provisioning'))
           if ($imgOf -eq $Image) {
             if ($canSee) { $usingMine += $v.Name } else { $usingOthers++ }
           } elseif (-not $imgOf) {
@@ -3036,13 +3072,16 @@ public static class VmlabWts {
           $standbyState = 'idle'
         }
       }
+      $hasProvFn = [bool](Get-Command Test-ProvisioningVm -ErrorAction SilentlyContinue)
       Done @{
         vms = @($all | Where-Object {
           $u = if (Get-Command Test-UserVmlabVm -ErrorAction SilentlyContinue) { Test-UserVmlabVm $_ } else { $_.Name -notlike 'vmlab-standby-*' }
-          $u -and (Test-Owner $_.Notes $Owner $Admin)
+          $isProv = $hasProvFn -and (Test-ProvisioningVm $_) -and (Test-Owner $_.Notes $Owner $Admin -Prefix 'vmlab-provisioning')
+          ($u -and (Test-Owner $_.Notes $Owner $Admin)) -or $isProv
         } | ForEach-Object {
           $m = Get-VmMemoryInfo $_
-          @{ name = $_.Name; state = "$($_.State)"; uptime = [int]$_.Uptime.TotalMinutes; cpu = $_.ProcessorCount; memGB = $m.memGB; memAssignedMB = $m.memAssignedMB; dynamicMemory = $m.dynamicMemory; image = "$(Image-Of $_.Name)" }
+          $st = if ($hasProvFn -and (Test-ProvisioningVm $_)) { 'Provisioning' } else { "$($_.State)" }
+          @{ name = $_.Name; state = $st; uptime = [int]$_.Uptime.TotalMinutes; cpu = $_.ProcessorCount; memGB = $m.memGB; memAssignedMB = $m.memAssignedMB; dynamicMemory = $m.dynamicMemory; image = "$(Image-Of $_.Name)" }
         })
         standby = $standbyState
       }

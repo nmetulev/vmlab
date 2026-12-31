@@ -33,6 +33,8 @@ static partial class Cli
                     Console.WriteLine(r["name"]);
                     return 0;
                 }
+            case "up":
+                return await Up.Run(a);
             case "stop":
                 {
                     var vm = ParseSingleVmArgs(a, "usage: vmlab stop <vm>");
@@ -1087,6 +1089,8 @@ static partial class Cli
         }
     }
 
+    internal static void ValidateVmName(string name) => Config.ValidateVmName(name);
+
     internal static JsonObject ParseNewArgs(string[] a, Func<string, ImageBuilder.ProvisionPayload>? readProvision = null)
     {
         const string usage = "usage: vmlab new [name] [--image <image>] [--cpu <n>] [--memory <GB>] [--static-memory] [--offline] [--no-secure-boot] [--provision <file>]";
@@ -1559,11 +1563,15 @@ static partial class Cli
     internal static string StatusLoad(JsonArray allVms)
     {
         var vms = allVms.Where(v => v!["state"]?.GetValue<string>() == "Running").ToList();
+        var provisioning = allVms.Count(v => v!["state"]?.GetValue<string>() == "Provisioning");
         var sleeping = allVms.Count(v => v!["state"]?.GetValue<string>() == "Saved");
-        var sleepNote = sleeping == 0 ? "" : $" ({sleeping} sleeping)";
+        var notes = new List<string>(2);
+        if (provisioning > 0) notes.Add($"{provisioning} provisioning");
+        if (sleeping > 0) notes.Add($"{sleeping} sleeping");
+        var extra = notes.Count == 0 ? "" : $" ({string.Join(", ", notes)})";
         return vms.Count == 0
-            ? $"No VMs running{sleepNote}."
-            : $"{vms.Count} VM{(vms.Count == 1 ? "" : "s")} running ({vms.Sum(v => v!["cpu"]?.GetValue<int>() ?? 0)} cores, {RunningMemSummary(vms)}){sleepNote}.";
+            ? $"No VMs running{extra}."
+            : $"{vms.Count} VM{(vms.Count == 1 ? "" : "s")} running ({vms.Sum(v => v!["cpu"]?.GetValue<int>() ?? 0)} cores, {RunningMemSummary(vms)}){extra}.";
     }
 
     internal static string StandbyDetail(string sbState, string? defaultImage, bool hasImages = true) => sbState switch

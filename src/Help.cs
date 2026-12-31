@@ -158,6 +158,37 @@ static class Help
               vmlab new dev --provision .\setup.ps1
             """),
 
+        new("Manage VMs", "up", "Create or start a project VM from vmlab.json (with WinGet)", (_, _) => """
+            Create or start a project VM from vmlab.json (checks .vmlab\vmlab.json).
+
+            Usage:
+              vmlab up [options]
+
+            Options:
+              -f, --file <path>   Path to a vmlab.json file
+              --recreate          Delete the existing VM and create a fresh one
+              --json              Print one JSON result object to stdout
+
+            Reads .vmlab\vmlab.json or vmlab.json in the current folder when --file is
+            omitted. Reuses an existing VM without re-running postCreateCommand; edits
+            to vmlab.json apply on --recreate. If postCreateCommand fails, the new VM
+            is deleted so retrying starts clean.
+
+            'winget' installs run elevated as vmlab-admin (for machine-scoped tools
+            and SDKs); install user-scoped apps in postCreateCommand (desktop user
+            vmlab).
+
+            Supported vmlab.json fields:
+              name, image, cpu (1-16), memoryGB (2-32), staticMemory, offline,
+              noSecureBoot, winget, provision, postCreateCommand
+
+            Examples:
+              vmlab up
+              vmlab up --file .\configs\vmlab.json
+              vmlab up --recreate
+              vmlab up --json
+            """),
+
         new("Manage VMs", "list", "List your VMs with state, resources, and image", (_, _) => """
             List your VMs with state, uptime, CPUs, memory, and image.
 

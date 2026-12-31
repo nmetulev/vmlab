@@ -43,16 +43,16 @@ static partial class ImageBuilder
         throw new ArgumentException($"unsupported {flag} file type '{(fileName.Length > 0 ? fileName : path)}': {expectedHint}");
     }
 
-    internal static string ProvisionExtension(string path) =>
-        MatchExtension(path, "--provision", ProvisionExtensions, "use .ps1, .dsc.yaml, .winget, or .yaml");
+    internal static string ProvisionExtension(string path, string flag = "--provision") =>
+        MatchExtension(path, flag, ProvisionExtensions, "use .ps1, .dsc.yaml, .winget, or .yaml");
 
     internal static string SourceExtension(string path) =>
         MatchExtension(path, "--source", SourceExtensions, "use a .iso or .vhdx file");
 
-    internal static ValidatedProvision ValidateProvisionFile(string path)
+    internal static ValidatedProvision ValidateProvisionFile(string path, string flag = "--provision")
     {
-        var ext = ProvisionExtension(path);
-        var full = ValidateLocalFile(path, "--provision");
+        var ext = ProvisionExtension(path, flag);
+        var full = ValidateLocalFile(path, flag);
         return new ValidatedProvision(full, ext);
     }
 
@@ -86,7 +86,7 @@ static partial class ImageBuilder
         return full;
     }
 
-    static string ValidateLocalFile(string path, string flag)
+    internal static string ValidateLocalFile(string path, string flag)
     {
         var full = ValidateLocalPathSyntax(path, flag);
         FileAttributes attr;
@@ -148,30 +148,36 @@ static partial class ImageBuilder
         }
     }
 
-    // Runs in the CLI under the user's own token: validates, opens handle-verified, enforces size cap, and encodes
-    // bytes so LocalSystem never opens a user-supplied --provision path.
-    internal static ProvisionPayload ReadProvisionFile(string path, int maxBytes = MaxProvisionBytes)
+    internal static byte[] ReadBoundedBytes(Stream src, string path, string label, int maxBytes)
     {
-        var validated = ValidateProvisionFile(path);
-        using var handle = OpenVerifiedHandle(path, validated.FullPath, "--provision");
-        using var src = new FileStream(handle, FileAccess.Read);
-        if (src.Length > maxBytes)
-            throw new ArgumentException($"--provision file is too large ({src.Length / 1024} KB; max {maxBytes / 1024} KB): {path}");
-        using var ms = new MemoryStream((int)Math.Min(src.Length, maxBytes));
+        if (src.CanSeek && src.Length > maxBytes)
+            throw new ArgumentException($"{label} is too large ({src.Length / 1024} KB; max {maxBytes / 1024} KB): {path}");
+        using var ms = new MemoryStream(src.CanSeek ? (int)Math.Min(src.Length, maxBytes) : 4096);
         var buf = new byte[16384];
         int n;
         while ((n = src.Read(buf, 0, buf.Length)) > 0)
         {
             if (ms.Length + n > maxBytes)
-                throw new ArgumentException($"--provision file is too large (max {maxBytes / 1024} KB): {path}");
+                throw new ArgumentException($"{label} is too large (max {maxBytes / 1024} KB): {path}");
             ms.Write(buf, 0, n);
         }
-        return new ProvisionPayload(Path.GetFileName(validated.FullPath), validated.Extension, Convert.ToBase64String(ms.ToArray()));
+        return ms.ToArray();
     }
 
-    internal static void AttachProvision(JsonObject req, string path, Func<string, ProvisionPayload>? readProvision = null)
+    // Runs in the CLI under the user's own token: validates, opens handle-verified, enforces size cap, and encodes
+    // bytes so LocalSystem never opens a user-supplied --provision path.
+    internal static ProvisionPayload ReadProvisionFile(string path, int maxBytes = MaxProvisionBytes, string flag = "--provision")
     {
-        var payload = (readProvision ?? (p => ReadProvisionFile(p)))(path);
+        var validated = ValidateProvisionFile(path, flag);
+        using var handle = OpenVerifiedHandle(path, validated.FullPath, flag);
+        using var src = new FileStream(handle, FileAccess.Read);
+        var bytes = ReadBoundedBytes(src, path, $"{flag} file", maxBytes);
+        return new ProvisionPayload(Path.GetFileName(validated.FullPath), validated.Extension, Convert.ToBase64String(bytes));
+    }
+
+    internal static void AttachProvision(JsonObject req, string path, Func<string, ProvisionPayload>? readProvision = null, string flag = "--provision")
+    {
+        var payload = (readProvision ?? (p => ReadProvisionFile(p, flag: flag)))(path);
         req["provisionName"] = payload.FileName;
         req["provisionExt"] = payload.Extension;
         req["provisionContentBase64"] = payload.ContentBase64;
@@ -472,9 +478,11 @@ static partial class ImageBuilder
             int second = line.IndexOf('|', first + 1);
             string name = second > first ? line[(first + 1)..second] : line[(first + 1)..];
             string notes = second > first ? line[(second + 1)..] : "";
-            string? ownerSid = notes.StartsWith("vmlab;", StringComparison.OrdinalIgnoreCase) && notes.Length > 6
-                ? notes[6..].Trim()
-                : null;
+            string? ownerSid = null;
+            if (notes.StartsWith("vmlab;", StringComparison.OrdinalIgnoreCase) && notes.Length > 6)
+                ownerSid = notes[6..].Trim();
+            else if (notes.StartsWith("vmlab-provisioning;", StringComparison.OrdinalIgnoreCase) && notes.Length > 19)
+                ownerSid = notes[19..].Trim();
             if (string.IsNullOrEmpty(ownerSid)) ownerSid = null;
             list.Add(new VmOwnerInfo(id, name, ownerSid));
         }
@@ -482,7 +490,7 @@ static partial class ImageBuilder
     }
 
     internal const string VmlabVmsWithOwnersScript =
-        "$t=$env:VMLAB_TARGET; $imgDir=$env:VMLAB_IMGDIR; Get-VM | ? { " + Setup.UserVmFilter + " } | % { " +
+        "$t=$env:VMLAB_TARGET; $imgDir=$env:VMLAB_IMGDIR; Get-VM | ? { ((" + Setup.UserVmFilter + ") -or ((" + Setup.ProvisioningVmFilter + ") -and -not (" + Setup.StrandedClaimPred + "))) } | % { " +
         "$c=(@(Get-VMHardDiskDrive -VM $_)[0]).Path; $m=$false; $r=$false; " +
         "for ($i=0; $i -lt 64 -and $c; $i++) { $p=(Get-VHD -Path $c -EA SilentlyContinue).ParentPath; if (-not $p) { break }; $pf=[IO.Path]::GetFullPath($p); if ($pf -ieq $t) { $m=$true; $r=$true; break }; if ($pf.StartsWith($imgDir,'OrdinalIgnoreCase')) { $r=$true; break }; $c=$p }; " +
         "if ($m) { \"M:$($_.Id)|$($_.Name)|$($_.Notes)\" } elseif (-not $r) { \"U:$($_.Name)\" } }";
